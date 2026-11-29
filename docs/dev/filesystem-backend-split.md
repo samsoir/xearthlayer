@@ -103,6 +103,8 @@ xearthlayer/src/vfs
 |  |── adapters.rs              # New adapters for LinuxFuse and MacFuse translations
 |  |── fuse_platform.rs         # Per-platform FUSE behavior/policy within fuse3 backend
 |  |── inode.rs
+|  |── macfuse.rs               # macFUSE bundle/version and mount-table readout (moved from system/)
+|  |── mount_folder.rs          # Mount-folder probes and prepare_mount_folder (moved from system/)
 |  |── mod.rs
 |  |── ortho_union_fs.rs
 |  |── shared.rs
@@ -420,8 +422,23 @@ and rewriting them would change tested teardown behavior, not platform-ness.
 They too are transitional — every one of their cfgs names a fact that belongs to
 exactly one future backend.
 
+The same holds for `system/mount_folder.rs`. The cfg born inside
+`volume_ignores_ownership` (the macOS `statfs` arm, `false` elsewhere) moves
+as written, and the move itself adds two more: `MNT_IGNORE_OWNERSHIP` and
+`ignores_ownership` are read only from macOS arms, and crate-private
+placement no longer hides an unused item the way `system/`'s public reach
+did, so both carry `#[cfg(any(test, target_os = "macos"))]` — test-compiled
+where CI runs, absent from the Linux production build. Same transitional
+estate as the unmount arms: each cfg names a fact exactly one future backend
+owns, and the macOS backend split (below) deletes these gates rather than
+porting them.
+
 The macOS specific code in `system/macfuse.rs` and `system/mount_folder.rs`
-move to the `fuse3` `unmount.rs`.
+moves to the `fuse3` backend as `macfuse.rs` and `mount_folder.rs`, each
+keeping its own module: the move relocates homes, not module boundaries —
+folding them into `unmount.rs` would mix a move with a merge in one diff,
+and `mount_folder.rs` turns out to carry a cfg the merged tree would have
+hidden (above).
 
 ### Union Filesystem
 
@@ -662,11 +679,18 @@ In addition:
 - structural checks
   - `manager/mounts.rs` contains no `cfg` and names no backend
   - `common` module contains no `fuse3::`, inode or kernel-flag symbols
-  - no `cfg(target_os)` remains in `vfs/` outside `fuse_platform.rs`
-    - exception, transitional: `fuse3/unmount.rs` keeps the cfgs it was born with
-      when it moves in from `system/` — its platform-shaped mount-table operations
-      are the module's substance, and rewriting them would change tested behavior.
-      The Linux/macOS backend split (below) folds each cfg into the single backend
+  - no `cfg(target_os)` or `cfg(any(` remains in `vfs/` outside
+    `fuse_platform.rs`. Test both forms —
+    `grep -rnE '#\[cfg\((any\(|target_os)' xearthlayer/src/vfs/` — because the
+    literal `cfg(target_os` string never matches a `cfg(any(` line, and the
+    narrow grep reports clean while gates still stand in a backend file.
+    - exceptions, transitional: `fuse3/unmount.rs` and `fuse3/mount_folder.rs`
+      keep the cfgs they were born with when they move in from `system/` —
+      their platform-shaped operations are the modules' substance, and
+      rewriting them would change tested behavior; `mount_folder.rs` adds two
+      `#[cfg(any(test, target_os = "macos"))]` visibility gates in the move
+      (macOS-read items that must stay test-compiled on Linux). The
+      Linux/macOS backend split (below) folds each cfg into the single backend
       it names; when that lands, delete this bullet.
   - no `crate::vfs::fuse3::` import outside `vfs/`
   - `system/unmount.rs` moves into the fuse3 backend, so `panic.rs` and `mounts.rs` reach it only through `MountBackend`; `diagnostics` reaches the macFUSE readout only through the `vfs::backend` re-export, never through `vfs::fuse3`
