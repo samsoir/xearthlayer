@@ -468,6 +468,7 @@ What was measured and not built:
 A refit that is always kept makes some blocks worse, which put 5 of the 14 tiles below ISPC. A second refit costs 5.5 ms for 0.2 dB.
 
 - **The CPU pays more as the GPU encodes more.** One ISPC thread ran 9 to 12% slower (two runs: 37.7 to 41.0 ms and 37.5 to 41.9 ms) while the iGPU encoded about 48.5 tiles/s with the new kernel, and 1.4% slower at 31.2 tiles/s with the old one.
+- **On an RTX 4090** (same desktop, NVIDIA 620.73, kernel benchmark and calibration run once): 0.49 ms against `block_compression`'s 0.73 ms for the chain, the same PSNR as on RADV to 0.01 dB, a lone tile in 6.7 ms.
 - **Not measured here:** the Radeon 890M, the RTX 5070 and Metal. The prototype of this kernel was 10 to 25% slower than `block_compression` there, at 0.3 to 1.6 ms per tile. `gpu_bc1_kernels` measures both kernels side by side ("shipped BC1"), and `block_compression` stays a dev-dependency for that.
 
 ## Diagnostics
