@@ -451,11 +451,11 @@ On that GPU `block_compression`'s BC1 took 22.6 ms of a 35 ms tile. It indexes a
 | Demand bursts, tiles/s | 31.7 | 48.5 |
 | Prefetch-lane bursts, tiles/s | 28.0 | 40.7 |
 
-The quality figures and the table of kernels below were measured before the seed's fallback was added (0.06 ms); the synthetic and one real tile were measured again after it, unchanged. ISPC in the same runs: 37.5 to 38.2 ms for a lone tile on one thread, 204 tiles/s on all 16.
+ISPC in these runs: 37.5 to 38.2 ms for a lone tile on one thread, 204 to 206 tiles/s on all 16.
 
-Quality is judged against ISPC by the PSNR of the whole chain, not by bytes (about half the blocks are ISPC's). Over 14 real ortho tiles the kernel was 0.02 to 0.17 dB above ISPC, 0.08 dB on average; on the synthetic tile 41.19 dB against 41.00 dB. `tests/gpu_bc1_quality.rs` holds a tile from the real worker to no more than 0.1 dB below ISPC.
+Quality is judged against ISPC by the PSNR of the whole chain, not by bytes (about half the blocks are ISPC's). Over 14 real ortho tiles, encoded by the real worker, the kernel was 0.02 to 0.18 dB above ISPC, 0.08 dB on average; on the synthetic tile 41.19 dB against 41.00 dB. `tests/gpu_bc1_quality.rs` holds a tile from the real worker to no more than 0.1 dB below ISPC.
 
-What was measured and not built:
+What was measured and not built (the test shader's variants on the same 14 tiles, before the seed's fallback, which costs 0.06 ms):
 
 | Kernel | Kernel, ms | Mean to ISPC, dB | Worst tile, dB |
 |---|---|---|---|
