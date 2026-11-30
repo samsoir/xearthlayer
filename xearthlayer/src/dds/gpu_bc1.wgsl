@@ -1,7 +1,8 @@
 // The GPU worker's BC1 encoder (#484), one 4x4 block per invocation.
 //
 // Endpoints by principal axis: the block's covariance, three power
-// iterations seeded with the bounding box's diagonal, the texels projected
+// iterations seeded with the bounding box's diagonal (or, when that is at
+// right angles to the axis, with the covariance's widest row), the texels projected
 // on it, the extremes taken. Indices by the standard 4-colour assignment:
 // each texel to the nearest of the four colours the decoder makes from the
 // quantised endpoints. Then one least-squares refit of the endpoints to
@@ -146,7 +147,20 @@ fn bc1(@builtin(global_invocation_id) gid: vec3<u32>) {
             cov1 * axis.x + cov3 * axis.y + cov4 * axis.z,
             cov2 * axis.x + cov4 * axis.y + cov5 * axis.z,
         );
-        let m = max(max(abs(axis.x), abs(axis.y)), abs(axis.z));
+        var m = max(max(abs(axis.x), abs(axis.y)), abs(axis.z));
+        if (m == 0.0) {
+            // The diagonal can be at right angles to every colour
+            // difference (two colours, one channel falling as the others
+            // rise). The covariance's row of the widest channel never is:
+            // it is zero only when the block is one colour.
+            axis = vec3<f32>(cov2, cov4, cov5);
+            if (cov0 >= cov3 && cov0 >= cov5) {
+                axis = vec3<f32>(cov0, cov1, cov2);
+            } else if (cov3 >= cov5) {
+                axis = vec3<f32>(cov1, cov3, cov4);
+            }
+            m = max(max(abs(axis.x), abs(axis.y)), abs(axis.z));
+        }
         if (m > 0.0) {
             axis /= m;
         }

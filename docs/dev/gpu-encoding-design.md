@@ -440,18 +440,18 @@ ISPC on the same tile: about 32 ms on one thread, about 190 tiles/s on all 24.
 
 Measured on 2026-11-30 on a 2-CU iGPU (Ryzen 7 9800X3D, AMD Radeon Graphics, RADV RAPHAEL_MENDOCINO, Mesa 25.0.7), release, nothing else running. **Figures from one desktop.**
 
-On that GPU `block_compression`'s BC1 took 22.6 ms of a 35 ms tile. It indexes a 64-float array in loops, a port of the CPU kernel's layout. `gpu_bc1.wgsl` holds the block's 16 texels as `vec3`s in loops of constant bound, which the drivers unroll, so they stay in registers: a principal-axis fit (covariance, three power iterations), the 4-colour index assignment, then one least-squares refit and a second assignment, kept only when the block's error falls. The error is a by-product of the assignment, so the check costs one more float and 0.3 ms per tile.
+On that GPU `block_compression`'s BC1 took 22.6 ms of a 35 ms tile. It indexes a 64-float array in loops, a port of the CPU kernel's layout. `gpu_bc1.wgsl` holds the block's 16 texels as `vec3`s in loops of constant bound, which the drivers unroll, so they stay in registers: a principal-axis fit (covariance, three power iterations seeded with the bounding box's diagonal, or with the covariance's widest row when the diagonal is at right angles to the axis), the 4-colour index assignment, then one least-squares refit and a second assignment, kept only when the block's error falls. The error is a by-product of the assignment, so the check costs one more float and 0.3 ms per tile.
 
 `tests/gpu_calibration.rs` and `tests/gpu_bc1_kernels.rs`, synthetic 4096 tile, before (`1571b09`) and after:
 
 | | `block_compression` | `gpu_bc1.wgsl` |
 |---|---|---|
-| BC1 kernel (timestamps), ms | 22.63 | 11.56 |
-| Lone tile p50, ms | 35.0 | 23.9 |
-| Demand bursts, tiles/s | 31.7 | 48.8 |
-| Prefetch-lane bursts, tiles/s | 28.0 | 40.9 |
+| BC1 kernel (timestamps), ms | 22.63 | 11.62 |
+| Lone tile p50, ms | 35.0 | 24.0 |
+| Demand bursts, tiles/s | 31.7 | 48.5 |
+| Prefetch-lane bursts, tiles/s | 28.0 | 40.7 |
 
-ISPC in the same runs: 37.5 to 38.2 ms for a lone tile on one thread, 204 tiles/s on all 16.
+The quality figures and the table of kernels below were measured before the seed's fallback was added (0.06 ms); the synthetic and one real tile were measured again after it, unchanged. ISPC in the same runs: 37.5 to 38.2 ms for a lone tile on one thread, 204 tiles/s on all 16.
 
 Quality is judged against ISPC by the PSNR of the whole chain, not by bytes (about half the blocks are ISPC's). Over 14 real ortho tiles the kernel was 0.02 to 0.17 dB above ISPC, 0.08 dB on average; on the synthetic tile 41.19 dB against 41.00 dB. `tests/gpu_bc1_quality.rs` holds a tile from the real worker to no more than 0.1 dB below ISPC.
 
@@ -467,7 +467,7 @@ What was measured and not built:
 
 A refit that is always kept makes some blocks worse, which put 5 of the 14 tiles below ISPC. A second refit costs 5.5 ms for 0.2 dB.
 
-- **The CPU pays more as the GPU encodes more.** One ISPC thread ran 12% slower (37.5 to 41.9 ms) while the iGPU encoded 48.6 tiles/s with the new kernel, and 1.4% slower at 31.2 tiles/s with the old one.
+- **The CPU pays more as the GPU encodes more.** One ISPC thread ran 9 to 12% slower (two runs: 37.7 to 41.0 ms and 37.5 to 41.9 ms) while the iGPU encoded about 48.5 tiles/s with the new kernel, and 1.4% slower at 31.2 tiles/s with the old one.
 - **Not measured here:** the Radeon 890M, the RTX 5070 and Metal. The prototype of this kernel was 10 to 25% slower than `block_compression` there, at 0.3 to 1.6 ms per tile. `gpu_bc1_kernels` measures both kernels side by side ("shipped BC1"), and `block_compression` stays a dev-dependency for that.
 
 ## Diagnostics

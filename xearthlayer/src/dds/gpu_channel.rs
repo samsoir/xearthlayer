@@ -6937,6 +6937,53 @@ mod tests {
         data
     }
 
+    /// A block of two colours keeps both when their difference is at right
+    /// angles to the bounding box's diagonal (#484 review): the power
+    /// iteration seeded with that diagonal came to a zero axis, and the
+    /// block was encoded as its mean, one flat colour.
+    #[test]
+    #[ignore] // Requires GPU hardware
+    fn a_two_colour_block_keeps_both_colours() {
+        let Some((device, queue)) = gpu_resources_or_skip() else {
+            eprintln!("Skipping: no usable GPU");
+            return;
+        };
+        let mut processor = WgpuTileProcessor::new(device, queue);
+        let image = RgbaImage::from_fn(4, 4, |x, _| {
+            if x < 2 {
+                image::Rgba([160, 0, 0, 255])
+            } else {
+                image::Rgba([0, 96, 128, 255])
+            }
+        });
+        let mut block = vec![0; 8];
+        processor
+            .process(
+                image,
+                DdsFormat::BC1,
+                1,
+                Instant::now() + Duration::from_secs(60),
+                &mut GpuTileTiming::default(),
+                &mut block,
+            )
+            .expect("the block");
+        let endpoints = [
+            u16::from_le_bytes([block[0], block[1]]),
+            u16::from_le_bytes([block[2], block[3]]),
+        ];
+        let indices = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+        let index = |texel: u32| ((indices >> (2 * texel)) & 3) as usize;
+        let (left, right) = (index(0), index(2));
+        assert!(left < 2 && right < 2, "each colour is an endpoint");
+        assert!(
+            (0..16).all(|t| index(t) == if t % 4 < 2 { left } else { right }),
+            "every texel has its side's colour: {indices:#034b}"
+        );
+        // RGB565: red 160 is 19 or 20 of 31, and the other colour has none.
+        assert!(endpoints[left] >> 11 >= 19, "the left colour is the red");
+        assert_eq!(endpoints[right] >> 11, 0, "the right colour has no red");
+    }
+
     /// The acceptance test of #424's byte identity: the processor's tile
     /// (level 0 uploaded, the chain built by the mip shader, every level in
     /// one submission) is byte for byte the tile the GPU path wrote before
