@@ -12,7 +12,7 @@ Many systems have an idle integrated GPU (e.g., AMD Radeon on Ryzen processors) 
 
 > **Note:** The `gpu-encode` feature flag was removed in v0.4.2. GPU encoding is now compiled unconditionally into every XEarthLayer binary. Select it at runtime via `texture.compressor = gpu` — no special build flags required.
 
-The `block_compression` crate provides ISPC compression kernels ported to WGSL compute shaders, tested on Vulkan/Metal/DX12.
+The BC1 kernel is XEarthLayer's own compute shader, `dds/gpu_bc1.wgsl` (#484, see "The BC1 kernel"). Until then the worker ran the `block_compression` crate's BC1, the ISPC kernel ported to WGSL; the crate is now a dev-dependency, for the kernel benchmark only.
 
 ## Configuration
 
@@ -152,7 +152,7 @@ struct GpuEncodeRequest {
 **The loop and the tile work are apart (#419).** `spawn_tile_worker` runs the
 loop (receive, shutdown, `catch_unwind`, drain, reply, timing) around any
 `TileProcessor`, whose one method encodes one tile and fills the tile's
-stage times. `WgpuTileProcessor` (device, queue, `GpuBlockCompressor`) is the
+stage times. `WgpuTileProcessor` (device, queue, the mip and BC1 pipelines) is the
 production processor, and `spawn_gpu_worker` starts the loop with it. Tests
 drive the real loop with processors that panic, sleep, fail or record their
 order, so the loop's failure handling, shutdown and drain are tested without
@@ -166,8 +166,8 @@ the CPU or uploads them. For each tile it:
 2. records, in one command encoder: the copy of level 0 into its texture, one
    mip pass (`dds/gpu_mips.rs`, `gpu_mips.wgsl`) that writes every lower level
    into `Rgba8Unorm` write-only storage textures, one BC1 pass
-   (`block_compression::compress` once, every level at its offset in the
-   payload), the copy into the readback buffer and the timer resolve;
+   (`dds/gpu_bc1.rs`, `gpu_bc1.wgsl`: one dispatch per level, each at its
+   offset in the payload), the copy into the readback buffer and the timer resolve;
 3. submits once, polls once, maps once and copies the payload into its slice
    of the DDS file (#423's in-place output).
 
@@ -220,7 +220,7 @@ session's.
 
 ### Shared Resource Factory
 
-`create_gpu_resources()` is a shared factory for `wgpu::Device`, `wgpu::Queue`, and `GpuBlockCompressor` creation, used by both the worker and diagnostics.
+`create_gpu_resources()` is a shared factory for `wgpu::Device` and `wgpu::Queue` creation, used by both the worker and diagnostics. The worker builds its pipelines (`MipPipeline`, `Bc1Pipeline`) from them.
 
 ### Hardening
 
@@ -434,7 +434,41 @@ ISPC on the same tile: about 32 ms on one thread, about 190 tiles/s on all 24.
 - **#424:** generate the mip chain on the GPU, upload level 0 only, one submission per tile. Estimates: about 110 tiles/s on the 890M and 125 on the 5070.
 - **A persistently mapped upload buffer** (or assembling chunks straight into it) joins or follows #424, since the staging copy then dominates on NVIDIA.
 - **#425:** two tiles in flight bound a tile at the larger of its CPU side (about 3.5 to 6.5 ms) and GPU side. Estimates: about 180 tiles/s on the 890M and 160 on the 5070.
-- **No kernel work** is warranted.
+- **No kernel work** is warranted. That held for these two GPUs, where the kernel is 0.3 to 1.6 ms of a tile. On a small iGPU it was two thirds of a tile: see "The BC1 kernel" (#484).
+
+### The BC1 kernel (#484)
+
+Measured on 2026-11-30 on a 2-CU iGPU (Ryzen 7 9800X3D, AMD Radeon Graphics, RADV RAPHAEL_MENDOCINO, Mesa 25.0.7), release, nothing else running. **Figures from one desktop.**
+
+On that GPU `block_compression`'s BC1 took 22.6 ms of a 35 ms tile. It indexes a 64-float array in loops, a port of the CPU kernel's layout. `gpu_bc1.wgsl` holds the block's 16 texels as `vec3`s in loops of constant bound, which the drivers unroll, so they stay in registers: a principal-axis fit (covariance, three power iterations), the 4-colour index assignment, then one least-squares refit and a second assignment, kept only when the block's error falls. The error is a by-product of the assignment, so the check costs one more float and 0.3 ms per tile.
+
+`tests/gpu_calibration.rs` and `tests/gpu_bc1_kernels.rs`, synthetic 4096 tile, before (`1571b09`) and after:
+
+| | `block_compression` | `gpu_bc1.wgsl` |
+|---|---|---|
+| BC1 kernel (timestamps), ms | 22.63 | 11.56 |
+| Lone tile p50, ms | 35.0 | 23.9 |
+| Demand bursts, tiles/s | 31.7 | 48.8 |
+| Prefetch-lane bursts, tiles/s | 28.0 | 40.9 |
+
+ISPC in the same runs: 37.5 to 38.2 ms for a lone tile on one thread, 204 tiles/s on all 16.
+
+Quality is judged against ISPC by the PSNR of the whole chain, not by bytes (about half the blocks are ISPC's). Over 14 real ortho tiles the kernel was 0.02 to 0.17 dB above ISPC, 0.08 dB on average; on the synthetic tile 41.19 dB against 41.00 dB. `tests/gpu_bc1_quality.rs` holds a tile from the real worker to no more than 0.1 dB below ISPC.
+
+What was measured and not built:
+
+| Kernel | Kernel, ms | Mean to ISPC, dB | Worst tile, dB |
+|---|---|---|---|
+| fit only | 6.0 | -1.04 | -1.25 |
+| one refit, always kept | 11.3 | -0.02 | -0.28 |
+| **one refit, kept when better (built)** | **11.6** | **+0.08** | **+0.02** |
+| two refits, always kept | 16.6 | +0.20 | -0.32 |
+| two refits, kept when better | 17.1 | +0.31 | +0.28 |
+
+A refit that is always kept makes some blocks worse, which put 5 of the 14 tiles below ISPC. A second refit costs 5.5 ms for 0.2 dB.
+
+- **The CPU pays more as the GPU encodes more.** One ISPC thread ran 12% slower (37.5 to 41.9 ms) while the iGPU encoded 48.6 tiles/s with the new kernel, and 1.4% slower at 31.2 tiles/s with the old one.
+- **Not measured here:** the Radeon 890M, the RTX 5070 and Metal. The prototype of this kernel was 10 to 25% slower than `block_compression` there, at 0.3 to 1.6 ms per tile. `gpu_bc1_kernels` measures both kernels side by side ("shipped BC1"), and `block_compression` stays a dev-dependency for that.
 
 ## Diagnostics
 
@@ -463,6 +497,7 @@ No changes to task, executor, or job code. The compressor is injected via the ex
 |------|---------|
 | `dds/compressor.rs` | `ImageCompressor` and `MipmapCompressor` traits, `SoftwareCompressor`, `IspcCompressor`, `create_gpu_resources` |
 | `dds/gpu_channel.rs` | `GpuEncoderChannel` (implements `MipmapCompressor`), the worker loop (`spawn_tile_worker`), `TileProcessor` and `WgpuTileProcessor`, `GpuTileTiming` |
+| `dds/gpu_bc1.rs`, `dds/gpu_bc1.wgsl` | The worker's BC1 kernel (#484): pipeline, a bind group per level, one pass per tile |
 | `dds/gpu_stats.rs` | `GpuEncodeStats`: stage windows, failures, queue depth, the `GPU encode sample` line |
 | `tests/gpu_pipeline_stress.rs` | Ignored GPU benchmark: lone tiles and bursts on the production chain, with the ISPC reference |
 | `dds/mipmap.rs` | `MipmapStream` (lends levels, built in place) |
