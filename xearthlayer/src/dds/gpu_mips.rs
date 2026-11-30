@@ -194,7 +194,7 @@ impl SrgbTables {
 }
 
 /// Little-endian bytes of `words`.
-fn bytes_of(words: &[u32]) -> Vec<u8> {
+pub(crate) fn bytes_of(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
@@ -202,7 +202,7 @@ fn bytes_of(words: &[u32]) -> Vec<u8> {
 /// its next submission. Never mapped: on a lost or destroyed device the
 /// buffer is invalid and the tile using it fails, where a mapping would
 /// have to be refused here (#420).
-fn buffer_with(
+pub(crate) fn buffer_with(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     label: &str,
@@ -589,7 +589,7 @@ mod tests {
         let health = crate::dds::gpu_health::SharedGpuHealth::new();
         crate::dds::create_gpu_resources(&selector, &health)
             .ok()
-            .map(|(device, queue, _, _)| (device, queue))
+            .map(|(device, queue, _)| (device, queue))
     }
 
     /// The chain the shader builds from `image` with `filter`: every level
