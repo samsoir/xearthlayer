@@ -4,6 +4,7 @@
 //! tile grids centered on a given location. X-Plane uses 1°×1° DSF tiles for
 //! scenery organization.
 
+use crate::coord::{tile_to_lat_lon, TileCoord};
 use crate::prefetch::tile_based::DsfTileCoord;
 
 /// Bounds for a grid of DSF tiles.
@@ -46,12 +47,23 @@ impl DsfGridBounds {
         }
     }
 
-    /// Check if a lat/lon point is within these bounds.
+    /// Whether any of a tile's ground area lies inside these bounds.
     ///
-    /// Uses half-open interval: min is inclusive, max is exclusive.
+    /// The area, not the centre (#494): X-Plane loads every texture a DSF
+    /// references, and those straddling the DSF's edge are referenced from
+    /// both sides of it. A tile that only touches an edge is outside.
     #[inline]
-    pub fn contains(&self, lat: f64, lon: f64) -> bool {
-        lat >= self.min_lat && lat < self.max_lat && lon >= self.min_lon && lon < self.max_lon
+    pub fn intersects_tile(&self, tile: &TileCoord) -> bool {
+        // A tile's south-east corner is the north-west corner of the next
+        // tile along the diagonal
+        let (north, west) = tile_to_lat_lon(tile);
+        let (south, east) = tile_to_lat_lon(&TileCoord {
+            row: tile.row + 1,
+            col: tile.col + 1,
+            zoom: tile.zoom,
+        });
+
+        south < self.max_lat && north > self.min_lat && west < self.max_lon && east > self.min_lon
     }
 }
 
@@ -102,6 +114,7 @@ pub fn generate_dsf_grid(lat: f64, lon: f64, grid_rows: u32, grid_cols: u32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coord::to_tile_coords;
 
     #[test]
     fn test_generate_dsf_grid_8x8() {
@@ -189,12 +202,6 @@ mod tests {
         assert_eq!(bounds.max_lat, 47.0); // 46 + 1
         assert_eq!(bounds.min_lon, -3.0);
         assert_eq!(bounds.max_lon, 5.0); // 4 + 1
-
-        // Test contains
-        assert!(bounds.contains(43.5, 1.5)); // Center area
-        assert!(bounds.contains(39.0, -3.0)); // Corner (inclusive)
-        assert!(!bounds.contains(47.0, 5.0)); // Just outside
-        assert!(!bounds.contains(38.9, 1.0)); // Below min_lat
     }
 
     #[test]
@@ -202,6 +209,122 @@ mod tests {
         let bounds = DsfGridBounds::from_tiles(&[]);
         assert_eq!(bounds.min_lat, 0.0);
         assert_eq!(bounds.max_lat, 0.0);
-        assert!(!bounds.contains(0.0, 0.0)); // Empty bounds contain nothing
+        // Empty bounds intersect nothing, the tile at their corner included
+        assert!(!bounds.intersects_tile(&tile_at(0.01, 0.01, 12)));
+    }
+
+    /// The grid of the flight in #494: KPSP, 3 rows by 4 columns.
+    fn kpsp_bounds() -> DsfGridBounds {
+        DsfGridBounds::from_tiles(&generate_dsf_grid(33.83, -116.51, 3, 4))
+    }
+
+    fn tile(row: u32, col: u32, zoom: u8) -> TileCoord {
+        TileCoord { row, col, zoom }
+    }
+
+    fn tile_at(lat: f64, lon: f64, zoom: u8) -> TileCoord {
+        to_tile_coords(lat, lon, zoom).unwrap()
+    }
+
+    #[test]
+    fn a_tile_inside_the_grid_intersects_it() {
+        assert!(kpsp_bounds().intersects_tile(&tile_at(33.83, -116.51, 12)));
+    }
+
+    #[test]
+    fn the_tiles_missed_on_the_kpsp_flight_intersect_the_grid() {
+        let bounds = kpsp_bounds();
+        for col in 718..=739 {
+            assert!(bounds.intersects_tile(&tile(1663, col, 12)), "column {col}");
+        }
+        for col in 1408..=1415 {
+            assert!(bounds.intersects_tile(&tile(3244, col, 13)), "column {col}");
+        }
+    }
+
+    /// A tile whose centre is outside the grid and whose area crosses the
+    /// edge at (`lat`, `lon`), found by walking the zooms: where a degree
+    /// line falls inside a tile depends on the zoom.
+    fn straddling(
+        bounds: &DsfGridBounds,
+        lat: f64,
+        lon: f64,
+        outside: impl Fn(f64, f64) -> bool,
+    ) -> TileCoord {
+        (10..=14)
+            .map(|zoom| tile_at(lat, lon, zoom))
+            .find(|t| {
+                let (centre_lat, centre_lon) = t.to_lat_lon();
+                outside(centre_lat, centre_lon)
+            })
+            .unwrap_or_else(|| panic!("no straddling tile at {lat},{lon} of {bounds:?}"))
+    }
+
+    #[test]
+    fn a_tile_crossing_each_edge_intersects_the_grid() {
+        let b = kpsp_bounds();
+        let north = straddling(&b, b.max_lat, -116.5, |lat, _| lat > b.max_lat);
+        let south = straddling(&b, b.min_lat, -116.5, |lat, _| lat < b.min_lat);
+        let east = straddling(&b, 33.5, b.max_lon, |_, lon| lon > b.max_lon);
+        let west = straddling(&b, 33.5, b.min_lon, |_, lon| lon < b.min_lon);
+        for (edge, t) in [
+            ("north", north),
+            ("south", south),
+            ("east", east),
+            ("west", west),
+        ] {
+            assert!(b.intersects_tile(&t), "{edge}: {t:?}");
+        }
+    }
+
+    #[test]
+    fn a_tile_wholly_outside_the_grid_does_not_intersect_it() {
+        let b = kpsp_bounds();
+        let north = tile_at(b.max_lat, -116.5, 12);
+        let south = tile_at(b.min_lat, -116.5, 12);
+        let east = tile_at(33.5, b.max_lon, 12);
+        let west = tile_at(33.5, b.min_lon, 12);
+        // One tile beyond the tile each edge runs through
+        for (edge, t) in [
+            ("north", tile(north.row - 1, north.col, 12)),
+            ("south", tile(south.row + 1, south.col, 12)),
+            ("east", tile(east.row, east.col + 1, 12)),
+            ("west", tile(west.row, west.col - 1, 12)),
+        ] {
+            assert!(!b.intersects_tile(&t), "{edge}: {t:?}");
+        }
+    }
+
+    /// Only where a whole degree is also a tile edge can a tile touch the
+    /// grid without crossing it: the equator and multiples of 45 degrees.
+    #[test]
+    fn a_tile_that_only_touches_an_edge_does_not_intersect_the_grid() {
+        let grid = |min_lat, max_lat, min_lon, max_lon| DsfGridBounds {
+            min_lat,
+            max_lat,
+            min_lon,
+            max_lon,
+        };
+        // Zoom 12: row 2048 starts at the equator, column 2048 at 0 degrees,
+        // column 2560 at 45 degrees
+        let touching = [
+            ("north", grid(-3.0, 0.0, 0.0, 4.0), tile(2047, 2050, 12)),
+            ("south", grid(0.0, 3.0, 0.0, 4.0), tile(2048, 2050, 12)),
+            ("east", grid(0.0, 3.0, 41.0, 45.0), tile(2040, 2560, 12)),
+            ("west", grid(0.0, 3.0, 45.0, 49.0), tile(2040, 2559, 12)),
+        ];
+        for (edge, bounds, t) in touching {
+            assert!(!bounds.intersects_tile(&t), "{edge}: {t:?}");
+        }
+        // Their neighbours across the edge are inside
+        let inside = [
+            ("north", grid(-3.0, 0.0, 0.0, 4.0), tile(2048, 2050, 12)),
+            ("south", grid(0.0, 3.0, 0.0, 4.0), tile(2047, 2050, 12)),
+            ("east", grid(0.0, 3.0, 41.0, 45.0), tile(2040, 2559, 12)),
+            ("west", grid(0.0, 3.0, 45.0, 49.0), tile(2040, 2560, 12)),
+        ];
+        for (edge, bounds, t) in inside {
+            assert!(bounds.intersects_tile(&t), "{edge}: {t:?}");
+        }
     }
 }

@@ -354,7 +354,7 @@ Controls cold-start cache pre-warming. Use with `xearthlayer run --airport ICAO`
 
 **DSF Grid-Based Pre-warming:**
 
-Prewarm uses X-Plane's native DSF tile grid (1° × 1° tiles) to determine which tiles to prepare. The `grid_rows` and `grid_cols` settings define the rectangular grid centered on the departure airport. The default 3×4 grid (12 tiles) matches X-Plane's empirically measured ~3° lat × ~4° lon scenery window at mid-latitudes.
+Prewarm uses X-Plane's native DSF tile grid (1° × 1° tiles) to determine which tiles to prepare. The `grid_rows` and `grid_cols` settings define the rectangular grid centered on the departure airport. The default 3×4 grid (12 tiles) matches X-Plane's empirically measured ~3° lat × ~4° lon scenery window at mid-latitudes. Textures that straddle the grid's edge are prepared too, because the DSF tiles along the edge use them.
 
 | Rows × Cols | Tiles | Approximate Coverage (mid-latitudes) |
 |-------------|-------|--------------------------------------|
