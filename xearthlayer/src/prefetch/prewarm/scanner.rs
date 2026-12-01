@@ -8,26 +8,14 @@
 //! The scanner uses rayon for parallel file I/O:
 //! 1. Collect all terrain directories from ortho sources
 //! 2. Scan directories in parallel using `par_iter`
-//! 3. Read LOAD_CENTER from each .ter file for lat/lon filtering
-//! 4. Parse tile coordinates from filenames
+//! 3. Parse tile coordinates from the file names; no file is opened
+//! 4. Keep the tiles whose ground area intersects the bounds
 //!
-//! # TER File Format
-//!
-//! X-Plane terrain files contain a LOAD_CENTER directive:
-//! ```text
-//! A
-//! 800
-//! TERRAIN
-//!
-//! LOAD_CENTER 43.48481 1.09863 7098 4096
-//! ```
-//!
-//! The LOAD_CENTER provides the geographic center of the terrain mesh,
-//! used for efficient bounds filtering without parsing the full file.
+//! Area rather than centre (#494): X-Plane loads every texture a DSF
+//! references, the ones straddling the DSF's edge included, wherever their
+//! centres fall.
 
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -44,16 +32,16 @@ use super::grid::DsfGridBounds;
 /// This abstraction enables testing with mock scanners and potentially
 /// supporting different scanning strategies (file-based, index-based).
 pub trait TerrainScanner: Send + Sync {
-    /// Scan for tiles within the given geographic bounds.
+    /// Scan for tiles whose ground area intersects the given bounds.
     ///
-    /// Returns a deduplicated list of tile coordinates found within the bounds.
+    /// Returns a deduplicated list of tile coordinates.
     fn scan(&self, bounds: &DsfGridBounds) -> Vec<TileCoord>;
 }
 
 /// File-based terrain scanner using the OrthoUnionIndex.
 ///
-/// Scans actual terrain directories from all ortho sources, reading
-/// .ter files to discover tiles within the requested bounds.
+/// Scans actual terrain directories from all ortho sources, using the names
+/// of the .ter files to discover tiles that intersect the requested bounds.
 pub struct FileTerrainScanner {
     ortho_index: Arc<OrthoUnionIndex>,
 }
@@ -122,10 +110,9 @@ impl TerrainScanner for FileTerrainScanner {
     }
 }
 
-/// Scan a terrain directory for tiles within the given bounds.
+/// Scan a terrain directory for tiles intersecting the given bounds.
 ///
-/// Reads each `.ter` file's LOAD_CENTER to get lat/lon and filters by bounds.
-/// Uses rayon for parallel file processing within the directory.
+/// Uses rayon to process the file names in parallel.
 fn scan_terrain_directory(terrain_dir: &Path, bounds: &DsfGridBounds) -> Vec<TileCoord> {
     let entries = match std::fs::read_dir(terrain_dir) {
         Ok(e) => e,
@@ -150,57 +137,12 @@ fn scan_terrain_directory(terrain_dir: &Path, bounds: &DsfGridBounds) -> Vec<Til
         })
         .collect();
 
-    // Process files in parallel
+    // Process names in parallel
     ter_files
         .par_iter()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let filename = path.file_name()?.to_string_lossy();
-
-            // Read LOAD_CENTER from the file
-            let (lat, lon) = read_load_center(&path)?;
-
-            // Check if within bounds
-            if !bounds.contains(lat, lon) {
-                return None;
-            }
-
-            // Parse tile coordinates from filename
-            parse_ter_filename(&filename)
-        })
+        .filter_map(|entry| parse_ter_filename(&entry.file_name().to_string_lossy()))
+        .filter(|tile| bounds.intersects_tile(tile))
         .collect()
-}
-
-/// Read the LOAD_CENTER lat/lon from a .ter file.
-///
-/// The .ter file format has LOAD_CENTER on an early line:
-/// ```text
-/// A
-/// 800
-/// TERRAIN
-///
-/// LOAD_CENTER 43.48481 1.09863 7098 4096
-/// ```
-///
-/// Only reads the first 10 lines for efficiency.
-fn read_load_center(path: &Path) -> Option<(f64, f64)> {
-    let file = File::open(path).ok()?;
-    let reader = BufReader::new(file);
-
-    // LOAD_CENTER is typically in the first 10 lines
-    for line in reader.lines().take(10) {
-        let line = line.ok()?;
-        if line.starts_with("LOAD_CENTER") {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 3 {
-                let lat: f64 = parts[1].parse().ok()?;
-                let lon: f64 = parts[2].parse().ok()?;
-                return Some((lat, lon));
-            }
-        }
-    }
-
-    None
 }
 
 /// Parse a terrain filename to extract tile coordinates.
@@ -313,5 +255,36 @@ mod tests {
         assert_eq!(tile.row, 0);
         assert_eq!(tile.col, 0);
         assert_eq!(tile.zoom, 12);
+    }
+
+    #[test]
+    fn scan_keeps_tiles_straddling_the_grid_edge() {
+        use super::super::grid::generate_dsf_grid;
+
+        let dir = tempfile::tempdir().unwrap();
+        // LOAD_CENTER as Ortho4XP prints it
+        for (name, load_center) in [
+            ("26160_11552_GO216.ter", "33.83392 -116.49902"), // inside
+            ("26608_11488_GO216.ter", "31.98944 -116.85059"), // crosses 32 N
+            ("26624_11488_GO216.ter", "31.91487 -116.85059"), // outside
+            ("51904_22528_GO217.ter", "35.01200 -118.10303"), // crosses 35 N
+            ("51904_22528_GO217_sea_overlay.ter", "35.01200 -118.10303"),
+            ("51888_22528_GO217.ter", "35.04799 -118.10303"), // outside
+            ("readme.txt", "33.83392 -116.49902"),
+        ] {
+            let body = format!("A\n800\nTERRAIN\n\nLOAD_CENTER {load_center} 4891 4096\n");
+            std::fs::write(dir.path().join(name), body).unwrap();
+        }
+
+        let bounds = DsfGridBounds::from_tiles(&generate_dsf_grid(33.83, -116.51, 3, 4));
+        let found: HashSet<_> = scan_terrain_directory(dir.path(), &bounds)
+            .into_iter()
+            .map(|t| (t.row, t.col, t.zoom))
+            .collect();
+
+        assert_eq!(
+            found,
+            HashSet::from([(1635, 722, 12), (1663, 718, 12), (3244, 1408, 13)])
+        );
     }
 }
