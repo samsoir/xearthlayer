@@ -687,6 +687,23 @@ fn errno_from(err: FsError) -> Errno {
 
 ```
 
+The `Io` arm is a change of behaviour, not an oversight. The pre-split adapter
+collapsed the three failures of a real-file read — `open`, `seek`,
+`read_to_end` — to `EIO`, and those were the only `EIO` sites in it; every
+other operation already answered `ENOENT` or `ENOTDIR` explicitly. The
+observable difference is therefore confined to FUSE `read` of a source file,
+and it narrows a disagreement rather than opening one: `lookup` and `getattr`
+already reported `ENOENT` for a source that vanished after the index resolved
+it, while `read` of that same file said `EIO`. A vanished source now reads as
+`ENOENT` throughout and a permission failure as `EACCES`; the
+`unwrap_or(libc::EIO)` keeps the old answer for the errors that carry no OS
+code behind them.
+
+A backend that wanted the old flattened answer would have to map `FsError::Io`
+to `EIO` unconditionally, so anyone editing this arm is choosing the
+distinction deliberately. The translation is a backend fact, so the
+conformance suite should not pin it; a backend test should.
+
 ---
 
 ## Acceptance
