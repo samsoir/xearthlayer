@@ -10,7 +10,12 @@
 //!   to back (tiles/s), with the per-stage breakdown of each from the
 //!   channel's `GpuEncodeStats`, including `gpu_kernel`, the GPU's own time
 //!   from timestamp queries; then the same bursts on the prefetch lane,
-//!   which never has two tiles in flight (#425).
+//!   which never has two tiles in flight (#425). The demand lane's channel
+//!   holds one request, so a burst on it overflows to ISPC: its rate is
+//!   the GPU and ISPC together, as the service's demand lane works, and
+//!   `busy` counts the tiles handed to ISPC (`tiles` and the stages are the
+//!   GPU's); the prefetch lane's bursts wait for the GPU, so with a healthy
+//!   worker they are the GPU alone.
 //! - **ISPC:** `DdsEncoder` with `IspcCompressor`: lone tiles on one thread,
 //!   and a burst on every thread, with the CPU chain and the BC1 of the
 //!   levels timed apart on one thread.
@@ -80,11 +85,12 @@ fn fig(s: Option<LatencySummary>) -> String {
 
 fn print_stages(s: &GpuSample) {
     eprintln!(
-        "    tiles={} overlapped={} failed={} fallback={} depth_max={} kernel timing: {}",
+        "    tiles={} overlapped={} failed={} fallback={} busy={} depth_max={} kernel timing: {}",
         s.tiles(),
         s.overlapped,
         s.failed,
         s.fallback,
+        s.busy,
         s.depth_max,
         s.kernel_timing()
     );
@@ -162,6 +168,24 @@ fn ispc_encoder() -> DdsEncoder {
     DdsEncoder::new(DdsFormat::BC1)
         .with_compressor(Arc::new(IspcCompressor))
         .with_mipmap_count(LEVELS)
+}
+
+/// One tile encoded by the GPU alone, on the prefetch lane: its channel
+/// waits when full, so the tile is never handed to ISPC and no caller
+/// polls. Panics unless the GPU encoded it.
+fn gpu_only(channel: &impl MipmapCompressor, image: RgbaImage) {
+    use xearthlayer::dds::{layout, ChainOutcome, DdsHeader};
+    let (w, h) = image.dimensions();
+    let mut file = vec![0; layout::file_len(w, h, LEVELS as u32, DdsFormat::BC1)];
+    file[..layout::HEADER_LEN]
+        .copy_from_slice(&DdsHeader::new(w, h, LEVELS as u32, DdsFormat::BC1).to_bytes());
+    match channel
+        .compress_mipmap_chain(image, DdsFormat::BC1, LEVELS, file)
+        .expect("the GPU encodes the tile")
+    {
+        ChainOutcome::Compressed(_) => {}
+        other => panic!("the GPU did not encode the tile: {other:?}"),
+    }
 }
 
 fn take(stats: &GpuEncodeStats) -> Option<GpuSample> {
@@ -360,7 +384,7 @@ fn calibrate_the_encode_pipelines() {
             print_stages(s);
         }
         rows.push(Row {
-            device: format!("GPU {}", info.name),
+            device: format!("GPU {} + ISPC, demand lane", info.name),
             lone: summary(&lone),
             tiles_per_s: rate,
             stages: burst_stages,
@@ -397,9 +421,12 @@ fn calibrate_the_encode_pipelines() {
         }
 
         // ISPC on one thread while the GPU encodes a steady stream: four
-        // callers keep the GPU's queue from running dry. Their images are
-        // cloned beforehand, so the only CPU work beside ISPC is the GPU
-        // path's own (the worker's upload and readback).
+        // callers keep the GPU's queue from running dry. The callers are
+        // GPU-only (`gpu_only`, on the prefetch lane, whose channel waits:
+        // the demand lane would hand tiles to ISPC and make the callers
+        // poll), so every tile counted is the GPU's. Their images are cloned beforehand, so the
+        // only CPU work beside ISPC is the GPU path's own (the worker's
+        // upload and readback).
         let pool = std::sync::Mutex::new(
             (0..env_or("XEL_BENCH_STREAM_POOL", 96usize))
                 .map(|_| source.clone())
@@ -423,14 +450,14 @@ fn calibrate_the_encode_pipelines() {
                         let Some(img) = pool.lock().unwrap().pop() else {
                             break;
                         };
-                        encoder.encode(img).expect("the tile encodes");
+                        gpu_only(&*prefetch_channel, img);
                         streamed.fetch_add(1, Ordering::Relaxed);
                     }
                 });
             }
             // Let the stream settle.
             std::thread::sleep(Duration::from_millis(300));
-            let _ = take(&stats);
+            let _ = take(prefetch_channel.stats());
             let started = streamed.load(Ordering::Relaxed);
             let t_cpu = Instant::now();
             let lone = on_cpu(pin, || run_lone(&ispc, &source, lone_n));
@@ -459,7 +486,8 @@ fn calibrate_the_encode_pipelines() {
             "    GPU meanwhile: {:.1} tiles/s",
             during as f64 / cpu_wall.as_secs_f64()
         );
-        if let Some(s) = take(&stats) {
+        // The stream ran on the prefetch lane: its stats hold the stages.
+        if let Some(s) = take(prefetch_channel.stats()) {
             print_stages(&s);
         }
         eprintln!("  NVIDIA state after: {}", nv());
