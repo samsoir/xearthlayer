@@ -196,8 +196,20 @@ The adapter-specific tests need to be in a live mount test that reads through a
 real mount to exercise filesystem operations (lookup, attributes, virtual DDS read,
 directory listing).  These tests run for each backend.
 
-The `tests/fuse_smoke.rs` (renamed from `tests/macfuse_smoke.rs`) test is turned
-into a live mount test parameterized by backend.
+`tests/macfuse_smoke.rs` is renamed `tests/live_mount.rs` and becomes one live
+mount test whose body runs unchanged on every backend, WinFSP included. It gets
+its backend from `select_backend()` and works only through `std::fs`: lookup,
+attributes, a virtual DDS read and a directory listing. It takes no backend
+parameter and has no `cfg` arms. What is platform specific belongs to the
+backend: the macOS checks the smoke tests make today (the volume name, and the
+`fskit` flag in the mount table) come from the backend through
+`MountSession::is_mounted` and `MountBackend::describe`, not from the test. A
+new backend gets the test for free.
+
+The same file runs everywhere: Linux CI runs it on every PR, and macOS runs it
+locally through `make verify-macos`. Live mount tests written for Linux CI
+during the rehearsals fold into it, so there is one copy of the body rather
+than one per platform.
 
 For implementation on Linux, `fuse3` live mount tests can run on CI runners. The
 runners provide `/dev/fuse` in their `ubuntu-latest` kernels, and CI installs
@@ -291,7 +303,11 @@ pub enum MountError {
 /// When a panic unwinds, `MountSession` `Drop` handles the unmounting and
 /// must not panic.
 pub trait MountBackend: Send + Sync {
-    /// Ensure that a folder exists, creating it as necessary.
+    /// Prepare the folder the mount goes on, creating it if it is missing.
+    /// The macOS backend also recreates an existing folder that is empty and
+    /// not a mount point (#369): fskitd refuses a folder made while its drive
+    /// ignored ownership, even after ownership is turned back on. Any other
+    /// folder is kept as it is. A backend that recreates the folder logs it.
     fn prepare_mountpoint(&self, mountpoint: &Path) -> Result<(), MountError>;
     /// Mount `fs` according to `req`, returning a handle to the live mount.
     /// `fs` must arrive fully wired: past `Arc<dyn UnionFilesystem>` nothing
@@ -342,6 +358,11 @@ types are re-exported as they are — no neutral stand-in type is invented and
 no platform branch is added; the readout already compiles on every host and
 its call sites pick the platform with `cfg!`, and Linux simply has no
 macFUSE facts to report.
+
+The re-export is transitional, like the `cfg`s the fuse3 backend keeps
+(below): the neutral seam should not carry one backend's types for good. When
+the macOS backend split lands, diagnostics asks the selected backend for its
+host facts through a neutral call on the seam, and the re-export is deleted.
 
 ```rust
 pub struct MountRequest {
@@ -395,7 +416,7 @@ stays platform-neutral.
 | Policy decision | Linux | macOS |
 |---|---|---|
 | Open flags reported for virtual DDS files | `FOPEN_DIRECT_IO` — every `read()` reaches the handler, so the FUSE read counters are exact and the page cache never holds a second copy of a tile | `0` — X-Plane `mmap`s texture files and macFUSE faults with `EXC_BAD_ACCESS` when a `direct_io` file is mapped, so virtual DDS is served through the page cache and the read counters under-report (#204) |
-| Mount API call | `Session::mount_with_unprivileged` — routes the mount through the setuid `fusermount3` helper; `mount(2)` itself is privileged (the method needs the `unprivileged` crate feature) | `MFMount` transport (fuse3 `dlopen`s macFUSE's `MFMount.framework`) |
+| Mount API call | `Session::mount_with_unprivileged` — routes the mount through the setuid `fusermount3` helper; `mount(2)` itself is privileged (the method needs the `unprivileged` crate feature) | `Session::mount`. The transport is a mount option (Transport Choice, below): with `MacFuseBackend::FsKit`, fuse3 `dlopen`s macFUSE's `MFMount.framework` rather than running a mount helper, so the plain call is already unprivileged |
 | `volname` mount option | not set | set, so Finder shows a meaningful volume name |
 | `FileAttr` fields | — | `crtime` (creation time) and `flags` (BSD file flags) exist only in macFUSE's `FileAttr`; the core supplies the values in `FileAttributes`, and the policy owns the `FileAttr` constructor outright — `file_attr(&FileAttributes, ino)` is the crate's only `FileAttr` literal. |
 | Transport Choice | N/A | `MacFuseBackend::FsKit` |
@@ -692,8 +713,11 @@ In addition:
       (macOS-read items that must stay test-compiled on Linux). The
       Linux/macOS backend split (below) folds each cfg into the single backend
       it names; when that lands, delete this bullet.
+    - exception, transitional: `vfs/backend.rs` re-exports the macFUSE
+      readout for `diagnostics` (see the seam above). The macOS backend split
+      replaces it with a neutral call and deletes the re-export.
   - no `crate::vfs::fuse3::` import outside `vfs/`
-  - `system/unmount.rs` moves into the fuse3 backend, so `panic.rs` and `mounts.rs` reach it only through `MountBackend`; `diagnostics` reaches the macFUSE readout only through the `vfs::backend` re-export, never through `vfs::fuse3`
+  - `system/unmount.rs` moves into the fuse3 backend, so `mounts.rs` reaches it only through `MountBackend` and `MountSession`. `panic.rs` never unmounts (#418) and names no backend: its module docs stop linking `system::unmount_fuse`. `diagnostics` reaches the macFUSE readout only through the `vfs::backend` re-export, never through `vfs::fuse3`
   - Expect `night/*` and `runtime/request.rs` to churn on the rename: they import `DdsFilename`, `TextureKind` and `DdsResponse` from crate::fuse.
 
 The design should be further validated by the addition of any new backends,
