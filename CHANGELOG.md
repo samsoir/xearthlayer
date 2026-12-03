@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-04
+
 ### Added
 
 #### Night lighting
@@ -1462,7 +1464,8 @@ Run `xearthlayer config upgrade` to automatically add new settings with defaults
 - Linux support only (Windows and macOS planned for future releases)
 - Requires FUSE3 for filesystem mounting
 
-[Unreleased]: https://github.com/samsoir/xearthlayer/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/samsoir/xearthlayer/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/samsoir/xearthlayer/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/samsoir/xearthlayer/compare/v0.4.8...v0.5.0
 [0.4.8]: https://github.com/samsoir/xearthlayer/compare/v0.4.7...v0.4.8
 [0.4.7]: https://github.com/samsoir/xearthlayer/compare/v0.4.6...v0.4.7
