@@ -30,16 +30,16 @@ XEarthLayer maintains three long-lived branches:
 
 | Branch | Line | Version format | Purpose |
 |--------|------|----------------|---------|
-| `main` | Stable | `X.Y.Z` (e.g. `0.5.0`) | Production releases, what most users run. |
-| `develop/0.5.1` | Maintenance | `X.Y.Z-dev.N` (e.g. `0.5.1-dev.0`) | The next patch release: fixes and minor updates to the current stable line. |
+| `main` | Stable | `X.Y.Z` (e.g. `0.5.1`) | Production releases, what most users run. |
+| `develop/0.5.2` | Maintenance | `X.Y.Z-dev.N` (e.g. `0.5.2-dev.0`) | The next patch release: fixes and minor updates to the current stable line. |
 | `develop/0.6.0` | Next minor | `X.Y.Z-dev.N` (e.g. `0.6.0-dev.0`) | The next minor release: new features, including breaking changes. |
 
 Work branches off, and its PR targets, whichever develop line owns the change:
 
-- **Fixes and minor updates to the current release** target `develop/0.5.1`.
+- **Fixes and minor updates to the current release** target `develop/0.5.2`.
 - **New features and breaking changes** target `develop/0.6.0`.
 
-If you are unsure, ask on the issue or target `develop/0.5.1` for a bug and
+If you are unsure, ask on the issue or target `develop/0.5.2` for a bug and
 `develop/0.6.0` for anything else. The issue's milestone names the line it belongs to.
 
 Branch naming (the prefix names the *change*; the base branch selects the *channel*):
@@ -50,9 +50,9 @@ Branch naming (the prefix names the *change*; the base branch selects the *chann
   (branch from `main`)
 - `chore/<description>` — tooling, docs, maintenance
 
-**Golden rule: changes flow forward.** A fix lands on `develop/0.5.1`, reaches `main`
+**Golden rule: changes flow forward.** A fix lands on `develop/0.5.2`, reaches `main`
 through a `release/0.5.x` branch, and is then forward-merged from `main` into
-`develop/0.6.0`. `develop/0.6.0` is **never** merged into `develop/0.5.1` or `main`; it
+`develop/0.6.0`. `develop/0.6.0` is **never** merged into `develop/0.5.2` or `main`; it
 reaches `main` only when the whole line is promoted as a stable release. This keeps
 `main` releasable at any moment and keeps unfinished features out of a patch release.
 

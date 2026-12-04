@@ -15,7 +15,7 @@ pre-releases, and only `main` is stable.
 | Branch | Line | Version format | Purpose |
 |--------|------|----------------|---------|
 | `main` | Stable | `X.Y.Z` | Production releases, what most users run |
-| `develop/X.Y.(Z+1)` (now `develop/0.5.1`) | Maintenance | `X.Y.Z-dev.N` | The next patch: fixes and minor updates |
+| `develop/X.Y.(Z+1)` (now `develop/0.5.2`) | Maintenance | `X.Y.Z-dev.N` | The next patch: fixes and minor updates |
 | `develop/X.(Y+1).0` (now `develop/0.6.0`) | Next minor | `X.Y.Z-dev.N` | The next minor release, including breaking changes |
 
 Work branches are named for the *kind* of change; the base branch selects the

@@ -18,7 +18,7 @@ Releases are automated via GitHub Actions when a version tag (`v*`) is pushed. T
    `website-sync.yml` reads `version.json` and notifies the website
 
 XEarthLayer runs a stable line on `main` and two unstable lines: a maintenance line
-(`develop/0.5.1`) and a next-minor line (`develop/0.6.0`). The **Stable Release** golden
+(`develop/0.5.2`) and a next-minor line (`develop/0.6.0`). The **Stable Release** golden
 path below is the common case; **Unstable / Preview Release**, **Hotfix Release**, and
 **Promoting a Develop Line to Stable** follow it.
 
@@ -32,8 +32,8 @@ XEarthLayer has three long-lived branches on two channels:
 
 | Channel | Branch | Version | Example | GitHub Release | Assets | version.json / website |
 |---------|--------|---------|---------|----------------|--------|------------------------|
-| **Stable** | `main` | `X.Y.Z` | `0.5.0` | Latest | Linux + macOS tarballs + `.deb` + `.rpm` + AUR | ✅ updated |
-| **Unstable**, maintenance | `develop/0.5.1` | `X.Y.Z-dev.N` | `0.5.1-dev.0` | Pre-release (`--latest=false`) | Linux + macOS tarballs | ❌ skipped |
+| **Stable** | `main` | `X.Y.Z` | `0.5.1` | Latest | Linux + macOS tarballs + `.deb` + `.rpm` + AUR | ✅ updated |
+| **Unstable**, maintenance | `develop/0.5.2` | `X.Y.Z-dev.N` | `0.5.2-dev.0` | Pre-release (`--latest=false`) | Linux + macOS tarballs | ❌ skipped |
 | **Unstable**, next minor | `develop/0.6.0` | `X.Y.Z-dev.N` | `0.6.0-dev.0` | Pre-release (`--latest=false`) | Linux + macOS tarballs | ❌ skipped |
 
 The maintenance line takes fixes and minor updates to the current release. The next-minor
@@ -320,7 +320,7 @@ stable line on `main` stays authoritative for everything user-facing.
 
 | | Stable | Preview |
 |---|--------|---------|
-| Branch | `main` | `develop/0.5.1` or `develop/0.6.0` |
+| Branch | `main` | `develop/0.5.2` or `develop/0.6.0` |
 | Version | `X.Y.Z` | `X.Y.Z-dev.N` (`-alpha`/`-beta`/`-rc`) |
 | Assets | Linux + macOS tarballs + `.deb` + `.rpm` + AUR | Linux + macOS tarballs |
 | GitHub Release | Latest | Pre-release, `--latest=false` |
