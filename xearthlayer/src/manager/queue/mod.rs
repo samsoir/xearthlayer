@@ -23,6 +23,7 @@ use crate::manager::installer::InstallResult;
 
 pub use job::{CancelResult, Job, JobEvent, JobId, JobKind, JobOutcome, JobSummary, QueueObserver};
 pub use ledger::Capacity;
+pub use lock::{queue_in_use, queue_lock_file};
 pub use stages::{InstallContext, Stages};
 
 #[cfg(test)]
@@ -274,7 +275,7 @@ impl<S: Stages> Drop for InstallQueue<S> {
             if let Err(payload) = thread.join() {
                 tracing::error!(
                     "{name} thread panicked: {}",
-                    state::panic_message(payload.as_ref())
+                    crate::panic::panic_message(payload.as_ref())
                 );
             }
         }

@@ -23,6 +23,8 @@ pub enum CliError {
     CacheClear(String),
     /// Failed to get cache stats
     CacheStats(String),
+    /// The cache was not cleared because something is using it (#399)
+    CacheInUse(String),
     /// Package manager error
     Packages(String),
     /// No packages installed
@@ -75,12 +77,25 @@ impl CliError {
                 eprintln!("Common issues:");
                 #[cfg(target_os = "macos")]
                 {
-                    eprintln!("  1. macFUSE not installed: download from https://macfuse.io");
                     eprintln!(
-                        "  2. macFUSE not approved: allow it under System Settings > \
-                         Privacy & Security, then restart"
+                        "  1. macFUSE 5.3.3 or later not installed: download from \
+                         https://macfuse.io"
                     );
-                    eprintln!("  3. Stale mount from a previous run: umount \"<mountpoint>\"");
+                    eprintln!(
+                        "  2. macFUSE not turned on: switch on \"macFUSE (local)\" under \
+                         System Settings > General > Login Items & Extensions > \
+                         File System Extensions"
+                    );
+                    eprintln!(
+                        "  3. X-Plane on an external drive: give /usr/libexec/fskitd \
+                         Full Disk Access under System Settings > Privacy & Security"
+                    );
+                    eprintln!(
+                        "  4. The drive ignores ownership (\"Owners: Disabled\" in \
+                         diskutil info): sudo diskutil enableOwnership \"/Volumes/<drive>\""
+                    );
+                    eprintln!("  5. Stale mount from a previous run: umount \"<mountpoint>\"");
+                    eprintln!("  See docs/macos.md for each step.");
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
@@ -147,6 +162,7 @@ impl fmt::Display for CliError {
             CliError::Serve(e) => write!(f, "FUSE server error: {}", e),
             CliError::CacheClear(msg) => write!(f, "Failed to clear cache: {}", msg),
             CliError::CacheStats(msg) => write!(f, "Failed to get cache stats: {}", msg),
+            CliError::CacheInUse(msg) => write!(f, "Cache not cleared: {}", msg),
             CliError::Packages(msg) => write!(f, "Package manager error: {}", msg),
             CliError::NoPackages { .. } => write!(f, "No ortho packages installed"),
             CliError::SceneryIndex(msg) => write!(f, "Scenery index error: {}", msg),

@@ -1,6 +1,6 @@
 //! Manual smoke test for the macFUSE mount path.
 //!
-//! Exercises the live fuse3 backend end-to-end: kernel → macFUSE → fuse3 →
+//! Exercises the live fuse3 backend end-to-end: FSKit → macFUSE → fuse3 →
 //! `Fuse3OrthoUnionFS`, the filesystem X-Plane actually talks to. Mounts it
 //! over a temp directory, reads a file back through the mountpoint, and
 //! unmounts.
@@ -12,28 +12,50 @@
 //! Run this after bumping the pinned fuse3 fork revision or changing the
 //! mount/session code.
 //!
-//! Ignored by default because it needs macFUSE installed and the kext loaded.
-//! Run with: `cargo test --test macfuse_smoke -- --ignored --nocapture`
+//! Every mount goes through macFUSE's FSKit backend, the only one
+//! XEarthLayer uses on macOS, so the tests need macFUSE 5.3.3+ with
+//! "macFUSE (local)" turned on under File System Extensions. Each test also
+//! checks the mount table for the `fskit` flag, so it cannot pass on any
+//! other transport.
+//!
+//! Ignored by default because they need macFUSE installed. `make
+//! verify-macos` runs them with:
+//! `cargo test --test macfuse_smoke -- --ignored --nocapture --test-threads=1`
+//!
+//! Run them one at a time: one mount at a time, so a failure or a hang is
+//! attributable to one test.
+//!
+//! Run it in a terminal on the Mac itself, not over SSH. macOS treats a
+//! macFUSE mount as a network volume and attributes an SSH session to
+//! `/usr/libexec/sshd-keygen-wrapper`, which has no permission to open files
+//! on one: the mount succeeds and the first read through it fails with
+//! `Operation not permitted` (EPERM). The filesystem never returns EPERM
+//! itself, so that error always means macOS refused the caller. To run over
+//! SSH anyway, give `sshd-keygen-wrapper` Full Disk Access under System
+//! Settings > Privacy & Security.
 
 #![cfg(target_os = "macos")]
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
 use xearthlayer::executor::ChannelDdsClient;
 use xearthlayer::fuse::fuse3::Fuse3OrthoUnionFS;
+use xearthlayer::manager::ORTHO_MOUNT_FOLDER;
 use xearthlayer::ortho_union::OrthoUnionIndexBuilder;
 use xearthlayer::runtime::JobRequest;
+use xearthlayer::system::{is_path_mounted, macfuse_mount_in, macos_mount_table, MacfuseMount};
 
 /// Mount the *production* consolidated ortho union FS over macFUSE and read a
 /// real passthrough scenery file back through it. This is the FS X-Plane
 /// actually talks to, exercising lookup → getattr → open → read → readdir →
 /// release on the live code path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires macFUSE installed and kext loaded"]
-async fn ortho_union_fs_mounts_and_serves_a_file_through_macfuse() {
+#[ignore = "requires macFUSE 5.3.3+ with its File System Extension on"]
+async fn ortho_union_fs_mounts_and_serves_a_file() {
     // A patches dir holding one patch with a known scenery file.
     let patches = tempfile::tempdir().expect("patches tempdir");
     let patch_dir = patches.path().join("TestPatch");
@@ -52,6 +74,7 @@ async fn ortho_union_fs_mounts_and_serves_a_file_through_macfuse() {
 
     let mountpoint = tempfile::tempdir().expect("mountpoint tempdir");
     let mount_str = mountpoint.path().to_str().unwrap().to_string();
+    let in_table = mount_table_path(mountpoint.path());
 
     let (tx, _rx) = mpsc::channel::<JobRequest>(8);
     let dds_client = Arc::new(ChannelDdsClient::new(tx));
@@ -62,7 +85,8 @@ async fn ortho_union_fs_mounts_and_serves_a_file_through_macfuse() {
         .await
         .expect("ortho union mount_spawned must succeed on macFUSE");
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_for_mount_table(&in_table, true).await;
+    let served = served_by(&in_table);
 
     // Read the real scenery file back through the union mount.
     let mounted = mountpoint.path().join(dsf_rel);
@@ -83,13 +107,15 @@ async fn ortho_union_fs_mounts_and_serves_a_file_through_macfuse() {
     );
 
     handle.unmount().await.expect("union unmount must succeed");
+    wait_for_mount_table(&in_table, false).await;
+    assert_fskit_mount(&in_table, served);
 }
 
 /// #305: Finder shows a mounted volume's name in place of its mount-point
 /// folder. Without a `volname` the mount appears in Custom Scenery as
 /// `macFUSE Volume 0 (<process>)` rather than `zzXEL_ortho`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires macFUSE installed and kext loaded"]
+#[ignore = "requires macFUSE 5.3.3+ with its File System Extension on"]
 async fn ortho_union_fs_volume_is_named_after_its_mount_point_folder() {
     let patches = tempfile::tempdir().expect("patches tempdir");
     std::fs::create_dir_all(patches.path().join("TestPatch/terrain")).unwrap();
@@ -100,8 +126,9 @@ async fn ortho_union_fs_volume_is_named_after_its_mount_point_folder() {
         .expect("build ortho union index");
 
     let scenery = tempfile::tempdir().expect("custom scenery tempdir");
-    let mountpoint = scenery.path().join("zzXEL_ortho");
+    let mountpoint = scenery.path().join(ORTHO_MOUNT_FOLDER);
     std::fs::create_dir(&mountpoint).unwrap();
+    let in_table = mount_table_path(&mountpoint);
 
     let (tx, _rx) = mpsc::channel::<JobRequest>(8);
     let fs = Fuse3OrthoUnionFS::new(index, Arc::new(ChannelDdsClient::new(tx)), 11_174_016);
@@ -110,16 +137,72 @@ async fn ortho_union_fs_volume_is_named_after_its_mount_point_folder() {
         .await
         .expect("ortho union mount_spawned must succeed on macFUSE");
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_for_mount_table(&in_table, true).await;
     let name = volume_name(&mountpoint);
+    let served = served_by(&in_table);
     handle.unmount().await.expect("union unmount must succeed");
+    wait_for_mount_table(&in_table, false).await;
 
-    assert_eq!(name, "zzXEL_ortho");
+    assert_fskit_mount(&in_table, served);
+    assert_eq!(name, ORTHO_MOUNT_FOLDER);
+}
+
+/// Asserts the volume on `dir` was served through FSKit, as the mount table
+/// showed it while mounted. Read through the parser `diagnostics` and the
+/// mount log use (#362), so every run also checks it against a live mount
+/// table.
+fn assert_fskit_mount(dir: &Path, served: Option<MacfuseMount>) {
+    let served = served.unwrap_or_else(|| {
+        panic!(
+            "{} is not a macFUSE volume in the mount table",
+            dir.display()
+        )
+    });
+    assert!(served.fskit, "not an FSKit mount: {served:?}");
+}
+
+/// How long macOS may take to list or drop a mount before a test fails.
+const MOUNT_TABLE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The path the mount table names for the mount point `path`: the resolved
+/// path (`/private/var/...`, not the `/var/...` a temp dir is handed out as).
+/// `is_path_mounted` compares paths exactly, so polling the unresolved path
+/// would report "not mounted" at every moment.
+fn mount_table_path(path: &Path) -> PathBuf {
+    path.canonicalize().expect("canonicalize mount point")
+}
+
+/// Waits until the mount table lists `path` (`mounted`) or no longer does.
+///
+/// fuse3 can return from a mount before the volume is listed in the mount
+/// table, and returns from an unmount before its detached unmount task has
+/// run. Without the second wait
+/// the test runtime could shut down first and leave a dead mount under
+/// `$TMPDIR` (#349).
+async fn wait_for_mount_table(path: &Path, mounted: bool) {
+    let deadline = Instant::now() + MOUNT_TABLE_DEADLINE;
+    while is_path_mounted(path) != mounted {
+        assert!(
+            Instant::now() < deadline,
+            "{} still {} the mount table after {:?}",
+            path.display(),
+            if mounted { "missing from" } else { "in" },
+            MOUNT_TABLE_DEADLINE
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// The macFUSE volume on `dir`, a path as the mount table names it (see
+/// `mount_table_path`). Read while the volume is mounted.
+fn served_by(dir: &Path) -> Option<MacfuseMount> {
+    let table = macos_mount_table().expect("run mount");
+    macfuse_mount_in(&table, &dir.to_string_lossy())
 }
 
 /// The volume name Finder shows for `path`, read with `getattrlist`
 /// (`ATTR_VOL_NAME`), which is what Foundation's `volumeNameKey` reads.
-fn volume_name(path: &std::path::Path) -> String {
+fn volume_name(path: &Path) -> String {
     use std::ffi::{CStr, CString};
     use std::os::unix::ffi::OsStrExt;
 

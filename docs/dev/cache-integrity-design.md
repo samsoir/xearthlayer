@@ -277,11 +277,22 @@ transient disk error) now also degrades to a logged miss rather than
 propagating as `Err` to the caller: the tile regenerates from the next tier
 up instead of failing the request outright.
 
-`set()` on this provider performs its own async atomic write — a
-`tokio::fs::write` to a sibling `.tmp` path followed by `tokio::fs::rename`
-— rather than calling `io::write_atomic`, which takes a synchronous
-`std::fs::File` and would block the async runtime if called directly. This
-write is atomic (a reader never observes a torn file at the live path) but
+`set()` on this provider performs its own atomic write rather than calling
+`io::write_atomic`. Since #432 it is `set_parts` with one part: one
+`spawn_blocking` task writes the parts one after another to a temp file of
+its own beside the entry, `{file}.{pid}.{n}.tmp` from a process-wide
+counter, then renames it into place, removing the temp file on any failure.
+The lit tier writes its header and payload as two parts, so the payload is
+never copied. Each write has its own temp file because two writes of one key
+can run at once (two disk permits): with one shared `.tmp`, the second
+writer truncated the first writer's file, a short file was published, a
+reader's length check discarded it, and the second rename failed. The names
+still end in `.tmp`, which `cache clear` and the content checks in
+`cache::layout` accept. Unlike the old shared name, a unique temp file left
+by a crash between create and rename is never overwritten, so the startup
+scan (`LruIndex::populate_from_disk`) removes temp files whose process id
+(`cache::layout::temp_file_pid`) is not its own, and keeps its own.
+This write is atomic (a reader never observes a torn file at the live path) but
 does **not** call `sync_all()` before the rename, so invariant 4's
 durability half is not currently enforced for this tier. This is a
 pre-existing asymmetry with the other three caches, not something this
@@ -294,7 +305,14 @@ aren't mistaken for oversights in a later pass.
 
 ### Chunk validation is non-empty-only
 
-`raw_chunk_validator()` checks only that a chunk has bytes at all. Asserting
+`raw_chunk_validator()` checks only that a chunk has bytes at all. Whether
+the bytes are a usable image is checked outside the validator, without
+assuming a format (#388): before a downloaded chunk is written, by its header
+(`tasks/chunk_image.rs` `check_header`: any format the `image` crate reads, at
+256×256, no pixel decode), and at assembly, by decoding it. A cached chunk
+that fails to decode, or decodes to another size, is discarded through
+`DiskCache::discard`, so the chunk tier meets invariant 3 for content as well
+as for length. The reason the validator itself asserts no format follows. Asserting
 a JPEG magic (`0xFF 0xD8`) would require proving that all seven current
 imagery providers — Bing, Go2, Google, Apple, ArcGIS, Mapbox, USGS — return
 JPEG for every tile they serve. That has not been audited. Claiming an
@@ -318,14 +336,17 @@ identical forever, and so logs say which one actually happened.
 
 ## Known Limitations
 
-- **`EXPECTED_DDS_SIZE` is BC1-only.** It's computed from
-  `full_chain_bc1_dds_size(4096, 4096)`, but `texture.format` also accepts
-  `bc3`, which has a different (larger) per-block size. Whether a BC3-sized
-  tile can currently reach the DDS disk cache tier in practice has **not**
-  been verified — see the `TODO(#253)` at the constant's definition. Until
-  that's checked, a BC3 deployment could see every DDS disk entry rejected
-  by `WrongSize`, degrading (safely, but silently) to full re-encoding on
-  every read.
+- **A JPEG cut short after its header still decodes.** The decoder is lenient
+  and fills what is missing, so a truncated chunk passes both the header check
+  and assembly, and its tile is cached with a damaged square. Rejecting it
+  would need a strict decode on the download path (#388).
+- **`EXPECTED_DDS_SIZE` is BC1-only, by construction.** It's computed from
+  `dds::layout::file_len(4096, 4096, full_chain_levels(4096, 4096), BC1)`. BC3 was retired (#395) and the
+  encoder rejects every format other than BC1, so every tile that can reach
+  the DDS disk tier has this size and the check is correct. A future format
+  needs a format-aware expected size here, in the FUSE read gate and for
+  FUSE `st_size`; see
+  [Supported formats](dds-implementation.md#supported-formats).
 - **A scenery cache rebuild that finds zero tiles is neither overwritten nor
   deleted.** `service/orchestrator/core.rs` only calls `save_cache` when
   `total_tiles > 0`, so a corrupt-on-disk scenery cache whose rebuild

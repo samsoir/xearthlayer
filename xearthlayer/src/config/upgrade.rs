@@ -173,6 +173,14 @@ pub const DEPRECATED_KEYS: &[&str] = &[
     // behaved as `opportunistic`, and `disabled` is `prefetch.enabled = false`
     // (see FOLDED_VALUES).
     "prefetch.mode",
+    // Removed before 0.5.1 shipped: macOS mounts through macFUSE's FSKit
+    // backend only, so every old value (auto, macfuse-fskit, kernel) now
+    // means the same thing and nothing is folded.
+    "fuse.macos_backend",
+    // Removed in #395: BC1 is the only format XEarthLayer encodes (BC3 never
+    // produced a usable tile), so the setting has nothing to choose and
+    // nothing to fold.
+    "texture.format",
 ];
 
 /// A value a setting no longer accepts, and the value that replaces it.
@@ -204,6 +212,14 @@ pub const DEPRECATED_VALUES: &[DeprecatedValue] = &[
         key: "packages.library_url",
         value: super::defaults::ALPHA_STAGING_LIBRARY_URL,
         replacement: super::defaults::DEFAULT_LIBRARY_URL,
+    },
+    // The default from #98 until #125 raised it to 7.0. It was below the
+    // range `config set` has always enforced, so the files written in
+    // between carry a value the range check on read would refuse.
+    DeprecatedValue {
+        key: "prefetch.box_extent",
+        value: "6.5",
+        replacement: "7.0",
     },
 ];
 
@@ -630,7 +646,7 @@ memory_size = 2GB
             .contains(&"cache.memory_size".to_string()));
         assert!(analysis
             .missing_keys
-            .contains(&"texture.format".to_string()));
+            .contains(&"texture.compressor".to_string()));
     }
 
     #[test]
@@ -787,12 +803,49 @@ type = bing
     }
 
     #[test]
+    fn the_former_default_box_extent_is_a_retired_value() {
+        let retired = deprecated_value("prefetch.box_extent", "6.5").expect("6.5 is retired");
+        assert_eq!(retired.replacement, "7.0");
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("config.ini");
+        std::fs::write(&config_path, "[prefetch]\nbox_extent = 6.5\n").unwrap();
+        let analysis = analyze_config(&config_path).unwrap();
+        assert!(analysis
+            .migrated_values
+            .iter()
+            .any(|v| v.key == "prefetch.box_extent"));
+    }
+
+    #[test]
     fn test_deprecated_executor_pool_keys() {
         // Removed in #249: pool sizing is derived from the tuned policy in
         // ResourcePoolConfig::default() and is no longer user-overridable.
         assert!(DEPRECATED_KEYS.contains(&"executor.network_concurrent"));
         assert!(DEPRECATED_KEYS.contains(&"executor.cpu_concurrent"));
         assert!(DEPRECATED_KEYS.contains(&"executor.disk_io_concurrent"));
+    }
+
+    /// #395: BC1 is the only format, so the setting that chose it is gone.
+    #[test]
+    fn test_analyze_flags_texture_format_as_deprecated() {
+        assert!(DEPRECATED_KEYS.contains(&"texture.format"));
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("config.ini");
+        std::fs::write(&config_path, "[texture]\nformat = bc3\ncompressor = ispc\n").unwrap();
+
+        let analysis = analyze_config(&config_path).unwrap();
+
+        assert!(analysis
+            .deprecated_keys
+            .contains(&"texture.format".to_string()));
+        assert!(!analysis
+            .unknown_keys
+            .contains(&"texture.format".to_string()));
+        assert!(!analysis
+            .missing_keys
+            .contains(&"texture.format".to_string()));
     }
 
     #[test]
@@ -1089,5 +1142,27 @@ disk_io_concurrent = 64
         assert_eq!(result.removed_keys.len(), 3, "{:?}", result.removed_keys);
         let contents = std::fs::read_to_string(&config_path).unwrap();
         assert!(!contents.contains("calibration_"));
+    }
+    #[test]
+    fn upgrade_removes_the_macos_backend_key() {
+        // macOS mounts through macFUSE's FSKit backend only: every value the
+        // key held now means the same thing, so it is removed, not folded.
+        assert!(DEPRECATED_KEYS.contains(&"fuse.macos_backend"));
+        assert!(FOLDED_VALUES.iter().all(|f| f.key != "fuse.macos_backend"));
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("config.ini");
+        std::fs::write(
+            &config_path,
+            "[fuse]\nmax_background = 300\nmacos_backend = kernel\n",
+        )
+        .unwrap();
+
+        let result = upgrade_config(&config_path, false).unwrap();
+
+        assert_eq!(result.removed_keys, ["fuse.macos_backend"]);
+        let contents = std::fs::read_to_string(&config_path).unwrap();
+        assert!(!contents.contains("macos_backend"), "{contents}");
+        assert!(contents.contains("\nmax_background = 300\n"), "{contents}");
     }
 }

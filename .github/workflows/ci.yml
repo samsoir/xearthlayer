@@ -57,8 +57,9 @@ jobs:
   #
   # No dependency-install step is needed. The pinned fuse3 fork is pure Rust
   # (no build.rs / pkg-config / cc) and xearthlayer/build.rs already emits
-  # -lc++ for macOS. macFUSE is a runtime dependency only, and cannot be loaded
-  # on hosted runners in any case (it is a kext).
+  # -lc++ for macOS. macFUSE is a runtime dependency only, and cannot mount
+  # on hosted runners in any case (its FSKit extension needs a user's approval
+  # in System Settings).
   verify-macos:
     name: Verify (macOS)
     runs-on: macos-15
@@ -73,3 +74,10 @@ jobs:
 
       - name: Run make verify
         run: make verify
+
+      # The casks the release pushes to the tap, checked as the tap's Audit
+      # workflow checks them (brew style, brew audit --strict) before anything
+      # is published. The tap's audit runs only after the push, in another
+      # repository, so 0.5.1-beta.3 and beta.4 published casks it rejected.
+      - name: Check Homebrew casks
+        run: scripts/homebrew/check-casks.sh

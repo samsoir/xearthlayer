@@ -27,8 +27,8 @@ so that a single unattended flight discriminates between them:
    write, one DDS disk cache write — each holding its own clone of the encoded
    tile (~11.2 MB for BC1 with a full mipmap chain). The disk write reaches
    storage through `tokio::fs`, which queues on the tokio blocking pool. Neither
-   spawn is gated by the executor's `max_concurrent_jobs` or by any
-   `ResourcePool` permit, so if the blocking pool saturates the queue and its
+   spawn is gated by the executor's `tile_generation` concurrency group or by
+   any `ResourcePool` permit, so if the blocking pool saturates the queue and its
    buffers grow without limit. The two spawns are independently observable as
    `disk_writes_active` and `mem_cache_writes_active` respectively — a backlog
    in either one is this candidate.
@@ -59,17 +59,17 @@ mebibyte", not necessarily "nothing".
 | Field | Source | Meaning |
 |-------|--------|---------|
 | `uptime_s` | `AggregatedState::uptime()` | Whole seconds since the metrics daemon started, which is effectively service start. Use it as the x-axis. |
-| `rss_mb` | `MemoryProbe` → sum of `Rss:` in `/proc/self/smaps` | Physical pages currently held. **Excludes anything the kernel has swapped out.** |
+| `rss_mb` | `MemoryProbe` → `/proc/self/status` `VmRSS:` on Linux (the same pass as `anon_mb`, so the two describe one instant, #471); `memory-stats` elsewhere | Physical pages currently held. **Excludes anything the kernel has swapped out.** |
 | `vm_mb` | `MemoryProbe` → sum of `Size:` in `/proc/self/smaps` | Total mapped address space. Counts anonymous mappings whether resident or paged out. |
 | `swap_mb` | `MemoryProbe` → `/proc/self/status` `VmSwap:` | Anonymous memory swapped out to disk. **This is the field that actually caught #209**: at the moment of the kill, `rss_mb` alone read a healthy 9.3 GB while `swap_mb` would have read 54.7 GB. `0` means **not readable on this platform**, not "nothing swapped" — same convention as `threads`. Linux-only; read in the same `/proc/self/status` pass as `threads`, so it costs no extra file open. |
 | `anon_mb` | `/proc/self/status` `RssAnon:` | Anonymous resident memory. **`anon_mb + swap_mb` is the committed footprint — the number to quote.** It is what the OOM killer scores and what a system monitor shows. Prefer it to `vm_mb`; see below. |
 | `heap_mb` | `mallinfo2.arena` | Bytes glibc obtained via `sbrk`. |
-| `mmap_mb` | `mallinfo2.hblkhd` | Bytes glibc obtained via `mmap` for large allocations. Freed on `munmap`, so this tracks *live* large blocks, not retention. |
+| `mmap_mb` | `mallinfo2.hblkhd` | Bytes glibc obtained via `mmap` for large allocations. Freed on `munmap`, so this tracks *live* large blocks, not retention. It counts a mapping's full length, touched or not: until #393 an encoded tile on the CPU path was a 16 MiB mapping holding 10.67 MiB (the encoder's buffer grew by doubling), so traces from earlier versions count each cached or in-flight tile about half again over its size; the GPU path still does. |
 | `inuse_mb` | `mallinfo2.uordblks` | Bytes in use **in arenas only** — an mmapped block never appears here. |
 | `heap_free_mb` | `mallinfo2.fordblks` | Free bytes held inside arenas. **This is the retention signal.** |
 | `threads` | `/proc/self/status` `Threads:` | OS thread count. `0` means **not readable on this platform**, not "no threads" — see below. |
 | `tiles_done` | `state.encodes_completed` | Cumulative DDS encodes completed. The load counter: divide by `uptime_s` for tiles/second. |
-| `encodes_active` | `state.encodes_active` | Encodes in flight right now. Each one holds a 4096×4096 RGBA source image (64 MiB) plus its output buffer. |
+| `encodes_active` | `state.encodes_active` | Encodes in flight right now. Each one holds a 4096×4096 RGBA source image (64 MiB) plus its output buffer. Every encode leaves the gauge however it ends (`metrics::EncodeGuard`, #385); before 0.5.1 a cancelled, failed or panicked encode stayed counted, so the gauge crept up after FUSE timeouts. |
 | `chunks_ok` | `state.chunks_downloaded` | Cumulative successful chunk downloads. |
 | `chunks_failed` | `state.chunks_failed` | Cumulative failed chunk downloads. A rising count means tiles are being served but not persisted (see issue #180). |
 | `mem_cache_mb` | `state.memory_cache_size_bytes` | Current moka memory cache size. Compare against `cache.memory_size`. |
@@ -594,7 +594,7 @@ reproducible workload.
 
 - [Memory Profiling](memory-profiling.md) — heaptrack guide
 - [Cache Service Design](cache-service-design.md) — `CacheLayer`, GC daemons, the tiers behind `mem_cache_mb` / `dds_disk_mb` / `chunk_disk_mb`
-- [Job Executor Design](job-executor-design.md) — resource pools and `max_concurrent_jobs`, which the fire-and-forget cache writes bypass
+- [Job Executor Design](job-executor-design.md) — resource pools and the `tile_generation` concurrency group, which the fire-and-forget cache writes bypass
 - [Configuration](../configuration.md) — `logging.file`, `cache.memory_size`, `cache.disk_size`
 - Issue [#209](https://github.com/samsoir/xearthlayer/issues/209) — the OOM kill this telemetry was added to diagnose
 - Issue [#180](https://github.com/samsoir/xearthlayer/issues/180) — why `chunks_failed` suppresses cache writes

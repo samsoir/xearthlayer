@@ -4,7 +4,6 @@
 //! and the `ConfigFile::default()` implementation.
 
 use super::settings::*;
-use crate::dds::DdsFormat;
 
 // =============================================================================
 // General settings
@@ -26,16 +25,6 @@ pub fn num_cpus() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
-}
-
-/// Default max concurrent jobs: num_cpus / 2, minimum 2.
-///
-/// Limits total in-flight jobs (download + encode pipeline) to balance
-/// XEarthLayer throughput against X-Plane frame overhead. Empirically
-/// tuned — higher values starve X-Plane's render thread, lower values
-/// under-feed the executor on high-core systems.
-pub fn default_max_concurrent_jobs() -> usize {
-    (num_cpus() / 2).max(2)
 }
 
 // =============================================================================
@@ -188,9 +177,6 @@ pub const DEFAULT_CONTROL_PLANE_HEALTH_CHECK_INTERVAL_SECS: u64 = 5;
 /// Default semaphore timeout in seconds for acquiring a job slot.
 pub const DEFAULT_CONTROL_PLANE_SEMAPHORE_TIMEOUT_SECS: u64 = 30;
 
-// Note: DEFAULT_CONTROL_PLANE_JOB_SCALING_FACTOR removed — default_max_concurrent_jobs()
-// now uses ceil(num_cpus * 0.75) directly.
-
 // =============================================================================
 // Texture defaults
 // =============================================================================
@@ -264,7 +250,6 @@ impl Default for ConfigFile {
                 dds_disk_ratio: DEFAULT_DDS_DISK_RATIO,
             },
             texture: TextureSettings {
-                format: DdsFormat::BC1,
                 compressor: DEFAULT_COMPRESSOR.to_string(),
                 gpu_device: DEFAULT_GPU_DEVICE.to_string(),
             },
@@ -302,7 +287,6 @@ impl Default for ConfigFile {
                 capacity_share: DEFAULT_PREFETCH_CAPACITY_SHARE,
             },
             control_plane: ControlPlaneSettings {
-                max_concurrent_jobs: default_max_concurrent_jobs(),
                 stall_threshold_secs: DEFAULT_CONTROL_PLANE_STALL_THRESHOLD_SECS,
                 health_check_interval_secs: DEFAULT_CONTROL_PLANE_HEALTH_CHECK_INTERVAL_SECS,
                 semaphore_timeout_secs: DEFAULT_CONTROL_PLANE_SEMAPHORE_TIMEOUT_SECS,
@@ -329,6 +313,9 @@ impl Default for ConfigFile {
             },
             tui: TuiSettings {
                 symbols: DEFAULT_TUI_SYMBOLS.to_string(),
+            },
+            network: NetworkSettings {
+                connections: super::network::NetworkLevel::default(),
             },
         }
     }

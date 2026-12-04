@@ -5,7 +5,7 @@
 //! own FUSE mount where DDS files are generated on-demand.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,11 +15,10 @@ use crate::config::defaults::{
 use crate::fuse::fuse3::Fuse3OrthoUnionFS;
 use crate::fuse::SpawnedMountHandle;
 use crate::geo_index::{DsfRegion, GeoIndex, PatchCoverage};
-use crate::metrics::TelemetrySnapshot;
+use crate::metrics::{RecentFuseDemand, TelemetrySnapshot};
 use crate::ortho_union::{
     default_cache_path, IndexBuildProgressCallback, OrthoUnionIndex, OrthoUnionIndexBuilder,
 };
-use crate::panic as panic_handler;
 use crate::patches::{extract_dsf_regions, PatchDiscovery};
 use crate::prefetch::{PrefetchStateObserver, TileRequestCallback};
 use crate::service::{ServiceConfig, ServiceError, XEarthLayerService};
@@ -29,6 +28,41 @@ use xearthlayer_package::{
 
 use super::local::LocalPackageStore;
 use super::{ManagerError, ManagerResult};
+
+/// The folder in Custom Scenery the consolidated ortho volume mounts on.
+pub const ORTHO_MOUNT_FOLDER: &str = "zzXEL_ortho";
+
+/// How long the ortho volume may take to appear in the mount table after
+/// fuse3 returns from the mount, before the log says it never did.
+const MOUNT_TABLE_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Logs the macFUSE volume serving the ortho mount and the macFUSE version,
+/// once after mounting, so a flight log says what it was flown on (#362).
+/// Read from the mount table, with a bounded wait because fuse3 can return
+/// before the volume is listed. Warns when the volume never appears, or
+/// appears without the `fskit` flag: XEarthLayer mounts through FSKit only.
+fn log_macfuse_mount(mountpoint: &Path) {
+    let version = crate::system::installed_macfuse_version();
+    let version = version.as_deref().unwrap_or("unknown");
+    match crate::system::wait_for_macfuse_mount(mountpoint, MOUNT_TABLE_DEADLINE) {
+        Some(mount) if mount.fskit => tracing::info!(
+            mountpoint = %mount.path,
+            macfuse = version,
+            "macFUSE FSKit volume mounted"
+        ),
+        Some(mount) => tracing::warn!(
+            mountpoint = %mount.path,
+            macfuse = version,
+            "macFUSE volume mounted, but not served by FSKit: no fskit flag in the mount table"
+        ),
+        None => tracing::warn!(
+            mountpoint = %mountpoint.display(),
+            macfuse = version,
+            timeout = ?MOUNT_TABLE_DEADLINE,
+            "macFUSE volume not in the mount table after mounting"
+        ),
+    }
+}
 
 /// Information about an active mount.
 #[derive(Debug)]
@@ -157,6 +191,9 @@ pub struct MountManager {
     night_lighting: crate::night::NightLighting,
     /// Overall lit brightness multiplier (`night.brightness`).
     night_brightness: f64,
+    /// The ortho mount's lit source, told to stop its background work
+    /// before the mount comes down.
+    lit_source: Option<Arc<dyn crate::night::LitTextureSource>>,
 }
 
 impl MountManager {
@@ -181,6 +218,7 @@ impl MountManager {
             night_enabled: false,
             night_lighting: crate::night::NightLighting::Off,
             night_brightness: crate::night::DEFAULT_NIGHT_BRIGHTNESS,
+            lit_source: None,
         }
     }
 
@@ -225,8 +263,12 @@ impl MountManager {
         &mut self,
         index: &OrthoUnionIndex,
         disk: Option<Arc<dyn crate::cache::Cache>>,
+        memory: Option<crate::night::LitMemoryBudget>,
+        ortho_mount: &Path,
+        demand: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Option<Arc<dyn crate::night::LitTextureSource>> {
-        let source = self.night_lit_source(index, disk);
+        let source = self.night_lit_source(index, disk, memory, ortho_mount, demand);
+        self.lit_source = source.clone();
         self.night_lighting = if source.is_some() {
             crate::night::NightLighting::Lit
         } else {
@@ -242,11 +284,21 @@ impl MountManager {
 
     /// The lit source for this installation, or `None` (black) when the
     /// X-Plane installation behind the scenery path cannot be found. `disk`
-    /// is the lit disk tier, `None` when caching is off.
+    /// is the lit disk tier, `None` when caching is off. `memory` is its
+    /// payload memory, the session's share of `cache.memory_size` (the
+    /// source's floor when `None`). `ortho_mount` is
+    /// XEL's own mount point, which the road service must not read back.
+    /// `demand` is `true` while ortho demand is in flight; pre-generation
+    /// waits for it to clear.
+    /// Nothing is read from the installation here: the road service lists
+    /// its scenery packs on the first DSF hint.
     fn night_lit_source(
         &self,
         index: &OrthoUnionIndex,
         disk: Option<Arc<dyn crate::cache::Cache>>,
+        memory: Option<crate::night::LitMemoryBudget>,
+        ortho_mount: &Path,
+        demand: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Option<Arc<dyn crate::night::LitTextureSource>> {
         let scenery = self.scenery_path.as_ref()?;
         let env = match crate::xplane::XPlaneEnvironment::from_custom_scenery_path(scenery) {
@@ -265,16 +317,34 @@ impl MountManager {
             .join("Output")
             .join("preferences")
             .join("X-Plane.prf");
+        // The lit disk tier's one set of permits, shared by the source and
+        // the road service: the night permit budget counts it once.
+        let disk_permits = crate::night::LitDiskPermits::new();
         let mut source = crate::night::NightLitSource::new(
             Arc::new(crate::night::RecipeStore::from_index(index)),
             Arc::new(crate::night::LaminarArt::new(art_root)),
             Arc::new(crate::night::StartupTextureSetting::read(&prefs)),
+            disk_permits.clone(),
         )
         .with_brightness(self.night_brightness);
+        let roads = crate::night::roads::service::RoadService::new(
+            env.installation_path().to_path_buf(),
+            vec![ortho_mount.to_path_buf()],
+            disk.clone(),
+            disk_permits,
+        );
+        source = source.with_roads(roads);
         if let Some(disk) = disk {
             source = source.with_disk_cache(disk);
         }
-        Some(Arc::new(source))
+        if let Some(demand) = demand {
+            source = source.with_demand_gate(demand);
+        }
+        if let Some(memory) = memory {
+            source = source.with_memory_budget(memory);
+        }
+        // Shared, so it pre-generates what its probe answers lit (#433).
+        Some(source.shared())
     }
 
     /// Set the upper bound for a single DDS generation behind a FUSE read.
@@ -373,7 +443,7 @@ impl MountManager {
 
         // Determine mountpoint
         let mountpoint = if let Some(ref scenery_path) = self.scenery_path {
-            scenery_path.join("zzXEL_ortho")
+            scenery_path.join(ORTHO_MOUNT_FOLDER)
         } else {
             return ConsolidatedOrthoMountResult::failure(
                 PathBuf::new(),
@@ -487,9 +557,15 @@ impl MountManager {
         // check below.
         crate::system::recover_stale_fuse_mount(&mountpoint);
 
-        // Create mountpoint directory
-        if !mountpoint.exists() {
-            if let Err(e) = std::fs::create_dir_all(&mountpoint) {
+        // Create the mountpoint directory. On macOS an empty one is recreated
+        // first: fskitd refuses a folder made while its drive ignored
+        // ownership, even after ownership is turned back on (#369).
+        match crate::system::prepare_mount_folder(&mountpoint, cfg!(target_os = "macos")) {
+            Ok(crate::system::MountFolder::Recreated) => {
+                tracing::info!(mountpoint = %mountpoint.display(), "Recreated the empty mount folder");
+            }
+            Ok(_) => {}
+            Err(e) => {
                 return ConsolidatedOrthoMountResult::failure(
                     mountpoint,
                     format!("Failed to create mountpoint directory: {}", e),
@@ -581,9 +657,13 @@ impl MountManager {
         }
 
         if self.night_enabled {
-            if let Some(source) =
-                self.resolve_night_lit_source(&index_for_prefetch, service.lit_disk_cache())
-            {
+            if let Some(source) = self.resolve_night_lit_source(
+                &index_for_prefetch,
+                service.lit_disk_cache(),
+                service.lit_memory_budget(),
+                &mountpoint,
+                service.demand_in_flight(),
+            ) {
                 ortho_union_fs = ortho_union_fs.with_lit_source(source);
             }
         }
@@ -604,9 +684,6 @@ impl MountManager {
                     mountpoint: mountpoint.clone(),
                 };
 
-                // Register mount point with panic handler for cleanup on crash
-                panic_handler::register_mount(mountpoint.clone());
-
                 // Store service to keep runtime alive, then store session and mount info
                 self.consolidated_service = Some(service);
                 self.consolidated_session = Some(session);
@@ -622,6 +699,10 @@ impl MountManager {
                     files = file_count,
                     "Consolidated ortho union filesystem mounted"
                 );
+
+                if cfg!(target_os = "macos") {
+                    log_macfuse_mount(&mountpoint);
+                }
 
                 ConsolidatedOrthoMountResult::success(
                     mountpoint,
@@ -682,11 +763,6 @@ impl MountManager {
             });
         }
 
-        // Unregister from panic handler before unmounting
-        if let Some(mount) = self.mounts.get(&key) {
-            panic_handler::unregister_mount(&mount.mountpoint);
-        }
-
         // Remove session first - Drop will trigger unmount via fusermount
         self.sessions.remove(&key);
         // Then remove service - this shuts down the runtime
@@ -701,15 +777,15 @@ impl MountManager {
     /// Sessions are unmounted in reverse order of mounting.
     /// Patches are unmounted last (they were mounted first).
     pub fn unmount_all(&mut self) {
+        // Background lit work stops first: nothing it would do is wanted.
+        if let Some(source) = self.lit_source.take() {
+            source.shutdown();
+        }
+
         // Collect keys to unmount (reverse order for clean shutdown)
         let keys: Vec<String> = self.sessions.keys().cloned().collect();
 
         for key in keys.into_iter().rev() {
-            // Unregister from panic handler before unmounting
-            if let Some(mount) = self.mounts.get(&key) {
-                panic_handler::unregister_mount(&mount.mountpoint);
-            }
-
             // Remove session first - Drop will trigger unmount via fusermount
             self.sessions.remove(&key);
             // Then remove service - this shuts down the runtime
@@ -718,17 +794,11 @@ impl MountManager {
         }
 
         // Unmount patches (if mounted separately)
-        if let Some(ref mount) = self.patches_mount {
-            panic_handler::unregister_mount(&mount.mountpoint);
-        }
         self.patches_session = None;
         self.patches_mount = None;
         self.patches_service = None;
 
         // Unmount consolidated ortho (if mounted)
-        if let Some(ref mount) = self.consolidated_mount {
-            panic_handler::unregister_mount(&mount.mountpoint);
-        }
         self.consolidated_session = None;
         self.consolidated_mount = None;
         self.consolidated_service = None;
@@ -805,8 +875,7 @@ impl MountManager {
             total_download_time_ms: 0,
             total_assembly_time_ms: 0,
             total_encode_time_ms: 0,
-            fuse_latency: None,
-            fuse_session_latency: None,
+            fuse_recent: RecentFuseDemand::default(),
             fuse_session_timeouts: 0,
             demand_in_flight: 0,
             prefetch_paused: false,
@@ -889,9 +958,9 @@ impl MountManager {
             // Lane gauges: each service runs its own lanes, and only the
             // consolidated service has real values. Latency is not summable,
             // so take the first sample present rather than a blend.
-            total.fuse_latency = total.fuse_latency.or(snapshot.fuse_latency);
-            total.fuse_session_latency =
-                total.fuse_session_latency.or(snapshot.fuse_session_latency);
+            if total.fuse_recent == RecentFuseDemand::default() {
+                total.fuse_recent = snapshot.fuse_recent;
+            }
             total.fuse_session_timeouts += snapshot.fuse_session_timeouts;
             total.demand_in_flight += snapshot.demand_in_flight;
             total.prefetch_paused |= snapshot.prefetch_paused;
@@ -958,9 +1027,14 @@ impl Default for MountManager {
     }
 }
 
+/// Unmounts everything still mounted.
+///
+/// This is how a panic on the main thread during `run` removes the mount: it
+/// unwinds through `run`, which drops the orchestrator owning this manager.
+/// The panic hook leaves mounts alone, because it cannot tell a panic that
+/// will be caught from one that ends the process (#418, `crate::panic`).
 impl Drop for MountManager {
     fn drop(&mut self) {
-        // Ensure all mounts are cleaned up
         self.unmount_all();
     }
 }
@@ -1067,10 +1141,53 @@ mod tests {
         let mut manager = MountManager::with_scenery_path(&scenery);
         manager.set_night_lighting(true);
 
-        let source = manager.resolve_night_lit_source(&OrthoUnionIndex::default(), None);
+        // The install has no `scenery_packs.ini`: building the source must not
+        // read the install (the pack index is built on the first hint).
+        let source = manager.resolve_night_lit_source(
+            &OrthoUnionIndex::default(),
+            None,
+            Some(crate::night::LitMemoryBudget::FLOOR),
+            std::path::Path::new("/nonexistent/zzXEL_ortho"),
+            None,
+        );
 
-        assert!(source.is_some());
+        let source = source.expect("a lit source");
+        assert!(
+            source.wants_dsf_hints(),
+            "roads are attached, so the filesystem should send DSF hints"
+        );
         assert_eq!(manager.night_lighting(), crate::night::NightLighting::Lit);
+    }
+
+    #[test]
+    fn unmounting_tells_the_lit_source_to_stop_its_background_work() {
+        #[derive(Default)]
+        struct Counting(std::sync::atomic::AtomicUsize);
+        impl crate::night::LitTextureSource for Counting {
+            fn size<'a>(
+                &'a self,
+                _: &'a crate::fuse::DdsFilename,
+            ) -> futures::future::BoxFuture<'a, u64> {
+                Box::pin(async { 0 })
+            }
+            fn read<'a>(
+                &'a self,
+                _: &'a crate::fuse::DdsFilename,
+                _: u64,
+                _: u32,
+            ) -> futures::future::BoxFuture<'a, bytes::Bytes> {
+                Box::pin(async { bytes::Bytes::new() })
+            }
+            fn shutdown(&self) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let source = Arc::new(Counting::default());
+        let mut manager = MountManager::new();
+        manager.lit_source = Some(source.clone());
+        manager.unmount_all();
+        manager.unmount_all();
+        assert_eq!(source.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -1080,7 +1197,13 @@ mod tests {
         ));
         manager.set_night_lighting(true);
 
-        let source = manager.resolve_night_lit_source(&OrthoUnionIndex::default(), None);
+        let source = manager.resolve_night_lit_source(
+            &OrthoUnionIndex::default(),
+            None,
+            None,
+            std::path::Path::new("/nonexistent/zzXEL_ortho"),
+            None,
+        );
 
         assert!(source.is_none());
         assert_eq!(manager.night_lighting(), crate::night::NightLighting::Dark);
@@ -1110,6 +1233,54 @@ mod tests {
     fn test_is_mounted_empty() {
         let manager = MountManager::new();
         assert!(!manager.is_mounted("na"));
+    }
+
+    #[test]
+    fn a_panic_unwinding_through_the_manager_signals_its_ortho_session_to_unmount() {
+        // #418: the panic hook never unmounts, so a panic on the main thread
+        // during `run` relies on the unwind reaching the session. This holds
+        // through `unmount_all` in `Drop`, and through the field drop of
+        // `consolidated_session` alone, which is also declared before the
+        // service that owns the runtime; the order against a real service is
+        // not checked here. A stand-in for the FUSE task records whether it
+        // was told to unmount; the mountpoint is a temporary folder that is
+        // not in the mount table, so no unmount command runs.
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let mountpoint = folder.path().join(ORTHO_MOUNT_FOLDER);
+        let told_to_unmount = Arc::new(AtomicBool::new(false));
+
+        let (unmount_tx, unmount_rx) = tokio::sync::oneshot::channel::<()>();
+        let recorded = Arc::clone(&told_to_unmount);
+        let fuse_task = runtime.spawn(async move {
+            // Ok only when the handle sent the signal, not when it was
+            // dropped unsent.
+            recorded.store(unmount_rx.await.is_ok(), Ordering::SeqCst);
+            Ok(())
+        });
+        let session = SpawnedMountHandle::new(fuse_task, unmount_tx, mountpoint.clone());
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut manager = MountManager::new();
+            manager.consolidated_session = Some(session);
+            manager.consolidated_mount = Some(ActiveMount {
+                region: "consolidated".to_string(),
+                package_type: PackageType::Ortho,
+                mountpoint,
+            });
+            panic!("main thread panic during run");
+        }));
+
+        assert!(unwound.is_err());
+        assert!(
+            told_to_unmount.load(Ordering::SeqCst),
+            "dropping the manager while unwinding must unmount its session"
+        );
     }
 
     // Note: Integration tests requiring actual FUSE mounts are in integration tests

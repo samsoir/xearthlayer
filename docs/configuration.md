@@ -12,13 +12,15 @@ The easiest way to configure XEarthLayer is with the interactive setup wizard:
 xearthlayer setup
 ```
 
-The wizard auto-detects your X-Plane installation, system hardware (CPU, memory, storage type), free disk space, and GPU adapters, then recommends optimal settings. The wizard runs five steps:
+The wizard auto-detects your X-Plane installation, system hardware (CPU, memory, storage type), free disk space, and GPU adapters, then recommends optimal settings. The wizard runs seven steps:
 
 1. **X-Plane Custom Scenery**: auto-detected from your X-Plane install, with fallback to manual entry.
 2. **Package Location**: where regional scenery packages live on disk.
 3. **Imagery Provider**: which satellite imagery to stream. Options that need no account are offered first, and the currently configured provider is preselected so re-running setup does not move a working installation. A key or token is requested only for Google Maps and Mapbox, entered without echoing to the terminal, and pressing Enter keeps a credential that is already configured.
-4. **Cache Configuration**: cache directory, disk cache size (defaults to 25% of free space, floored to 10 GB), DDS-to-chunk disk ratio, and memory cache size (defaults to RAM divided by 12, rounded to the nearest whole GB, clamped between 500 MB and a quarter of RAM).
-5. **DDS Encoding**: picks ISPC (CPU) by default, or offers to offload encoding to a secondary GPU when **two or more GPU adapters** are detected. The wizard warns against picking the GPU X-Plane renders on. Single-GPU systems skip the choice and stay on ISPC.
+4. **Network Connections**: how many connections XEarthLayer opens at once (`network.connections`). High, the default, is optimized for capable home routers (TP-Link, Netgear, Asus, Eero, Google, Wyze and the like); Max needs prosumer or enterprise hardware (Ubiquiti, Cisco, Juniper, QNAP and the like) and the wizard warns when it is chosen; Low is for older or low spec home routers with limited bandwidth. The configured level is preselected.
+5. **Cache Configuration**: cache directory, disk cache size (defaults to 25% of free space, floored to 10 GB), DDS-to-chunk disk ratio, and memory cache size (defaults to RAM divided by 12, rounded to the nearest whole GB, clamped between 500 MB and a quarter of RAM).
+6. **DDS Encoding**: picks ISPC (CPU) by default, or offers to offload encoding to a secondary GPU when **two or more GPU adapters** are detected. The wizard warns against picking the GPU X-Plane renders on. Single-GPU systems skip the choice and stay on ISPC.
+7. **Third-party Scenery**: when SimHeaven X-World Pro is detected, whether to give it priority over XEarthLayer's overlays (`packages.xworld_pro`, see [X-World Pro](x-world-pro.md)).
 
 GPU enumeration can take 10–30 seconds on multi-adapter systems while drivers are probed; a spinner shows progress.
 
@@ -129,9 +131,9 @@ Controls tile caching behavior.
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
 | `directory` | path | `~/.cache/xearthlayer` | Directory for storing cached tiles. Supports `~` expansion. |
-| `memory_size` | size | `512MB` | Maximum RAM for in-memory cache. Supports KB, MB, GB suffixes, decimal values (e.g. `2.6GB`), and a bare `B` suffix. Memory cache is a staging buffer; DDS disk cache is the retention layer. |
+| `memory_size` | size | `512MB` | Maximum RAM for in-memory cache. Supports KB, MB, GB suffixes, decimal values (e.g. `2.6GB`), and a bare `B` suffix. Memory cache is a staging buffer; DDS disk cache is the retention layer. With night lighting on, 15% of it (at least 256 MiB, added on top below about 1.7 GiB) goes to night lighting. |
 | `disk_size` | size | `20GB` | Maximum disk space for persistent cache (shared between DDS tiles and raw chunks). With `night.enabled`, 5% goes to the night lighting texture cache first and the rest is split as below. Supports KB, MB, GB suffixes, decimal values (e.g. `2.6GB`), and a bare `B` suffix. |
-| `dds_disk_ratio` | float | `0.6` | Fraction of `disk_size` allocated to DDS tile cache (0.0-1.0). Remainder goes to raw chunk cache. With `night.enabled` it splits the 95% left after the night lighting share. |
+| `dds_disk_ratio` | float | `0.6` | Fraction of `disk_size` allocated to DDS tile cache (0.0-1.0). Remainder goes to raw chunk cache. With `night.enabled` it splits the 95% left after the night lighting share. A value outside 0.0 to 1.0 is refused when the file is read. |
 
 **Example:**
 ```ini
@@ -144,35 +146,32 @@ disk_size = 50GB
 
 **Cache Structure:**
 ```
-~/.cache/xearthlayer/
-├── Bing Maps/
-│   └── <zoom>/<row>/<col>_bc1.dds
-└── Google Maps/
-    └── <zoom>/<row>/<col>_bc1.dds
+<directory>/
+├── Bing Maps/            one directory per imagery provider
+│   ├── dds/+37-123/...   encoded tiles, by 1x1 degree region
+│   └── chunks/+37-123/...  downloaded imagery chunks
+├── Google GO2/
+│   └── ...
+└── night/                night lighting textures (with night.enabled)
 ```
+
+Each provider keeps its own tiles and chunks, so switching provider never mixes imagery. Before 0.5.1 the chunks of every provider were shared, in region directories directly in the cache directory; XEarthLayer deletes those once at startup. `xearthlayer cache clear` removes these directories and nothing else in the cache directory; see [Running the Service](running-service.md#managing-cache).
 
 ### [texture]
 
-Controls DDS texture output format and compression backend.
+Controls the DDS compression backend. XEarthLayer encodes BC1 (DXT1) textures, about 11 MB per 4096x4096 tile with its full mipmap chain. There is no format setting: BC3 was retired, and `texture.format` is no longer read (#395).
 
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
-| `format` | string | `bc1` | DDS compression: `bc1` (smaller, opaque) or `bc3` (larger, with alpha) |
-| `mipmaps` | integer | `5` | Number of mipmap levels (1-10) |
 | `compressor` | string | `ispc` | Compression backend: `software`, `ispc` (SIMD), or `gpu` (wgpu compute) |
 | `gpu_device` | string | `integrated` | GPU adapter: `integrated`, `discrete`, or adapter name substring |
 
 **Example:**
 ```ini
 [texture]
-format = bc1
 compressor = gpu
 gpu_device = integrated
 ```
-
-**Format Comparison:**
-- **BC1 (DXT1)**: 4:1 compression, ~11MB per 4096x4096 tile. Best for satellite imagery.
-- **BC3 (DXT5)**: 4:1 compression with alpha, ~22MB per tile. Use if transparency is needed.
 
 **Compressor Backends:**
 - **software**: Pure-Rust block compression. Slowest, no external dependencies.
@@ -189,7 +188,7 @@ gpu_device = integrated
 
 The `gpu` backend is ideal for systems with both an integrated and discrete GPU. Configure `gpu_device = integrated` to use the iGPU for encoding while the discrete GPU handles X-Plane rendering. This eliminates CPU contention between encoding and the simulator.
 
-On a machine with one GPU, X-Plane renders on that GPU, so `gpu` encoding competes with the simulator for it. That covers every Apple Silicon Mac (one unified GPU, and no Apple-native BC1/BC3 encoder to make the contention worthwhile) and any PC with only an integrated or only a discrete GPU. XEarthLayer honours the setting, but logs a warning at startup and marks the Tile Processing Engine line on the dashboard's Status pane with an amber `!`; the setup wizard never selects `gpu` on such a machine. The ISPC default ships prebuilt kernels for x86-64 and Apple Silicon, so it needs nothing extra on either.
+On a machine with one GPU, X-Plane renders on that GPU, so `gpu` encoding competes with the simulator for it. That covers every Apple Silicon Mac (one unified GPU, and no Apple-native BC1 encoder to make the contention worthwhile) and any PC with only an integrated or only a discrete GPU. XEarthLayer honours the setting, but logs a warning at startup and marks the Tile Processing Engine line on the dashboard's Status pane with an amber `!`; the setup wizard never selects `gpu` on such a machine. The ISPC default ships prebuilt kernels for x86-64 and Apple Silicon, so it needs nothing extra on either.
 
 **GPU Device Selection:**
 - `integrated` — Use the integrated GPU (e.g., AMD Radeon on Ryzen). Recommended when
@@ -204,6 +203,12 @@ probed, because initialising it opens an X11 connection that XEarthLayer never
 uses and whose failure messages are written straight to the terminal. GPU
 encoding needs compute shaders in any case, so a host whose only adapter is
 OpenGL falls back to the `ispc` compressor, which is the right outcome for it.
+
+For the same reason XEarthLayer removes `DISPLAY` and `WAYLAND_DISPLAY` from
+its own environment at startup: some Vulkan drivers and layers open the display
+when one is named, to ask which GPU drives the desktop, and XEarthLayer chooses
+its adapter from this setting instead. Nothing else in the process uses a
+display. The shell that launched XEarthLayer is not affected.
 
 ### [generation]
 
@@ -292,7 +297,9 @@ Prefetch yields when XEarthLayer is busy or X-Plane is reading heavily, and paus
 | `window_buffer` | integer | `1` | Regions kept beyond the box on each side before their prefetch state is forgotten (0-3) |
 | `stale_region_timeout` | integer | `120` | Seconds before an InProgress region is considered stale (30-600) |
 
-`enabled` is the only switch. `xearthlayer run --no-prefetch` turns prefetch off for one run without changing the file.
+`enabled` is the only switch. `xearthlayer run --no-prefetch` turns prefetch off for one run without changing the file, and so does `xearthlayer run --no-cache`, because without the disk cache prefetched tiles would be dropped before they are needed.
+
+Every setting given a range in these tables is checked when `config.ini` is read, by the same rule as `xearthlayer config set`; a value outside it stops XEarthLayer with a message naming the setting and its range. `box_extent = 6.5`, the default before 7.0, is read as 7.0, and `xearthlayer config upgrade` rewrites it.
 
 `mode` was removed in v0.5.0. Its values `opportunistic` and `aggressive` once chose between two triggers that belonged to earlier designs, and both had come to behave the same; `disabled` did what `enabled = false` does. A file that still has a `mode` line keeps working: `mode = disabled` is read as `enabled = false`, any other value is ignored, and `xearthlayer config upgrade` writes `enabled = false` for `disabled` and removes the line.
 
@@ -347,7 +354,7 @@ Controls cold-start cache pre-warming. Use with `xearthlayer run --airport ICAO`
 
 **DSF Grid-Based Pre-warming:**
 
-Prewarm uses X-Plane's native DSF tile grid (1° × 1° tiles) to determine which tiles to prepare. The `grid_rows` and `grid_cols` settings define the rectangular grid centered on the departure airport. The default 3×4 grid (12 tiles) matches X-Plane's empirically measured ~3° lat × ~4° lon scenery window at mid-latitudes.
+Prewarm uses X-Plane's native DSF tile grid (1° × 1° tiles) to determine which tiles to prepare. The `grid_rows` and `grid_cols` settings define the rectangular grid centered on the departure airport. The default 3×4 grid (12 tiles) matches X-Plane's empirically measured ~3° lat × ~4° lon scenery window at mid-latitudes. Textures that straddle the grid's edge are prepared too, because the DSF tiles along the edge use them.
 
 | Rows × Cols | Tiles | Approximate Coverage (mid-latitudes) |
 |-------------|-------|--------------------------------------|
@@ -406,7 +413,7 @@ Controls package manager behavior.
 | `disable_overlays` | bool | `false` | Suppress XEL overlays at runtime (see notes below) |
 | `xworld_pro` | bool | `false` | Give SimHeaven X-World Pro priority over XEarthLayer overlays (see [X-World Pro](x-world-pro.md)) |
 | `temp_dir` | path | `~/.cache/xearthlayer/tmp` | Temporary directory for downloaded package parts |
-| `concurrent_downloads` | Integer | `5` | Number of concurrent part downloads (1-10) |
+| `concurrent_downloads` | Integer | `5` | Number of concurrent part downloads (1-10), scaled by [`network.connections`](#network) |
 
 **Example:**
 ```ini
@@ -485,7 +492,7 @@ Controls night lighting. Packages built with OXO night recipes carry `night/` fo
 
 Lit textures are built from the X-Plane installation behind your Custom Scenery path. If that installation cannot be found, lit textures stay dark whatever this setting says. The texture quality setting is read once when XEarthLayer starts, so a change to it takes effect on the next start.
 
-Lit urban ground glows where your X-Plane art and NASA VIIRS night lights say a city is, with soft edges between neighbourhoods and no visible repeat in the street pattern. Some neighbourhoods are lit with white LED street lighting instead of sodium orange, more often in bright downtown and industrial areas than in suburbs, at a share and colour temperature that depend on the package's region. The lit layer switches off close to the aircraft, where X-Plane's own 3D lights take over. Generated lit textures are kept in the disk cache (see `disk_size` above), so a revisited area does not need to generate them again.
+Lit urban ground glows where your X-Plane art and NASA VIIRS night lights say a city is, with soft edges between neighbourhoods and no visible repeat in the street pattern. Some neighbourhoods are lit with white LED street lighting instead of sodium orange, more often in bright downtown and industrial areas than in suburbs, at a share and colour temperature that depend on the package's region. Lit textures also show street lamps along motorways and main roads, taken from the road overlays and airport packs in your installed scenery (X-World Pro and others), brighter in towns and faint in the countryside. Global Scenery's own roads are not used, so an area with no road overlay has no road lights; there is no setting for it. Close to the aircraft the lit layer dims to a quarter of its light, then switches off right around it, where X-Plane's own 3D lights light the ground. Generated lit textures are kept in the disk cache (see `disk_size` above), so a revisited area does not need to generate them again.
 
 The brightness of the night lights comes from NASA Black Marble VJ146A4 annual nighttime lights, from the VIIRS instrument on NOAA-20 (JPSS1):
 
@@ -514,6 +521,38 @@ The Status pane leads each feature line with an emoji: 🌐 for the tile process
 symbols = auto
 ```
 
+### [network]
+
+Controls how hard XEarthLayer pushes your local network.
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `connections` | high | How many network connections to open: `max`, `high` or `low` |
+
+XEarthLayer downloads each scenery tile as 256 image chunks in parallel, and keeps many connections open to the imagery servers. Some home routers and modems cannot track that many connections and drop the whole network rather than refusing new ones. `max` opens every connection XEarthLayer is designed for, `high` 80% as many and `low` 65%, rounded up:
+
+| Limit | `max` | `high` | `low` |
+|-------|-------|--------|-------|
+| Imagery requests X-Plane is waiting on | 1024 | 820 | 666 |
+| Imagery requests for prefetch | 1024 | 820 | 666 |
+| Idle connections kept per imagery server | 1024 | 820 | 666 |
+| Package part downloads (`packages.concurrent_downloads` = 5) | 5 | 4 | 4 |
+| Package part downloads (`packages.concurrent_downloads` = 10) | 10 | 8 | 7 |
+
+| Level | For |
+|-------|-----|
+| `max` | Prosumer or enterprise network hardware (Ubiquiti, Cisco, Juniper, QNAP and the like) |
+| `high` (default) | Capable home routers (TP-Link, Netgear, Asus, Eero, Google, Wyze and the like) |
+| `low` | Older or low spec home routers with limited bandwidth |
+
+Lower levels load scenery more slowly, so tiles show their placeholder for longer when X-Plane needs many at once. If your network drops out while XEarthLayer is running, choose `low`. The setup wizard asks for this; a change takes effect the next time `xearthlayer run` starts, and for the package manager on its next download.
+
+**Example:**
+```ini
+[network]
+connections = high
+```
+
 ## Complete Example
 
 ```ini
@@ -526,7 +565,6 @@ memory_size = 4GB
 disk_size = 50GB
 
 [texture]
-format = bc1
 ; compressor = ispc       ; software, ispc (default), or gpu
 ; gpu_device = integrated  ; integrated, discrete, or adapter name substring
 
@@ -600,6 +638,10 @@ brightness = 1.0
 [tui]
 ; Status pane symbols: auto, emoji or plain
 symbols = auto
+
+[network]
+; Network connections: max, high (80%) or low (65%)
+connections = high
 ```
 
 ## Config CLI Commands
@@ -681,7 +723,6 @@ Run 'xearthlayer config upgrade' to update your configuration.
 | `cache.memory_size` | size (e.g., `512MB`) | Memory cache size (staging buffer) |
 | `cache.disk_size` | size (e.g., `20GB`) | Total disk cache size (DDS + chunks, plus 5% for night lighting when enabled) |
 | `cache.dds_disk_ratio` | float (e.g., `0.6`) | Fraction of disk for DDS tiles (0.0-1.0), after any night lighting share |
-| `texture.format` | `bc1`, `bc3` | DDS compression format |
 | `texture.compressor` | `software`, `ispc`, `gpu` | Compression backend |
 | `texture.gpu_device` | `integrated`, `discrete`, or name | GPU adapter selection (used when compressor = gpu) |
 | `generation.threads` | positive integer | Worker threads |
@@ -715,6 +756,7 @@ Run 'xearthlayer config upgrade' to update your configuration.
 | `night.enabled` | `true`, `false` | Serve generated night lighting textures |
 | `night.brightness` | 0.5 to 1.5 | Overall lit brightness (development setting) |
 | `tui.symbols` | `auto`, `emoji`, `plain` | Status pane symbols (default `auto`) |
+| `network.connections` | `max`, `high`, `low` | Network connections to open (default `high`) |
 
 ## CLI Overrides
 
@@ -722,22 +764,19 @@ Most configuration settings can be overridden via CLI arguments:
 
 ```bash
 # Override provider
-xearthlayer start --source ./scenery --provider google --google-api-key YOUR_KEY
+xearthlayer run --provider google --google-api-key YOUR_KEY
 
 # Use MapBox with token
-xearthlayer start --source ./scenery --provider mapbox --mapbox-token YOUR_TOKEN
+xearthlayer run --provider mapbox --mapbox-token YOUR_TOKEN
 
 # Use Apple Maps (no key needed)
-xearthlayer start --source ./scenery --provider apple
-
-# Override DDS format
-xearthlayer start --source ./scenery --dds-format bc3
+xearthlayer run --provider apple
 
 # Override download timeout
-xearthlayer start --source ./scenery --timeout 60
+xearthlayer run --timeout 60
 
-# Disable caching
-xearthlayer start --source ./scenery --no-cache
+# Do not read or write the disk caches this session (memory cache only)
+xearthlayer run --no-cache
 ```
 
 ## Regenerating Config

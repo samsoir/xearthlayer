@@ -3,7 +3,6 @@
 //! Each struct represents one `[section]` of the INI config file.
 //! These are pure data types with no parsing or serialization logic.
 
-use crate::dds::DdsFormat;
 use std::path::PathBuf;
 
 /// Complete application configuration loaded from config.ini.
@@ -41,6 +40,8 @@ pub struct ConfigFile {
     pub night: NightSettings,
     /// Terminal dashboard settings
     pub tui: TuiSettings,
+    /// Network settings
+    pub network: NetworkSettings,
 }
 
 /// General application settings.
@@ -90,8 +91,6 @@ pub struct CacheSettings {
 /// Texture configuration.
 #[derive(Debug, Clone)]
 pub struct TextureSettings {
-    /// DDS format: BC1 or BC3
-    pub format: DdsFormat,
     /// Compressor backend: "software", "ispc", or "gpu"
     pub compressor: String,
     /// GPU device selector: "integrated", "discrete", or adapter name substring
@@ -211,9 +210,6 @@ pub struct PrefetchSettings {
 /// Control plane configuration for job management and health monitoring.
 #[derive(Debug, Clone)]
 pub struct ControlPlaneSettings {
-    /// Maximum concurrent jobs (DDS requests) allowed.
-    /// Default: num_cpus × 2
-    pub max_concurrent_jobs: usize,
     /// Time threshold in seconds for considering a job stalled.
     /// Jobs in the same stage longer than this are recovered.
     /// Default: 60 seconds
@@ -284,6 +280,15 @@ pub struct TuiSettings {
     /// Symbols on the Status pane: `auto` (default) uses emoji when the
     /// terminal can draw them, `emoji` and `plain` force one set.
     pub symbols: String,
+}
+
+/// Network settings (#367).
+#[derive(Debug, Clone)]
+pub struct NetworkSettings {
+    /// How many of XEarthLayer's usual connections to open: all of them,
+    /// 80% or 65%. Covers imagery downloads on both executor
+    /// lanes and package downloads.
+    pub connections: super::network::NetworkLevel,
 }
 
 /// FUSE filesystem settings for kernel background request limits.

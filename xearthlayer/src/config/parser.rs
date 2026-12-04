@@ -12,12 +12,12 @@ use super::keys::{ConfigKey, ConfigKeyError};
 use super::settings::ConfigFile;
 use super::size::parse_size;
 use super::upgrade::{deprecated_value, folded_value};
-use crate::dds::DdsFormat;
 
 /// Parse an `Ini` object into a `ConfigFile`.
 ///
 /// Starts from `ConfigFile::default()` and overlays any values found in the INI.
 pub(super) fn parse_ini(ini: &Ini) -> Result<ConfigFile, ConfigFileError> {
+    check_ranges(ini)?;
     let mut config = ConfigFile::default();
 
     // [general] section
@@ -90,6 +90,7 @@ pub(super) fn parse_ini(ini: &Ini) -> Result<ConfigFile, ConfigFileError> {
             })?;
         }
         if let Some(v) = section.get("dds_disk_ratio") {
+            // In 0.0..=1.0 already: `check_ranges` (#401).
             config.cache.dds_disk_ratio =
                 v.parse::<f64>()
                     .map_err(|_| ConfigFileError::InvalidValue {
@@ -103,21 +104,8 @@ pub(super) fn parse_ini(ini: &Ini) -> Result<ConfigFile, ConfigFileError> {
 
     // [texture] section
     if let Some(section) = ini.section(Some("texture")) {
-        if let Some(v) = section.get("format") {
-            let v = v.to_lowercase();
-            config.texture.format = match v.as_str() {
-                "bc1" => DdsFormat::BC1,
-                "bc3" => DdsFormat::BC3,
-                _ => {
-                    return Err(ConfigFileError::InvalidValue {
-                        section: "texture".to_string(),
-                        key: "format".to_string(),
-                        value: v,
-                        reason: "must be 'bc1' or 'bc3'".to_string(),
-                    });
-                }
-            };
-        }
+        // `format` was retired in #395 (BC1 only) and is not read: an old
+        // config loads whatever the line says, and `config upgrade` drops it.
         if let Some(v) = section.get("compressor") {
             let v = v.to_lowercase();
             match v.as_str() {
@@ -323,6 +311,7 @@ pub(super) fn parse_ini(ini: &Ini) -> Result<ConfigFile, ConfigFileError> {
         // config file (use 'xearthlayer config upgrade').
         // Sliding prefetch box settings
         if let Some(v) = section.get("box_extent") {
+            let v = current_value("prefetch.box_extent", v);
             config.prefetch.box_extent = v.parse().map_err(|_| ConfigFileError::InvalidValue {
                 section: "prefetch".to_string(),
                 key: "box_extent".to_string(),
@@ -472,6 +461,19 @@ pub(super) fn parse_ini(ini: &Ini) -> Result<ConfigFile, ConfigFileError> {
         }
     }
 
+    // [network] section
+    if let Some(section) = ini.section(Some("network")) {
+        if let Some(v) = section.get("connections") {
+            config.network.connections =
+                v.parse().map_err(|reason| ConfigFileError::InvalidValue {
+                    section: "network".to_string(),
+                    key: "connections".to_string(),
+                    value: v.trim().to_string(),
+                    reason,
+                })?;
+        }
+    }
+
     apply_folds(ini, &mut config)?;
 
     Ok(config)
@@ -520,6 +522,40 @@ pub(super) fn expand_tilde(path: &str) -> PathBuf {
         }
     }
     PathBuf::from(path)
+}
+
+/// `value` as the program reads it: a retired value ([`deprecated_value`])
+/// becomes its replacement.
+fn current_value<'a>(key: &str, value: &'a str) -> &'a str {
+    deprecated_value(key, value).map_or(value, |retired| retired.replacement)
+}
+
+/// Hold every range-checked key ([`ConfigKey::is_range_checked`]) present in
+/// `ini` to the range `config set` enforces, before anything is parsed: a
+/// hand-edited value outside it is refused with the setting named, never
+/// passed to code that assumes the range (#401).
+fn check_ranges(ini: &Ini) -> Result<(), ConfigFileError> {
+    for key in ConfigKey::all().iter().filter(|k| k.is_range_checked()) {
+        let (section, name) = key
+            .name()
+            .split_once('.')
+            .expect("a config key is named section.key");
+        let Some(value) = ini.section(Some(section)).and_then(|s| s.get(name)) else {
+            continue;
+        };
+        // A retired value is read as its replacement, so it is the
+        // replacement that must be in range.
+        let value = current_value(key.name(), value);
+        if let Err(ConfigKeyError::ValidationFailed { reason, .. }) = key.validate(value) {
+            return Err(ConfigFileError::InvalidValue {
+                section: section.to_string(),
+                key: name.to_string(),
+                value: value.to_string(),
+                reason,
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -627,6 +663,45 @@ mod tests {
         }
     }
 
+    /// #401: a ratio outside 0.0 to 1.0 overflowed the disk budgets, so the
+    /// file is held to the same rule as `config set`.
+    #[test]
+    fn dds_disk_ratio_outside_zero_to_one_is_rejected_on_load() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("config.ini");
+        for bad in ["1.5", "-0.1", "inf", "-inf", "NaN", "abc"] {
+            std::fs::write(&path, format!("[cache]\ndds_disk_ratio = {bad}\n")).unwrap();
+            match ConfigFile::load_from(&path) {
+                Err(ConfigFileError::InvalidValue { key, reason, .. }) => {
+                    assert_eq!(key, "dds_disk_ratio");
+                    // The rule `config set` reports, word for word.
+                    assert_eq!(reason, "must be a number between 0 and 1");
+                }
+                other => panic!("{bad} must be rejected, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn dds_disk_ratio_from_zero_to_one_is_accepted_on_load() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("config.ini");
+        for (good, expected) in [
+            ("0", 0.0),
+            ("0.0", 0.0),
+            ("0.6", 0.6),
+            ("1", 1.0),
+            ("1.0", 1.0),
+        ] {
+            std::fs::write(&path, format!("[cache]\ndds_disk_ratio = {good}\n")).unwrap();
+            assert_eq!(
+                ConfigFile::load_from(&path).unwrap().cache.dds_disk_ratio,
+                expected,
+                "{good} must be accepted"
+            );
+        }
+    }
+
     #[test]
     fn test_tui_symbols_round_trips_and_defaults_to_auto() {
         let temp_dir = TempDir::new().unwrap();
@@ -639,6 +714,57 @@ mod tests {
             ConfigFile::load_from(&config_path).unwrap().tui.symbols,
             "plain"
         );
+    }
+
+    #[test]
+    fn network_connections_round_trips_and_defaults_to_high() {
+        use crate::config::NetworkLevel;
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("config.ini");
+        let mut config = ConfigFile::default();
+        assert_eq!(config.network.connections, NetworkLevel::High);
+        for level in NetworkLevel::ALL {
+            config.network.connections = level;
+            config.save_to(&config_path).unwrap();
+            assert_eq!(
+                ConfigFile::load_from(&config_path)
+                    .unwrap()
+                    .network
+                    .connections,
+                level
+            );
+        }
+        let written = std::fs::read_to_string(&config_path).unwrap();
+        assert!(written.contains("[network]"), "{written}");
+        assert!(
+            written.contains("; How many network connections"),
+            "the key carries its help: {written}"
+        );
+    }
+
+    #[test]
+    fn network_connections_is_case_insensitive_and_rejects_unknown_values() {
+        use crate::config::NetworkLevel;
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("config.ini");
+        std::fs::write(&path, "[network]\nconnections = Low\n").unwrap();
+        assert_eq!(
+            ConfigFile::load_from(&path).unwrap().network.connections,
+            NetworkLevel::Low
+        );
+        std::fs::write(&path, "[network]\nconnections = medium\n").unwrap();
+        match ConfigFile::load_from(&path) {
+            Err(ConfigFileError::InvalidValue {
+                section,
+                key,
+                reason,
+                ..
+            }) => {
+                assert_eq!((section.as_str(), key.as_str()), ("network", "connections"));
+                assert_eq!(reason, "must be one of: max, high, low");
+            }
+            other => panic!("expected InvalidValue, got {other:?}"),
+        }
     }
 
     #[test]
@@ -734,6 +860,112 @@ disk_size = 50GB
         assert_eq!(path, PathBuf::from("/absolute/path"));
     }
 
+    /// #395: `texture.format` is no longer read, so a config written by an
+    /// older version loads whatever the line says, and the rest of
+    /// `[texture]` is still honoured.
+    #[test]
+    fn test_retired_texture_format_line_is_ignored() {
+        for value in ["bc1", "bc3", "anything"] {
+            let temp_dir = TempDir::new().unwrap();
+            let config_path = temp_dir.path().join("config.ini");
+            std::fs::write(
+                &config_path,
+                format!("[texture]\nformat = {value}\ncompressor = software\n"),
+            )
+            .unwrap();
+
+            let config = ConfigFile::load_from(&config_path)
+                .unwrap_or_else(|e| panic!("format = {value} must not fail the load: {e}"));
+            assert_eq!(config.texture.compressor, "software");
+        }
+    }
+
+    /// Every key whose `config set` rule is a range is held to it when the
+    /// file is read too, so a hand-edited value cannot reach code that
+    /// assumes the range (#401 for `cache.dds_disk_ratio`, then every such
+    /// key).
+    #[test]
+    fn every_range_checked_key_refuses_an_out_of_range_value_on_load() {
+        let keys: Vec<_> = ConfigKey::all()
+            .iter()
+            .filter(|k| k.is_range_checked())
+            .collect();
+        assert!(!keys.is_empty());
+        for key in keys {
+            let (section, name) = key.name().split_once('.').unwrap();
+            let temp_dir = TempDir::new().unwrap();
+            let path = temp_dir.path().join("config.ini");
+            // Below the minimum of every range in use (all are at least 0).
+            std::fs::write(&path, format!("[{section}]\n{name} = -1000000\n")).unwrap();
+
+            match ConfigFile::load_from(&path) {
+                Err(ConfigFileError::InvalidValue {
+                    section: s, key: k, ..
+                }) => assert_eq!((s.as_str(), k.as_str()), (section, name)),
+                other => panic!("{}: expected InvalidValue, got {other:?}", key.name()),
+            }
+        }
+    }
+
+    #[test]
+    fn every_range_checked_key_accepts_its_default_on_load() {
+        let defaults = ConfigFile::default();
+        for key in ConfigKey::all().iter().filter(|k| k.is_range_checked()) {
+            let (section, name) = key.name().split_once('.').unwrap();
+            let value = key.get(&defaults);
+            let temp_dir = TempDir::new().unwrap();
+            let path = temp_dir.path().join("config.ini");
+            std::fs::write(&path, format!("[{section}]\n{name} = {value}\n")).unwrap();
+            ConfigFile::load_from(&path)
+                .unwrap_or_else(|e| panic!("{} = {value} must load: {e}", key.name()));
+        }
+    }
+
+    /// 6.5 was the default from #98 until #125 raised it to 7.0, below the
+    /// range `config set` always enforced, so configuration files written in
+    /// between carry it. It is read as 7.0, not refused.
+    #[test]
+    fn the_former_default_box_extent_loads_as_the_current_one() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("config.ini");
+        std::fs::write(&path, "[prefetch]\nbox_extent = 6.5\n").unwrap();
+
+        let config = ConfigFile::load_from(&path).expect("a former default must load");
+        assert_eq!(config.prefetch.box_extent, 7.0);
+    }
+
+    #[test]
+    fn a_box_extent_below_the_range_that_was_never_a_default_is_refused() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("config.ini");
+        std::fs::write(&path, "[prefetch]\nbox_extent = 6.0\n").unwrap();
+        assert!(matches!(
+            ConfigFile::load_from(&path),
+            Err(ConfigFileError::InvalidValue { .. })
+        ));
+    }
+
+    #[test]
+    fn the_settings_that_were_only_checked_by_config_set_are_range_checked() {
+        for key in [
+            ConfigKey::CacheDdsDiskRatio,
+            ConfigKey::PrefetchTakeoffClimbFt,
+            ConfigKey::PrefetchRampStartFraction,
+            ConfigKey::PrefetchBoxExtent,
+            ConfigKey::PrefetchBoxMaxBias,
+            ConfigKey::PrefetchCapacityShare,
+            ConfigKey::PrefetchTakeoffTimeoutSecs,
+            ConfigKey::PrefetchLandingHysteresisSecs,
+            ConfigKey::PrefetchRampDurationSecs,
+            ConfigKey::PrefetchWindowBuffer,
+            ConfigKey::PrefetchStaleRegionTimeout,
+            ConfigKey::FuseMaxBackground,
+            ConfigKey::FuseCongestionThreshold,
+        ] {
+            assert!(key.is_range_checked(), "{}", key.name());
+        }
+    }
+
     #[test]
     fn test_partial_config() {
         let temp_dir = TempDir::new().unwrap();
@@ -761,7 +993,6 @@ timeout = 45
 
         // Default values
         assert_eq!(config.cache.memory_size, DEFAULT_MEMORY_CACHE_SIZE);
-        assert_eq!(config.texture.format, DdsFormat::BC1);
     }
 
     #[test]
@@ -898,6 +1129,27 @@ max_retries = 5
             config.executor.max_retries, 5,
             "surrounding keys still parse"
         );
+    }
+
+    #[test]
+    fn config_with_the_removed_macos_backend_key_still_loads() {
+        // A config written by a 0.5.1 development build may carry
+        // `fuse.macos_backend`, with any of its old values. macOS now mounts
+        // through FSKit only, so the line is ignored whatever it says, never
+        // rejected.
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("config.ini");
+        for value in ["auto", "kernel", "macfuse-fskit", "kext"] {
+            std::fs::write(
+                &config_path,
+                format!("[fuse]\nmax_background = 300\nmacos_backend = {value}\n"),
+            )
+            .unwrap();
+
+            let config = ConfigFile::load_from(&config_path)
+                .expect("a config carrying fuse.macos_backend must still load");
+            assert_eq!(config.fuse.max_background, 300, "{value}");
+        }
     }
 
     /// #340: `prefetch.mode` is retired. `disabled` reads as

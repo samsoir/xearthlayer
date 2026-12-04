@@ -306,10 +306,16 @@ impl MetricsClient {
         self.send(MetricEvent::FuseTileServed);
     }
 
-    /// Records a job starting execution.
+    /// Records the executor starting a job.
     #[inline]
     pub fn job_started(&self) {
         self.send(MetricEvent::JobStarted);
+    }
+
+    /// Records a started job leaving the executor, whatever its outcome.
+    #[inline]
+    pub fn job_finished(&self) {
+        self.send(MetricEvent::JobFinished);
     }
 
     /// Records a job completing.
@@ -360,6 +366,14 @@ impl MetricsClient {
     #[inline]
     pub fn encode_completed(&self, bytes: u64, duration_us: u64) {
         self.send(MetricEvent::EncodeCompleted { bytes, duration_us });
+    }
+
+    /// Records an encode that ended without a result (error, panic, or its
+    /// task dropped mid-encode). Prefer [`EncodeGuard`](super::EncodeGuard),
+    /// which sends this on every exit but completion.
+    #[inline]
+    pub fn encode_failed(&self) {
+        self.send(MetricEvent::EncodeFailed);
     }
 
     // =========================================================================

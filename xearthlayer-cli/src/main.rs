@@ -21,6 +21,7 @@ mod logging_init;
 mod preflight;
 mod runner;
 mod signals;
+mod stderr_detour;
 mod tui_app;
 mod ui;
 
@@ -28,7 +29,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use commands::cache::CacheAction;
-use commands::common::{DdsCompression, ProviderType};
+use commands::common::ProviderType;
 use commands::scenery_index::SceneryIndexAction;
 use logging_init::{init_cli_logging, LogTarget};
 use xearthlayer::config::ConfigFile;
@@ -178,15 +179,11 @@ enum Commands {
         #[arg(long)]
         mapbox_token: Option<String>,
 
-        /// DDS compression format (default: from config)
-        #[arg(long, value_enum)]
-        dds_format: Option<DdsCompression>,
-
         /// Per-chunk download timeout in seconds (default: executor.request_timeout_secs)
         #[arg(long)]
         timeout: Option<u64>,
 
-        /// Disable caching (always generate tiles fresh)
+        /// Do not read or write the disk caches this session (memory cache only)
         #[arg(long)]
         no_cache: bool,
 
@@ -197,8 +194,9 @@ enum Commands {
         /// ICAO airport code for cold-start pre-warming (e.g., LFBO, KJFK)
         ///
         /// When specified, pre-loads tiles around the airport before starting.
-        /// Useful for pre-warming the cache before a flight.
-        #[arg(long)]
+        /// Useful for pre-warming the cache before a flight. Not with
+        /// --no-cache: only the memory cache would hold the tiles.
+        #[arg(long, conflicts_with = "no_cache")]
         airport: Option<String>,
     },
 }
@@ -278,6 +276,15 @@ fn main() -> ExitCode {
     // or GLIBC_TUNABLES; an explicit user setting always wins.
     xearthlayer::metrics::configure_allocator();
 
+    // Also before any thread: the environment is process-wide. XEarthLayer
+    // never presents to a display, but the Vulkan stack opens one when it is
+    // named, and the display server's refusal lands on the dashboard (#358).
+    xearthlayer::system::disown_display();
+    // Nor does it want the overlays and other implicit layers the Vulkan
+    // loader injects into every process that creates an instance: MangoHud,
+    // enabled system-wide, aborted it with a double free (#397).
+    xearthlayer::system::exclude_implicit_vulkan_layers();
+
     let cli = Cli::parse();
 
     // Initialize logging once, to the log this command writes (#320): `run`
@@ -328,7 +335,6 @@ fn main() -> ExitCode {
             provider,
             google_api_key,
             mapbox_token,
-            dds_format,
             timeout,
             no_cache,
             no_prefetch,
@@ -338,7 +344,6 @@ fn main() -> ExitCode {
                 provider,
                 google_api_key,
                 mapbox_token,
-                dds_format,
                 timeout,
                 no_cache,
                 no_prefetch,
@@ -398,6 +403,43 @@ mod tests {
             &["xearthlayer", "patches", "list"],
         ] {
             assert_eq!(target_of(argv), LogTarget::None, "{argv:?}");
+        }
+    }
+
+    /// Pre-warming fills the cache around an airport before the flight; with
+    /// the disk tiers off only the memory tier would hold it, a few dozen
+    /// tiles, so the combination is refused rather than silently wasted.
+    #[test]
+    fn airport_prewarm_cannot_be_combined_with_no_cache() {
+        let Err(err) =
+            Cli::try_parse_from(["xearthlayer", "run", "--no-cache", "--airport", "KJFK"])
+        else {
+            panic!("--airport with --no-cache must not parse");
+        };
+        let message = err.to_string();
+        assert!(
+            message.contains("--no-cache") && message.contains("--airport"),
+            "{message}"
+        );
+
+        assert!(Cli::try_parse_from(["xearthlayer", "run", "--airport", "KJFK"]).is_ok());
+        assert!(Cli::try_parse_from(["xearthlayer", "run", "--no-cache"]).is_ok());
+    }
+
+    #[test]
+    fn run_has_no_dds_format_option() {
+        // BC1 is the only format (#395): the option that chose it is gone.
+        for argv in [
+            ["xearthlayer", "run", "--dds-format", "bc1"],
+            ["xearthlayer", "run", "--dds-format", "bc3"],
+        ] {
+            let Err(err) = Cli::try_parse_from(argv) else {
+                panic!("{argv:?} must not parse");
+            };
+            assert!(
+                err.to_string().contains("--dds-format"),
+                "the error should name the removed option: {err}"
+            );
         }
     }
 
