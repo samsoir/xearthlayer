@@ -267,6 +267,9 @@ impl MipmapGenerator {
 
 const CHANNELS: usize = 4;
 
+/// The alpha bytes of two RGBA texels read as one little-endian word.
+const OPAQUE_PAIR: u64 = 0xFF00_0000_FF00_0000;
+
 /// One output row of [`MipmapGenerator::downsample_box_2x`] from its two
 /// source rows: no per-pixel bounds checks (#389). R, G and B go to linear
 /// light through [`SRGB_TO_LINEAR_WIDE`] and back through [`SUM_TO_SRGB`],
@@ -288,9 +291,18 @@ fn downsample_row(out: &mut [u8], top: &[u8], bottom: &[u8]) {
             // A sum is below 2^18; the table folds in the rounded mean.
             pixel[c] = to_srgb[sum as usize & (SUM_TABLE_LEN - 1)];
         }
-        let alpha = [t[3], t[7], b[3], b[7]].map(u32::from);
-        // The mean of four bytes is a byte.
-        pixel[3] = quarter_half_to_even(alpha.iter().sum()) as u8;
+        // Four opaque texels average to opaque, and every tile assembled
+        // from JPEG chunks is opaque throughout: the common case skips the
+        // mean. Tested on each row's two texels as one word: the same test
+        // byte by byte gained nothing (`time_the_4096_mip_chain`).
+        let word = |pair: &[u8]| u64::from_le_bytes(pair.try_into().expect("a pair is 8 bytes"));
+        pixel[3] = if word(t) & word(b) & OPAQUE_PAIR == OPAQUE_PAIR {
+            u8::MAX
+        } else {
+            let alpha = [t[3], t[7], b[3], b[7]].map(u32::from);
+            // The mean of four bytes is a byte.
+            quarter_half_to_even(alpha.iter().sum()) as u8
+        };
     }
 }
 
@@ -483,6 +495,16 @@ mod tests {
         let len = width as usize * height as usize * 4;
         let bytes = noise_bytes(seed).filter(|&b| b != 255).take(len).collect();
         RgbaImage::from_raw(width, height, bytes).expect("buffer sized for the image")
+    }
+
+    /// [`noise`] with every alpha at 255, as a tile assembled from JPEG
+    /// chunks is.
+    fn opaque_noise(width: u32, height: u32, seed: u64) -> RgbaImage {
+        let mut image = noise(width, height, seed);
+        for pixel in image.pixels_mut() {
+            pixel[3] = u8::MAX;
+        }
+        image
     }
 
     fn solid(width: u32, height: u32, colour: [u8; 4]) -> RgbaImage {
@@ -697,6 +719,31 @@ mod tests {
         assert_matches_reference(&corners_2x2(), "corners");
     }
 
+    /// Four opaque texels skip the alpha mean. The skip gives the mean's
+    /// own bytes: on opaque noise, where every block takes it, and on all
+    /// sixteen blocks of alphas 254 and 255, where one takes it and the
+    /// other fifteen, one to four texels short, must not.
+    #[test]
+    fn downsample_matches_reference_on_opaque_and_nearly_opaque_blocks() {
+        for (width, height) in [(64, 64), (257, 129), (4, 2)] {
+            assert_matches_reference(&opaque_noise(width, height, 7), "opaque noise");
+        }
+
+        let mut source = noise(32, 2, 7);
+        for block in 0..16u32 {
+            for texel in 0..4 {
+                let alpha = if block >> texel & 1 == 1 { 255 } else { 254 };
+                source.get_pixel_mut(2 * block + texel % 2, texel / 2)[3] = alpha;
+            }
+        }
+        assert_matches_reference(&source, "alphas of 254 and 255");
+        let downsampled = MipmapGenerator::downsample_box_2x(&source);
+        let opaque = downsampled.pixels().filter(|p| p[3] == 255).count();
+        // All four at 255, and the three-of-four blocks, whose mean of
+        // 254.75 rounds to 255.
+        assert_eq!(opaque, 5);
+    }
+
     /// The production chain of a 4096×4096 tile, every level through
     /// [`MipmapStream`], against the reference applied level by level.
     #[test]
@@ -872,16 +919,24 @@ mod tests {
     /// shows only with `MALLOC_MMAP_THRESHOLD_=1048576` in front of the
     /// command, XEarthLayer's own setting on glibc (#227): glibc's default
     /// threshold adapts upward and serves the levels from the heap anyway.
+    ///
+    /// Timed on two tiles: noise in every channel, and the same noise
+    /// opaque, as every tile assembled from JPEG chunks is. Only the second
+    /// shows the opaque skip of the alpha mean.
     #[test]
     #[ignore]
     fn time_the_4096_mip_chain() {
+        time_the_chain("noise", &noise(4096, 4096, 389));
+        time_the_chain("opaque noise", &opaque_noise(4096, 4096, 389));
+    }
+
+    fn time_the_chain(what: &str, source: &RgbaImage) {
         const RUNS: usize = 21;
-        let source = noise(4096, 4096, 389);
 
         // (whole chain, 4096 -> 2048 step) of one run.
         let run = |downsample: fn(&RgbaImage) -> RgbaImage| {
             let started = std::time::Instant::now();
-            let mut level = downsample(&source);
+            let mut level = downsample(source);
             let first = started.elapsed();
             while level.width() > 1 && level.height() > 1 {
                 level = downsample(&level);
@@ -926,7 +981,7 @@ mod tests {
             )
         };
         println!(
-            "4096 chain, {RUNS} runs each: reference {}; raw slices {}; in place {}",
+            "4096 chain, {what}, {RUNS} runs each: reference {}; raw slices {}; in place {}",
             summary(&reference),
             summary(&raw),
             summary(&in_place)
