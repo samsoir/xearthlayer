@@ -12,12 +12,14 @@ mod event;
 mod latency;
 mod memory_probe;
 mod optional;
+mod recent;
 mod reporter;
 mod snapshot;
 mod state;
 mod system;
 
 pub use client::MetricsClient;
+pub(crate) use daemon::MEMORY_SAMPLE_INTERVAL;
 pub use daemon::{MetricsDaemon, MetricsStateSnapshot, SharedMetricsState};
 pub use event::MetricEvent;
 pub use latency::{LatencyHistogram, LatencySummary, LatencyWindow};
@@ -25,7 +27,8 @@ pub use memory_probe::{
     configure_allocator, log_allocator_environment, log_malloc_trim_at_shutdown, AllocatorConfig,
     AllocatorSample, MemoryProbe, MemorySample, ProcessMemoryProbe,
 };
-pub use optional::OptionalMetrics;
+pub use optional::{EncodeGuard, OptionalMetrics};
+pub use recent::{DemandCounts, RecentFuseDemand, RECENT_SAMPLES, RECENT_WINDOW};
 pub use reporter::{MetricsReporter, TuiReporter};
 pub use snapshot::TelemetrySnapshot;
 pub use state::{AggregatedState, RingBuffer, TimeSeriesHistory, DEFAULT_HISTORY_CAPACITY};

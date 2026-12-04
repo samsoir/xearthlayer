@@ -21,18 +21,20 @@
 //!                         DdsClient
 //! ```
 
-use crate::cache::adapters::{DdsDiskCacheBridge, DiskCacheBridge, MemoryCacheBridge};
+use crate::cache::adapters::MemoryCacheBridge;
 use crate::cache::MemoryCache;
 use crate::config::DEFAULT_PREFETCH_CAPACITY_SHARE;
 use crate::dds::DdsFormat;
 use crate::executor::{
-    AsyncProviderAdapter, DiskCacheAdapter, DownloadConfig, ExecutorCacheAdapter, LaneSizing,
-    NullDdsDiskCache, NullDiskCache, TextureEncoderAdapter, TokioExecutor,
+    AsyncProviderAdapter, DdsDiskCache, DiskCache, DiskCacheAdapter, DownloadConfig,
+    ExecutorCacheAdapter, LaneSizing, NullDdsDiskCache, NullDiskCache, TextureEncoderAdapter,
+    TokioExecutor,
 };
 use crate::jobs::DefaultDdsJobFactory;
 use crate::metrics::MetricsClient;
 use crate::provider::AsyncProviderType;
 use crate::runtime::{RuntimeConfig, XEarthLayerRuntime};
+use crate::service::cache_layer::ExecutorDiskCaches;
 use crate::texture::DdsTextureEncoder;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -41,6 +43,9 @@ use tokio::sync::Semaphore;
 // Type aliases for the concrete adapter types
 type ProviderAdapter = AsyncProviderAdapter<AsyncProviderType>;
 type EncoderAdapter = TextureEncoderAdapter<Arc<DdsTextureEncoder>>;
+/// A lane's job factory on the cache service's bridges.
+type BridgeFactory<DD, D> =
+    DefaultDdsJobFactory<ProviderAdapter, EncoderAdapter, MemoryCacheBridge, DD, D, TokioExecutor>;
 
 /// Builder for creating an XEarthLayerRuntime with the service's dependencies.
 ///
@@ -53,8 +58,13 @@ pub struct RuntimeBuilder {
     format: DdsFormat,
     /// Async provider for chunk downloads
     async_provider: Option<Arc<AsyncProviderType>>,
-    /// Texture encoder for DDS compression
+    /// Texture encoder for DDS compression: the demand lane's, and the
+    /// prefetch lane's unless [`with_prefetch_encoder`](Self::with_prefetch_encoder)
+    /// gives that lane its own.
     encoder: Arc<DdsTextureEncoder>,
+    /// The prefetch lane's encoder, when it is not `encoder` (#421: with
+    /// the GPU it sends on the prefetch channel).
+    prefetch_encoder: Option<Arc<DdsTextureEncoder>>,
     /// Memory cache (raw cache, will be wrapped in ExecutorCacheAdapter)
     memory_cache: Option<Arc<MemoryCache>>,
     /// Cache directory for disk cache
@@ -74,6 +84,8 @@ pub struct RuntimeBuilder {
     /// `prefetch.capacity_share`: the prefetch lane's size relative to the
     /// demand lane. Clamped to its range when the lanes are sized.
     capacity_share: f64,
+    /// `network.connections`: scales the prefetch lane's HTTP permits (#367).
+    network_level: crate::config::NetworkLevel,
 }
 
 impl RuntimeBuilder {
@@ -82,7 +94,7 @@ impl RuntimeBuilder {
     /// # Arguments
     ///
     /// * `provider_name` - Provider name (e.g., "bing", "go2")
-    /// * `format` - DDS format (BC1 or BC3)
+    /// * `format` - DDS format (only BC1 is supported, #395)
     /// * `encoder` - Texture encoder for DDS compression
     pub fn new(
         provider_name: impl Into<String>,
@@ -94,6 +106,7 @@ impl RuntimeBuilder {
             format,
             async_provider: None,
             encoder,
+            prefetch_encoder: None,
             memory_cache: None,
             cache_dir: None,
             config: RuntimeConfig::default(),
@@ -101,7 +114,27 @@ impl RuntimeBuilder {
             metrics_client: None,
             download_config: DownloadConfig::default(),
             capacity_share: DEFAULT_PREFETCH_CAPACITY_SHARE,
+            network_level: crate::config::NetworkLevel::default(),
         }
+    }
+
+    /// Gives the prefetch lane its own encoder (#421). With the GPU encoder
+    /// it is the one on the prefetch channel, which the GPU worker reads
+    /// only while the demand channel is empty; nothing the demand lane holds
+    /// can reach it. Without this both lanes share the builder's encoder, as
+    /// the CPU encoders do.
+    pub fn with_prefetch_encoder(mut self, encoder: Arc<DdsTextureEncoder>) -> Self {
+        self.prefetch_encoder = Some(encoder);
+        self
+    }
+
+    /// The demand and prefetch lanes' encoders: `encoder`, and `prefetch`
+    /// when the prefetch lane has its own.
+    fn lane_encoders(
+        encoder: &Arc<DdsTextureEncoder>,
+        prefetch: Option<&Arc<DdsTextureEncoder>>,
+    ) -> (Arc<DdsTextureEncoder>, Arc<DdsTextureEncoder>) {
+        (Arc::clone(encoder), Arc::clone(prefetch.unwrap_or(encoder)))
     }
 
     /// Sets the async provider for chunk downloads.
@@ -138,6 +171,18 @@ impl RuntimeBuilder {
     pub fn with_capacity_share(mut self, share: f64) -> Self {
         self.capacity_share = share;
         self
+    }
+
+    /// Sets `network.connections`, which scales the prefetch lane's HTTP
+    /// permits (#367). The demand lane's arrive scaled in the download config.
+    pub fn with_network_level(mut self, level: crate::config::NetworkLevel) -> Self {
+        self.network_level = level;
+        self
+    }
+
+    /// Both lanes' sizes: the configured share, then the network level.
+    fn lane_sizing(share: f64, level: crate::config::NetworkLevel) -> LaneSizing {
+        LaneSizing::from_configured_share(share).at_network_level(level)
     }
 
     /// The prefetch lane's download behaviour: the configured timeout and
@@ -200,17 +245,19 @@ impl RuntimeBuilder {
         // Create disk cache adapter
         let disk_cache = Arc::new(DiskCacheAdapter::new(cache_dir, &self.provider_name));
 
-        let sizing = LaneSizing::from_configured_share(self.capacity_share);
+        let sizing = Self::lane_sizing(self.capacity_share, self.network_level);
+        let (demand_encoder, prefetch_encoder) =
+            Self::lane_encoders(&self.encoder, self.prefetch_encoder.as_ref());
         let demand_factory = Self::create_factory_with_disk_cache(
             Arc::clone(&async_provider),
-            Arc::clone(&self.encoder),
+            demand_encoder,
             Arc::clone(&cache_adapter),
             Arc::clone(&disk_cache),
             self.download_config.clone(),
         );
         let prefetch_factory = Self::create_factory_with_disk_cache(
             async_provider,
-            Arc::clone(&self.encoder),
+            prefetch_encoder,
             Arc::clone(&cache_adapter),
             disk_cache,
             Self::prefetch_download_config(&self.download_config, &sizing),
@@ -257,16 +304,18 @@ impl RuntimeBuilder {
             self.format,
         ));
 
-        let sizing = LaneSizing::from_configured_share(self.capacity_share);
+        let sizing = Self::lane_sizing(self.capacity_share, self.network_level);
+        let (demand_encoder, prefetch_encoder) =
+            Self::lane_encoders(&self.encoder, self.prefetch_encoder.as_ref());
         let demand_factory = Self::create_factory_without_disk_cache(
             Arc::clone(&async_provider),
-            Arc::clone(&self.encoder),
+            demand_encoder,
             Arc::clone(&cache_adapter),
             self.download_config.clone(),
         );
         let prefetch_factory = Self::create_factory_without_disk_cache(
             async_provider,
-            Arc::clone(&self.encoder),
+            prefetch_encoder,
             Arc::clone(&cache_adapter),
             Self::prefetch_download_config(&self.download_config, &sizing),
         )
@@ -348,14 +397,18 @@ impl RuntimeBuilder {
 
     /// Builds the XEarthLayerRuntime using the cache service architecture.
     ///
-    /// This method creates the runtime using `MemoryCacheBridge` and `DiskCacheBridge`
-    /// from the cache layer. The bridges wrap `CacheService` instances that manage
-    /// their own lifecycle, including internal GC daemons.
+    /// This method creates the runtime using the caches of the `CacheLayer`:
+    /// its `MemoryCacheBridge`, and the disk caches it hands the executor.
+    /// With [`ExecutorDiskCaches::Persistent`] those are the DDS and chunk
+    /// tiers' bridges, which wrap `CacheService` instances that manage their
+    /// own lifecycle. With [`ExecutorDiskCaches::Off`] (`run --no-cache`)
+    /// both lanes get `NullDdsDiskCache` and `NullDiskCache`, which always
+    /// miss and drop writes without touching the disk.
     ///
     /// # Arguments
     ///
     /// * `memory_bridge` - Memory cache bridge from `CacheLayer`
-    /// * `disk_bridge` - Disk cache bridge from `CacheLayer` (has internal GC!)
+    /// * `disk_caches` - `CacheLayer::executor_disk_caches()`
     ///
     /// # Panics
     ///
@@ -367,19 +420,43 @@ impl RuntimeBuilder {
     ///
     /// ```ignore
     /// use xearthlayer::service::RuntimeBuilder;
-    /// use xearthlayer::cache::adapters::{MemoryCacheBridge, DiskCacheBridge};
     ///
     /// let runtime = RuntimeBuilder::new(provider_name, format, encoder)
     ///     .with_async_provider(provider)
     ///     .with_runtime_handle(handle)
-    ///     .build_with_cache_service(memory_bridge, dds_disk_bridge, disk_bridge);
+    ///     .build_with_cache_service(
+    ///         cache_layer.memory_bridge(),
+    ///         cache_layer.executor_disk_caches(),
+    ///     );
     /// ```
     pub fn build_with_cache_service(
         self,
         memory_bridge: Arc<MemoryCacheBridge>,
-        dds_disk_bridge: Arc<DdsDiskCacheBridge>,
-        disk_bridge: Arc<DiskCacheBridge>,
+        disk_caches: ExecutorDiskCaches,
     ) -> XEarthLayerRuntime {
+        match disk_caches {
+            ExecutorDiskCaches::Persistent { dds, chunks } => {
+                self.build_with_disk_caches(memory_bridge, dds, chunks)
+            }
+            ExecutorDiskCaches::Off => self.build_with_disk_caches(
+                memory_bridge,
+                Arc::new(NullDdsDiskCache),
+                Arc::new(NullDiskCache),
+            ),
+        }
+    }
+
+    /// Builds the runtime on the memory bridge and the given disk caches.
+    fn build_with_disk_caches<DD, D>(
+        self,
+        memory_bridge: Arc<MemoryCacheBridge>,
+        dds_disk_bridge: Arc<DD>,
+        disk_bridge: Arc<D>,
+    ) -> XEarthLayerRuntime
+    where
+        DD: DdsDiskCache + 'static,
+        D: DiskCache + 'static,
+    {
         let async_provider = self
             .async_provider
             .expect("RuntimeBuilder: async_provider is required");
@@ -389,24 +466,16 @@ impl RuntimeBuilder {
 
         let dds_disk_for_daemon = Arc::clone(&dds_disk_bridge);
 
-        let sizing = LaneSizing::from_configured_share(self.capacity_share);
-        let demand_factory = Self::create_factory_with_bridges(
-            Arc::clone(&async_provider),
-            Arc::clone(&self.encoder),
-            Arc::clone(&memory_bridge),
-            Arc::clone(&dds_disk_bridge),
-            Arc::clone(&disk_bridge),
-            self.download_config.clone(),
-        );
-        let prefetch_factory = Self::create_factory_with_bridges(
+        let sizing = Self::lane_sizing(self.capacity_share, self.network_level);
+        let (demand_factory, prefetch_factory) = Self::lane_factories_with_bridges(
+            Self::lane_encoders(&self.encoder, self.prefetch_encoder.as_ref()),
             async_provider,
-            Arc::clone(&self.encoder),
             Arc::clone(&memory_bridge),
             dds_disk_bridge,
             disk_bridge,
-            Self::prefetch_download_config(&self.download_config, &sizing),
-        )
-        .with_cache_probe();
+            &self.download_config,
+            &sizing,
+        );
 
         XEarthLayerRuntime::with_metrics_client(
             Arc::new(demand_factory),
@@ -419,23 +488,63 @@ impl RuntimeBuilder {
         )
     }
 
+    /// The demand and prefetch lanes' factories on the cache service's
+    /// bridges: each lane's encoder of `(demand, prefetch)` encoders
+    /// ([`lane_encoders`](Self::lane_encoders)), and the prefetch lane's own
+    /// HTTP semaphore and cache probe.
+    fn lane_factories_with_bridges<DD, D>(
+        (demand_encoder, prefetch_encoder): (Arc<DdsTextureEncoder>, Arc<DdsTextureEncoder>),
+        async_provider: Arc<AsyncProviderType>,
+        memory_bridge: Arc<MemoryCacheBridge>,
+        dds_disk_bridge: Arc<DD>,
+        disk_bridge: Arc<D>,
+        download_config: &DownloadConfig,
+        sizing: &LaneSizing,
+    ) -> (BridgeFactory<DD, D>, BridgeFactory<DD, D>)
+    where
+        DD: DdsDiskCache,
+        D: DiskCache,
+    {
+        let demand = Self::create_factory_with_bridges(
+            Arc::clone(&async_provider),
+            demand_encoder,
+            Arc::clone(&memory_bridge),
+            Arc::clone(&dds_disk_bridge),
+            Arc::clone(&disk_bridge),
+            download_config.clone(),
+        );
+        let prefetch = Self::create_factory_with_bridges(
+            async_provider,
+            prefetch_encoder,
+            memory_bridge,
+            dds_disk_bridge,
+            disk_bridge,
+            Self::prefetch_download_config(download_config, sizing),
+        )
+        .with_cache_probe();
+        (demand, prefetch)
+    }
+
     /// Creates a factory with bridge adapters from the cache service.
-    #[allow(clippy::too_many_arguments)]
-    fn create_factory_with_bridges(
+    fn create_factory_with_bridges<DD, D>(
         async_provider: Arc<AsyncProviderType>,
         encoder: Arc<DdsTextureEncoder>,
         memory_bridge: Arc<MemoryCacheBridge>,
-        dds_disk_bridge: Arc<DdsDiskCacheBridge>,
-        disk_bridge: Arc<DiskCacheBridge>,
+        dds_disk_bridge: Arc<DD>,
+        disk_bridge: Arc<D>,
         download_config: DownloadConfig,
     ) -> DefaultDdsJobFactory<
         ProviderAdapter,
         EncoderAdapter,
         MemoryCacheBridge,
-        DdsDiskCacheBridge,
-        DiskCacheBridge,
+        DD,
+        D,
         TokioExecutor,
-    > {
+    >
+    where
+        DD: DdsDiskCache,
+        D: DiskCache,
+    {
         let provider_adapter = Arc::new(AsyncProviderAdapter::from_arc(async_provider));
         let encoder_adapter = Arc::new(TextureEncoderAdapter::new(encoder));
         let executor = Arc::new(TokioExecutor::new());
@@ -544,6 +653,111 @@ mod tests {
     }
 
     #[test]
+    fn the_network_level_sizes_the_prefetch_connections() {
+        use crate::config::NetworkLevel;
+        let builder = RuntimeBuilder::new("test", DdsFormat::BC1, create_test_encoder());
+        // Defaults to the config default, as the capacity share does.
+        assert_eq!(builder.network_level, NetworkLevel::High);
+        assert_eq!(
+            RuntimeBuilder::lane_sizing(builder.capacity_share, builder.network_level)
+                .prefetch_http_permits,
+            820
+        );
+        let builder = builder.with_network_level(NetworkLevel::Low);
+        assert_eq!(
+            RuntimeBuilder::lane_sizing(builder.capacity_share, builder.network_level)
+                .prefetch_http_permits,
+            666
+        );
+    }
+
+    /// Without a prefetch encoder both lanes share the builder's (the CPU
+    /// encoders); with one, the prefetch lane gets it (#421).
+    #[test]
+    fn the_prefetch_lane_gets_its_own_encoder_when_given_one() {
+        let encoder = create_test_encoder();
+        let (demand, prefetch) = RuntimeBuilder::lane_encoders(&encoder, None);
+        assert!(Arc::ptr_eq(&demand, &encoder) && Arc::ptr_eq(&prefetch, &encoder));
+
+        let own = create_test_encoder();
+        let builder = RuntimeBuilder::new("test", DdsFormat::BC1, Arc::clone(&encoder))
+            .with_prefetch_encoder(Arc::clone(&own));
+        let (demand, prefetch) =
+            RuntimeBuilder::lane_encoders(&builder.encoder, builder.prefetch_encoder.as_ref());
+        assert!(Arc::ptr_eq(&demand, &encoder) && Arc::ptr_eq(&prefetch, &own));
+    }
+
+    /// The wiring test of #421: with the GPU encoder, the demand factory's
+    /// encoder sends on the demand channel and the prefetch factory's on
+    /// the prefetch channel, from the service's lane encoders through the
+    /// factories the runtime is built with.
+    #[tokio::test]
+    async fn each_lane_factory_encodes_on_its_own_gpu_channel() {
+        use crate::dds::gpu_channel::{gpu_lanes, GpuEncodeReply, GpuTileTiming};
+        use crate::dds::gpu_health::SharedGpuHealth;
+        use crate::executor::TextureEncoderAsync;
+
+        let (channels, mut queues) = gpu_lanes(
+            4,
+            SharedGpuHealth::new(),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let encoders =
+            crate::service::builder::gpu_lane_encoders(channels, DdsFormat::BC1, Some(1));
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config = crate::service::ServiceConfig::builder()
+            .cache_directory(temp_dir.path().join("cache"))
+            .cache_memory_size(1_000_000)
+            .disk_cache_enabled(false)
+            .build();
+        let metrics = crate::metrics::MetricsSystem::new(&tokio::runtime::Handle::current());
+        let cache_layer = crate::service::CacheLayer::new(&config, "bing", metrics.client())
+            .await
+            .unwrap();
+        let (demand, prefetch) = RuntimeBuilder::lane_factories_with_bridges(
+            encoders,
+            create_test_provider(),
+            cache_layer.memory_bridge(),
+            Arc::new(NullDdsDiskCache),
+            Arc::new(NullDiskCache),
+            &DownloadConfig::default(),
+            &LaneSizing::from_configured_share(DEFAULT_PREFETCH_CAPACITY_SHARE),
+        );
+
+        for (factory, lane) in [(&demand, "demand"), (&prefetch, "prefetch")] {
+            // The production path: the job's awaited encode (#422).
+            let encoder = Arc::clone(factory.encoder());
+            let caller = tokio::spawn(async move {
+                let cancel = tokio_util::sync::CancellationToken::new();
+                encoder
+                    .encode(image::RgbaImage::new(4, 4), &cancel, &TokioExecutor::new())
+                    .await
+                    .expect("no blocking work")
+            });
+            let (ours, other) = match lane {
+                "demand" => (&mut queues.demand, &mut queues.prefetch),
+                _ => (&mut queues.prefetch, &mut queues.demand),
+            };
+            let request = tokio::time::timeout(Duration::from_secs(5), ours.recv())
+                .await
+                .unwrap_or_else(|_| panic!("the {lane} encoder sent on the {lane} channel"))
+                .unwrap();
+            assert!(
+                other.try_recv().is_err(),
+                "{lane}: nothing on the other lane"
+            );
+            // The worker's answer: the file it was sent, filled in place.
+            let _ = request.response.send(GpuEncodeReply::Processed {
+                result: Ok(request.output),
+                timing: GpuTileTiming::default(),
+            });
+            let dds = caller.await.unwrap().expect("the reply is the tile");
+            assert_eq!(dds.len(), crate::dds::layout::HEADER_LEN + 8, "{lane}");
+        }
+        cache_layer.shutdown().await;
+    }
+
+    #[test]
     fn capacity_share_defaults_to_the_config_default() {
         let builder = RuntimeBuilder::new("test", DdsFormat::BC1, create_test_encoder());
         assert_eq!(builder.capacity_share, DEFAULT_PREFETCH_CAPACITY_SHARE);
@@ -626,6 +840,36 @@ mod tests {
 
         assert!(runtime.is_running());
         runtime.shutdown().await;
+    }
+
+    /// #400: with disk caching off the cache layer hands the builder
+    /// `ExecutorDiskCaches::Off`, and the runtime starts on null disk caches.
+    #[tokio::test]
+    async fn builds_a_runtime_with_disk_caching_off() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cache_dir = temp_dir.path().join("cache");
+        let config = crate::service::ServiceConfig::builder()
+            .cache_directory(cache_dir.clone())
+            .cache_memory_size(1_000_000)
+            .disk_cache_enabled(false)
+            .build();
+        let metrics = crate::metrics::MetricsSystem::new(&tokio::runtime::Handle::current());
+        let cache_layer = crate::service::CacheLayer::new(&config, "bing", metrics.client())
+            .await
+            .unwrap();
+
+        let runtime = RuntimeBuilder::new("bing", DdsFormat::BC1, create_test_encoder())
+            .with_async_provider(create_test_provider())
+            .with_runtime_handle(tokio::runtime::Handle::current())
+            .build_with_cache_service(
+                cache_layer.memory_bridge(),
+                cache_layer.executor_disk_caches(),
+            );
+
+        assert!(runtime.is_running());
+        runtime.shutdown().await;
+        cache_layer.shutdown().await;
+        assert!(!cache_dir.exists());
     }
 
     #[tokio::test]

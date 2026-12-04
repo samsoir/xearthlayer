@@ -1,26 +1,78 @@
 //! DDS encoder - main API for encoding images to DDS format.
 //!
 //! The encoder delegates compression to a backend via [`CompressorBackend`]:
-//! - [`ImageCompressor`] backends (ISPC, Software) compress one level at a time;
-//!   the encoder manages mipmap iteration via [`MipmapStream`].
+//! - [`ImageCompressor`] backends (ISPC, Software) compress one level at a time
+//!   through [`compress_level_into`], each straight into its place in one
+//!   buffer of the file's exact size; the encoder manages mipmap iteration via
+//!   [`MipmapStream`].
 //! - [`MipmapCompressor`] backends (GPU channel) own the full mipmap pipeline;
-//!   the encoder only handles DDS header assembly.
+//!   the encoder only handles DDS header assembly. Such a backend comes with
+//!   a fallback [`ImageCompressor`]: an image the backend hands back
+//!   ([`ChainOutcome::Returned`], a failed GPU, #420) is encoded with it
+//!   through the same in-place loop, so the file is byte for byte the
+//!   fallback's.
+//!
+//! # Waiting without a thread (#422)
+//!
+//! [`DdsEncoder::encode`] does the whole encode on the calling thread.
+//! A job encodes in two steps instead: [`DdsEncoder::encode_awaiting`] awaits
+//! a mipmap backend (the GPU channel), so no thread waits for it, and
+//! answers [`AwaitedEncode::Cpu`] for what is left to compute on the CPU
+//! (everything, with an image backend; an image the backend handed back),
+//! which [`DdsEncoder::encode_on_cpu`] encodes on a blocking thread.
 
 use crate::dds::compressor::{
-    default_compressor, pad_to_block_multiple, ImageCompressor, MipmapCompressor,
+    compress_level_into, default_compressor, ChainOutcome, ImageCompressor, MipmapCompressor,
 };
-use crate::dds::mipmap::{MipmapGenerator, MipmapStream};
+use crate::dds::layout;
+use crate::dds::mipmap::MipmapStream;
 use crate::dds::types::{DdsError, DdsFormat, DdsHeader};
 use image::RgbaImage;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
+
+/// What [`DdsEncoder::encode_awaiting`] came to (#422).
+pub enum AwaitedEncode {
+    /// The DDS file: the mipmap backend encoded the chain.
+    Encoded(Vec<u8>),
+    /// CPU work is left: [`DdsEncoder::encode_on_cpu`] encodes this image,
+    /// on a blocking thread. The whole encode, with an image backend; with a
+    /// mipmap backend, an image it handed back (#420).
+    Cpu(RgbaImage),
+    /// The job was cancelled before the backend started on the image, or
+    /// before the CPU took over an image it handed back: nothing was
+    /// encoded, as nothing is paid for yet.
+    Cancelled,
+}
+
+impl std::fmt::Debug for AwaitedEncode {
+    /// An image by its size: its pixels would fill the screen.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Encoded(data) => f
+                .debug_tuple("Encoded")
+                .field(&format_args!("{} bytes", data.len()))
+                .finish(),
+            Self::Cpu(image) => f
+                .debug_tuple("Cpu")
+                .field(&format_args!("{}x{}", image.width(), image.height()))
+                .finish(),
+            Self::Cancelled => f.write_str("Cancelled"),
+        }
+    }
+}
 
 /// Backend for compressing image data.
 enum CompressorBackend {
     /// Single-level compressor — encoder manages mipmap iteration.
     Image(Arc<dyn ImageCompressor>),
-    /// Full-pipeline compressor — backend owns mipmap iteration.
-    Mipmap(Arc<dyn MipmapCompressor>),
+    /// Full-pipeline compressor — backend owns mipmap iteration — and the
+    /// single-level compressor that encodes what it hands back.
+    Mipmap {
+        compressor: Arc<dyn MipmapCompressor>,
+        fallback: Arc<dyn ImageCompressor>,
+    },
 }
 
 /// DDS encoder configuration.
@@ -63,13 +115,24 @@ impl DdsEncoder {
         self
     }
 
-    /// Use a mipmap compressor backend that owns the full pipeline.
+    /// Use a mipmap compressor backend that owns the full pipeline, and
+    /// `fallback` for the images it hands back.
     ///
     /// The backend receives the source image and returns compressed data
     /// for all mipmap levels. This avoids per-level channel round-trips
-    /// for GPU-based compression.
-    pub fn with_mipmap_compressor(mut self, compressor: Arc<dyn MipmapCompressor>) -> Self {
-        self.backend = CompressorBackend::Mipmap(compressor);
+    /// for GPU-based compression. An image the backend does not take
+    /// ([`ChainOutcome::Returned`]: the GPU worker failed or is gone, #420)
+    /// is encoded with `fallback` as [`with_compressor`](Self::with_compressor)
+    /// would encode it.
+    pub fn with_mipmap_compressor(
+        mut self,
+        compressor: Arc<dyn MipmapCompressor>,
+        fallback: Arc<dyn ImageCompressor>,
+    ) -> Self {
+        self.backend = CompressorBackend::Mipmap {
+            compressor,
+            fallback,
+        };
         self
     }
 
@@ -98,117 +161,154 @@ impl DdsEncoder {
     ///
     /// # Returns
     ///
-    /// Complete DDS file as bytes (header + compressed data)
+    /// Complete DDS file as bytes (header + compressed data). From an
+    /// [`ImageCompressor`] backend the `Vec` has no spare capacity, so
+    /// `Bytes::from` adopts exactly the file (#393).
     ///
     /// # Errors
     ///
     /// Returns error if image dimensions are invalid or compression fails.
     pub fn encode(&self, image: RgbaImage) -> Result<Vec<u8>, DdsError> {
-        let width = image.width();
-        let height = image.height();
-
-        if width == 0 || height == 0 {
-            return Err(DdsError::InvalidDimensions(width, height));
-        }
-
+        let (width, height) = image.dimensions();
+        let count = self.levels_for(width, height)?;
         match &self.backend {
-            CompressorBackend::Mipmap(compressor) => {
-                let count = if self.generate_mipmaps {
-                    self.resolve_mipmap_count(width, height)
-                } else {
-                    1
-                };
-                self.encode_with_mipmap_compressor(compressor, image, width, height, count)
-            }
-            CompressorBackend::Image(_) => {
-                if self.generate_mipmaps {
-                    let count = self.resolve_mipmap_count(width, height);
-                    self.encode_mipmap_stream(image, width, height, count)
-                } else {
-                    self.encode_single_level(image, width, height)
-                }
+            CompressorBackend::Mipmap {
+                compressor,
+                fallback,
+            } => self.encode_with_mipmap_compressor(
+                compressor,
+                fallback.as_ref(),
+                image,
+                width,
+                height,
+                count,
+            ),
+            CompressorBackend::Image(compressor) => {
+                self.encode_mipmap_stream(compressor.as_ref(), image, width, height, count)
             }
         }
     }
 
-    /// Encode with pre-generated mipmap chain.
+    /// The first step of a job's encode (#422): with a mipmap backend, its
+    /// chain, awaited ([`MipmapCompressor::submit_mipmap_chain`]) so that no
+    /// thread waits for it, with `cancel` the job's token. Answers the file,
+    /// the CPU work left ([`AwaitedEncode::Cpu`]: the whole encode with an
+    /// image backend, or an image the backend handed back), or
+    /// [`AwaitedEncode::Cancelled`]: the backend skipped the image for a
+    /// cancelled job, or handed it back after the job was cancelled, when
+    /// the CPU encode it would need is not paid for either.
     ///
-    /// # Arguments
+    /// With an image backend nothing is checked here: [`encode_on_cpu`]
+    /// checks as [`encode`](Self::encode) does.
     ///
-    /// * `mipmaps` - Mipmap chain (level 0 = full resolution)
-    ///
-    /// # Returns
-    ///
-    /// Complete DDS file as bytes
-    pub fn encode_with_mipmaps(&self, mipmaps: &[RgbaImage]) -> Result<Vec<u8>, DdsError> {
-        if mipmaps.is_empty() {
-            return Err(DdsError::InvalidMipmapChain(
-                "Empty mipmap chain".to_string(),
-            ));
-        }
-
-        let base_image = &mipmaps[0];
-        let width = base_image.width();
-        let height = base_image.height();
-
-        // Validate dimensions
-        if width == 0 || height == 0 {
-            return Err(DdsError::InvalidDimensions(width, height));
-        }
-
-        // Create header
-        let header = DdsHeader::new(width, height, mipmaps.len() as u32, self.format);
-        let mut output = header.to_bytes();
-
-        // Compress each mipmap level
-        for mipmap in mipmaps {
-            let compressed = self.compress_image(mipmap)?;
-            output.extend_from_slice(&compressed);
-        }
-
-        Ok(output)
-    }
-
-    /// Compress a single image (no mipmaps) into a DDS file.
-    fn encode_single_level(
+    /// [`encode_on_cpu`]: Self::encode_on_cpu
+    pub async fn encode_awaiting(
         &self,
         image: RgbaImage,
-        width: u32,
-        height: u32,
-    ) -> Result<Vec<u8>, DdsError> {
-        let header = DdsHeader::new(width, height, 1, self.format);
-        let mut output = header.to_bytes();
-
-        let uncompressed_bytes = (width * height * 4) as usize;
-        let compressed = self.compress_image(&image)?;
-
+        cancel: &CancellationToken,
+    ) -> Result<AwaitedEncode, DdsError> {
+        let CompressorBackend::Mipmap { compressor, .. } = &self.backend else {
+            return Ok(AwaitedEncode::Cpu(image));
+        };
+        let (width, height) = image.dimensions();
+        let count = self.levels_for(width, height)?;
         debug!(
             width,
             height,
+            mipmap_count = count,
             format = ?self.format,
-            uncompressed_bytes,
-            compressed_bytes = compressed.len(),
-            total_dds_bytes = output.len() + compressed.len(),
-            "Single-level encode complete (no mipmaps)"
+            backend = compressor.name(),
+            "Awaiting the mipmap chain from MipmapCompressor"
         );
-
-        output.extend_from_slice(&compressed);
-        Ok(output)
+        let output = self.file_buffer(width, height, count);
+        match compressor
+            .submit_mipmap_chain(image, self.format, count, output, cancel.clone())
+            .await?
+        {
+            ChainOutcome::Compressed(file) => Ok(AwaitedEncode::Encoded(self.backend_file(
+                compressor.name(),
+                width,
+                height,
+                count,
+                file,
+            )?)),
+            ChainOutcome::Returned { image, reason } => {
+                debug!(
+                    backend = compressor.name(),
+                    reason = %reason,
+                    cancelled = cancel.is_cancelled(),
+                    "MipmapCompressor handed the image back"
+                );
+                // Handed back unencoded: for a cancelled job the CPU encode
+                // is not paid for yet either.
+                Ok(if cancel.is_cancelled() {
+                    AwaitedEncode::Cancelled
+                } else {
+                    AwaitedEncode::Cpu(image)
+                })
+            }
+            ChainOutcome::Cancelled => Ok(AwaitedEncode::Cancelled),
+        }
     }
 
-    /// Compress an image with its mipmap chain using a streaming pipeline.
+    /// The CPU step of a job's encode (#422), for an image
+    /// [`encode_awaiting`](Self::encode_awaiting) answered
+    /// [`AwaitedEncode::Cpu`]: with an image backend, [`encode`](Self::encode);
+    /// with a mipmap backend, its fallback's encode, byte for byte what
+    /// that compressor alone makes. CPU work: run it on a blocking thread.
+    pub fn encode_on_cpu(&self, image: RgbaImage) -> Result<Vec<u8>, DdsError> {
+        match &self.backend {
+            CompressorBackend::Image(_) => self.encode(image),
+            CompressorBackend::Mipmap { fallback, .. } => {
+                let (width, height) = image.dimensions();
+                let count = self.levels_for(width, height)?;
+                self.encode_mipmap_stream(fallback.as_ref(), image, width, height, count)
+            }
+        }
+    }
+
+    /// The level count of a `width` x `height` encode, after the checks
+    /// every encode makes before any downsampling or hand-off to a backend:
+    /// a supported format (#395) and a non-empty image.
+    fn levels_for(&self, width: u32, height: u32) -> Result<usize, DdsError> {
+        self.format.ensure_supported()?;
+        if width == 0 || height == 0 {
+            return Err(DdsError::InvalidDimensions(width, height));
+        }
+        Ok(if self.generate_mipmaps {
+            self.resolve_mipmap_count(width, height)
+        } else {
+            1
+        })
+    }
+
+    /// Compress an image with its first `count` mipmap levels (1 without
+    /// mipmaps) using a streaming pipeline, into one buffer.
     ///
-    /// Each mipmap level is generated, compressed, and dropped before the
-    /// next is produced — only one uncompressed level lives in memory at a time.
+    /// The file's size is known before the first level is compressed
+    /// ([`layout::file_len`]), so the output is allocated once at exactly
+    /// that size, the header written into its first [`layout::HEADER_LEN`]
+    /// bytes and each level compressed straight into its own slice. The
+    /// returned `Vec`'s capacity is its length: `Bytes::from` adopts the
+    /// allocation whole, so spare capacity would be cached with the tile
+    /// (#393: grown by appending, a 4096 tile held 16 MiB for 10.67 MiB,
+    /// and every level was compressed to a buffer of its own and copied).
+    ///
+    /// Each mipmap level is built over the previous one in the source's own
+    /// buffer and compressed before the next is built, so only one
+    /// uncompressed level lives in memory at a time, in the one buffer of
+    /// level 0.
     fn encode_mipmap_stream(
         &self,
+        compressor: &dyn ImageCompressor,
         image: RgbaImage,
         width: u32,
         height: u32,
         count: usize,
     ) -> Result<Vec<u8>, DdsError> {
-        let header = DdsHeader::new(width, height, count as u32, self.format);
-        let mut output = header.to_bytes();
+        // `count` is a level count `layout::chain_levels` resolved, a u32.
+        let mut output = self.file_buffer(width, height, count);
+        let payload = &mut output[layout::HEADER_LEN..];
 
         debug!(
             width,
@@ -218,22 +318,12 @@ impl DdsEncoder {
             "Starting fused mipmap encode pipeline"
         );
 
-        for (level_idx, level) in MipmapStream::new(image, count).enumerate() {
-            let level_bytes = (level.width() * level.height() * 4) as usize;
-            let compressed = self.compress_image(&level)?;
-
-            debug!(
-                level = level_idx,
-                level_width = level.width(),
-                level_height = level.height(),
-                uncompressed_bytes = level_bytes,
-                compressed_bytes = compressed.len(),
-                "Compressed mipmap level"
-            );
-
-            output.extend_from_slice(&compressed);
-            // `level` dropped here — memory reclaimed before next iteration
-        }
+        compress_chain_into(
+            compressor,
+            MipmapStream::new(image, count),
+            self.format,
+            payload,
+        )?;
 
         debug!(
             total_dds_bytes = output.len(),
@@ -243,31 +333,71 @@ impl DdsEncoder {
         Ok(output)
     }
 
+    /// The DDS file of a `width` x `height` encode with `count` levels,
+    /// allocated once at its exact size ([`layout::file_len`]) with the
+    /// header written: the levels are written into it in place, by the CPU
+    /// (#393) or a mipmap backend (#423), so its `Vec` has no spare capacity
+    /// and `Bytes::from` adopts it whole.
+    fn file_buffer(&self, width: u32, height: u32, count: usize) -> Vec<u8> {
+        // `count` is a level count `layout::chain_levels` resolved, a u32.
+        let levels = count as u32;
+        let mut output = vec![0; layout::file_len(width, height, levels, self.format)];
+        output[..layout::HEADER_LEN]
+            .copy_from_slice(&DdsHeader::new(width, height, levels, self.format).to_bytes());
+        output
+    }
+
+    /// The file a mipmap backend returned: the one it was given, filled.
+    /// Any other length is an error, never a file (#423).
+    fn backend_file(
+        &self,
+        backend: &str,
+        width: u32,
+        height: u32,
+        count: usize,
+        file: Vec<u8>,
+    ) -> Result<Vec<u8>, DdsError> {
+        let expected = layout::file_len(width, height, count as u32, self.format);
+        if file.len() != expected {
+            return Err(DdsError::CompressionFailed(format!(
+                "{backend} returned a {}-byte file for a {expected}-byte DDS",
+                file.len()
+            )));
+        }
+        debug!(
+            backend,
+            total_dds_bytes = file.len(),
+            "MipmapCompressor encode complete"
+        );
+        Ok(file)
+    }
+
     /// Resolve the number of mipmap levels to generate for an image of the
     /// given dimensions, respecting any explicit `mipmap_count` override.
     ///
     /// When no explicit count is set, counts levels from full size down to 1×1.
     ///
-    /// An explicit override is clamped to the full chain length. Without the
-    /// clamp a caller asking for more levels than the dimensions allow would
-    /// write that number into the DDS header while [`MipmapStream`] silently
-    /// stopped at 1×1, leaving the header over-declaring what the payload
-    /// contains.
+    /// An explicit override is clamped to the full chain length
+    /// ([`layout::chain_levels`]). Without the clamp a caller asking for more
+    /// levels than the dimensions allow would write that number into the DDS
+    /// header while [`MipmapStream`] silently stopped at 1×1, leaving the
+    /// header over-declaring what the payload contains.
     fn resolve_mipmap_count(&self, width: u32, height: u32) -> usize {
-        let full = MipmapGenerator::full_chain_count(width, height);
-        match self.mipmap_count {
-            Some(count) => count.clamp(1, full),
-            None => full,
-        }
+        let requested = self
+            .mipmap_count
+            .map(|count| u32::try_from(count).unwrap_or(u32::MAX));
+        layout::chain_levels(width, height, requested) as usize
     }
 
     /// Delegate compression to a MipmapCompressor backend.
     ///
     /// The backend owns mipmap generation and compression. This method
-    /// only handles DDS header assembly.
+    /// only handles DDS header assembly, unless the backend hands the image
+    /// back: then `fallback` encodes it ([`encode_mipmap_stream`](Self::encode_mipmap_stream)).
     fn encode_with_mipmap_compressor(
         &self,
         compressor: &Arc<dyn MipmapCompressor>,
+        fallback: &dyn ImageCompressor,
         image: RgbaImage,
         width: u32,
         height: u32,
@@ -282,40 +412,124 @@ impl DdsEncoder {
             "Delegating mipmap chain to MipmapCompressor"
         );
 
-        let compressed = compressor.compress_mipmap_chain(image, self.format, count)?;
+        let output = self.file_buffer(width, height, count);
+        let file = match compressor.compress_mipmap_chain(image, self.format, count, output)? {
+            ChainOutcome::Compressed(file) => file,
+            ChainOutcome::Returned { image, reason } => {
+                debug!(
+                    backend = compressor.name(),
+                    fallback = fallback.name(),
+                    reason = %reason,
+                    "MipmapCompressor handed the image back, encoding on the fallback"
+                );
+                return self.encode_mipmap_stream(fallback, image, width, height, count);
+            }
+            // No job token reaches the synchronous form.
+            ChainOutcome::Cancelled => {
+                return Err(DdsError::CompressionFailed(format!(
+                    "{} cancelled a synchronous encode",
+                    compressor.name()
+                )))
+            }
+        };
+        self.backend_file(compressor.name(), width, height, count, file)
+    }
+}
 
-        let header = DdsHeader::new(width, height, count as u32, self.format);
-        let mut output = header.to_bytes();
-        output.extend_from_slice(&compressed);
+/// Compress `levels`, largest first, back to back into `payload` with
+/// [`compress_level_into`]; together they must fill it exactly.
+///
+/// The encoder sizes `payload` with [`layout`] and takes its levels from
+/// [`MipmapStream`], which agree for any count [`layout::chain_levels`]
+/// resolves. Should they ever disagree, this is an error: never a panic, and
+/// never a file whose header declares a level its payload holds only as
+/// zeros.
+pub(crate) fn compress_chain_into(
+    compressor: &dyn ImageCompressor,
+    mut levels: MipmapStream,
+    format: DdsFormat,
+    payload: &mut [u8],
+) -> Result<(), DdsError> {
+    let mut slots = LevelSlots::new(payload, format);
+    while let Some(level) = levels.next_level() {
+        let (width, height) = level.dimensions();
+        let slot = slots.next(width, height)?;
+        let len = slot.len();
+        compress_level_into(compressor, level, format, slot)?;
 
         debug!(
-            total_dds_bytes = output.len(),
-            compressed_bytes = compressed.len(),
-            "MipmapCompressor encode complete"
+            level = slots.written() - 1,
+            level_width = width,
+            level_height = height,
+            uncompressed_bytes = width as usize * height as usize * 4,
+            compressed_bytes = len,
+            "Compressed mipmap level"
         );
+        // The next level is built over this one.
+    }
+    slots.finish()
+}
 
-        Ok(output)
+/// A DDS payload handed out one level's slot at a time, largest level
+/// first, each [`layout::level_len`] bytes after the ones before it: where
+/// the CPU compresses each level (#393) and the GPU worker copies each level
+/// out of its mapped buffer (#423). A level that runs past the payload, and
+/// a chain that does not fill it exactly, are errors, never a file whose
+/// header declares a level its payload holds only as zeros.
+pub(crate) struct LevelSlots<'a> {
+    payload: &'a mut [u8],
+    format: DdsFormat,
+    offset: usize,
+    levels: usize,
+}
+
+impl<'a> LevelSlots<'a> {
+    pub(crate) fn new(payload: &'a mut [u8], format: DdsFormat) -> Self {
+        Self {
+            payload,
+            format,
+            offset: 0,
+            levels: 0,
+        }
     }
 
-    /// Compress a single image to BC1/BC3 format using the configured compressor.
-    ///
-    /// Levels smaller than one 4×4 block (the 2×2 and 1×1 tail of a full chain)
-    /// are padded up to block size first — see [`pad_to_block_multiple`].
-    fn compress_image(&self, image: &RgbaImage) -> Result<Vec<u8>, DdsError> {
-        match &self.backend {
-            CompressorBackend::Image(compressor) => {
-                compressor.compress(&pad_to_block_multiple(image), self.format)
-            }
-            CompressorBackend::Mipmap(_) => {
-                unreachable!("compress_image called with MipmapCompressor backend")
-            }
+    /// The slot of the next level, `width` x `height`.
+    pub(crate) fn next(&mut self, width: u32, height: u32) -> Result<&mut [u8], DdsError> {
+        let (index, offset, total) = (self.levels, self.offset, self.payload.len());
+        let len = layout::level_len(width, height, self.format);
+        let slot = self.payload.get_mut(offset..offset + len).ok_or_else(|| {
+            DdsError::CompressionFailed(format!(
+                "level {index} ({width}x{height}) runs past the {total}-byte payload at {offset}"
+            ))
+        })?;
+        self.offset += len;
+        self.levels += 1;
+        Ok(slot)
+    }
+
+    /// Levels handed out so far.
+    pub(crate) fn written(&self) -> usize {
+        self.levels
+    }
+
+    /// Whether the levels handed out fill the payload exactly.
+    pub(crate) fn finish(&self) -> Result<(), DdsError> {
+        let (offset, total) = (self.offset, self.payload.len());
+        if offset != total {
+            return Err(DdsError::CompressionFailed(format!(
+                "the mipmap chain filled {offset} of the {total}-byte payload"
+            )));
         }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dds::compressor::tests::varied;
+    use crate::dds::mipmap::MipmapGenerator;
+    use crate::dds::{compress_level, IspcCompressor, SoftwareCompressor};
 
     #[test]
     fn test_encoder_new() {
@@ -355,17 +569,44 @@ mod tests {
     }
 
     #[test]
-    fn test_encode_4x4_bc3() {
-        let image = RgbaImage::new(4, 4);
-        let encoder = DdsEncoder::new(DdsFormat::BC3).without_mipmaps();
+    fn encode_rejects_unsupported_format() {
+        let result = DdsEncoder::new(DdsFormat::BC3).encode(RgbaImage::new(4, 4));
+        assert!(matches!(result, Err(DdsError::UnsupportedFormat(_))));
+    }
 
-        let result = encoder.encode(image);
-        assert!(result.is_ok());
+    #[test]
+    fn encode_rejects_unsupported_format_before_the_mipmap_backend_runs() {
+        /// A backend that records whether it was asked to do any work.
+        struct Recording(std::sync::atomic::AtomicBool);
+        impl MipmapCompressor for Recording {
+            fn compress_mipmap_chain(
+                &self,
+                _image: RgbaImage,
+                _format: DdsFormat,
+                _mipmap_count: usize,
+                output: Vec<u8>,
+            ) -> Result<ChainOutcome, DdsError> {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(ChainOutcome::Compressed(output))
+            }
+            fn name(&self) -> &str {
+                "recording"
+            }
+        }
 
-        let dds = result.unwrap();
+        let backend = Arc::new(Recording(std::sync::atomic::AtomicBool::new(false)));
+        let result = DdsEncoder::new(DdsFormat::BC3)
+            .with_mipmap_compressor(
+                Arc::clone(&backend) as Arc<dyn MipmapCompressor>,
+                Arc::new(IspcCompressor),
+            )
+            .encode(RgbaImage::new(256, 256));
 
-        // Header (128) + 1 block (16) = 144 bytes
-        assert_eq!(dds.len(), 128 + 16);
+        assert!(matches!(result, Err(DdsError::UnsupportedFormat(_))));
+        assert!(
+            !backend.0.load(std::sync::atomic::Ordering::SeqCst),
+            "the backend must not be reached for an unsupported format"
+        );
     }
 
     #[test]
@@ -397,20 +638,6 @@ mod tests {
         // Sizes: 32768 + 8192 + 2048 + 512 + 128 = 43648
         // Total: 128 + 43648 = 43776
         assert_eq!(dds.len(), 43776);
-    }
-
-    #[test]
-    fn test_encode_empty_mipmap_chain() {
-        let encoder = DdsEncoder::new(DdsFormat::BC1);
-        let mipmaps: Vec<RgbaImage> = vec![];
-
-        let result = encoder.encode_with_mipmaps(&mipmaps);
-        assert!(result.is_err());
-
-        match result {
-            Err(DdsError::InvalidMipmapChain(_)) => {}
-            _ => panic!("Expected InvalidMipmapChain error"),
-        }
     }
 
     #[test]
@@ -463,39 +690,6 @@ mod tests {
     }
 
     #[test]
-    fn test_compress_image_4x4() {
-        let image = RgbaImage::new(4, 4);
-        let encoder = DdsEncoder::new(DdsFormat::BC1);
-
-        let compressed = encoder.compress_image(&image).unwrap();
-
-        // 4×4 = 1 block, BC1 = 8 bytes
-        assert_eq!(compressed.len(), 8);
-    }
-
-    #[test]
-    fn test_compress_image_256x256_bc1() {
-        let image = RgbaImage::new(256, 256);
-        let encoder = DdsEncoder::new(DdsFormat::BC1);
-
-        let compressed = encoder.compress_image(&image).unwrap();
-
-        // 256×256 = 64×64 blocks, each 8 bytes = 32768
-        assert_eq!(compressed.len(), 32768);
-    }
-
-    #[test]
-    fn test_compress_image_256x256_bc3() {
-        let image = RgbaImage::new(256, 256);
-        let encoder = DdsEncoder::new(DdsFormat::BC3);
-
-        let compressed = encoder.compress_image(&image).unwrap();
-
-        // 256×256 = 64×64 blocks, each 16 bytes = 65536
-        assert_eq!(compressed.len(), 65536);
-    }
-
-    #[test]
     fn test_encode_non_power_of_2() {
         // DDS can handle non-power-of-2 dimensions
         let image = RgbaImage::new(100, 100);
@@ -537,12 +731,20 @@ mod tests {
 
     #[test]
     fn test_fused_encode_matches_pregenerated() {
-        let image = RgbaImage::new(256, 256);
-        let encoder = DdsEncoder::new(DdsFormat::BC1).with_mipmap_count(5);
+        let image = RgbaImage::from_fn(256, 256, |x, y| {
+            image::Rgba([x as u8, y as u8, (x ^ y) as u8, 255])
+        });
+        let encoder = DdsEncoder::new(DdsFormat::BC1)
+            .with_compressor(Arc::new(crate::dds::IspcCompressor))
+            .with_mipmap_count(5);
 
-        // Generate expected output via the pre-generated path
-        let mipmaps = MipmapGenerator::generate_chain_with_count(&image, 5);
-        let expected = encoder.encode_with_mipmaps(&mipmaps).unwrap();
+        // Expected: the header, then each level of a pre-generated chain.
+        let mut expected = DdsHeader::new(256, 256, 5, DdsFormat::BC1).to_bytes();
+        for level in MipmapGenerator::generate_chain_with_count(&image, 5) {
+            let blocks =
+                compress_level(&crate::dds::IspcCompressor, &level, DdsFormat::BC1).unwrap();
+            expected.extend_from_slice(&blocks);
+        }
 
         // Fused pipeline should produce identical bytes
         let result = encoder.encode(image).unwrap();
@@ -563,11 +765,13 @@ mod tests {
                 image: RgbaImage,
                 format: DdsFormat,
                 mipmap_count: usize,
-            ) -> Result<Vec<u8>, DdsError> {
+                mut output: Vec<u8>,
+            ) -> Result<ChainOutcome, DdsError> {
                 assert_eq!(image.dimensions(), (256, 256));
                 assert_eq!(format, DdsFormat::BC1);
                 assert_eq!(mipmap_count, 5);
-                Ok(self.expected_bc1_data.clone())
+                output[crate::dds::layout::HEADER_LEN..].copy_from_slice(&self.expected_bc1_data);
+                Ok(ChainOutcome::Compressed(output))
             }
 
             fn name(&self) -> &str {
@@ -587,7 +791,7 @@ mod tests {
 
         let encoder = DdsEncoder::new(DdsFormat::BC1)
             .with_mipmap_count(5)
-            .with_mipmap_compressor(Arc::new(compressor));
+            .with_mipmap_compressor(Arc::new(compressor), Arc::new(IspcCompressor));
 
         let image = RgbaImage::new(256, 256);
         let result = encoder.encode(image).unwrap();
@@ -615,14 +819,17 @@ mod tests {
                 image: RgbaImage,
                 format: DdsFormat,
                 mipmap_count: usize,
-            ) -> Result<Vec<u8>, DdsError> {
+                mut output: Vec<u8>,
+            ) -> Result<ChainOutcome, DdsError> {
                 let sw = SoftwareCompressor;
-                let mut output = Vec::new();
-                for level in MipmapStream::new(image, mipmap_count) {
-                    let compressed = sw.compress(&level, format)?;
-                    output.extend_from_slice(&compressed);
+                let mut offset = crate::dds::layout::HEADER_LEN;
+                let mut levels = MipmapStream::new(image, mipmap_count);
+                while let Some(level) = levels.next_level() {
+                    let compressed = sw.compress(level, format)?;
+                    output[offset..offset + compressed.len()].copy_from_slice(&compressed);
+                    offset += compressed.len();
                 }
-                Ok(output)
+                Ok(ChainOutcome::Compressed(output))
             }
 
             fn name(&self) -> &str {
@@ -641,11 +848,88 @@ mod tests {
         // MipmapCompressor path (backend-owned pipeline)
         let mipmap_encoder = DdsEncoder::new(DdsFormat::BC1)
             .with_mipmap_count(5)
-            .with_mipmap_compressor(Arc::new(SoftwareMipmapCompressor));
+            .with_mipmap_compressor(Arc::new(SoftwareMipmapCompressor), Arc::new(IspcCompressor));
         let mipmap_result = mipmap_encoder.encode(image).unwrap();
 
         // Byte-for-byte parity
         assert_eq!(image_result, mipmap_result);
+    }
+
+    // =========================================================================
+    // The fallback for images a mipmap backend hands back (#420)
+    // =========================================================================
+
+    /// A backend that hands every image back, counting them.
+    struct HandsBack(std::sync::atomic::AtomicUsize);
+
+    impl MipmapCompressor for HandsBack {
+        fn compress_mipmap_chain(
+            &self,
+            image: RgbaImage,
+            _format: DdsFormat,
+            _mipmap_count: usize,
+            _output: Vec<u8>,
+        ) -> Result<ChainOutcome, DdsError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ChainOutcome::Returned {
+                image,
+                reason: "GPU worker panicked: test".to_string(),
+            })
+        }
+
+        fn name(&self) -> &str {
+            "hands-back"
+        }
+    }
+
+    /// A returned image is encoded by the fallback, byte for byte what
+    /// that compressor alone produces, for every shape and level count:
+    /// the same in-place loop, the same header.
+    #[test]
+    fn a_returned_image_is_the_fallbacks_encode_byte_for_byte() {
+        let backend = Arc::new(HandsBack(Default::default()));
+        let mut asked = 0;
+        for kernel in cpu_kernels() {
+            for (w, h) in SHAPES {
+                for requested in REQUESTS {
+                    let image = varied(w, h);
+                    let expected = encoder_for(&kernel, requested)
+                        .encode(image.clone())
+                        .unwrap();
+                    let encoder = DdsEncoder::new(DdsFormat::BC1).with_mipmap_compressor(
+                        Arc::clone(&backend) as Arc<dyn MipmapCompressor>,
+                        Arc::clone(&kernel),
+                    );
+                    let encoder = match requested {
+                        None => encoder,
+                        Some(count) => encoder.with_mipmap_count(count as usize),
+                    };
+                    let dds = encoder.encode(image).unwrap();
+                    asked += 1;
+                    assert_eq!(dds, expected, "{} {w}x{h} {requested:?}", kernel.name());
+                    assert_eq!(dds.capacity(), dds.len(), "one buffer at the file's size");
+                }
+            }
+        }
+        assert_eq!(
+            backend.0.load(std::sync::atomic::Ordering::SeqCst),
+            asked,
+            "the backend was asked first every time"
+        );
+    }
+
+    /// The production tile through the ISPC fallback.
+    #[test]
+    fn a_returned_4096_tile_is_the_ispc_encode() {
+        let ispc: Arc<dyn ImageCompressor> = Arc::new(IspcCompressor);
+        let image = varied(4096, 4096);
+        let expected = encoder_for(&ispc, None).encode(image.clone()).unwrap();
+        let dds = DdsEncoder::new(DdsFormat::BC1)
+            .with_mipmap_compressor(Arc::new(HandsBack(Default::default())), ispc)
+            .encode(image)
+            .unwrap();
+        assert_eq!(dds.len(), 11_184_952);
+        assert!(dds == expected, "the bytes differ");
     }
 
     // =========================================================================
@@ -781,32 +1065,296 @@ mod tests {
         assert_eq!(walk_payload(&dds, 4096, 4096, 8).len(), 3);
     }
 
+    // =========================================================================
+    // One buffer of the file's exact size, each level compressed into its
+    // place (#393)
+    // =========================================================================
+
+    /// The encoder as it was before #393, kept as the reference the in-place
+    /// encode must match byte for byte: the header, then each level
+    /// compressed to a buffer of its own and appended to a growing one.
+    fn encode_by_appending(
+        kernel: &dyn ImageCompressor,
+        image: RgbaImage,
+        requested: Option<u32>,
+    ) -> Vec<u8> {
+        let (width, height) = image.dimensions();
+        let count = layout::chain_levels(width, height, requested);
+        let mut output = DdsHeader::new(width, height, count, DdsFormat::BC1).to_bytes();
+        let mut levels = MipmapStream::new(image, count as usize);
+        while let Some(level) = levels.next_level() {
+            output.extend_from_slice(&compress_level(kernel, level, DdsFormat::BC1).unwrap());
+        }
+        output
+    }
+
+    /// An encoder on `kernel` asked for `requested` levels, `None` being the
+    /// full chain.
+    fn encoder_for(kernel: &Arc<dyn ImageCompressor>, requested: Option<u32>) -> DdsEncoder {
+        let encoder = DdsEncoder::new(DdsFormat::BC1).with_compressor(Arc::clone(kernel));
+        match requested {
+            None => encoder,
+            Some(count) => encoder.with_mipmap_count(count as usize),
+        }
+    }
+
+    fn cpu_kernels() -> [Arc<dyn ImageCompressor>; 2] {
+        [Arc::new(IspcCompressor), Arc::new(SoftwareCompressor)]
+    }
+
+    /// Tiny, odd, non-square and block-aligned sizes: every way a chain can
+    /// end (at 1 x 1, at 4 x 1, below a block) and levels that need padding.
+    const SHAPES: [(u32, u32); 11] = [
+        (1, 1),
+        (2, 2),
+        (3, 5),
+        (4, 4),
+        (7, 3),
+        (8, 2),
+        (5, 5),
+        (33, 17),
+        (64, 16),
+        (100, 100),
+        (256, 256),
+    ];
+
+    /// Full chain, one level, a short chain and a request past the chain.
+    const REQUESTS: [Option<u32>; 5] = [None, Some(1), Some(2), Some(3), Some(99)];
+
     #[test]
-    fn test_sub_block_levels_compress_to_one_block() {
-        // 2x2 and 1x1 are smaller than a BC1 block but must still emit one
-        // whole 8-byte block each. This is what padding to the block size
-        // guarantees across every compressor backend.
-        for (w, h) in [(4u32, 4u32), (2, 2), (1, 1)] {
-            let compressed = crate::dds::SoftwareCompressor
-                .compress(
-                    &pad_to_block_multiple(&RgbaImage::new(w, h)),
-                    DdsFormat::BC1,
-                )
-                .unwrap();
-            assert_eq!(compressed.len(), 8, "{}x{} must be one BC1 block", w, h);
+    fn encode_is_the_appended_levels_byte_for_byte() {
+        for kernel in cpu_kernels() {
+            for (w, h) in SHAPES {
+                for requested in REQUESTS {
+                    let image = varied(w, h);
+                    let expected = encode_by_appending(kernel.as_ref(), image.clone(), requested);
+                    let dds = encoder_for(&kernel, requested).encode(image).unwrap();
+                    assert_eq!(dds, expected, "{} {w}x{h} {requested:?}", kernel.name());
+                }
+            }
         }
     }
 
     #[test]
-    fn test_bc3_full_chain_size() {
-        // BC3 uses 16-byte blocks; the same tail rule applies.
-        let dds = DdsEncoder::new(DdsFormat::BC3)
-            .with_compressor(Arc::new(crate::dds::SoftwareCompressor))
-            .encode(RgbaImage::new(256, 256))
-            .unwrap();
+    fn encode_without_mipmaps_is_the_first_level_byte_for_byte() {
+        for kernel in cpu_kernels() {
+            for (w, h) in SHAPES {
+                let image = varied(w, h);
+                let expected = encode_by_appending(kernel.as_ref(), image.clone(), Some(1));
+                let dds = DdsEncoder::new(DdsFormat::BC1)
+                    .with_compressor(Arc::clone(&kernel))
+                    .without_mipmaps()
+                    .encode(image)
+                    .unwrap();
+                assert_eq!(dds, expected, "{} {w}x{h}", kernel.name());
+            }
+        }
+    }
 
-        let levels = walk_payload(&dds, 256, 256, 16);
-        assert_eq!(levels.len(), 9);
-        assert_eq!(*levels.last().unwrap(), (1, 1));
+    #[test]
+    fn a_4096_tile_is_the_appended_levels_byte_for_byte() {
+        // The production tile, full chain and an explicit count, through ISPC.
+        let ispc: Arc<dyn ImageCompressor> = Arc::new(IspcCompressor);
+        let image = varied(4096, 4096);
+        for requested in [None, Some(5)] {
+            let expected = encode_by_appending(ispc.as_ref(), image.clone(), requested);
+            let dds = encoder_for(&ispc, requested).encode(image.clone()).unwrap();
+            assert_eq!(dds.len(), expected.len(), "{requested:?}");
+            assert!(dds == expected, "{requested:?}: the bytes differ");
+        }
+    }
+
+    /// The levels of a `size` x `size` chain, largest first.
+    fn chain(size: u32, count: usize) -> MipmapStream {
+        MipmapStream::new(varied(size, size), count)
+    }
+
+    #[test]
+    fn a_chain_that_ends_before_the_payload_is_an_error() {
+        // Sized for three levels, given two: the header would declare a
+        // level the payload holds only as zeros.
+        let mut payload = vec![0; layout::chain_len(16, 16, 3, DdsFormat::BC1)];
+        let result =
+            compress_chain_into(&IspcCompressor, chain(16, 2), DdsFormat::BC1, &mut payload);
+        assert!(
+            matches!(result, Err(DdsError::CompressionFailed(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_chain_past_the_payload_is_an_error_not_a_panic() {
+        for given in [2, 3] {
+            let mut payload = vec![0; layout::chain_len(16, 16, 1, DdsFormat::BC1)];
+            let result = compress_chain_into(
+                &IspcCompressor,
+                chain(16, given),
+                DdsFormat::BC1,
+                &mut payload,
+            );
+            assert!(
+                matches!(result, Err(DdsError::CompressionFailed(_))),
+                "{given} levels: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_chain_that_fills_the_payload_is_its_levels_in_order() {
+        let mut payload = vec![0; layout::chain_len(16, 16, 3, DdsFormat::BC1)];
+        compress_chain_into(&IspcCompressor, chain(16, 3), DdsFormat::BC1, &mut payload).unwrap();
+        let mut levels = chain(16, 3);
+        let mut expected = Vec::new();
+        while let Some(level) = levels.next_level() {
+            expected.extend(compress_level(&IspcCompressor, level, DdsFormat::BC1).unwrap());
+        }
+        assert_eq!(payload, expected);
+    }
+
+    #[test]
+    fn an_encoded_tile_has_no_spare_capacity() {
+        // `Bytes::from` adopts a Vec's whole allocation, so spare capacity
+        // stays with the tile in the memory cache and on its way to the DDS
+        // disk cache and FUSE, and counts in the `mmap_mb` telemetry: a
+        // full 4096 tile grown by appending held 16,777,472 bytes for
+        // 11,184,952.
+        let ispc: Arc<dyn ImageCompressor> = Arc::new(IspcCompressor);
+        let tile = encoder_for(&ispc, None).encode(varied(4096, 4096)).unwrap();
+        assert_eq!(tile.len(), 11_184_952);
+        assert_eq!(tile.capacity(), tile.len());
+
+        for kernel in cpu_kernels() {
+            for (w, h) in SHAPES {
+                for requested in REQUESTS {
+                    let dds = encoder_for(&kernel, requested)
+                        .encode(varied(w, h))
+                        .unwrap();
+                    assert_eq!(
+                        dds.capacity(),
+                        dds.len(),
+                        "{} {w}x{h} {requested:?}",
+                        kernel.name()
+                    );
+                }
+                let single = DdsEncoder::new(DdsFormat::BC1)
+                    .with_compressor(Arc::clone(&kernel))
+                    .without_mipmaps()
+                    .encode(varied(w, h))
+                    .unwrap();
+                assert_eq!(single.capacity(), single.len(), "{} {w}x{h}", kernel.name());
+            }
+        }
+    }
+
+    /// Minor page faults this thread has taken so far; 0 off Linux.
+    fn minor_faults() -> i64 {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: getrusage only writes the rusage it is given, and an
+            // all-zero rusage is a valid value of that plain C struct.
+            let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+            unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) };
+            usage.ru_minflt
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    }
+
+    /// Release-build timing of a 4096 x 4096 noise tile, full chain, through
+    /// `DdsEncoder` with ISPC, against the encoder before #393
+    /// (`encode_by_appending`, which takes the same page faults as that
+    /// encoder did), single thread. The two alternate run by run so both see
+    /// the same machine load; the source is cloned outside the timed region
+    /// and the output dropped outside it. Page faults per encode are the
+    /// deterministic part of the difference.
+    ///
+    /// Run it with glibc pinned as the service pins it (#227), or every
+    /// buffer is recycled from an arena and the difference hides: `env
+    /// MALLOC_MMAP_THRESHOLD_=1048576 MALLOC_ARENA_MAX=4 cargo test --release
+    /// -p xearthlayer --lib time_a_4096_tile_encode -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn time_a_4096_tile_encode() {
+        const RUNS: usize = 41;
+        let source = varied(4096, 4096);
+        let ispc: Arc<dyn ImageCompressor> = Arc::new(IspcCompressor);
+        let encoder = encoder_for(&ispc, None);
+
+        let run = |encode: &dyn Fn(RgbaImage) -> Vec<u8>| {
+            let image = source.clone();
+            let faults = minor_faults();
+            let started = std::time::Instant::now();
+            let dds = encode(image);
+            let elapsed = started.elapsed();
+            let faults = minor_faults() - faults;
+            let capacity = dds.capacity();
+            drop(std::hint::black_box(dds));
+            (elapsed, faults, capacity)
+        };
+        let appending = |image: RgbaImage| encode_by_appending(ispc.as_ref(), image, None);
+        let in_place = |image: RgbaImage| encoder.encode(image).unwrap();
+
+        let mut before = Vec::with_capacity(RUNS);
+        let mut after = Vec::with_capacity(RUNS);
+        for _ in 0..RUNS {
+            before.push(run(&appending));
+            after.push(run(&in_place));
+        }
+        let summary = |runs: &[(std::time::Duration, i64, usize)]| {
+            let mut times: Vec<_> = runs.iter().map(|r| r.0).collect();
+            let mut faults: Vec<_> = runs.iter().map(|r| r.1).collect();
+            times.sort();
+            faults.sort();
+            format!(
+                "median {:.2?} (min {:.2?}, max {:.2?}), {} page faults, capacity {} bytes",
+                times[RUNS / 2],
+                times[0],
+                times[RUNS - 1],
+                faults[RUNS / 2],
+                runs[0].2
+            )
+        };
+        println!(
+            "4096 tile, ISPC, full chain, {RUNS} runs each: appending {}; DdsEncoder {}",
+            summary(&before),
+            summary(&after)
+        );
+    }
+
+    // =========================================================================
+    // Level slots (#393, #423)
+    // =========================================================================
+
+    /// Given a payload and a chain of levels, each level's slot follows the
+    /// ones before it, and a chain that fills it exactly finishes.
+    #[test]
+    fn level_slots_follow_one_another_and_a_full_chain_finishes() {
+        let len = crate::dds::layout::chain_len(8, 8, 4, DdsFormat::BC1);
+        let mut payload = vec![0u8; len];
+        let mut slots = LevelSlots::new(&mut payload, DdsFormat::BC1);
+        for (w, h, bytes) in [(8, 8, 32), (4, 4, 8), (2, 2, 8), (1, 1, 8)] {
+            assert_eq!(slots.next(w, h).unwrap().len(), bytes, "{w}x{h}");
+        }
+        assert_eq!(slots.written(), 4);
+        assert!(slots.finish().is_ok());
+    }
+
+    /// A level past the payload's end, and a chain that leaves part of it
+    /// unwritten, are errors, never a file.
+    #[test]
+    fn level_slots_refuse_an_overrun_and_a_short_chain() {
+        let mut payload = vec![0u8; 40];
+        let mut slots = LevelSlots::new(&mut payload, DdsFormat::BC1);
+        slots.next(8, 8).unwrap();
+        assert!(slots.finish().is_err(), "32 of 40 bytes");
+        slots.next(4, 4).unwrap();
+        assert!(slots.finish().is_ok());
+        let overrun = slots.next(4, 4).unwrap_err().to_string();
+        assert!(
+            overrun.contains("runs past the 40-byte payload"),
+            "{overrun}"
+        );
     }
 }

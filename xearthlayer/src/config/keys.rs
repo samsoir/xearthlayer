@@ -10,7 +10,6 @@ use thiserror::Error;
 use super::file::ConfigFile;
 use super::parser::expand_tilde;
 use super::size::{format_size, parse_size};
-use crate::dds::DdsFormat;
 
 /// Display value used in place of any [`ConfigKey::is_sensitive`] value
 /// when the call site has no business showing the raw secret (notably
@@ -54,7 +53,6 @@ pub enum ConfigKey {
     CacheDdsDiskRatio,
 
     // Texture settings
-    TextureFormat,
     TextureCompressor,
     TextureGpuDevice,
 
@@ -119,6 +117,9 @@ pub enum ConfigKey {
 
     // Terminal dashboard settings
     TuiSymbols,
+
+    // Network settings
+    NetworkConnections,
 }
 
 impl FromStr for ConfigKey {
@@ -138,7 +139,6 @@ impl FromStr for ConfigKey {
             "cache.disk_size" => Ok(ConfigKey::CacheDiskSize),
             "cache.dds_disk_ratio" => Ok(ConfigKey::CacheDdsDiskRatio),
 
-            "texture.format" => Ok(ConfigKey::TextureFormat),
             "texture.compressor" => Ok(ConfigKey::TextureCompressor),
             "texture.gpu_device" => Ok(ConfigKey::TextureGpuDevice),
 
@@ -189,6 +189,7 @@ impl FromStr for ConfigKey {
             "fuse.congestion_threshold" => Ok(ConfigKey::FuseCongestionThreshold),
             "night.enabled" => Ok(ConfigKey::NightEnabled),
             "tui.symbols" => Ok(ConfigKey::TuiSymbols),
+            "network.connections" => Ok(ConfigKey::NetworkConnections),
             "night.brightness" => Ok(ConfigKey::NightBrightness),
 
             _ => Err(ConfigKeyError::UnknownKey(s.to_string())),
@@ -209,7 +210,6 @@ impl ConfigKey {
             ConfigKey::CacheMemorySize => "cache.memory_size",
             ConfigKey::CacheDiskSize => "cache.disk_size",
             ConfigKey::CacheDdsDiskRatio => "cache.dds_disk_ratio",
-            ConfigKey::TextureFormat => "texture.format",
             ConfigKey::TextureCompressor => "texture.compressor",
             ConfigKey::TextureGpuDevice => "texture.gpu_device",
             ConfigKey::GenerationThreads => "generation.threads",
@@ -254,6 +254,7 @@ impl ConfigKey {
             ConfigKey::FuseCongestionThreshold => "fuse.congestion_threshold",
             ConfigKey::NightEnabled => "night.enabled",
             ConfigKey::TuiSymbols => "tui.symbols",
+            ConfigKey::NetworkConnections => "network.connections",
             ConfigKey::NightBrightness => "night.brightness",
         }
     }
@@ -302,7 +303,6 @@ impl ConfigKey {
             ConfigKey::CacheMemorySize => format_size(config.cache.memory_size),
             ConfigKey::CacheDiskSize => format_size(config.cache.disk_size),
             ConfigKey::CacheDdsDiskRatio => config.cache.dds_disk_ratio.to_string(),
-            ConfigKey::TextureFormat => config.texture.format.to_string().to_lowercase(),
             ConfigKey::TextureCompressor => config.texture.compressor.clone(),
             ConfigKey::TextureGpuDevice => config.texture.gpu_device.clone(),
             ConfigKey::GenerationThreads => config.generation.threads.to_string(),
@@ -386,6 +386,7 @@ impl ConfigKey {
             ConfigKey::FuseCongestionThreshold => config.fuse.congestion_threshold.to_string(),
             ConfigKey::NightEnabled => config.night.enabled.to_string(),
             ConfigKey::TuiSymbols => config.tui.symbols.clone(),
+            ConfigKey::NetworkConnections => config.network.connections.to_string(),
             ConfigKey::NightBrightness => config.night.brightness.to_string(),
         }
     }
@@ -432,13 +433,6 @@ impl ConfigKey {
             }
             ConfigKey::CacheDdsDiskRatio => {
                 config.cache.dds_disk_ratio = value.parse().unwrap();
-            }
-            ConfigKey::TextureFormat => {
-                config.texture.format = match value.to_lowercase().as_str() {
-                    "bc1" => DdsFormat::BC1,
-                    "bc3" => DdsFormat::BC3,
-                    _ => DdsFormat::BC1, // Validation prevents this
-                };
             }
             ConfigKey::TextureCompressor => {
                 config.texture.compressor = value.to_lowercase();
@@ -572,6 +566,11 @@ impl ConfigKey {
             ConfigKey::TuiSymbols => {
                 config.tui.symbols = value.to_lowercase();
             }
+
+            // Network settings
+            ConfigKey::NetworkConnections => {
+                config.network.connections = value.parse().unwrap();
+            }
         }
     }
 
@@ -583,6 +582,15 @@ impl ConfigKey {
                 key: self.name().to_string(),
                 reason,
             })
+    }
+
+    /// Whether this key's value must lie in a numeric range. Such a key is
+    /// held to its range when `config.ini` is read, by the same rule
+    /// [`ConfigKey::validate`] applies to `config set`, because the code that
+    /// uses it assumes the range (#401: a `cache.dds_disk_ratio` above 1.0
+    /// overflowed the disk budgets).
+    pub fn is_range_checked(&self) -> bool {
+        self.specification().is_range()
     }
 
     /// Get the validation specification for this key.
@@ -599,7 +607,6 @@ impl ConfigKey {
             ConfigKey::CacheMemorySize => Box::new(SizeSpec),
             ConfigKey::CacheDiskSize => Box::new(SizeSpec),
             ConfigKey::CacheDdsDiskRatio => Box::new(FloatRangeSpec::new(0.0, 1.0)),
-            ConfigKey::TextureFormat => Box::new(OneOfSpec::new(&["bc1", "bc3"])),
             ConfigKey::TextureCompressor => Box::new(OneOfSpec::new(&["software", "ispc", "gpu"])),
             ConfigKey::TextureGpuDevice => Box::new(NonEmptyStringSpec),
             ConfigKey::GenerationThreads => Box::new(PositiveIntegerSpec),
@@ -648,6 +655,9 @@ impl ConfigKey {
             ConfigKey::NightEnabled => Box::new(BooleanSpec),
             ConfigKey::NightBrightness => Box::new(FloatRangeSpec::new(0.5, 1.5)),
             ConfigKey::TuiSymbols => Box::new(OneOfSpec::new(super::defaults::TUI_SYMBOLS_VALUES)),
+            ConfigKey::NetworkConnections => {
+                Box::new(OneOfSpec::new(super::network::NETWORK_CONNECTIONS_VALUES))
+            }
         }
     }
 
@@ -667,7 +677,6 @@ impl ConfigKey {
             ConfigKey::CacheMemorySize,
             ConfigKey::CacheDiskSize,
             ConfigKey::CacheDdsDiskRatio,
-            ConfigKey::TextureFormat,
             ConfigKey::TextureCompressor,
             ConfigKey::TextureGpuDevice,
             ConfigKey::GenerationThreads,
@@ -712,6 +721,8 @@ impl ConfigKey {
             ConfigKey::NightBrightness,
             // Terminal dashboard settings
             ConfigKey::TuiSymbols,
+            // Network settings
+            ConfigKey::NetworkConnections,
         ]
     }
 }
@@ -725,6 +736,12 @@ trait ValueSpecification {
     /// Check if the value satisfies this specification.
     /// Returns Ok(()) if valid, Err(reason) if invalid.
     fn is_satisfied_by(&self, value: &str) -> Result<(), String>;
+
+    /// Whether this is a numeric range, which the parser also enforces when
+    /// it reads `config.ini` (see [`ConfigKey::is_range_checked`]).
+    fn is_range(&self) -> bool {
+        false
+    }
 }
 
 /// Specification that accepts any string value.
@@ -807,6 +824,10 @@ impl IntegerRangeSpec {
 }
 
 impl ValueSpecification for IntegerRangeSpec {
+    fn is_range(&self) -> bool {
+        true
+    }
+
     fn is_satisfied_by(&self, value: &str) -> Result<(), String> {
         value
             .parse::<u64>()
@@ -837,6 +858,10 @@ impl FloatRangeSpec {
 }
 
 impl ValueSpecification for FloatRangeSpec {
+    fn is_range(&self) -> bool {
+        true
+    }
+
     fn is_satisfied_by(&self, value: &str) -> Result<(), String> {
         value
             .parse::<f64>()
@@ -960,6 +985,8 @@ mod tests {
             ConfigKey::PackagesLibraryUrl
         );
         assert!("invalid.key".parse::<ConfigKey>().is_err());
+        // Retired in #395: BC1 is the only format.
+        assert!("texture.format".parse::<ConfigKey>().is_err());
     }
 
     #[test]
@@ -1234,6 +1261,31 @@ mod tests {
         assert!(spec.is_satisfied_by("abc").is_err());
     }
 
+    /// `f64::from_str` accepts these spellings, so the range check alone
+    /// must keep them out (#401).
+    #[test]
+    fn float_range_spec_rejects_nan_and_infinities() {
+        let spec = FloatRangeSpec::new(0.0, 1.0);
+        for bad in ["NaN", "nan", "inf", "-inf", "infinity", "-infinity"] {
+            assert!(spec.is_satisfied_by(bad).is_err(), "{bad} must be rejected");
+        }
+    }
+
+    #[test]
+    fn config_set_rejects_a_non_finite_dds_disk_ratio() {
+        let mut config = ConfigFile::default();
+        for bad in ["NaN", "inf", "-inf", "1.5", "-0.1"] {
+            assert!(
+                ConfigKey::CacheDdsDiskRatio.set(&mut config, bad).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        assert_eq!(
+            config.cache.dds_disk_ratio,
+            crate::config::DEFAULT_DDS_DISK_RATIO
+        );
+    }
+
     #[test]
     fn test_config_key_takeoff_climb_ft_round_trip() {
         let mut config = ConfigFile::default();
@@ -1483,6 +1535,42 @@ mod tests {
             config.tui.symbols, "plain",
             "a rejected value changes nothing"
         );
+    }
+
+    #[test]
+    fn network_connections_parses_enumerates_and_validates() {
+        use crate::config::NetworkLevel;
+        assert_eq!(
+            "network.connections".parse::<ConfigKey>().unwrap(),
+            ConfigKey::NetworkConnections
+        );
+        assert!(ConfigKey::all().contains(&ConfigKey::NetworkConnections));
+        let mut config = ConfigFile::default();
+        assert_eq!(ConfigKey::NetworkConnections.get(&config), "high");
+        for value in ["max", "low", "high"] {
+            ConfigKey::NetworkConnections
+                .set(&mut config, value)
+                .unwrap();
+            assert_eq!(ConfigKey::NetworkConnections.get(&config), value);
+        }
+        ConfigKey::NetworkConnections
+            .set(&mut config, "LOW")
+            .unwrap();
+        assert_eq!(config.network.connections, NetworkLevel::Low);
+        assert!(ConfigKey::NetworkConnections
+            .set(&mut config, "medium")
+            .is_err());
+        assert_eq!(
+            config.network.connections,
+            NetworkLevel::Low,
+            "a rejected value changes nothing"
+        );
+    }
+
+    #[test]
+    fn fuse_macos_backend_is_no_longer_a_setting() {
+        // macOS mounts through macFUSE's FSKit backend only: nothing to choose.
+        assert!("fuse.macos_backend".parse::<ConfigKey>().is_err());
     }
 
     #[test]

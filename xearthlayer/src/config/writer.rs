@@ -107,9 +107,6 @@ disk_size = {}
 dds_disk_ratio = {}
 
 [texture]
-; DDS compression format: bc1 (smaller, opaque) or bc3 (larger, with alpha)
-; bc1 recommended for satellite imagery
-format = {}
 ; Texture compressor backend: software, ispc (SIMD), or gpu (wgpu)
 ; ispc is recommended for best CPU performance
 compressor = {}
@@ -255,6 +252,10 @@ brightness = {}
 ; Status pane symbols: auto, emoji or plain (default: auto).
 ; auto uses emoji when the terminal can draw them and plain symbols otherwise.
 symbols = {}
+
+[network]
+{help_network_connections}
+connections = {}
 "#,
         update_check,
         config.general.layout_version,
@@ -265,7 +266,6 @@ symbols = {}
         format_size(config.cache.memory_size),
         format_size(config.cache.disk_size),
         config.cache.dds_disk_ratio,
-        config.texture.format.to_string().to_lowercase(),
         config.texture.compressor,
         config.texture.gpu_device,
         config.generation.threads,
@@ -313,7 +313,10 @@ symbols = {}
         config.night.brightness,
         // Terminal dashboard settings
         config.tui.symbols,
+        // Network settings
+        config.network.connections,
         help_library_url = ini_comment(ConfigKey::PackagesLibraryUrl),
+        help_network_connections = ini_comment(ConfigKey::NetworkConnections),
         help_install_location = ini_comment(ConfigKey::PackagesInstallLocation),
         help_custom_scenery_path = ini_comment(ConfigKey::PackagesCustomSceneryPath),
         help_auto_install_overlays = ini_comment(ConfigKey::PackagesAutoInstallOverlays),

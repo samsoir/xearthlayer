@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use xearthlayer::config::{format_size, ControlPlaneSettings, TextureConfig};
+use xearthlayer::dds::DdsFormat;
 use xearthlayer::manager::LocalPackageStore;
 use xearthlayer::panic as panic_handler;
 use xearthlayer::service::{
@@ -12,7 +13,7 @@ use xearthlayer::service::{
 use xearthlayer::xplane::XPlaneEnvironment;
 use xearthlayer_package::PackageType;
 
-use super::common::{resolve_dds_format, resolve_provider, DdsCompression, ProviderType};
+use super::common::{resolve_provider, ProviderType};
 use crate::error::CliError;
 use crate::signals::{terminal_gone, Signal, SignalWatch};
 use crate::tui_app::{run_headless, run_tui, TuiAppConfig};
@@ -29,7 +30,6 @@ pub struct RunArgs {
     pub provider: Option<ProviderType>,
     pub google_api_key: Option<String>,
     pub mapbox_token: Option<String>,
-    pub dds_format: Option<DdsCompression>,
     pub timeout: Option<u64>,
     pub no_cache: bool,
     pub no_prefetch: bool,
@@ -38,7 +38,10 @@ pub struct RunArgs {
 
 /// Run the run command.
 pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
-    // Initialize panic handler early for crash cleanup
+    // Report every panic to stderr. The panic handler never unmounts (#418):
+    // the mount is removed only as the process ends, when this function
+    // unwinds and `orchestrator` drops (a panic on the dashboard's startup
+    // thread is carried to this thread first).
     panic_handler::init();
 
     // Every prerequisite below was verified before dispatch. Absence here is a
@@ -80,7 +83,6 @@ pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
         args.mapbox_token,
         config,
     )?;
-    let format = resolve_dds_format(args.dds_format, config);
     let chunk_request_timeout_secs =
         resolve_chunk_timeout_secs(args.timeout, config.executor.request_timeout_secs);
 
@@ -88,7 +90,8 @@ pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
     // Mipmap levels are left unset so the encoder emits the full chain for the
     // texture size — a truncated chain makes X-Plane clamp sampling and band
     // sloped terrain at grazing angles.
-    let texture_config = TextureConfig::new(format)
+    // BC1 is the only format XEarthLayer encodes (#395).
+    let texture_config = TextureConfig::new(DdsFormat::BC1)
         .with_compressor(config.texture.compressor.clone())
         .with_gpu_device(config.texture.gpu_device.clone());
     let dds_format = texture_config.format();
@@ -97,7 +100,6 @@ pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
     let use_tui = atty::is(atty::Stream::Stdout);
 
     let control_plane_settings = ControlPlaneSettings {
-        max_concurrent_jobs: config.control_plane.max_concurrent_jobs,
         stall_threshold_secs: config.control_plane.stall_threshold_secs,
         health_check_interval_secs: config.control_plane.health_check_interval_secs,
         semaphore_timeout_secs: config.control_plane.semaphore_timeout_secs,
@@ -108,7 +110,8 @@ pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
         .chunk_request_timeout_secs(chunk_request_timeout_secs)
         .chunk_max_retries(config.executor.max_retries)
         .prefetch_capacity_share(config.prefetch.capacity_share)
-        .cache_enabled(!args.no_cache)
+        .network_level(config.network.connections)
+        .disk_cache_enabled(!args.no_cache)
         .cache_directory(config.cache.directory.clone())
         .cache_memory_size(config.cache.memory_size)
         .cache_disk_size(config.cache.disk_size)
@@ -139,22 +142,23 @@ pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
         }
         println!();
 
-        // Print cache info
-        if !args.no_cache {
-            println!(
-                "Cache: {} memory, {} disk",
-                format_size(config.cache.memory_size),
-                format_size(config.cache.disk_size)
-            );
-        } else {
-            println!("Cache: Disabled");
-        }
+        println!(
+            "{}",
+            cache_banner(
+                config.cache.memory_size,
+                config.cache.disk_size,
+                args.no_cache
+            )
+        );
     }
 
     // Print prefetch status (details printed later after prefetcher starts)
-    let prefetch_enabled = config.prefetch.enabled && !args.no_prefetch;
-    if !use_tui && !prefetch_enabled {
-        println!("Prefetch: Disabled");
+    let prefetch_off =
+        prefetch_off_reason(config.prefetch.enabled, args.no_prefetch, args.no_cache);
+    if !use_tui {
+        if let Some(line) = prefetch_banner(prefetch_off) {
+            println!("{line}");
+        }
     }
     if !use_tui {
         println!();
@@ -172,6 +176,10 @@ pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
     );
     // X-World Pro (#213): preflight contributed the detection when
     // packages.xworld_pro is on; overlay consolidation leaves those continents out.
+    // The session's decision, not the file's: `--no-prefetch` and
+    // `--no-cache` turn prefetch off (before this, `--no-prefetch` reached
+    // only the banner and prefetch ran anyway).
+    orch_config.prefetch.enabled = prefetch_off.is_none();
     orch_config.xworld_pro = ctx
         .xworld_pro()
         .map(xearthlayer::xworld_pro::OverlayCoverage::from_detection);
@@ -182,6 +190,19 @@ pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
     // - MountManager with load monitor
     // - FUSE request analyzer (if prefetch enabled)
     // - APT aggregator (aircraft position provider)
+    // Signals stop the run cleanly (#314): SIGINT as before, and SIGTERM (a
+    // system shutdown, `kill`, a service manager) and SIGHUP (the terminal
+    // closed), which used to kill the process with the mount still up. Each
+    // raises the flag the dashboard and the headless loop poll. The watch
+    // starts before anything is mounted: started after the scenery index, a
+    // Ctrl+C in the seconds between the mount appearing and the front end
+    // starting got the default action, which killed the process and left the
+    // volume mounted with nothing serving it. A signal during startup is
+    // remembered, and the front end leaves at once and unmounts.
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let watch = SignalWatch::start_for_shutdown(Arc::clone(&shutdown))
+        .map_err(|e| CliError::Config(format!("Failed to set signal handler: {}", e)))?;
+
     let mut orchestrator = ServiceOrchestrator::start(orch_config.clone())
         .map_err(|e| CliError::Config(format!("Failed to start service orchestrator: {}", e)))?;
 
@@ -246,14 +267,6 @@ pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
         );
         println!();
     }
-
-    // Signals stop the run cleanly (#314): SIGINT as before, and SIGTERM (a
-    // system shutdown, `kill`, a service manager) and SIGHUP (the terminal
-    // closed), which used to kill the process with the mount still up. Each
-    // raises the flag the dashboard and the headless loop poll.
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let watch = SignalWatch::start_for_shutdown(Arc::clone(&shutdown))
-        .map_err(|e| CliError::Config(format!("Failed to set signal handler: {}", e)))?;
 
     let front_end = if use_tui {
         // TUI path: Start dashboard in Loading state, mount with progress, then start prefetcher
@@ -330,6 +343,52 @@ fn outcome(received: Option<Signal>, front_end_error: Option<CliError>) -> Resul
     }
 }
 
+/// Why prefetch does not run this session, or `None` when it does.
+///
+/// `--no-cache` turns it off as well: prefetch fills the disk cache ahead of
+/// the aircraft, and with the disk tiers off (#400) its tiles would reach only
+/// the memory tier, to be evicted long before they are flown over, while its
+/// regions were never confirmed.
+fn prefetch_off_reason(
+    config_enabled: bool,
+    no_prefetch: bool,
+    no_cache: bool,
+) -> Option<&'static str> {
+    if no_prefetch {
+        Some("--no-prefetch")
+    } else if no_cache {
+        Some("--no-cache: prefetched tiles would reach only the memory cache")
+    } else if !config_enabled {
+        Some("prefetch.enabled = false")
+    } else {
+        None
+    }
+}
+
+/// The banner's prefetch line when prefetch is off; nothing when it runs
+/// (its details are printed once it starts).
+fn prefetch_banner(off_reason: Option<&str>) -> Option<String> {
+    off_reason.map(|reason| format!("Prefetch: Disabled ({reason})"))
+}
+
+/// The banner's cache line. `--no-cache` turns off the disk tiers only (the
+/// memory tier always runs), so the line names what is still on and what is
+/// off rather than claiming caching is disabled (#400).
+fn cache_banner(memory_size: usize, disk_size: usize, no_cache: bool) -> String {
+    if no_cache {
+        format!(
+            "Cache: {} memory, disk caching off (--no-cache)",
+            format_size(memory_size)
+        )
+    } else {
+        format!(
+            "Cache: {} memory, {} disk",
+            format_size(memory_size),
+            format_size(disk_size)
+        )
+    }
+}
+
 /// Resolve the per-chunk HTTP timeout from the `--timeout` flag and config.
 ///
 /// The flag wins when given, otherwise `executor.request_timeout_secs` applies.
@@ -345,6 +404,58 @@ fn resolve_chunk_timeout_secs(flag: Option<u64>, configured: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cache_line_names_both_tiers() {
+        let gb = 1024 * 1024 * 1024;
+        assert_eq!(
+            cache_banner(2 * gb, 40 * gb, false),
+            "Cache: 2 GB memory, 40 GB disk"
+        );
+    }
+
+    #[test]
+    fn prefetch_runs_only_when_the_config_enables_it_and_no_flag_stops_it() {
+        assert_eq!(prefetch_off_reason(true, false, false), None);
+        assert_eq!(
+            prefetch_off_reason(false, false, false),
+            Some("prefetch.enabled = false")
+        );
+        // --no-prefetch reached only the banner, so prefetch kept running.
+        assert_eq!(
+            prefetch_off_reason(true, true, false),
+            Some("--no-prefetch")
+        );
+    }
+
+    /// Prefetch fills the disk cache ahead of the aircraft. With the disk
+    /// tiers off (#400) its tiles reach only the memory tier, where they are
+    /// evicted long before they are flown over, and its regions are never
+    /// confirmed.
+    #[test]
+    fn no_cache_turns_prefetch_off() {
+        assert!(prefetch_off_reason(true, false, true)
+            .is_some_and(|reason| reason.contains("--no-cache")));
+    }
+
+    #[test]
+    fn the_prefetch_line_names_why_it_is_off() {
+        assert_eq!(prefetch_banner(None), None);
+        assert_eq!(
+            prefetch_banner(Some("--no-prefetch")).as_deref(),
+            Some("Prefetch: Disabled (--no-prefetch)")
+        );
+    }
+
+    /// #400: `--no-cache` turns off the disk tiers only, and the line says so.
+    #[test]
+    fn the_cache_line_says_disk_caching_is_off() {
+        let gb = 1024 * 1024 * 1024;
+        assert_eq!(
+            cache_banner(2 * gb, 40 * gb, true),
+            "Cache: 2 GB memory, disk caching off (--no-cache)"
+        );
+    }
 
     #[test]
     fn chunk_timeout_falls_back_to_the_configured_value() {

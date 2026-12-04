@@ -165,8 +165,14 @@ pub enum MetricEvent {
         is_fuse: bool,
     },
 
-    /// A job started executing.
+    /// The executor admitted a job and started running it (either lane).
+    /// Paired with [`JobFinished`](Self::JobFinished); together they count
+    /// `jobs_active` (#368).
     JobStarted,
+
+    /// A job the executor started left it: done, failed, killed, or
+    /// cancelled at shutdown.
+    JobFinished,
 
     /// A job completed execution.
     JobCompleted {
@@ -201,6 +207,11 @@ pub enum MetricEvent {
         /// Time taken in microseconds.
         duration_us: u64,
     },
+
+    /// A DDS encode ended without a result: the encoder returned an error or
+    /// panicked, or its task was dropped while waiting for it. Ends the
+    /// encode in `encodes_active` and counts nothing as encoded (#385).
+    EncodeFailed,
 
     // =========================================================================
     // Assembly Events
@@ -385,11 +396,13 @@ impl MetricEvent {
             Self::MemCacheWriteCompleted => "mem_cache_write_completed",
             Self::JobSubmitted { .. } => "job_submitted",
             Self::JobStarted => "job_started",
+            Self::JobFinished => "job_finished",
             Self::JobCompleted { .. } => "job_completed",
             Self::JobCoalesced => "job_coalesced",
             Self::JobTimedOut { .. } => "job_timed_out",
             Self::EncodeStarted => "encode_started",
             Self::EncodeCompleted { .. } => "encode_completed",
+            Self::EncodeFailed => "encode_failed",
             Self::AssemblyCompleted { .. } => "assembly_completed",
             Self::FuseTileServed => "fuse_tile_served",
             Self::FuseRead { .. } => "fuse_read",

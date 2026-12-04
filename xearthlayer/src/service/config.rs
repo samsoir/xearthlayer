@@ -20,17 +20,17 @@ pub const DEFAULT_GC_INTERVAL_SECS: u64 = 60;
 /// let config = ServiceConfig::builder()
 ///     .texture(TextureConfig::new(DdsFormat::BC1).with_mipmap_count(5))
 ///     .chunk_request_timeout_secs(10)
-///     .cache_enabled(true)
+///     .disk_cache_enabled(true)
 ///     .build();
 ///
-/// assert!(config.cache_enabled());
+/// assert!(config.disk_cache_enabled());
 /// ```
 #[derive(Debug, Clone)]
 pub struct ServiceConfig {
     /// Texture encoding configuration
     texture: TextureConfig,
-    /// Whether caching is enabled
-    cache_enabled: bool,
+    /// Whether the disk cache tiers run (`run --no-cache` turns them off).
+    disk_cache_enabled: bool,
     /// FUSE mountpoint (optional, only needed for serve command)
     mountpoint: Option<String>,
     /// Cache directory path
@@ -66,6 +66,10 @@ pub struct ServiceConfig {
     ///
     /// From `prefetch.capacity_share`.
     prefetch_capacity_share: f64,
+    /// How many of the usual network connections to open.
+    ///
+    /// From `network.connections` (#367).
+    network_level: crate::config::NetworkLevel,
 }
 
 impl ServiceConfig {
@@ -82,6 +86,11 @@ impl ServiceConfig {
     /// Prefetch lane capacity as a fraction of the demand lane's.
     pub fn prefetch_capacity_share(&self) -> f64 {
         self.prefetch_capacity_share
+    }
+
+    /// How many of the usual network connections to open (#367).
+    pub fn network_level(&self) -> crate::config::NetworkLevel {
+        self.network_level
     }
 
     /// Per-chunk HTTP request timeout in seconds.
@@ -101,18 +110,27 @@ impl ServiceConfig {
     /// keys were parsed and displayed, but the executor took
     /// `DownloadConfig::default()` and no configured value ever reached it.
     ///
-    /// The HTTP semaphore is left at its default capacity. Concurrency is not
-    /// user-configurable; it is derived from the host by `ResourcePoolConfig`.
+    /// The HTTP semaphore holds the demand lane's connection permits:
+    /// `DEFAULT_MAX_CONCURRENT_HTTP` at the `network.connections` level (#367).
     pub fn chunk_download_config(&self) -> crate::executor::DownloadConfig {
-        crate::executor::DownloadConfig::new(
+        crate::executor::DownloadConfig::with_semaphore(
             std::time::Duration::from_secs(self.chunk_request_timeout_secs),
             self.chunk_max_retries,
+            std::sync::Arc::new(tokio::sync::Semaphore::new(
+                self.network_level
+                    .scale(crate::executor::DEFAULT_MAX_CONCURRENT_HTTP),
+            )),
         )
     }
 
-    /// Check if caching is enabled.
-    pub fn cache_enabled(&self) -> bool {
-        self.cache_enabled
+    /// Whether the disk cache tiers (DDS, chunk and lit) run this session.
+    ///
+    /// `false` is `run --no-cache`: no disk tier is created, read, written
+    /// or deleted, and the executor gets disk caches that always miss. The
+    /// memory tier always runs. The scenery and ortho union index caches are
+    /// not tiers and are unaffected.
+    pub fn disk_cache_enabled(&self) -> bool {
+        self.disk_cache_enabled
     }
 
     /// Get the FUSE mountpoint, if configured.
@@ -174,14 +192,14 @@ impl ServiceConfig {
 impl Default for ServiceConfig {
     fn default() -> Self {
         use crate::config::{
-            default_max_concurrent_jobs, DEFAULT_CONTROL_PLANE_HEALTH_CHECK_INTERVAL_SECS,
+            DEFAULT_CONTROL_PLANE_HEALTH_CHECK_INTERVAL_SECS,
             DEFAULT_CONTROL_PLANE_SEMAPHORE_TIMEOUT_SECS,
             DEFAULT_CONTROL_PLANE_STALL_THRESHOLD_SECS, DEFAULT_MAX_RETRIES,
             DEFAULT_PREFETCH_CAPACITY_SHARE, DEFAULT_REQUEST_TIMEOUT_SECS,
         };
         Self {
             texture: TextureConfig::default(),
-            cache_enabled: true,
+            disk_cache_enabled: true,
             mountpoint: None,
             cache_directory: None,
             cache_memory_size: None,
@@ -193,7 +211,6 @@ impl Default for ServiceConfig {
             quiet_mode: false,
             night_enabled: false,
             control_plane: ControlPlaneSettings {
-                max_concurrent_jobs: default_max_concurrent_jobs(),
                 stall_threshold_secs: DEFAULT_CONTROL_PLANE_STALL_THRESHOLD_SECS,
                 health_check_interval_secs: DEFAULT_CONTROL_PLANE_HEALTH_CHECK_INTERVAL_SECS,
                 semaphore_timeout_secs: DEFAULT_CONTROL_PLANE_SEMAPHORE_TIMEOUT_SECS,
@@ -201,6 +218,7 @@ impl Default for ServiceConfig {
             chunk_request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
             chunk_max_retries: DEFAULT_MAX_RETRIES,
             prefetch_capacity_share: DEFAULT_PREFETCH_CAPACITY_SHARE,
+            network_level: crate::config::NetworkLevel::default(),
         }
     }
 }
@@ -211,7 +229,7 @@ impl Default for ServiceConfig {
 #[derive(Debug, Clone, Default)]
 pub struct ServiceConfigBuilder {
     texture: Option<TextureConfig>,
-    cache_enabled: Option<bool>,
+    disk_cache_enabled: Option<bool>,
     mountpoint: Option<String>,
     cache_directory: Option<PathBuf>,
     cache_memory_size: Option<usize>,
@@ -225,6 +243,7 @@ pub struct ServiceConfigBuilder {
     chunk_request_timeout_secs: Option<u64>,
     chunk_max_retries: Option<u32>,
     prefetch_capacity_share: Option<f64>,
+    network_level: Option<crate::config::NetworkLevel>,
     control_plane: Option<ControlPlaneSettings>,
 }
 
@@ -247,15 +266,22 @@ impl ServiceConfigBuilder {
         self
     }
 
+    /// Set how many of the usual network connections to open (#367).
+    pub fn network_level(mut self, level: crate::config::NetworkLevel) -> Self {
+        self.network_level = Some(level);
+        self
+    }
+
     /// Set the retry attempts per failed chunk download.
     pub fn chunk_max_retries(mut self, retries: u32) -> Self {
         self.chunk_max_retries = Some(retries);
         self
     }
 
-    /// Enable or disable caching.
-    pub fn cache_enabled(mut self, enabled: bool) -> Self {
-        self.cache_enabled = Some(enabled);
+    /// Enable or disable the disk cache tiers (default on). The memory tier
+    /// always runs.
+    pub fn disk_cache_enabled(mut self, enabled: bool) -> Self {
+        self.disk_cache_enabled = Some(enabled);
         self
     }
 
@@ -328,14 +354,14 @@ impl ServiceConfigBuilder {
     /// Build the configuration with defaults for unset values.
     pub fn build(self) -> ServiceConfig {
         use crate::config::{
-            default_max_concurrent_jobs, DEFAULT_CONTROL_PLANE_HEALTH_CHECK_INTERVAL_SECS,
+            DEFAULT_CONTROL_PLANE_HEALTH_CHECK_INTERVAL_SECS,
             DEFAULT_CONTROL_PLANE_SEMAPHORE_TIMEOUT_SECS,
             DEFAULT_CONTROL_PLANE_STALL_THRESHOLD_SECS, DEFAULT_MAX_RETRIES,
             DEFAULT_REQUEST_TIMEOUT_SECS,
         };
         ServiceConfig {
             texture: self.texture.unwrap_or_default(),
-            cache_enabled: self.cache_enabled.unwrap_or(true),
+            disk_cache_enabled: self.disk_cache_enabled.unwrap_or(true),
             mountpoint: self.mountpoint,
             cache_directory: self.cache_directory,
             cache_memory_size: self.cache_memory_size,
@@ -349,7 +375,6 @@ impl ServiceConfigBuilder {
             quiet_mode: self.quiet_mode.unwrap_or(false),
             night_enabled: self.night_enabled.unwrap_or(false),
             control_plane: self.control_plane.unwrap_or(ControlPlaneSettings {
-                max_concurrent_jobs: default_max_concurrent_jobs(),
                 stall_threshold_secs: DEFAULT_CONTROL_PLANE_STALL_THRESHOLD_SECS,
                 health_check_interval_secs: DEFAULT_CONTROL_PLANE_HEALTH_CHECK_INTERVAL_SECS,
                 semaphore_timeout_secs: DEFAULT_CONTROL_PLANE_SEMAPHORE_TIMEOUT_SECS,
@@ -361,6 +386,7 @@ impl ServiceConfigBuilder {
             prefetch_capacity_share: self
                 .prefetch_capacity_share
                 .unwrap_or(crate::config::DEFAULT_PREFETCH_CAPACITY_SHARE),
+            network_level: self.network_level.unwrap_or_default(),
         }
     }
 }
@@ -383,7 +409,7 @@ mod tests {
     #[test]
     fn test_default_config() {
         let config = ServiceConfig::default();
-        assert!(config.cache_enabled());
+        assert!(config.disk_cache_enabled());
         assert!(config.mountpoint().is_none());
     }
 
@@ -404,6 +430,22 @@ mod tests {
     }
 
     #[test]
+    fn chunk_download_config_permits_follow_the_network_level() {
+        use crate::config::NetworkLevel;
+        use crate::executor::DEFAULT_MAX_CONCURRENT_HTTP;
+        assert_eq!(ServiceConfig::default().network_level(), NetworkLevel::High);
+        for (level, permits) in [
+            (NetworkLevel::Max, DEFAULT_MAX_CONCURRENT_HTTP),
+            (NetworkLevel::High, 820),
+            (NetworkLevel::Low, 666),
+        ] {
+            let config = ServiceConfig::builder().network_level(level).build();
+            assert_eq!(config.network_level(), level);
+            assert_eq!(config.chunk_download_config().http_capacity(), permits);
+        }
+    }
+
+    #[test]
     fn chunk_download_config_defaults_match_the_executor_defaults() {
         // Wiring the keys must not change behaviour for anyone who has not set
         // them, so the unset path has to produce exactly what
@@ -418,7 +460,7 @@ mod tests {
     #[test]
     fn test_builder_defaults() {
         let config = ServiceConfig::builder().build();
-        assert!(config.cache_enabled());
+        assert!(config.disk_cache_enabled());
         assert!(config.mountpoint().is_none());
     }
 
@@ -433,8 +475,8 @@ mod tests {
 
     #[test]
     fn test_builder_cache_disabled() {
-        let config = ServiceConfig::builder().cache_enabled(false).build();
-        assert!(!config.cache_enabled());
+        let config = ServiceConfig::builder().disk_cache_enabled(false).build();
+        assert!(!config.disk_cache_enabled());
     }
 
     #[test]
@@ -460,14 +502,14 @@ mod tests {
         let config = ServiceConfig::builder()
             .texture(TextureConfig::new(DdsFormat::BC1).with_mipmap_count(5))
             .chunk_request_timeout_secs(45)
-            .cache_enabled(true)
+            .disk_cache_enabled(true)
             .mountpoint("/mnt/test")
             .build();
 
         assert_eq!(config.texture().format(), DdsFormat::BC1);
         assert_eq!(config.texture().mipmap_count(), Some(5));
         assert_eq!(config.chunk_request_timeout_secs(), 45);
-        assert!(config.cache_enabled());
+        assert!(config.disk_cache_enabled());
         assert_eq!(config.mountpoint(), Some("/mnt/test"));
     }
 

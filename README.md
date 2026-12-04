@@ -48,7 +48,7 @@ See [How It Works](docs/how-it-works.md) for detailed architecture.
   - Flight phase detection: Ground (ring pattern) vs Cruise (track-based bands)
   - On by default; switch off with `prefetch.enabled = false` or `run --no-prefetch`
 - Two-tier caching for instant repeat visits
-- High-quality BC1/BC3 DDS textures with mipmaps
+- High-quality BC1 DDS textures with mipmaps
 - **Multiple compression backends**: ISPC SIMD (default) or GPU-accelerated via wgpu compute shaders
 - Real-time TUI dashboard showing cache, download, and prefetch status
 - Works with OXO and Ortho4XP-generated scenery
@@ -236,4 +236,10 @@ Made with :heart: in California.
 
 ## License
 
-Licensed under the MIT License. See [LICENSE](LICENSE) for details.
+Copyright (C) 2025-2026 XEarthLayer Contributors
+
+XEarthLayer is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
+
+XEarthLayer is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the [GNU General Public License](LICENSE) for more details.
+
+Releases up to and including 0.5.1-beta.2 were published under the MIT License and remain available under it. Every later release is GPL-3.0-or-later ([#376](https://github.com/samsoir/xearthlayer/issues/376)).

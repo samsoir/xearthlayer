@@ -7,31 +7,45 @@
 //! but still serves black pixels. Phase 2b generates the light, in the
 //! `generator` module behind the `LitGenerator` trait.
 
+pub(crate) mod admission;
 pub mod disk;
 pub mod footprint;
 pub mod generator;
 pub mod laminar;
 pub mod layout;
+pub(crate) mod math;
+pub(crate) mod payloads;
 pub mod prefs;
+pub(crate) mod pregen;
 pub mod recipe;
+pub(crate) mod retry;
+pub mod roads;
 pub mod service;
+pub(crate) mod stats;
 pub mod store;
+#[cfg(test)]
+pub(crate) mod test_log;
 
 pub use disk::{
-    decode_entry, encode_entry, footprint_fingerprint, lit_cache_key, session_fingerprint,
-    LitFingerprint,
+    check_entry, decode_entry_unsized, encode_entry, entry_header, footprint_fingerprint,
+    lit_cache_key, session_fingerprint, EntryReject, LitFingerprint,
 };
 pub use footprint::Footprint;
 pub use generator::{
     CpuLitGenerator, LedModel, LedRegion, LitGenerator, LitRequest, LIT_GENERATOR_VERSION,
 };
-pub use laminar::{LaminarArt, LitPattern, LitTerrain};
-pub use layout::{minimal_black_dds, LitLayout};
+pub use laminar::{
+    ArtDoubt, ArtDoubtKind, ArtFiles, ArtRecord, DiskArtFiles, LaminarArt, LitPattern, LitTerrain,
+};
+pub use layout::{minimal_black_dds, LitLayout, LitParts, PayloadPart};
+pub use payloads::LitMemoryBudget;
 pub use prefs::{
     FixedTextureSetting, StartupTextureSetting, TextureSettingSource, FULL_TEXTURE_SETTING,
 };
 pub use recipe::{parse_recipe, BrightnessScale, Grid, Recipe, RecipeError, SUPPORTED_MAJOR};
-pub use service::{BlackLitSource, LitTextureSource, NightLitSource, DEFAULT_NIGHT_BRIGHTNESS};
+pub use service::{
+    BlackLitSource, LitDiskPermits, LitTextureSource, NightLitSource, DEFAULT_NIGHT_BRIGHTNESS,
+};
 pub use store::{block_name, recipe_path, tile_name, FileIdentity, RecipeStore};
 
 /// What night lighting is actually doing this session, as decided when the

@@ -3,11 +3,13 @@ SCRIPT="$SCRIPTS_DIR/build-pkg.sh"
 
 # The Installer wraps the license text itself and keeps every newline it is
 # given, so each paragraph must be one line. The words must be exactly those
-# of the repository's LICENSE.
+# of the repository's LICENSE, whose GPL text opens with an indented title.
+words() { tr -s '[:space:]' ' ' <"$1" | sed 's/^ //; s/ $//'; }
+
 assert_license_is_unwrapped() {
     local license="$SCRIPTS_DIR/../../LICENSE"
     [ -f "$1" ] || fail "no LICENSE.txt in the resources"
-    assert_eq "$(tr -s '[:space:]' ' ' <"$1")" "$(tr -s '[:space:]' ' ' <"$license")"
+    assert_eq "$(words "$1")" "$(words "$license")"
     assert_eq "$(grep -c . "$1")" "$(awk 'NF && !p {n++} {p = NF} END {print n}' "$license")"
 }
 
@@ -55,7 +57,7 @@ test_builds_signs_notarizes_and_staples_the_runtime() {
     assert_contains "$log" "spctl --assess --type install -vv $out"
     assert_contains "$(cat "$FAKE_DIR/distribution.xml")" '<welcome file="welcome.html"'
     assert_eq "$(LC_ALL=C sort "$FAKE_DIR/resources.txt")" \
-        "$(printf '%s\n' LICENSE.txt conclusion.html readme.html welcome.html | LC_ALL=C sort)"
+        "$(printf '%s\n' LICENSE.txt background.png conclusion.html readme.html welcome.html | LC_ALL=C sort)"
     assert_license_is_unwrapped "$FAKE_DIR/resources/LICENSE.txt"
 }
 
@@ -67,7 +69,7 @@ test_publisher_package_has_license_page_only() {
         || fail "build failed"
     assert_contains "$(cat "$FAKE_LOG")" "staged: xearthlayer-publish"
     assert_not_contains "$(cat "$FAKE_DIR/distribution.xml")" "<welcome"
-    assert_eq "$(cat "$FAKE_DIR/resources.txt")" "LICENSE.txt"
+    assert_eq "$(LC_ALL=C sort "$FAKE_DIR/resources.txt")" "$(printf '%s\n' LICENSE.txt background.png)"
     assert_license_is_unwrapped "$FAKE_DIR/resources/LICENSE.txt"
 }
 

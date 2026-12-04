@@ -5,12 +5,12 @@
 # which needs neither FUSE nor X-Plane and is installed deliberately.
 pkgbase=xearthlayer
 pkgname=('xearthlayer' 'xearthlayer-publish')
-pkgver=0.5.0
+pkgver=0.5.1
 pkgrel=1
 pkgdesc="High-quality satellite imagery for X-Plane, streamed on demand"
 arch=('x86_64')
 url="https://github.com/samsoir/xearthlayer"
-license=('MIT')
+license=('GPL-3.0-or-later')
 makedepends=('rust' 'cargo')
 backup=()
 # REQUIRED -- do not remove. Arch ships OPTIONS=(... lto ...) with

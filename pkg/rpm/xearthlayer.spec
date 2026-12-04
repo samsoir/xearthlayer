@@ -1,9 +1,9 @@
 Name:           xearthlayer
-Version:        0.5.0
+Version:        0.5.1
 Release:        1%{?dist}
 Summary:        High-quality satellite imagery for X-Plane, streamed on demand
 
-License:        MIT
+License:        GPL-3.0-or-later
 URL:            https://github.com/samsoir/xearthlayer
 Source0:        %{name}-%{version}.tar.gz
 
@@ -26,7 +26,7 @@ Features:
 - Small regional packages (megabytes, not gigabytes)
 - On-demand texture streaming from Bing Maps or Google Maps
 - Two-tier caching for instant repeat visits
-- High-quality BC1/BC3 DDS textures with mipmaps
+- High-quality BC1 DDS textures with mipmaps
 - Works with Ortho4XP-generated scenery
 - Linux and macOS support (Windows planned)
 

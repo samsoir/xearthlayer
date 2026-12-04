@@ -1,14 +1,16 @@
 //! DDS texture encoder implementation.
 //!
 //! Provides a `TextureEncoder` implementation that encodes RGBA images
-//! to DirectDraw Surface (DDS) format with BC1/BC3 compression.
+//! to DirectDraw Surface (DDS) format with BC1 compression.
 
 use crate::dds::{
-    default_compressor, DdsEncoder, DdsFormat, DdsHeader, ImageCompressor, MipmapGenerator,
+    default_compressor, layout, AwaitedEncode, DdsEncoder, DdsFormat, ImageCompressor,
 };
 use crate::texture::{TextureEncoder, TextureError};
+use futures::future::BoxFuture;
 use image::RgbaImage;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 /// DDS texture encoder.
 ///
@@ -31,13 +33,14 @@ pub struct DdsTextureEncoder {
     format: DdsFormat,
     /// Mipmap levels to emit; `None` means the full chain for the texture size.
     mipmap_count: Option<usize>,
-    /// Image compressor for per-level encoding (ISPC, Software).
-    /// Also used as fallback for `encode_with_mipmaps()` when pre-generated
-    /// mipmap chains are supplied directly. Always initialized to the default
-    /// compressor even when `mipmap_compressor` is set.
+    /// Image compressor for per-level encoding (ISPC, Software). Always
+    /// initialized to the default compressor (ISPC); when
+    /// `mipmap_compressor` is set it is that backend's fallback, encoding
+    /// the images it hands back (#420).
     compressor: Arc<dyn ImageCompressor>,
     /// When set, `encode()` delegates the full mipmap chain to this backend
-    /// instead of iterating levels via `MipmapStream` + `compressor`.
+    /// instead of iterating levels via `MipmapStream` + `compressor`, which
+    /// encodes only what the backend hands back.
     mipmap_compressor: Option<Arc<dyn crate::dds::MipmapCompressor>>,
 }
 
@@ -59,7 +62,8 @@ impl std::fmt::Debug for DdsTextureEncoder {
             .field("mipmap_count", &self.mipmap_count);
 
         if let Some(ref mc) = self.mipmap_compressor {
-            s.field("compressor", &mc.name());
+            s.field("compressor", &mc.name())
+                .field("fallback", &self.compressor.name());
         } else {
             s.field("compressor", &self.compressor.name());
         }
@@ -76,7 +80,7 @@ impl DdsTextureEncoder {
     ///
     /// # Arguments
     ///
-    /// * `format` - DDS compression format (BC1 or BC3)
+    /// * `format` - DDS compression format (only BC1 is supported, #395)
     pub fn new(format: DdsFormat) -> Self {
         Self {
             format,
@@ -124,7 +128,8 @@ impl DdsTextureEncoder {
     /// Use a mipmap compressor backend (GPU pipeline).
     ///
     /// When set, the encoder delegates the full mipmap chain to this backend
-    /// instead of using the image compressor per level.
+    /// instead of using the image compressor per level; the image compressor
+    /// encodes the images the backend hands back (a failed GPU, #420).
     pub fn with_mipmap_compressor(
         mut self,
         compressor: Arc<dyn crate::dds::MipmapCompressor>,
@@ -145,61 +150,21 @@ impl DdsTextureEncoder {
 
     /// Resolve the mipmap chain length for the given dimensions.
     ///
-    /// Mirrors `DdsEncoder::resolve_mipmap_count` so that `expected_size()` —
-    /// which becomes the `st_size` FUSE reports to X-Plane — can never
-    /// disagree with the number of levels actually written.
-    fn resolve_mipmap_count(&self, width: u32, height: u32) -> usize {
-        let full = MipmapGenerator::full_chain_count(width, height);
-        match self.mipmap_count {
-            Some(count) => count.clamp(1, full),
-            None => full,
-        }
-    }
-
-    /// Calculate total data size for a DDS file with mipmaps.
-    ///
-    /// `mipmap_count` must already be clamped to the chain length that the
-    /// dimensions actually support; this loop does not terminate at 1×1 on its
-    /// own and would otherwise over-count.
-    ///
-    /// # Arguments
-    ///
-    /// * `width` - Base image width
-    /// * `height` - Base image height
-    /// * `format` - Compression format
-    /// * `mipmap_count` - Number of mipmap levels
-    fn calculate_data_size(
-        width: u32,
-        height: u32,
-        format: DdsFormat,
-        mipmap_count: usize,
-    ) -> usize {
-        let block_size: usize = match format {
-            DdsFormat::BC1 => 8,
-            DdsFormat::BC3 => 16,
-        };
-
-        let mut total_size = 0;
-        let mut w = width;
-        let mut h = height;
-
-        for _ in 0..mipmap_count {
-            // Calculate blocks (round up to multiple of 4)
-            let blocks_wide = w.div_ceil(4) as usize;
-            let blocks_high = h.div_ceil(4) as usize;
-            total_size += blocks_wide * blocks_high * block_size;
-
-            // Next mipmap level
-            w = (w / 2).max(1);
-            h = (h / 2).max(1);
-        }
-
-        total_size
+    /// Resolved by [`layout::chain_levels`], as `DdsEncoder` resolves it, so
+    /// that `expected_size()` — which becomes the `st_size` FUSE reports to
+    /// X-Plane — can never disagree with the number of levels actually
+    /// written.
+    fn resolve_mipmap_count(&self, width: u32, height: u32) -> u32 {
+        let requested = self
+            .mipmap_count
+            .map(|count| u32::try_from(count).unwrap_or(u32::MAX));
+        layout::chain_levels(width, height, requested)
     }
 }
 
-impl TextureEncoder for DdsTextureEncoder {
-    fn encode(&self, image: RgbaImage) -> Result<Vec<u8>, TextureError> {
+impl DdsTextureEncoder {
+    /// The DDS encoder for one encode, on this encoder's backends.
+    fn dds_encoder(&self) -> DdsEncoder {
         let mut encoder = DdsEncoder::new(self.format);
 
         if let Some(count) = self.mipmap_count {
@@ -207,19 +172,44 @@ impl TextureEncoder for DdsTextureEncoder {
         }
 
         if let Some(ref mc) = self.mipmap_compressor {
-            encoder = encoder.with_mipmap_compressor(Arc::clone(mc));
+            encoder.with_mipmap_compressor(Arc::clone(mc), Arc::clone(&self.compressor))
         } else {
-            encoder = encoder.with_compressor(Arc::clone(&self.compressor));
+            encoder.with_compressor(Arc::clone(&self.compressor))
         }
+    }
+}
 
-        encoder.encode(image).map_err(TextureError::from)
+impl TextureEncoder for DdsTextureEncoder {
+    fn encode(&self, image: RgbaImage) -> Result<Vec<u8>, TextureError> {
+        self.dds_encoder().encode(image).map_err(TextureError::from)
+    }
+
+    /// With a mipmap backend (the GPU channel), its chain, awaited; with an
+    /// image backend, the whole encode left to the CPU (#422).
+    fn encode_awaiting<'a>(
+        &'a self,
+        image: RgbaImage,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<AwaitedEncode, TextureError>> {
+        Box::pin(async move {
+            self.dds_encoder()
+                .encode_awaiting(image, cancel)
+                .await
+                .map_err(TextureError::from)
+        })
+    }
+
+    /// The image backend's encode, or the mipmap backend's fallback's for
+    /// an image it handed back (#422).
+    fn encode_on_cpu(&self, image: RgbaImage) -> Result<Vec<u8>, TextureError> {
+        self.dds_encoder()
+            .encode_on_cpu(image)
+            .map_err(TextureError::from)
     }
 
     fn expected_size(&self, width: u32, height: u32) -> usize {
-        let header_size = std::mem::size_of::<DdsHeader>(); // 128 bytes
-        let count = self.resolve_mipmap_count(width, height);
-        let data_size = Self::calculate_data_size(width, height, self.format, count);
-        header_size + data_size
+        let levels = self.resolve_mipmap_count(width, height);
+        layout::file_len(width, height, levels, self.format)
     }
 
     fn extension(&self) -> &str {
@@ -400,28 +390,6 @@ mod tests {
     }
 
     #[test]
-    fn test_calculate_data_size_bc1() {
-        // 4×4 image, 1 mipmap
-        let size = DdsTextureEncoder::calculate_data_size(4, 4, DdsFormat::BC1, 1);
-        assert_eq!(size, 8); // 1 block * 8 bytes
-
-        // 256×256 image, 1 mipmap
-        let size = DdsTextureEncoder::calculate_data_size(256, 256, DdsFormat::BC1, 1);
-        assert_eq!(size, 32768); // 64*64 blocks * 8 bytes
-    }
-
-    #[test]
-    fn test_calculate_data_size_bc3() {
-        // 4×4 image, 1 mipmap
-        let size = DdsTextureEncoder::calculate_data_size(4, 4, DdsFormat::BC3, 1);
-        assert_eq!(size, 16); // 1 block * 16 bytes
-
-        // 256×256 image, 1 mipmap
-        let size = DdsTextureEncoder::calculate_data_size(256, 256, DdsFormat::BC3, 1);
-        assert_eq!(size, 65536); // 64*64 blocks * 16 bytes
-    }
-
-    #[test]
     fn test_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<DdsTextureEncoder>();
@@ -454,6 +422,44 @@ mod tests {
         assert!(encoder2.encode(image).is_ok());
     }
 
+    /// With a mipmap backend, the default compressor (ISPC) is its fallback:
+    /// an image the backend hands back is the ISPC encode, byte for byte
+    /// (#420).
+    #[test]
+    fn an_image_the_mipmap_backend_hands_back_is_encoded_with_ispc() {
+        use crate::dds::{ChainOutcome, DdsError, MipmapCompressor};
+
+        struct HandsBack;
+        impl MipmapCompressor for HandsBack {
+            fn compress_mipmap_chain(
+                &self,
+                image: RgbaImage,
+                _format: DdsFormat,
+                _mipmap_count: usize,
+                _output: Vec<u8>,
+            ) -> Result<ChainOutcome, DdsError> {
+                Ok(ChainOutcome::Returned {
+                    image,
+                    reason: "GPU device lost".to_string(),
+                })
+            }
+            fn name(&self) -> &str {
+                "hands-back"
+            }
+        }
+
+        let image = RgbaImage::from_fn(256, 256, |x, y| {
+            image::Rgba([x as u8, y as u8, (x ^ y) as u8, 255])
+        });
+        let gpu =
+            DdsTextureEncoder::new(DdsFormat::BC1).with_mipmap_compressor(Arc::new(HandsBack));
+        let ispc = DdsTextureEncoder::new(DdsFormat::BC1)
+            .with_compressor(Arc::new(crate::dds::IspcCompressor));
+        let dds = gpu.encode(image.clone()).unwrap();
+        assert_eq!(dds.len(), gpu.expected_size(256, 256));
+        assert_eq!(dds, ispc.encode(image).unwrap());
+    }
+
     #[test]
     fn test_with_compressor_debug() {
         use crate::dds::SoftwareCompressor;
@@ -464,5 +470,37 @@ mod tests {
         let debug_str = format!("{:?}", encoder);
         assert!(debug_str.contains("DdsTextureEncoder"));
         assert!(debug_str.contains("software"));
+    }
+
+    /// With a mipmap backend, the debug output names its fallback too.
+    #[test]
+    fn debug_names_the_fallback_of_a_mipmap_backend() {
+        use crate::dds::{ChainOutcome, DdsError, MipmapCompressor, SoftwareCompressor};
+
+        struct Backend;
+        impl MipmapCompressor for Backend {
+            fn compress_mipmap_chain(
+                &self,
+                _image: RgbaImage,
+                _format: DdsFormat,
+                _mipmap_count: usize,
+                output: Vec<u8>,
+            ) -> Result<ChainOutcome, DdsError> {
+                Ok(ChainOutcome::Compressed(output))
+            }
+            fn name(&self) -> &str {
+                "backend"
+            }
+        }
+
+        let encoder = DdsTextureEncoder::new(DdsFormat::BC1)
+            .with_compressor(Arc::new(SoftwareCompressor))
+            .with_mipmap_compressor(Arc::new(Backend));
+        let debug_str = format!("{encoder:?}");
+        assert!(
+            debug_str.contains(r#"compressor: "backend""#),
+            "{debug_str}"
+        );
+        assert!(debug_str.contains(r#"fallback: "software""#), "{debug_str}");
     }
 }

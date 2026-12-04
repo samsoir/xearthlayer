@@ -785,6 +785,32 @@ pub enum Signal {
 | `Stop` | Clean application shutdown |
 | `Kill` | Timeout exceeded, abort immediately |
 
+### Cancellation versus shutdown
+
+A job's cancellation token is cancelled by three things: a `Kill` signal (the
+daemon sends one when a FUSE request times out), an error policy, and
+`JobExecutor::shutdown`. Tasks see the same `is_cancelled()` for all three, but
+one of them must behave differently: a tile whose encode finishes while its job
+is being cancelled is worth keeping after a FUSE timeout (X-Plane will ask for
+it again) and not during shutdown (#385).
+
+`JobExecutor` owns a `shutting_down` token. `shutdown()` cancels it before it
+cancels any job, and dispatch hands it to every task through
+`TaskContext::with_executor_shutdown`; `TaskContext::is_shutting_down()` reads
+it. A task that must tell the two apart reads `is_cancelled()` first and
+`is_shutting_down()` second: shutdown is marked before any job is cancelled, so
+a cancel seen without it is a kill or an error policy. Contexts built outside
+dispatch (`TaskContext::new`, `with_child_sender`) get a token nobody cancels.
+
+`BuildAndCacheDdsTask` uses it: after a successful encode of a complete tile it
+starts the memory and DDS disk writes unless the executor is shutting down,
+then returns `Cancelled` if the job was cancelled. An incomplete tile is never
+written (#180).
+
+A `Kill` is applied when the executor next runs `process_signals`, at the end
+of a turn of its loop; on an otherwise idle executor that waits for the running
+task to finish (#407).
+
 ### Telemetry
 
 Jobs and tasks emit telemetry events via a sink abstraction. The executor doesn't know how events are consumed—this follows the "emit, don't present" pattern.
@@ -864,6 +890,15 @@ impl TelemetrySink for NullTelemetrySink {
     fn emit(&self, _event: TelemetryEvent) {}
 }
 ```
+
+**Running job count (`jobs_active`)**: the executor also reports to the metrics
+system, beside the telemetry sink. Every job that enters `active_jobs` sends
+`MetricEvent::JobStarted` (`start_job_with_permit`, `start_child_job`) and
+`MetricEvent::JobFinished` when it leaves (`complete_job`, or `shutdown`). The
+metrics daemon counts the difference as `jobs_active`: jobs running in either
+lane, not queued or held by the admission gate. The daemon's own
+`JobCompleted` and `JobTimedOut` are per request and never move it, because a
+request can time out while its job keeps running (#368).
 
 **Telemetry Architecture**:
 
@@ -945,6 +980,14 @@ semaphore. They share only the memory cache, the DDS disk cache and the chunk
 disk cache. Priorities still order work inside a lane, but they no longer
 mediate between FUSE and prefetch, and there is no prefetch quota inside a shared
 pool (`max_prefetch_fraction` and `prefetch_in_flight` were removed).
+
+Each lane's HTTP semaphore holds `DEFAULT_MAX_CONCURRENT_HTTP` (1024) permits at
+the `network.connections` level (#367): all of them at `max`, 80% at `high`,
+65% at `low` (`NetworkLevel::percent`, rounded up). The demand lane's arrives in
+`ServiceConfig::chunk_download_config`, the prefetch lane's through
+`LaneSizing::at_network_level`. The level scales only connections; the CPU,
+network-task and disk pools bound work on this host, not load on the user's
+router, and keep their sizes.
 
 **Admission gate.** `ExecutorConfig::admission_gate` is an optional
 `watch::Receiver<bool>`. While it reads `true`, the executor admits no queued
@@ -1118,11 +1161,14 @@ impl Job for DdsGenerateJob {
     }
 
     fn create_tasks(&self) -> Vec<Box<dyn Task>> {
-        vec![
-            Box::new(DownloadChunksTask::new(self.path.clone())),
-            Box::new(AssembleImageTask::new()),
-            Box::new(EncodeDdsTask::new(self.path.clone())),
-        ]
+        let mut tasks: Vec<Box<dyn Task>> = Vec::with_capacity(3);
+        if self.probe_cache {
+            // Prefetch lane only: skip tiles cached since the job was queued
+            tasks.push(Box::new(CachedTileProbeTask::new(..)));
+        }
+        tasks.push(Box::new(DownloadChunksTask::with_config(..)));
+        tasks.push(Box::new(BuildAndCacheDdsTask::new(..)));
+        tasks
     }
 }
 ```
@@ -1170,73 +1216,65 @@ impl Task for DownloadChunksTask {
 }
 ```
 
-### AssembleImageTask
+### BuildAndCacheDdsTask
 
 ```rust
-/// Task to assemble chunks into a full image.
-pub struct AssembleImageTask;
+/// Task to assemble the chunks into an image, encode it as DDS and cache it.
+pub struct BuildAndCacheDdsTask<E, M, D, X> { /* tile, encoder, caches, executor */ }
 
-impl Task for AssembleImageTask {
+impl Task for BuildAndCacheDdsTask<..> {
     fn name(&self) -> &str {
-        "AssembleImage"
+        "BuildAndCacheDds"
     }
 
     fn resource_type(&self) -> ResourceType {
-        ResourceType::CPU  // Image assembly is CPU-bound
+        ResourceType::CPU  // JPEG decode and BC1 encoding are CPU-bound
     }
 
     async fn execute(&self, ctx: &mut TaskContext) -> TaskResult {
-        // Get chunks from previous task
-        let chunks: &Vec<Bytes> = ctx
-            .get_output("DownloadChunks", "chunks")
+        let chunks: ChunkResults = ctx
+            .get_output("DownloadChunks", OUTPUT_KEY_CHUNKS)
             .ok_or_else(|| TaskError::missing_input("chunks"))?;
+        let all_downloaded = chunks.is_complete();
 
-        // Assemble into 4096x4096 image
-        let image = assemble_chunks(chunks)?;
+        // Both CPU-bound steps run on the blocking pool
+        let assembled = executor.execute_blocking(move || assemble_chunks(chunks)).await?;
+        // Complete: every chunk downloaded and decoded to 256x256 (#180, #388)
+        let tile_complete = all_downloaded && assembled.rejected.is_empty();
+        spawn_chunk_discards(assembled.rejected); // off the chunk disk tier
+        let dds = executor.execute_blocking(move || encoder.encode(assembled.image)).await?;
 
-        let mut output = TaskOutput::new();
-        output.set("image", image);
-        TaskResult::SuccessWithOutput(output)
+        // Memory and DDS disk cache writes only for complete tiles
+        if tile_complete {
+            spawn_cache_writes(dds.clone());
+        }
+        TaskResult::SuccessWithOutput(dds)
     }
 }
 ```
 
-### EncodeDdsTask
+Assembly, encoding and caching were once three tasks (`AssembleImageTask`,
+`EncodeDdsTask`, `CacheWriteTask`). They were fused into `BuildAndCacheDdsTask`
+and the three were deleted in #383.
 
-```rust
-/// Task to encode image as DDS and cache it.
-pub struct EncodeDdsTask {
-    path: PathBuf,
-}
-
-impl Task for EncodeDdsTask {
-    fn name(&self) -> &str {
-        "EncodeDds"
-    }
-
-    fn resource_type(&self) -> ResourceType {
-        ResourceType::CPU  // BC1 encoding is CPU-bound
-    }
-
-    async fn execute(&self, ctx: &mut TaskContext) -> TaskResult {
-        let image: &DynamicImage = ctx
-            .get_output("AssembleImage", "image")
-            .ok_or_else(|| TaskError::missing_input("image"))?;
-
-        // Encode to DDS
-        let dds_data = encode_bc1_dds(image)?;
-
-        // Store in caches
-        let cache = &ctx.resources().memory_cache;
-        cache.put(&self.path, dds_data.clone()).await;
-
-        let disk_cache = &ctx.resources().disk_cache;
-        disk_cache.put(&self.path, &dds_data).await?;
-
-        TaskResult::Success
-    }
-}
-```
+`assemble_chunks` decodes each chunk through `chunk_image::decode_into` into one
+reusable 256 KiB `ChunkPixels` per tile and copies it onto the 4096×4096 canvas
+row by row; a rejected chunk is filled magenta by row (#390). A 3-component
+YCbCr or 1-component grayscale JPEG, the imagery providers' usual answer, is
+decoded by `zune-jpeg` straight to RGBA, the decoder the `image` crate runs
+for JPEG, with `image`'s options. Anything else goes to `chunk_image::decode`,
+the reference, which decides every reject: other formats, RGB, CMYK and YCCK
+JPEGs (zune's RGBA conversions for them differ from `image`'s), frames whose
+component count does not fit their colour space, and any JPEG zune does not
+convert whole. zune writes whole rows and every row it converts ends in an
+opaque pixel, so the last alpha byte of each row is cleared before decoding and
+must read 255 after; a truncated JPEG (zune fills the rest with 128, alpha
+included) or one ended early by a stray marker (rows left unwritten, holding
+the previous chunk) fails that check. The canvas and the rejected list are
+therefore byte for byte what `decode` gives, which the tests check on a corpus
+of subsampling modes, progressive, restart and arithmetic JPEGs, damaged
+variants, PNGs and wrong sizes (`xearthlayer/tests/fixtures/chunks/`). On a
+tile of 4:2:0 chunks assembly takes about 31 ms instead of 43 ms.
 
 ## Execution Flow
 
@@ -1273,9 +1311,8 @@ xearthlayer/src/
 ├── tasks/                      # Task implementations
 │   ├── mod.rs
 │   ├── download_chunks.rs      # DownloadChunksTask
-│   ├── assemble_image.rs       # AssembleImageTask
-│   ├── encode_dds.rs           # EncodeDdsTask
-│   ├── cache_write.rs          # CacheWriteTask
+│   ├── build_and_cache_dds.rs  # BuildAndCacheDdsTask (assemble, encode, cache)
+│   ├── cache_gc_batch.rs       # CacheGcBatchTask
 │   └── cached_tile_probe.rs    # CachedTileProbeTask (prefetch lane admission re-check)
 │
 ├── fuse/fuse3/
@@ -1430,7 +1467,7 @@ before using it for work that must respect admission.
 #[derive(Debug, Clone)]
 pub struct ChunkResults { ... }
 
-// In AssembleImageTask
+// In AssembleImageTask (now BuildAndCacheDdsTask)
 let chunks = ctx.get_output::<ChunkResults>("DownloadChunks", "chunks")?.clone();
 executor.execute_blocking(move || assemble_chunks(chunks)).await
 ```

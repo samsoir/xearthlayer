@@ -45,7 +45,10 @@ procedure is in the [runbook](app-release-runbook.md#branch-model--release-chann
 | `close-issues-on-develop-merge.yml` | a push to `develop/**` | Close the issues the pushed commits say they close |
 
 `ci.yml` and `release-test.yml` each run two jobs — `Verify` (Linux) and
-`Verify (macOS)`.
+`Verify (macOS)`. `ci.yml` also runs `Licenses`: `cargo deny check licenses`
+against the GPL-3.0-compatible list in `deny.toml` (#376), the check
+`make licenses` runs locally. It is a separate job, not part of `make verify`,
+so contributors need no `cargo-deny` for `make pre-commit`.
 
 ### Issue closing on develop merges
 
@@ -270,13 +273,13 @@ Required contexts:
 
 Some behaviour is structurally untestable on hosted runners. Know the gaps.
 
-**macFUSE mounts.** macFUSE is a kernel extension. Loading a third-party kext on Apple
-Silicon requires booting to Recovery, downgrading to Reduced Security, enabling user
-management of kexts, and rebooting. Hosted runners permit none of that.
+**macFUSE mounts.** macFUSE mounts through its FSKit extension, which a user must
+turn on in System Settings (File System Extensions, "macFUSE (local)"). Hosted runners
+permit no such approval.
 
 `xearthlayer/tests/macfuse_smoke.rs` is `#[ignore]`d for exactly this reason: CI
-**compiles** it — which catches API and type breakage under `-Dwarnings` — but never
-**runs** it, because macFUSE is a kext and hosted runners cannot load one.
+**compiles** it, which catches API and type breakage under `-Dwarnings`, but never
+**runs** it. `make verify-macos` runs it on a maintainer's Mac, one test at a time.
 
 **Live FUSE mounts on Linux** are equally uncovered: `make verify` runs
 `cargo test` without `--ignored`, so `#[ignore]`d tests are skipped on both platforms.
@@ -287,6 +290,7 @@ The human gates that close these holes:
 |---------|--------|------|
 | `make verify` | fmt, clippy, unit and integration tests | Every commit; both CI platforms |
 | `make verify-macos` | `make verify` plus live macFUSE mount tests | Before promoting a release to stable, on real Apple Silicon |
+| `make check-casks` | The four Homebrew casks through `brew style` and `brew audit --strict` (CI runs it too) | After changing a cask template, on a Mac with Homebrew |
 | `make integration-tests` | `#[ignore]`d integration tests | Manually, on real hardware |
 
 ## Version Propagation
@@ -304,10 +308,12 @@ that updates them, and it writes **two different forms**:
 
 The base form exists for the hyphen constraint described under Release Channels.
 
-`version.json`'s RPM asset filename also embeds the Fedora release tag the CI
-container resolves to (e.g. `fc44`). `bump-version` cannot know that tag in advance, so
-it reads the current one back out of the existing `version.json` and carries it
-forward into the new filename. If it cannot extract a valid `fcNN` tag — a missing or
+`version.json`'s RPM asset filename also embeds the Fedora release tag of the
+`build-rpm` container (e.g. `fc44`). That image is pinned to the oldest Fedora the RPM
+supports, never `fedora:latest`: the binary needs the glibc it was built against, so an
+RPM built on a newer Fedora does not install on an older one. `bump-version` does not
+read the workflow, so it reads the current tag back out of the existing `version.json`
+and carries it forward into the new filename; raise the pin and the filenames together. If it cannot extract a valid `fcNN` tag — a missing or
 malformed `.assets.rpm.filename` — it **aborts with an error** rather than silently
 writing a corrupted filename. See the runbook's RPM 404 troubleshooting entry for the
 scenario (a Fedora base-image upgrade) this guards against.
@@ -377,6 +383,25 @@ runner followed by `--version` of the binary that cask installs. That install go
 through Homebrew's quarantine, so it fails for a release that was not notarized. The
 pre-release casks exclude one audit, `github_prerelease_version`, which rejects any
 version whose GitHub release is marked pre-release; tracking those is their purpose.
+
+**The casks are checked before the release is published.** The tap's audit runs only
+after `publish` has pushed, in another repository, and nothing in the release run
+looks at its result: 0.5.1-beta.3 and beta.4 published casks it rejected, because a
+newer Homebrew had started applying RuboCop's `Layout/LineLength` (118 characters) to
+cask comments, and the stable templates' header comment carried the rendered
+SHA-256. So `scripts/homebrew/check-casks.sh` (`make check-casks`) renders all four
+templates, the stable ones at the version's base and the pre-release ones at the
+version, into a scratch tap of its own name (`xel-check/casks`, so a maintainer's
+installed `xearthlayer/tap` is never touched), and runs the tap's `brew style` and
+`brew audit --cask --strict` on them, without `--online`. It is a step of the
+`Verify (macOS)` job in `ci.yml`, `release-test.yml` and `release.yml`, so a template
+change or a new Homebrew rule fails a pull request, and on a tag it fails
+`verify-macos` and with it `package-macos` and `publish`, before anything is public.
+The online audits (the download, the GitHub release) and the install smoke test still
+run only in the tap, since they need the published release. `make test-scripts` also
+checks every rendered line against the 118-character limit on Linux, as RuboCop
+counts it (a line made long only by a URI running to its end is allowed), and
+template comments never name the placeholders, which the renderer would substitute.
 
 To test a cask change locally before a tag exists, render into a checkout of the tap,
 link the checkout under `$(brew --repository)/Library/Taps/xearthlayer/homebrew-tap`

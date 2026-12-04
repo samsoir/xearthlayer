@@ -61,9 +61,6 @@ pub struct ServiceOrchestrator {
     /// Tile progress tracker for active tile display.
     pub(super) tile_progress_tracker: Option<SharedTileProgressTracker>,
 
-    /// Maximum concurrent jobs (for UI display).
-    pub(super) max_concurrent_jobs: usize,
-
     /// FUSE request analyzer for position inference.
     pub(super) fuse_analyzer: Option<Arc<FuseRequestAnalyzer>>,
 
@@ -152,7 +149,6 @@ impl ServiceOrchestrator {
             service_builder: Some(service_builder),
             runtime_health: None,
             tile_progress_tracker: None,
-            max_concurrent_jobs: 0,
             fuse_analyzer,
             scenery_index,
             sim_state,
@@ -521,7 +517,6 @@ impl ServiceOrchestrator {
         if let Some(service) = self.mount_manager.get_service() {
             self.runtime_health = service.runtime_health();
             self.tile_progress_tracker = service.tile_progress_tracker();
-            self.max_concurrent_jobs = service.max_concurrent_jobs();
         }
     }
 
@@ -559,11 +554,6 @@ impl ServiceOrchestrator {
         self.tile_progress_tracker.clone()
     }
 
-    /// Get maximum concurrent jobs for UI display.
-    pub fn max_concurrent_jobs(&self) -> usize {
-        self.max_concurrent_jobs
-    }
-
     /// Get aggregated telemetry snapshot for UI display.
     pub fn telemetry_snapshot(&self) -> TelemetrySnapshot {
         self.mount_manager.aggregated_telemetry()
@@ -598,6 +588,14 @@ impl ServiceOrchestrator {
     /// services are not initialized yet.
     pub fn gpu_adapter(&self) -> Option<&crate::system::GpuAdapter> {
         self.service().and_then(|s| s.gpu_adapter())
+    }
+
+    /// The GPU encoder's health beside [`gpu_adapter`](Self::gpu_adapter),
+    /// or `None` when a CPU encoder is in use or services are not
+    /// initialized yet. A clone shares the state: the dashboard keeps one
+    /// and reads it every tick (#420).
+    pub fn gpu_health(&self) -> Option<crate::dds::gpu_health::SharedGpuHealth> {
+        self.service().and_then(|s| s.gpu_health()).cloned()
     }
 
     /// The encoder policy's warning that GPU encoding shares the GPU X-Plane

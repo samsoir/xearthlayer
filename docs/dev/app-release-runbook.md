@@ -118,6 +118,10 @@ git pull origin main
 
 # Verify everything passes
 make pre-commit
+
+# Build the Linux release the way release.yml does (ubuntu:22.04 container)
+# and check its glibc floor. PR CI builds on a newer glibc and never runs this.
+make glibc-floor
 ```
 
 ### Step 2: Update Version, Changelog, and version.json
@@ -139,10 +143,14 @@ make bump-version VERSION=X.Y.Z
 #   - Update comparison links at bottom
 ```
 
-> **⚠ RPM filename drift:** The RPM asset name embeds the Fedora base image
-> version that the CI workflow uses (e.g. `fc43`, `fc44`). When CI's Fedora
-> base image upgrades, the actual RPM that gets published won't match what
-> `version.json` declares — the website then resolves a 404 for the RPM
+> **⚠ RPM filename drift:** The RPM asset name embeds the Fedora release the
+> `build-rpm` job's container runs (e.g. `fc44`). That image is pinned to the
+> oldest Fedora the RPM supports (`fedora:44`), because the binary needs the
+> glibc it was built against: an RPM built on `fedora:latest` when that was
+> Fedora 45 needed glibc 2.44 and would not install on Fedora 44 (found
+> rehearsing 0.5.1). When you raise the pin, change `version.json`'s two RPM
+> filenames in the same commit, or the published RPM won't match what
+> `version.json` declares and the website resolves a 404 for the RPM
 > download URL.
 >
 > Catch this **after** the release workflow publishes (Step 5) but
@@ -402,8 +410,11 @@ user-facing surface: the update checker and the website both read the copy on
 # 4. Write the tester-facing notes for this exact tag
 #    .github/release-notes/v0.6.0-alpha.N.md
 
-# 5. Verify, commit, and push on develop
+# 5. Verify, commit, and push on develop. make glibc-floor builds the Linux
+#    release in release.yml's ubuntu:22.04 container and applies its glibc floor
+#    check, which no PR check runs; 0.5.1-beta.1 failed there (hypot@GLIBC_2.35).
 make pre-commit
+make glibc-floor
 git add Cargo.toml Cargo.lock version.json CHANGELOG.md .github/release-notes/
 git commit -m "chore(release): 0.6.0-alpha.N"
 git push origin develop/0.6.0
@@ -718,11 +729,11 @@ gh run view <run-id> --log-failed
 
 **Cause:**
 The release workflow's RPM job runs in a Fedora container, and the asset
-filename embeds whichever `fcNN` that container resolves to at build time.
-When Fedora releases a new version, the container upgrades automatically
-(typically once or twice a year), and the RPM filename advances. If
-`version.json` was authored against the previous Fedora version, the
-declared filename diverges from the published artifact.
+filename embeds the `fcNN` of that container. The image is pinned
+(`fedora:44`) since 0.5.1; before, it was `fedora:latest`, which advanced
+with each Fedora release (typically twice a year). If the pin is raised
+without `version.json`, or `version.json` was authored against another
+Fedora version, the declared filename diverges from the published artifact.
 
 **Fix (post-release):**
 
@@ -772,14 +783,15 @@ Update the comparison links at the bottom of CHANGELOG.md:
 
 - [ ] Working tree clean, on `main`, up to date
 - [ ] `make pre-commit` passes
+- [ ] `make glibc-floor` passes (Linux release build in ubuntu:22.04, glibc floor 2.34)
 - [ ] `make bump-version VERSION=X.Y.Z` run — updates `Cargo.toml`, `Cargo.lock`, `version.json`, `pkg/rpm/xearthlayer.spec`, `pkg/arch/PKGBUILD`
 - [ ] `version.json` `release_date` set by hand (`bump-version` deliberately leaves it)
 - [ ] CHANGELOG.md updated with all changes
 - [ ] Release branch created and PR opened
 - [ ] CI passes on PR
 - [ ] **macOS verification (required for stable promotion).** CI compiles the macFUSE
-      smoke tests but cannot run them — macFUSE is a kext and hosted runners cannot
-      load it. A maintainer with Apple Silicon hardware must run `make verify-macos`
+      smoke tests but cannot run them: hosted runners cannot approve macFUSE's FSKit
+      extension. A maintainer with Apple Silicon hardware must run `make verify-macos`
       and post the output on the release PR. See
       [CI/CD Pipeline](cicd.md#what-ci-cannot-verify) for why this gap exists.
 - [ ] Tag created and pushed (BEFORE merging PR)

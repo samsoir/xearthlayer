@@ -214,13 +214,22 @@ lint-fix: ## Run clippy and automatically fix issues
 verify: format-check lint test-strict test-scripts ## Run all verification checks (format, lint, test)
 	@echo "$(GREEN)All verification checks passed!$(NC)"
 
+.PHONY: glibc-floor
+glibc-floor: ## Build the Linux release in ubuntu:22.04 and check the glibc floor (run before tagging)
+	@echo "$(BLUE)Building in ubuntu:22.04 to check the glibc floor...$(NC)"
+	@scripts/linux/check-glibc-floor.sh
+
 .PHONY: test-scripts
 test-scripts: ## Run the release script tests (bash, against fake macOS tools)
 	@echo "$(BLUE)Running release script tests...$(NC)"
 	@scripts/macos/tests/run.sh
 	@if command -v shellcheck >/dev/null 2>&1; then \
-		shellcheck -x scripts/macos/*.sh scripts/macos/tests/*.sh scripts/macos/tests/fakes/fake-tool; \
+		shellcheck -x scripts/macos/*.sh scripts/macos/tests/*.sh scripts/macos/tests/fakes/fake-tool scripts/homebrew/*.sh; \
 	else echo "$(YELLOW)shellcheck not installed; skipped$(NC)"; fi
+
+.PHONY: check-casks
+check-casks: ## Render the Homebrew casks and run brew style and brew audit on them (macOS only)
+	@scripts/homebrew/check-casks.sh
 
 .PHONY: verify-macos
 verify-macos: ## Full macOS verification: verify + live macFUSE smoke tests (macOS only)
@@ -229,8 +238,8 @@ verify-macos: ## Full macOS verification: verify + live macFUSE smoke tests (mac
 	@if [ ! -d /Library/Filesystems/macfuse.fs ]; then \
 		echo "$(RED)Error: macFUSE not installed. See docs/macos.md$(NC)"; exit 1; fi
 	@$(MAKE) verify
-	@echo "$(BLUE)Running macFUSE smoke tests...$(NC)"
-	RUST_BACKTRACE=$(RUST_BACKTRACE) RUSTFLAGS="$(STRICT_RUSTFLAGS)" $(CARGO) test -p xearthlayer --test macfuse_smoke -- --ignored --nocapture
+	@echo "$(BLUE)Running macFUSE smoke tests (FSKit)...$(NC)"
+	RUST_BACKTRACE=$(RUST_BACKTRACE) RUSTFLAGS="$(STRICT_RUSTFLAGS)" $(CARGO) test -p xearthlayer --test macfuse_smoke -- --ignored --nocapture --test-threads=1
 	@echo "$(GREEN)macOS verification complete!$(NC)"
 
 .PHONY: pre-commit
@@ -275,6 +284,13 @@ audit: ## Run security audit
 	@command -v cargo-audit >/dev/null 2>&1 || { echo "$(YELLOW)Installing cargo-audit...$(NC)"; cargo install cargo-audit; }
 	$(CARGO) audit
 	@echo "$(GREEN)Security audit complete!$(NC)"
+
+.PHONY: licenses
+licenses: ## Check every dependency's license is GPL-3.0 compatible (deny.toml)
+	@echo "$(BLUE)Checking dependency licenses...$(NC)"
+	@command -v cargo-deny >/dev/null 2>&1 || { echo "$(YELLOW)Installing cargo-deny...$(NC)"; cargo install cargo-deny --locked; }
+	$(CARGO) deny check licenses
+	@echo "$(GREEN)Dependency licenses are GPL-3.0 compatible!$(NC)"
 
 ##@ Benchmarking
 

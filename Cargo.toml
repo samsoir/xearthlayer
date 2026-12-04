@@ -13,10 +13,10 @@ members = [
 # `develop/X.Y.Z` line it instead carries a pre-release identifier, which sorts
 # below the target release per semver, and is bumped to the dated X.Y.Z only at
 # stable promotion. See docs/dev/app-release-runbook.md.
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 authors = ["XEarthLayer Contributors"]
-license = "MIT"
+license = "GPL-3.0-or-later"
 # Minimum supported Rust, matching the pin in rust-toolchain.toml. rustup users
 # get that pin automatically and never notice; this field is what gives everyone
 # else a clear "requires rustc 1.97.1, you have X" instead of an inscrutable
@@ -43,3 +43,4 @@ tempfile = "3.8"
 flate2 = { version = "1.0", default-features = false, features = ["zlib-rs"] }
 tar = "0.4"
 clap = { version = "4.5", features = ["derive"] }
+

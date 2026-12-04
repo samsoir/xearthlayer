@@ -35,6 +35,8 @@ use crate::cache::DiskTier;
 use bytes::Bytes;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 // ============================================================================
 // Chunk Provider Trait
@@ -120,14 +122,38 @@ impl std::error::Error for ChunkDownloadError {}
 
 /// Trait for async texture encoding.
 ///
-/// Wraps texture encoders for use with `spawn_blocking`. The actual encoding
-/// is CPU-intensive and should not block the async runtime.
+/// A job encodes through [`encode`](Self::encode), which is awaited and
+/// takes the job's cancellation token (#422). CPU work runs on the blocking
+/// executor the task hands it, under the task's CPU permit, as it always
+/// has; an encoder whose backend waits rather than computes (the GPU) is
+/// awaited instead, so no blocking thread is parked while it waits.
 pub trait TextureEncoderAsync: Send + Sync + 'static {
-    /// Encodes an RGBA image to DDS format.
+    /// The whole encode of an RGBA image to DDS, on the calling thread.
     ///
-    /// This is expected to be CPU-intensive and should be called via
-    /// `BlockingExecutor::execute_blocking`.
-    fn encode(&self, image: image::RgbaImage) -> Result<Vec<u8>, TextureEncodeError>;
+    /// CPU-intensive: call it through `BlockingExecutor::execute_blocking`
+    /// (the default [`encode`](Self::encode) does).
+    fn encode_blocking(&self, image: image::RgbaImage) -> Result<Vec<u8>, TextureEncodeError>;
+
+    /// Encodes an RGBA image to DDS for a job whose token is `cancel`,
+    /// running CPU work on `blocking` (#422).
+    ///
+    /// The outer error is the blocking executor's (a panic, a shutdown);
+    /// the inner one the encode's. An encode skipped because the job was
+    /// cancelled before it started is an inner error, and the job is then
+    /// cancelled. The default runs [`encode_blocking`](Self::encode_blocking)
+    /// on `blocking`, whatever `cancel` says: an encode that has started is
+    /// finished, as the CPU encoders always have.
+    fn encode<X: BlockingExecutor>(
+        self: &Arc<Self>,
+        image: image::RgbaImage,
+        cancel: &CancellationToken,
+        blocking: &X,
+    ) -> impl Future<Output = Result<Result<Vec<u8>, TextureEncodeError>, ExecutorError>> + Send
+    {
+        let _ = cancel;
+        let encoder = Arc::clone(self);
+        blocking.execute_blocking(move || encoder.encode_blocking(image))
+    }
 
     /// Returns the expected DDS file size for given dimensions.
     ///
@@ -199,8 +225,8 @@ pub trait MemoryCache: Send + Sync + 'static {
 
 /// Trait for disk cache (chunk-level).
 ///
-/// Disk cache stores individual JPEG chunks for persistence across sessions.
-/// Operations are async since they involve disk I/O.
+/// Disk cache stores individual imagery chunks for persistence across
+/// sessions. Operations are async since they involve disk I/O.
 pub trait DiskCache: Send + Sync + 'static {
     /// The cache tier this trait writes to. Derived rather than declared at
     /// call sites so a wrong tier cannot be typed by hand — see issue #216.
@@ -232,6 +258,28 @@ pub trait DiskCache: Send + Sync + 'static {
         chunk_col: u8,
         data: Bytes,
     ) -> impl Future<Output = Result<(), std::io::Error>> + Send;
+
+    /// Removes a chunk its reader found unusable, so the next request for it
+    /// downloads it again.
+    ///
+    /// The chunk tier's own validator sees bytes only; whether they decode
+    /// to a 256x256 image is found by the task that assembles the tile,
+    /// which calls this for every chunk that does not (#388). Invariant 3 of
+    /// the cache integrity model (`docs/dev/cache-integrity-design.md`): a
+    /// rejected entry is deleted, not left in place, or every later read
+    /// rejects it again and its tile can never be cached.
+    ///
+    /// Discarding a chunk that is not cached is not an error. A failure to
+    /// delete is logged, not returned: the caller has already stopped
+    /// trusting the entry.
+    fn discard(
+        &self,
+        tile_row: u32,
+        tile_col: u32,
+        zoom: u8,
+        chunk_row: u8,
+        chunk_col: u8,
+    ) -> impl Future<Output = ()> + Send;
 }
 
 // ============================================================================
