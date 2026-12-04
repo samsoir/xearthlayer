@@ -308,10 +308,12 @@ that updates them, and it writes **two different forms**:
 
 The base form exists for the hyphen constraint described under Release Channels.
 
-`version.json`'s RPM asset filename also embeds the Fedora release tag the CI
-container resolves to (e.g. `fc44`). `bump-version` cannot know that tag in advance, so
-it reads the current one back out of the existing `version.json` and carries it
-forward into the new filename. If it cannot extract a valid `fcNN` tag — a missing or
+`version.json`'s RPM asset filename also embeds the Fedora release tag of the
+`build-rpm` container (e.g. `fc44`). That image is pinned to the oldest Fedora the RPM
+supports, never `fedora:latest`: the binary needs the glibc it was built against, so an
+RPM built on a newer Fedora does not install on an older one. `bump-version` does not
+read the workflow, so it reads the current tag back out of the existing `version.json`
+and carries it forward into the new filename; raise the pin and the filenames together. If it cannot extract a valid `fcNN` tag — a missing or
 malformed `.assets.rpm.filename` — it **aborts with an error** rather than silently
 writing a corrupted filename. See the runbook's RPM 404 troubleshooting entry for the
 scenario (a Fedora base-image upgrade) this guards against.

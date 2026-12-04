@@ -143,10 +143,14 @@ make bump-version VERSION=X.Y.Z
 #   - Update comparison links at bottom
 ```
 
-> **⚠ RPM filename drift:** The RPM asset name embeds the Fedora base image
-> version that the CI workflow uses (e.g. `fc43`, `fc44`). When CI's Fedora
-> base image upgrades, the actual RPM that gets published won't match what
-> `version.json` declares — the website then resolves a 404 for the RPM
+> **⚠ RPM filename drift:** The RPM asset name embeds the Fedora release the
+> `build-rpm` job's container runs (e.g. `fc44`). That image is pinned to the
+> oldest Fedora the RPM supports (`fedora:44`), because the binary needs the
+> glibc it was built against: an RPM built on `fedora:latest` when that was
+> Fedora 45 needed glibc 2.44 and would not install on Fedora 44 (found
+> rehearsing 0.5.1). When you raise the pin, change `version.json`'s two RPM
+> filenames in the same commit, or the published RPM won't match what
+> `version.json` declares and the website resolves a 404 for the RPM
 > download URL.
 >
 > Catch this **after** the release workflow publishes (Step 5) but
@@ -725,11 +729,11 @@ gh run view <run-id> --log-failed
 
 **Cause:**
 The release workflow's RPM job runs in a Fedora container, and the asset
-filename embeds whichever `fcNN` that container resolves to at build time.
-When Fedora releases a new version, the container upgrades automatically
-(typically once or twice a year), and the RPM filename advances. If
-`version.json` was authored against the previous Fedora version, the
-declared filename diverges from the published artifact.
+filename embeds the `fcNN` of that container. The image is pinned
+(`fedora:44`) since 0.5.1; before, it was `fedora:latest`, which advanced
+with each Fedora release (typically twice a year). If the pin is raised
+without `version.json`, or `version.json` was authored against another
+Fedora version, the declared filename diverges from the published artifact.
 
 **Fix (post-release):**
 

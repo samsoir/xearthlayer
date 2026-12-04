@@ -9,7 +9,7 @@
       "description": "Debian/Ubuntu package"
     },
     "rpm": {
-      "filename": "xearthlayer-0.5.1-1.fc45.x86_64.rpm",
+      "filename": "xearthlayer-0.5.1-1.fc44.x86_64.rpm",
       "description": "Fedora/RHEL package"
     },
     "tarball": {
@@ -29,7 +29,7 @@
       "description": "Publishing tools, Debian/Ubuntu package"
     },
     "publish_rpm": {
-      "filename": "xearthlayer-publish-0.5.1-1.fc45.x86_64.rpm",
+      "filename": "xearthlayer-publish-0.5.1-1.fc44.x86_64.rpm",
       "description": "Publishing tools, Fedora/RHEL package"
     },
     "publish_tarball": {
