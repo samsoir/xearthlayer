@@ -491,7 +491,7 @@ mod gpu_stress {
         let image_size = image_size();
         let levels = levels(image_size);
         let health = SharedGpuHealth::new();
-        let (device, queue, compressor, selection) =
+        let (device, queue, selection) =
             match xearthlayer::dds::create_gpu_resources(&gpu_device(), &health) {
                 Ok(r) => r,
                 Err(e) => {
@@ -504,7 +504,6 @@ mod gpu_stress {
         let mut worker = spawn_gpu_worker(
             device,
             queue,
-            compressor,
             rx,
             tokio_util::sync::CancellationToken::new(),
             health.clone(),

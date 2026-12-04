@@ -499,12 +499,10 @@ pub fn default_compressor() -> Arc<dyn ImageCompressor> {
 
 mod gpu {
     use super::*;
-    use block_compression::GpuBlockCompressor;
 
     /// Create GPU resources for block compression.
     ///
-    /// Initializes a wgpu device, queue, and `GpuBlockCompressor` for the
-    /// selected GPU adapter, for the GPU pipeline worker
+    /// Initializes a wgpu device and queue for the selected GPU adapter, for the GPU pipeline worker
     /// ([`crate::dds::gpu_channel`]).
     ///
     /// # Arguments
@@ -516,21 +514,13 @@ mod gpu {
     ///
     /// # Returns
     ///
-    /// A tuple of `(Device, Queue, GpuBlockCompressor, selection)`, where
+    /// A tuple of `(Device, Queue, selection)`, where
     /// `selection` names the GPU that was selected and carries every GPU
     /// the host offered, for the encoder policy (#203).
     pub fn create_gpu_resources(
         gpu_device: &str,
         health: &crate::dds::gpu_health::SharedGpuHealth,
-    ) -> Result<
-        (
-            wgpu::Device,
-            wgpu::Queue,
-            GpuBlockCompressor,
-            crate::system::GpuSelection,
-        ),
-        DdsError,
-    > {
+    ) -> Result<(wgpu::Device, wgpu::Queue, crate::system::GpuSelection), DdsError> {
         // Enumeration + selection live in `system::gpu` so the wizard's
         // adapter→config-string mapping (`GpuAdapter::config_value`) stays
         // in lockstep with this module's config-string→adapter mapping.
@@ -569,8 +559,6 @@ mod gpu {
             crate::dds::gpu_health::device_lost(&lost, reason, &message);
         });
 
-        let compressor = GpuBlockCompressor::new(device.clone(), queue.clone());
-
         tracing::info!(
             adapter = %selected.adapter,
             // Whether the worker can build its kernel timer: timestamp
@@ -579,7 +567,7 @@ mod gpu {
             "GPU resources initialized"
         );
 
-        Ok((device, queue, compressor, selected))
+        Ok((device, queue, selected))
     }
 }
 
@@ -1072,7 +1060,7 @@ mod gpu_tests {
     fn test_create_gpu_resources_returns_adapter_name() {
         // Skip if no GPU available
         let result = create_gpu_resources("integrated", &SharedGpuHealth::new());
-        if let Ok((_, _, _, selection)) = result {
+        if let Ok((_, _, selection)) = result {
             assert!(!selection.adapter.name.is_empty());
             assert!(
                 selection.host.adapters.contains(&selection.adapter),
@@ -1091,14 +1079,13 @@ mod gpu_tests {
         let gpu_device =
             std::env::var("XEL_TEST_GPU_DEVICE").unwrap_or_else(|_| "integrated".to_string());
         let health = SharedGpuHealth::new();
-        let (device, _queue, _compressor, selection) =
-            match create_gpu_resources(&gpu_device, &health) {
-                Ok(resources) => resources,
-                Err(e) => {
-                    eprintln!("Skipping: no usable GPU ({e})");
-                    return;
-                }
-            };
+        let (device, _queue, selection) = match create_gpu_resources(&gpu_device, &health) {
+            Ok(resources) => resources,
+            Err(e) => {
+                eprintln!("Skipping: no usable GPU ({e})");
+                return;
+            }
+        };
         eprintln!("Destroying the device of {}", selection.adapter);
         let (_, events) = crate::dds::gpu_health::tests::capture(|| {
             device.destroy();

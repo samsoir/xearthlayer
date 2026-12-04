@@ -87,12 +87,12 @@ mod inner {
     use futures::future::BoxFuture;
     use tracing::Instrument;
 
-    use block_compression::{CompressionVariant, GpuBlockCompressor};
     use image::RgbaImage;
     use tokio::sync::{mpsc, oneshot};
     use tokio_util::sync::CancellationToken;
 
     use crate::dds::compressor::{ChainOutcome, MipmapCompressor};
+    use crate::dds::gpu_bc1::Bc1Pipeline;
     use crate::dds::gpu_health::SharedGpuHealth;
     use crate::dds::gpu_mips::{
         chain_bytes, chain_plan, gpu_filter, upload_row_bytes, write_level0, LevelPlan, MipChain,
@@ -1104,18 +1104,6 @@ mod inner {
     // Full-tile processing internals
     // =========================================================================
 
-    /// The `block_compression` variant for a supported [`DdsFormat`];
-    /// [`DdsError::UnsupportedFormat`] otherwise. `compress_mipmap_chain`
-    /// refuses an unsupported format before sending, so the worker only
-    /// reaches the error if called directly.
-    fn compression_variant(format: DdsFormat) -> Result<CompressionVariant, DdsError> {
-        format.ensure_supported()?;
-        match format {
-            DdsFormat::BC1 => Ok(CompressionVariant::BC1),
-            other => Err(DdsError::UnsupportedFormat(other.to_string())),
-        }
-    }
-
     /// Runs `f`, adding its wall time to `stage` inside `span` (target
     /// `profiling`, so `run --profile` shows it).
     fn timed<T>(stage: &mut Duration, span: tracing::Span, f: impl FnOnce() -> T) -> T {
@@ -1156,7 +1144,8 @@ mod inner {
     ///   ([`MipChain`]);
     /// - the output buffer the BC1 kernel writes every level into, at its
     ///   offset in the DDS payload, and the readback buffer it is copied to,
-    ///   each the size of the full chain's blocks;
+    ///   each the size of the full chain's blocks, and the BC1 kernel's bind
+    ///   group for every level;
     /// - the kernel timer, a timestamp pair for the BC1 pass and one for the
     ///   mip pass, on a device with timestamp queries (#476).
     ///
@@ -1179,6 +1168,7 @@ mod inner {
         /// set's tile in flight (#425).
         last_submission: Option<wgpu::SubmissionIndex>,
         output: wgpu::Buffer,
+        bc1: Vec<wgpu::BindGroup>,
         readback: wgpu::Buffer,
         timer: Option<KernelTimer>,
     }
@@ -1188,6 +1178,7 @@ mod inner {
             device: &wgpu::Device,
             queue: &wgpu::Queue,
             mips: &MipPipeline,
+            bc1: &Bc1Pipeline,
             width: u32,
             height: u32,
             format: DdsFormat,
@@ -1215,6 +1206,7 @@ mod inner {
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
+            let bc1 = bc1.bind_chain(device, queue, &chain, &output);
             Self {
                 width,
                 height,
@@ -1225,6 +1217,7 @@ mod inner {
                 upload_map: None,
                 last_submission: None,
                 output,
+                bc1,
                 readback,
                 timer: KernelTimer::new(device, queue, MIP_PASS + 1),
             }
@@ -1278,7 +1271,6 @@ mod inner {
     #[derive(Debug, PartialEq, Eq)]
     pub(super) struct TilePlan {
         format: DdsFormat,
-        variant: CompressionVariant,
         /// Its levels, as the GPU holds them.
         pub(super) levels: Vec<LevelPlan>,
         /// The payload's length: where the last level ends.
@@ -1296,7 +1288,7 @@ mod inner {
         levels: usize,
         payload_len: usize,
     ) -> Result<TilePlan, DdsError> {
-        let variant = compression_variant(format)?;
+        format.ensure_supported()?;
         if width == 0 || height == 0 {
             return Err(DdsError::InvalidDimensions(width, height));
         }
@@ -1309,7 +1301,6 @@ mod inner {
         }
         Ok(TilePlan {
             format,
-            variant,
             levels,
             bytes,
         })
@@ -1346,15 +1337,14 @@ mod inner {
     }
 
     /// The production [`PipelinedProcessor`], of depth two (#425): the GPU
-    /// device, its queue, the `block_compression` kernels and the mip
-    /// shader's pipeline, owned by the worker thread, and two resource sets
+    /// device, its queue, the BC1 kernel's and the mip shader's pipelines, owned by the worker thread, and two resource sets
     /// (#423), each the resources of the tile size it last encoded, one per
     /// tile in flight.
     pub struct WgpuTileProcessor {
         device: wgpu::Device,
         queue: wgpu::Queue,
-        compressor: GpuBlockCompressor,
         mips: MipPipeline,
+        bc1: Bc1Pipeline,
         sets: [Option<TileResources>; RESOURCE_SETS],
         /// Which sets a begun tile holds.
         busy: [bool; RESOURCE_SETS],
@@ -1366,17 +1356,14 @@ mod inner {
     impl WgpuTileProcessor {
         /// The processor for `device`, building the mip chain with the CPU
         /// chain's filter ([`gpu_filter`]).
-        pub fn new(
-            device: wgpu::Device,
-            queue: wgpu::Queue,
-            compressor: GpuBlockCompressor,
-        ) -> Self {
+        pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
             let mips = MipPipeline::new(&device, &queue, gpu_filter());
+            let bc1 = Bc1Pipeline::new(&device);
             Self {
                 device,
                 queue,
-                compressor,
                 mips,
+                bc1,
                 sets: Default::default(),
                 busy: [false; RESOURCE_SETS],
                 timer_drops: 0,
@@ -1403,11 +1390,10 @@ mod inner {
             let (width, height) = image.dimensions();
             let TilePlan {
                 format,
-                variant,
                 levels: plan,
                 bytes,
             } = tile;
-            let (format, variant, bytes) = (*format, *variant, *bytes);
+            let (format, bytes) = (*format, *bytes);
             let Some(&level0) = plan.first() else {
                 // No level asked for, and an empty payload: nothing to do.
                 return Ok(None);
@@ -1416,8 +1402,8 @@ mod inner {
             let Self {
                 device,
                 queue,
-                compressor,
                 mips,
+                bc1,
                 sets,
                 ..
             } = self;
@@ -1431,7 +1417,7 @@ mod inner {
                     tracing::debug_span!(target: "profiling", "gpu_buffers"),
                     || {
                         *resources = Some(TileResources::new(
-                            device, queue, mips, width, height, format,
+                            device, queue, mips, bc1, width, height, format,
                         ));
                     },
                 );
@@ -1507,23 +1493,12 @@ mod inner {
                     } else {
                         BC1_PASS + 1
                     };
-                    for (index, level) in plan.iter().enumerate() {
-                        compressor.add_compression_task(
-                            variant,
-                            &resources.chain.level(index).view,
-                            level.padded_width,
-                            level.padded_height,
-                            &resources.output,
-                            None,
-                            Some(level.offset as u32),
-                        );
-                    }
                     {
                         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                             label: Some("tile-bc1"),
                             timestamp_writes: timer.map(|t| t.pass_writes(BC1_PASS)),
                         });
-                        compressor.compress(&mut pass);
+                        bc1.record(&mut pass, &resources.bc1, plan);
                     }
                     encoder.copy_buffer_to_buffer(
                         &resources.output,
@@ -2759,13 +2734,12 @@ mod inner {
     pub fn spawn_gpu_worker(
         device: wgpu::Device,
         queue: wgpu::Queue,
-        compressor: GpuBlockCompressor,
         queues: impl Into<WorkerQueues>,
         shutdown: CancellationToken,
         health: SharedGpuHealth,
     ) -> Result<GpuWorkerHandle, DdsError> {
         try_spawn_tile_worker(
-            WgpuTileProcessor::new(device, queue, compressor),
+            WgpuTileProcessor::new(device, queue),
             queues,
             shutdown,
             health,
@@ -2807,13 +2781,12 @@ mod inner {
         DdsError,
     > {
         let health = SharedGpuHealth::new();
-        let (device, queue, compressor, selection) =
-            crate::dds::create_gpu_resources(gpu_device, &health)?;
+        let (device, queue, selection) = crate::dds::create_gpu_resources(gpu_device, &health)?;
 
         tracing::info!(adapter = %selection.adapter, "GPU pipeline worker starting");
 
         let (channels, queues) = gpu_lanes(prefetch_capacity, health.clone(), shutdown.clone());
-        let handle = spawn_gpu_worker(device, queue, compressor, queues, shutdown, health)?;
+        let handle = spawn_gpu_worker(device, queue, queues, shutdown, health)?;
         Ok((channels, handle, selection))
     }
 }
@@ -6665,14 +6638,10 @@ mod tests {
     }
 
     /// Helper to create GPU resources for pipeline tests.
-    fn gpu_resources_or_skip() -> Option<(
-        wgpu::Device,
-        wgpu::Queue,
-        block_compression::GpuBlockCompressor,
-    )> {
+    fn gpu_resources_or_skip() -> Option<(wgpu::Device, wgpu::Queue)> {
         use crate::dds::create_gpu_resources;
         match create_gpu_resources(&test_gpu_device(), &SharedGpuHealth::new()) {
-            Ok((device, queue, compressor, _name)) => Some((device, queue, compressor)),
+            Ok((device, queue, _name)) => Some((device, queue)),
             Err(_) => None, // Skip if no GPU
         }
     }
@@ -6681,20 +6650,12 @@ mod tests {
     fn gpu_channel(
         device: wgpu::Device,
         queue: wgpu::Queue,
-        compressor: block_compression::GpuBlockCompressor,
     ) -> (GpuEncoderChannel, GpuWorkerHandle) {
         let (tx, rx) = mpsc::channel::<GpuEncodeRequest>(CHANNEL_CAPACITY);
         let health = SharedGpuHealth::new();
         let shutdown = CancellationToken::new();
-        let worker = spawn_gpu_worker(
-            device,
-            queue,
-            compressor,
-            rx,
-            shutdown.clone(),
-            health.clone(),
-        )
-        .expect("a worker thread");
+        let worker = spawn_gpu_worker(device, queue, rx, shutdown.clone(), health.clone())
+            .expect("a worker thread");
         (GpuEncoderChannel::new(tx, health, shutdown), worker)
     }
 
@@ -6702,11 +6663,11 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires GPU hardware
     async fn test_pipeline_single_request() {
-        let (device, queue, compressor) = match gpu_resources_or_skip() {
+        let (device, queue) = match gpu_resources_or_skip() {
             Some(r) => r,
             None => return,
         };
-        let (channel, _worker) = gpu_channel(device, queue, compressor);
+        let (channel, _worker) = gpu_channel(device, queue);
 
         let result = tokio::task::spawn_blocking(move || {
             let image = RgbaImage::new(4, 4);
@@ -6724,11 +6685,11 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires GPU hardware
     async fn test_pipeline_sequential_requests() {
-        let (device, queue, compressor) = match gpu_resources_or_skip() {
+        let (device, queue) = match gpu_resources_or_skip() {
             Some(r) => r,
             None => return,
         };
-        let (channel, _worker) = gpu_channel(device, queue, compressor);
+        let (channel, _worker) = gpu_channel(device, queue);
         let channel = Arc::new(channel);
 
         for i in 0..3 {
@@ -6750,11 +6711,11 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires GPU hardware
     async fn test_pipeline_concurrent_submissions() {
-        let (device, queue, compressor) = match gpu_resources_or_skip() {
+        let (device, queue) = match gpu_resources_or_skip() {
             Some(r) => r,
             None => return,
         };
-        let (channel, _worker) = gpu_channel(device, queue, compressor);
+        let (channel, _worker) = gpu_channel(device, queue);
         let channel = Arc::new(channel);
         let mut handles = vec![];
 
@@ -6777,11 +6738,11 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires GPU hardware
     async fn test_pipeline_single_bc1_block() {
-        let (device, queue, compressor) = match gpu_resources_or_skip() {
+        let (device, queue) = match gpu_resources_or_skip() {
             Some(r) => r,
             None => return,
         };
-        let (channel, _worker) = gpu_channel(device, queue, compressor);
+        let (channel, _worker) = gpu_channel(device, queue);
         let channel = Arc::new(channel);
 
         // BC1: 8 bytes per 4×4 block
@@ -6799,11 +6760,11 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires GPU hardware
     async fn test_pipeline_worker_shutdown() {
-        let (device, queue, compressor) = match gpu_resources_or_skip() {
+        let (device, queue) = match gpu_resources_or_skip() {
             Some(r) => r,
             None => return,
         };
-        let (channel, worker) = gpu_channel(device, queue, compressor);
+        let (channel, worker) = gpu_channel(device, queue);
 
         // Drop sender to close channel: 10 s only guards a hang, a real
         // device's release may be slow.
@@ -6821,11 +6782,11 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires GPU hardware
     async fn test_pipeline_full_tile_4096x4096() {
-        let (device, queue, compressor) = match gpu_resources_or_skip() {
+        let (device, queue) = match gpu_resources_or_skip() {
             Some(r) => r,
             None => return,
         };
-        let (channel, _worker) = gpu_channel(device, queue, compressor);
+        let (channel, _worker) = gpu_channel(device, queue);
         let result = tokio::task::spawn_blocking(move || {
             let image = RgbaImage::new(4096, 4096);
             channel.compress_mipmap_chain(image, DdsFormat::BC1, 1, file(4096, 4096, 1))
@@ -6850,14 +6811,14 @@ mod tests {
     fn a_failed_tile_leaves_the_next_tiles_to_fresh_resources() {
         const SIZE: u32 = 4096;
         let levels = crate::dds::layout::full_chain_levels(SIZE, SIZE);
-        let Some((device, queue, compressor)) = gpu_resources_or_skip() else {
+        let Some((device, queue)) = gpu_resources_or_skip() else {
             return;
         };
-        let Some((fresh_device, fresh_queue, fresh_compressor)) = gpu_resources_or_skip() else {
+        let Some((fresh_device, fresh_queue)) = gpu_resources_or_skip() else {
             return;
         };
-        let mut worker = WgpuTileProcessor::new(device, queue, compressor);
-        let mut fresh = WgpuTileProcessor::new(fresh_device, fresh_queue, fresh_compressor);
+        let mut worker = WgpuTileProcessor::new(device, queue);
+        let mut fresh = WgpuTileProcessor::new(fresh_device, fresh_queue);
         let encode = |processor: &mut WgpuTileProcessor, deadline: Instant| {
             let mut payload =
                 vec![0; crate::dds::layout::chain_len(SIZE, SIZE, levels, DdsFormat::BC1)];
@@ -6895,11 +6856,10 @@ mod tests {
     /// The payload the GPU path wrote before #424, for comparison: the
     /// CPU's chain (`MipmapGenerator`, padded as the CPU pads a level),
     /// each level uploaded as its own texture and compressed by the same
-    /// `block_compression` kernel into its place.
+    /// BC1 kernel into its place.
     fn cpu_chain_on_the_gpu_kernel(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        compressor: &mut block_compression::GpuBlockCompressor,
         image: &RgbaImage,
         levels: usize,
     ) -> Vec<u8> {
@@ -6925,9 +6885,12 @@ mod tests {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let mut offset = 0;
+        let plan =
+            crate::dds::gpu_mips::chain_plan(image.width(), image.height(), levels, DdsFormat::BC1);
+        let pipeline = crate::dds::gpu_bc1::Bc1Pipeline::new(device);
+        let mut binds = Vec::new();
         let mut textures = Vec::new();
-        for level in &chain {
+        for (level, planned) in chain.iter().zip(&plan) {
             let size = wgpu::Extent3d {
                 width: level.width(),
                 height: level.height(),
@@ -6954,22 +6917,13 @@ mod tests {
                 size,
             );
             let view = texture.create_view(&Default::default());
-            compressor.add_compression_task(
-                block_compression::CompressionVariant::BC1,
-                &view,
-                level.width(),
-                level.height(),
-                &output,
-                None,
-                Some(offset as u32),
-            );
-            offset += crate::dds::layout::level_len(level.width(), level.height(), DdsFormat::BC1);
+            binds.push(pipeline.bind_level(device, queue, &view, &output, planned));
             textures.push(texture);
         }
         let mut encoder = device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
-            compressor.compress(&mut pass);
+            pipeline.record(&mut pass, &binds, &plan);
         }
         encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, bytes as u64);
         queue.submit(std::iter::once(encoder.finish()));
@@ -6983,6 +6937,53 @@ mod tests {
         data
     }
 
+    /// A block of two colours keeps both when their difference is at right
+    /// angles to the bounding box's diagonal (#484 review): the power
+    /// iteration seeded with that diagonal came to a zero axis, and the
+    /// block was encoded as its mean, one flat colour.
+    #[test]
+    #[ignore] // Requires GPU hardware
+    fn a_two_colour_block_keeps_both_colours() {
+        let Some((device, queue)) = gpu_resources_or_skip() else {
+            eprintln!("Skipping: no usable GPU");
+            return;
+        };
+        let mut processor = WgpuTileProcessor::new(device, queue);
+        let image = RgbaImage::from_fn(4, 4, |x, _| {
+            if x < 2 {
+                image::Rgba([160, 0, 0, 255])
+            } else {
+                image::Rgba([0, 96, 128, 255])
+            }
+        });
+        let mut block = vec![0; 8];
+        processor
+            .process(
+                image,
+                DdsFormat::BC1,
+                1,
+                Instant::now() + Duration::from_secs(60),
+                &mut GpuTileTiming::default(),
+                &mut block,
+            )
+            .expect("the block");
+        let endpoints = [
+            u16::from_le_bytes([block[0], block[1]]),
+            u16::from_le_bytes([block[2], block[3]]),
+        ];
+        let indices = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+        let index = |texel: u32| ((indices >> (2 * texel)) & 3) as usize;
+        let (left, right) = (index(0), index(2));
+        assert!(left < 2 && right < 2, "each colour is an endpoint");
+        assert!(
+            (0..16).all(|t| index(t) == if t % 4 < 2 { left } else { right }),
+            "every texel has its side's colour: {indices:#034b}"
+        );
+        // RGB565: red 160 is 19 or 20 of 31, and the other colour has none.
+        assert!(endpoints[left] >> 11 >= 19, "the left colour is the red");
+        assert_eq!(endpoints[right] >> 11, 0, "the right colour has no red");
+    }
+
     /// The acceptance test of #424's byte identity: the processor's tile
     /// (level 0 uploaded, the chain built by the mip shader, every level in
     /// one submission) is byte for byte the tile the GPU path wrote before
@@ -6993,13 +6994,11 @@ mod tests {
     #[test]
     #[ignore] // Requires GPU hardware
     fn the_gpu_chain_encodes_as_the_cpu_chain_did() {
-        let Some((device, queue, compressor)) = gpu_resources_or_skip() else {
+        let Some((device, queue)) = gpu_resources_or_skip() else {
             eprintln!("Skipping: no usable GPU");
             return;
         };
-        let mut reference =
-            block_compression::GpuBlockCompressor::new(device.clone(), queue.clone());
-        let mut processor = WgpuTileProcessor::new(device.clone(), queue.clone(), compressor);
+        let mut processor = WgpuTileProcessor::new(device.clone(), queue.clone());
         let full = |w, h| crate::dds::layout::full_chain_levels(w, h) as usize;
         for (w, h, levels) in [
             (4096, 4096, full(4096, 4096)),
@@ -7016,8 +7015,7 @@ mod tests {
             (4, 4, 1),
         ] {
             let image = varied(w, h);
-            let expected =
-                cpu_chain_on_the_gpu_kernel(&device, &queue, &mut reference, &image, levels);
+            let expected = cpu_chain_on_the_gpu_kernel(&device, &queue, &image, levels);
             let mut payload = vec![0; expected.len()];
             processor
                 .process(
@@ -7046,13 +7044,11 @@ mod tests {
     #[test]
     #[ignore] // Requires GPU hardware
     fn two_tiles_in_flight_encode_as_one_at_a_time() {
-        let Some((device, queue, compressor)) = gpu_resources_or_skip() else {
+        let Some((device, queue)) = gpu_resources_or_skip() else {
             eprintln!("Skipping: no usable GPU");
             return;
         };
-        let mut reference =
-            block_compression::GpuBlockCompressor::new(device.clone(), queue.clone());
-        let mut processor = WgpuTileProcessor::new(device.clone(), queue.clone(), compressor);
+        let mut processor = WgpuTileProcessor::new(device.clone(), queue.clone());
         let levels = |w: u32| crate::dds::layout::full_chain_levels(w, w) as usize;
         let tile = |size: u32, seed: u32| {
             RgbaImage::from_fn(size, size, |x, y| {
@@ -7062,14 +7058,8 @@ mod tests {
             })
         };
         let (a, b, c) = (tile(4096, 1), tile(4096, 2), tile(1024, 3));
-        let mut expected = |image: &RgbaImage| {
-            cpu_chain_on_the_gpu_kernel(
-                &device,
-                &queue,
-                &mut reference,
-                image,
-                levels(image.width()),
-            )
+        let expected = |image: &RgbaImage| {
+            cpu_chain_on_the_gpu_kernel(&device, &queue, image, levels(image.width()))
         };
         let (want_a, want_b, want_c) = (expected(&a), expected(&b), expected(&c));
         let later = || Instant::now() + Duration::from_secs(60);
