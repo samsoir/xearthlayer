@@ -84,7 +84,7 @@ pub use file::{
     LEGACY_LIBRARY_URL,
 };
 pub use keys::{ConfigKey, ConfigKeyError, SENSITIVE_VALUE_MASK};
-pub use network::{NetworkLevel, NETWORK_CONNECTIONS_VALUES};
+pub use network::{diagnostic_cap, NetworkLevel, DIAGNOSTIC_CAP_VAR, NETWORK_CONNECTIONS_VALUES};
 pub use size::{format_size, parse_size, Size, SizeParseError, GB, KB, MB};
 pub use texture::TextureConfig;
 pub use upgrade::{

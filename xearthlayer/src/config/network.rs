@@ -11,6 +11,29 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::sync::OnceLock;
+
+/// Diagnostic build for #353 only, never released: an environment variable
+/// that caps every limit [`NetworkLevel::scale`] returns, so a user whose
+/// router drops out can try a connection count far below `low`. Not a
+/// setting and not documented.
+pub const DIAGNOSTIC_CAP_VAR: &str = "XEL_DIAG_MAX_CONNECTIONS";
+
+/// The cap from [`DIAGNOSTIC_CAP_VAR`], read once for the process.
+pub fn diagnostic_cap() -> Option<usize> {
+    static CAP: OnceLock<Option<usize>> = OnceLock::new();
+    *CAP.get_or_init(|| parse_diagnostic_cap(std::env::var(DIAGNOSTIC_CAP_VAR).ok().as_deref()))
+}
+
+/// A positive whole number, or no cap.
+fn parse_diagnostic_cap(value: Option<&str>) -> Option<usize> {
+    value?.trim().parse::<usize>().ok().filter(|n| *n >= 1)
+}
+
+/// `limit`, lowered to `cap` when there is one.
+fn capped(limit: usize, cap: Option<usize>) -> usize {
+    cap.map_or(limit, |cap| limit.min(cap))
+}
 
 /// The values `network.connections` accepts.
 pub const NETWORK_CONNECTIONS_VALUES: &[&str] = &["max", "high", "low"];
@@ -46,7 +69,10 @@ impl NetworkLevel {
     /// `limit` at this level: [`percent`](Self::percent) of it, rounded up
     /// and never below one, so a limit of one still allows a connection.
     pub fn scale(self, limit: usize) -> usize {
-        (limit * self.percent()).div_ceil(100).max(1)
+        capped(
+            (limit * self.percent()).div_ceil(100).max(1),
+            diagnostic_cap(),
+        )
     }
 
     /// The name `config.ini` uses.
@@ -107,6 +133,24 @@ mod tests {
         assert_eq!(at(5, NetworkLevel::Low), 4);
         assert_eq!(at(10, NetworkLevel::High), 8);
         assert_eq!(at(10, NetworkLevel::Low), 7);
+    }
+
+    #[test]
+    fn diagnostic_cap_parses_a_positive_count_only() {
+        assert_eq!(parse_diagnostic_cap(None), None);
+        assert_eq!(parse_diagnostic_cap(Some("")), None);
+        assert_eq!(parse_diagnostic_cap(Some("0")), None);
+        assert_eq!(parse_diagnostic_cap(Some("-4")), None);
+        assert_eq!(parse_diagnostic_cap(Some("lots")), None);
+        assert_eq!(parse_diagnostic_cap(Some("64")), Some(64));
+        assert_eq!(parse_diagnostic_cap(Some(" 128 ")), Some(128));
+    }
+
+    #[test]
+    fn diagnostic_cap_lowers_a_limit_and_never_raises_one() {
+        assert_eq!(capped(820, None), 820);
+        assert_eq!(capped(820, Some(64)), 64);
+        assert_eq!(capped(4, Some(64)), 4);
     }
 
     #[test]

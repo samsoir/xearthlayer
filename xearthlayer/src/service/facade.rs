@@ -141,6 +141,13 @@ impl XEarthLayerService {
                 crate::provider::pool_max_idle_per_host(network_level),
             "Network connections"
         );
+        if let Some(cap) = crate::config::diagnostic_cap() {
+            tracing::warn!(
+                cap,
+                variable = crate::config::DIAGNOSTIC_CAP_VAR,
+                "Diagnostic connection cap (#353): every network connection limit is at most cap"
+            );
+        }
 
         // 2. Create async provider (no sync provider needed - legacy pipeline removed)
         let AsyncProviderComponents {
