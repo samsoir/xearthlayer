@@ -752,7 +752,7 @@ mod tests {
             ConfigFile::load_from(&path).unwrap().network.connections,
             NetworkLevel::Low
         );
-        std::fs::write(&path, "[network]\nconnections = medium\n").unwrap();
+        std::fs::write(&path, "[network]\nconnections = turbo\n").unwrap();
         match ConfigFile::load_from(&path) {
             Err(ConfigFileError::InvalidValue {
                 section,
@@ -761,7 +761,7 @@ mod tests {
                 ..
             }) => {
                 assert_eq!((section.as_str(), key.as_str()), ("network", "connections"));
-                assert_eq!(reason, "must be one of: max, high, low");
+                assert_eq!(reason, "must be one of: max, high, medium, low");
             }
             other => panic!("expected InvalidValue, got {other:?}"),
         }
