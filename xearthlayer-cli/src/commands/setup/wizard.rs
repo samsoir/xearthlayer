@@ -569,6 +569,7 @@ fn network_level_title(level: NetworkLevel) -> &'static str {
     match level {
         NetworkLevel::Max => "Max",
         NetworkLevel::High => "High",
+        NetworkLevel::Medium => "Medium",
         NetworkLevel::Low => "Low",
     }
 }
@@ -587,8 +588,13 @@ fn network_menu_labels() -> Vec<String> {
                     "optimized for capable home routers (TP-Link, Netgear, Asus, Eero, Google, \
                      Wyze etc)"
                 }
+                NetworkLevel::Medium => {
+                    "for the router or box your internet provider supplied, and mid-range home \
+                     routers"
+                }
                 NetworkLevel::Low => {
-                    "optimized for older or low spec home routers with limited bandwidth"
+                    "for older or low spec routers, or if your network drops out while \
+                     XEarthLayer downloads"
                 }
             };
             let default = if level == NetworkLevel::default() {
@@ -612,7 +618,7 @@ fn network_level_warning(level: NetworkLevel) -> Option<&'static str> {
              enterprise network hardware; you can change it later with \
              `xearthlayer config set network.connections high`.",
         ),
-        NetworkLevel::High | NetworkLevel::Low => None,
+        NetworkLevel::High | NetworkLevel::Medium | NetworkLevel::Low => None,
     }
 }
 
@@ -624,11 +630,29 @@ fn default_network_index(configured: NetworkLevel) -> usize {
         .unwrap_or(0)
 }
 
+/// What step 4 says before the menu: what the setting is for, and the
+/// symptom that means it is set too high (#353), so a user whose network
+/// drops later knows where to come back to.
+fn network_intro() -> [&'static str; 3] {
+    [
+        "XEarthLayer downloads scenery over many connections at once.",
+        "Some routers and internet provider boxes cannot keep track of that many and drop the \
+         whole network while XEarthLayer is downloading: the internet stops for every device \
+         in the house, and X-Plane waits for scenery that never arrives.",
+        "If that happens to you, this is the setting to change. Choose a lower level here, or \
+         later with `xearthlayer config set network.connections low`. A lower level loads \
+         scenery more slowly but keeps your network up.",
+    ]
+}
+
 /// Step 4: how many network connections XEarthLayer opens (#367).
 fn step_network(theme: &ColorfulTheme) -> Result<NetworkLevel, CliError> {
     let existing = ConfigFile::load().unwrap_or_default();
 
-    println!("XEarthLayer downloads scenery over many connections at once.");
+    for paragraph in network_intro() {
+        println!("{paragraph}");
+        println!();
+    }
     println!(
         "{}",
         style("Choose the level that matches your router. High suits most home networks.").cyan()
@@ -1016,9 +1040,24 @@ mod tests {
                  (Ubiquiti, Cisco, Juniper, QNAP etc)",
                 "High (default): optimized for capable home routers (TP-Link, Netgear, Asus, \
                  Eero, Google, Wyze etc)",
-                "Low: optimized for older or low spec home routers with limited bandwidth",
+                "Medium: for the router or box your internet provider supplied, and mid-range \
+                 home routers",
+                "Low: for older or low spec routers, or if your network drops out while \
+                 XEarthLayer downloads",
             ]
         );
+    }
+
+    #[test]
+    fn the_network_step_says_which_symptom_this_setting_fixes() {
+        let intro = network_intro().join(" ");
+        // The symptom, in the words a user would recognise it by (#353).
+        assert!(intro.contains("drop the whole network"), "{intro}");
+        assert!(intro.contains("this is the setting to change"), "{intro}");
+        // How to change it after setup, with a level that exists.
+        let command = "xearthlayer config set network.connections low";
+        assert!(intro.contains(command), "{intro}");
+        assert!("low".parse::<NetworkLevel>().is_ok());
     }
 
     #[test]
@@ -1029,15 +1068,17 @@ mod tests {
             warning.contains("xearthlayer config set network.connections high"),
             "{warning}"
         );
-        assert_eq!(network_level_warning(NetworkLevel::High), None);
-        assert_eq!(network_level_warning(NetworkLevel::Low), None);
+        for level in [NetworkLevel::High, NetworkLevel::Medium, NetworkLevel::Low] {
+            assert_eq!(network_level_warning(level), None, "{level}");
+        }
     }
 
     #[test]
     fn the_network_menu_defaults_to_the_configured_level() {
         assert_eq!(default_network_index(NetworkLevel::Max), 0);
         assert_eq!(default_network_index(NetworkLevel::High), 1);
-        assert_eq!(default_network_index(NetworkLevel::Low), 2);
+        assert_eq!(default_network_index(NetworkLevel::Medium), 2);
+        assert_eq!(default_network_index(NetworkLevel::Low), 3);
         for level in NetworkLevel::ALL {
             assert_eq!(NetworkLevel::ALL[default_network_index(level)], level);
         }
