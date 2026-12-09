@@ -319,7 +319,8 @@ pub enum ChainOutcome {
     /// The backend did not take the image, so it comes back unchanged for
     /// the caller to encode another way: [`DdsEncoder`] encodes it with its
     /// fallback [`ImageCompressor`]. The GPU channel hands an image back when
-    /// its worker has failed, is gone, or gave up on the queue (#420).
+    /// its worker has failed, is gone, or gave up on the queue (#420), and
+    /// when its demand channel is full (`GPU busy`).
     ///
     /// [`DdsEncoder`]: super::DdsEncoder
     Returned {

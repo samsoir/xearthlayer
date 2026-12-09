@@ -180,7 +180,16 @@ mod gpu_stress {
                 }
             };
 
-        let channel = Arc::new(channels.demand);
+        // Each burst goes on the prefetch lane, whose channel waits when
+        // full, so every tile is the GPU's; the demand lane would hand a
+        // tile to ISPC when its one slot is full. The worker never has two
+        // prefetch tiles in flight, so the burst's last tile goes on the
+        // demand lane: the worker normally begins it beside a prefetch
+        // tile, so the bursts keep using both resource sets (#425); the
+        // sends are not ordered, so a single burst may miss the overlap.
+        // The stages reported are the prefetch lane's.
+        let demand = Arc::new(channels.demand);
+        let channel = Arc::new(channels.prefetch);
         let stats = Arc::clone(channel.stats());
         let source = Arc::new(test_image(image_size));
         let initial_rss = rss_mb();
@@ -227,10 +236,10 @@ mod gpu_stress {
         let mut total_requests = 0u64;
         let mut total_successes = 0u64;
         let mut total_failures = 0u64;
-        // Tiles the worker handed back to the CPU: on a GPU slower than the
-        // deadline over a burst's queue, the queue-age valve hands the last
-        // ones back, as it should. Reported, never a failure: how many
-        // depends on the GPU's speed.
+        // Tiles the worker handed back to the CPU. The queue-age valve
+        // judges the demand lane only, so at most the burst's one demand
+        // tile comes back, when it waited past the deadline. Reported,
+        // never a failure.
         let mut total_handed_back = 0u64;
         let mut burst_count = 0u64;
         let mut all_latencies_ms: Vec<f64> = Vec::new();
@@ -255,8 +264,12 @@ mod gpu_stress {
 
             // Submit burst of concurrent requests
             let mut handles = Vec::with_capacity(burst_size);
-            for img in images {
-                let ch = Arc::clone(&channel);
+            for (i, img) in images.into_iter().enumerate() {
+                let ch = Arc::clone(if i + 1 == burst_size {
+                    &demand
+                } else {
+                    &channel
+                });
                 handles.push(tokio::task::spawn_blocking(move || {
                     let t = Instant::now();
                     let result = ch.compress_mipmap_chain(
@@ -326,8 +339,9 @@ mod gpu_stress {
             // A burst whose callers all returned leaves the channel empty.
             // Checked at the end, after the failure summary: a caller that
             // timed out is still counted in the depth.
-            if answered == burst_size && stats.depth() != 0 {
-                eprintln!("  Depth {} after a complete burst", stats.depth());
+            let depth = stats.depth() + demand.stats().depth();
+            if answered == burst_size && depth != 0 {
+                eprintln!("  Depth {depth} after a complete burst");
                 depth_left_after_bursts += 1;
             }
 
@@ -352,7 +366,7 @@ mod gpu_stress {
         eprintln!("Requests:     {total_requests}");
         eprintln!("Successes:    {total_successes}");
         eprintln!("Failures:     {total_failures}");
-        eprintln!("Handed back:  {total_handed_back} (queue-age valve; GPU speed dependent)");
+        eprintln!("Handed back:  {total_handed_back}");
         eprintln!("Worker alive: {}", channel.is_connected());
         eprintln!(
             "RSS:          {initial_rss:.1}MB → {final_rss:.1}MB (delta: {:.1}MB)",

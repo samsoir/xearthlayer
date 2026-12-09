@@ -92,6 +92,11 @@ pub struct GpuSample {
     /// the deadline in the queue (`HangRule::waited_out`). Neither tiles
     /// nor failures.
     pub fallback: u64,
+    /// Demand tiles the GPU did not take because its one-request channel
+    /// was full (`GPU busy`), handed back at once for the encoder's
+    /// fallback. No failure and no fallback in the sense above: the GPU is
+    /// healthy and simply busy.
+    pub busy: u64,
     /// Requests whose job was cancelled before the worker started the tile
     /// (#422): the caller left, the worker skipped it, or its image came
     /// back to a job already cancelled, which encodes it on neither the GPU
@@ -141,6 +146,7 @@ impl GpuSample {
         self.tiles() == 0
             && self.failed == 0
             && self.fallback == 0
+            && self.busy == 0
             && self.cancelled == 0
             && self.depth_max == 0
             && self.depth_now == 0
@@ -154,6 +160,7 @@ pub struct GpuEncodeStats {
     window: Mutex<StageWindows>,
     failed: AtomicU64,
     fallback: AtomicU64,
+    busy: AtomicU64,
     cancelled: AtomicU64,
     depth: AtomicUsize,
     depth_peak: AtomicUsize,
@@ -199,6 +206,11 @@ impl GpuEncodeStats {
         self.fallback.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Records one demand tile handed back because the channel was full.
+    pub fn record_busy(&self) {
+        self.busy.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Records one request whose job was cancelled before its tile started
     /// (#422).
     pub fn record_cancelled(&self) {
@@ -234,6 +246,7 @@ impl GpuEncodeStats {
         let depth_max = self.depth_peak.swap(depth_now, Ordering::Relaxed);
         let failed = self.failed.swap(0, Ordering::Relaxed);
         let fallback = self.fallback.swap(0, Ordering::Relaxed);
+        let busy = self.busy.swap(0, Ordering::Relaxed);
         let cancelled = self.cancelled.swap(0, Ordering::Relaxed);
         let mut w = self.window.lock().ok()?;
         w.recorded = 0;
@@ -250,6 +263,7 @@ impl GpuEncodeStats {
             overlapped: std::mem::take(&mut w.overlapped),
             failed,
             fallback,
+            busy,
             cancelled,
             depth_now,
             depth_max: depth_max.max(depth_now),
@@ -288,6 +302,7 @@ impl GpuEncodeStats {
             overlapped = s.overlapped,
             failed = s.failed,
             fallback = s.fallback,
+            busy = s.busy,
             cancelled = s.cancelled,
             health = if health.is_failed() {
                 "failed"
@@ -539,6 +554,16 @@ mod tests {
     }
 
     #[test]
+    fn busy_tiles_are_counted_apart_from_fallbacks_and_make_a_sample_not_idle() {
+        let stats = GpuEncodeStats::default();
+        stats.record_busy();
+        stats.record_busy();
+        let s = stats.take_sample().expect("a busy hand-back is not idle");
+        assert_eq!((s.tiles(), s.failed, s.fallback, s.busy), (0, 0, 0, 2));
+        assert!(stats.take_sample().is_none());
+    }
+
+    #[test]
     fn a_sample_of_failures_only_is_not_idle() {
         let stats = GpuEncodeStats::default();
         stats.record_failed();
@@ -615,6 +640,7 @@ mod tests {
             ("overlapped", "0"),
             ("failed", "0"),
             ("fallback", "0"),
+            ("busy", "0"),
             ("cancelled", "0"),
             ("health", "\"healthy\""),
             ("depth_now", "0"),
@@ -698,7 +724,12 @@ mod tests {
             .iter()
             .find(|e| e.get("message").map(String::as_str) == Some("GPU encode sample"))
             .expect("a sample line");
-        for (field, value) in [("tiles", "0"), ("fallback", "1"), ("health", "\"failed\"")] {
+        for (field, value) in [
+            ("tiles", "0"),
+            ("fallback", "1"),
+            ("busy", "0"),
+            ("health", "\"failed\""),
+        ] {
             assert_eq!(line.get(field).map(String::as_str), Some(value), "{field}");
         }
     }
