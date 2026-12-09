@@ -18,6 +18,9 @@ bcdec_rs = "0.2"
 xearthlayer-package = { path = "../xearthlayer-package" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs", "macros"] }
 reqwest.workspace = true
+# Layer and Service for the imagery connector's connect limit (#353); the
+# version reqwest already brings in.
+tower = { version = "0.5", default-features = false }
 image = "0.25"
 # Imagery chunks are decoded straight to RGBA with the JPEG decoder `image`
 # itself uses (#390). Keep these at the versions `image` resolves in
@@ -96,3 +99,5 @@ futures = "0.3"
 # wgpu already brings in.
 naga = { version = "=30.0.1", features = ["wgsl-in", "msl-out", "spv-out"] }
 filetime = "0.2"
+# The connection bound test (#353) runs a slow HTTP server on the loopback.
+tokio = { version = "1", features = ["net", "io-util"] }

@@ -19,6 +19,7 @@ mod apple;
 mod arcgis;
 mod bing;
 pub mod catalog;
+mod connect_limit;
 mod factory;
 mod go2;
 mod google;
@@ -37,7 +38,8 @@ pub use factory::{AsyncProviderFactory, AsyncProviderType, ProviderConfig, Provi
 pub use go2::{AsyncGo2Provider, Go2Provider};
 pub use google::{AsyncGoogleMapsProvider, GoogleMapsProvider};
 pub use http::{
-    pool_max_idle_per_host, AsyncHttpClient, AsyncReqwestClient, HttpClient, ReqwestClient,
+    max_connecting, pool_max_idle_per_host, AsyncHttpClient, AsyncReqwestClient, HttpClient,
+    ReqwestClient, DEFAULT_CONNECT_TIMEOUT_SECS,
 };
 pub use mapbox::{AsyncMapBoxProvider, MapBoxProvider};
 pub use types::{AsyncProvider, Provider, ProviderError};

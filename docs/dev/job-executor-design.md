@@ -989,6 +989,26 @@ the `network.connections` level (#367): all of them at `max`, 80% at `high`,
 network-task and disk pools bound work on this host, not load on the user's
 router, and keep their sizes.
 
+**Permits bound requests, not sockets (#353).** Both lanes share one imagery
+client, and its pool (hyper-util's legacy client) answers a request by racing a
+checkout of an idle connection against opening a new one. When the checkout
+wins, the connect it had started goes on in a background task, to be pooled when
+it completes, and no permit covers it. While connects are quick there are few,
+but once a router answers new connections late they pile up: a flight at 256
+permits per lane reached 26,790 sockets in SYN-SENT in four seconds, and the
+router dropped the house off the internet. So the client's connector is wrapped
+in `provider::connect_limit::ConnectLimitLayer`: every connect, foreground or
+background, holds one of `max_connecting(level)` permits (`DEFAULT_MAX_CONNECTING`,
+1024 at `max`, scaled by the level) until it is established or has failed, and
+gives up after `DEFAULT_CONNECT_TIMEOUT_SECS` (5 s), its wait for a permit
+included (the permit is taken inside the call, where reqwest's
+`connect_timeout` reaches it, never in `poll_ready`). A client's sockets are
+then at most its requests in flight, its idle pool and its connects opening.
+`tests/connection_bound.rs` holds it to that against a loopback server that
+accepts slowly behind a short queue, so the kernel drops SYNs as a struggling
+router does: 3,300 to 3,400 sockets in SYN-SENT without the limit, the limit
+with it.
+
 **Admission gate.** `ExecutorConfig::admission_gate` is an optional
 `watch::Receiver<bool>`. While it reads `true`, the executor admits no queued
 job: new submissions go to `waiting_for_permit` and stay there. Jobs already

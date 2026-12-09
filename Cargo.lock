@@ -4878,6 +4878,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
+ "tower",
  "tracing",
  "tracing-appender",
  "tracing-chrome",
