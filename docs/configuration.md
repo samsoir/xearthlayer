@@ -527,25 +527,55 @@ Controls how hard XEarthLayer pushes your local network.
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `connections` | high | How many network connections to open: `max`, `high` or `low` |
+| `connections` | high | How many network connections to open: `max`, `high`, `medium` or `low` |
 
-XEarthLayer downloads each scenery tile as 256 image chunks in parallel, and keeps many connections open to the imagery servers. Some home routers and modems cannot track that many connections and drop the whole network rather than refusing new ones. `max` opens every connection XEarthLayer is designed for, `high` 80% as many and `low` 65%, rounded up:
+#### What it does
 
-| Limit | `max` | `high` | `low` |
-|-------|-------|--------|-------|
-| Imagery requests X-Plane is waiting on | 1024 | 820 | 666 |
-| Imagery requests for prefetch | 1024 | 820 | 666 |
-| Idle connections kept per imagery server | 1024 | 820 | 666 |
-| Package part downloads (`packages.concurrent_downloads` = 5) | 5 | 4 | 4 |
-| Package part downloads (`packages.concurrent_downloads` = 10) | 10 | 8 | 7 |
+XEarthLayer downloads each scenery tile as 256 image chunks in parallel, and keeps connections open to the imagery servers so the next chunks start without a new connection. When X-Plane loads a scene it asks for hundreds of tiles at once, so XEarthLayer can have a thousand requests in flight for the tiles X-Plane is waiting on, and as many again for prefetch.
+
+Every one of those connections is an entry in your router's connection table. Network hardware built for it tracks tens of thousands. Many home routers, and many of the boxes internet providers supply, track far fewer, and some do not refuse new connections when the table is full: they drop the whole network instead, or restart.
+
+`network.connections` sets every connection limit together. `max` opens every connection XEarthLayer is designed for, and the other levels open a share of them, rounded up:
+
+| Limit | `max` | `high` | `medium` | `low` |
+|-------|-------|--------|----------|-------|
+| Share of `max` | 100% | 75% | 50% | 25% |
+| Imagery requests X-Plane is waiting on | 1024 | 768 | 512 | 256 |
+| Imagery requests for prefetch | 1024 | 768 | 512 | 256 |
+| Idle connections kept per imagery server | 1024 | 768 | 512 | 256 |
+| Package part downloads (`packages.concurrent_downloads` = 5) | 5 | 4 | 3 | 2 |
+| Package part downloads (`packages.concurrent_downloads` = 10) | 10 | 8 | 5 | 3 |
+
+It does not change how much of your CPU or disk XEarthLayer uses, only how many connections it opens.
+
+#### Choosing a level
 
 | Level | For |
 |-------|-----|
 | `max` | Prosumer or enterprise network hardware (Ubiquiti, Cisco, Juniper, QNAP and the like) |
 | `high` (default) | Capable home routers (TP-Link, Netgear, Asus, Eero, Google, Wyze and the like) |
-| `low` | Older or low spec home routers with limited bandwidth |
+| `medium` | The router or box your internet provider supplied, and mid-range home routers |
+| `low` | Older or low spec routers, and any network that drops out at a higher level |
 
-Lower levels load scenery more slowly, so tiles show their placeholder for longer when X-Plane needs many at once. If your network drops out while XEarthLayer is running, choose `low`. The setup wizard asks for this; a change takes effect the next time `xearthlayer run` starts, and for the package manager on its next download.
+A lower level loads scenery more slowly, so tiles show their placeholder for longer when X-Plane needs many at once. How much slower depends on your connection and the imagery provider; `low` still loads a whole scene. On one fibre connection whose provider box dropped out at `high`, a scene loaded from an empty cache in about six minutes at `low`, with no failed downloads.
+
+The setup wizard asks for the level. A change takes effect the next time `xearthlayer run` starts, and for the package manager on its next download.
+
+#### If your network drops out
+
+These are the signs that the level is too high for your router:
+
+- The internet stops for every device in the house, not only this computer, while XEarthLayer is downloading, usually during the first scene load of a flight. The router may restart.
+- X-Plane stalls or shows magenta placeholder tiles at the same moment, because the scenery it is waiting for can no longer be downloaded.
+- `xearthlayer.log` shows a large number of downloads timing out at the same moment, followed by connection errors.
+
+Lower the level one step at a time until scene loads no longer take the network down:
+
+```bash
+xearthlayer config set network.connections medium
+```
+
+If `medium` still drops out, use `low`. If `low` still drops out, please [open an issue](https://github.com/samsoir/xearthlayer/issues) with your router or box model and `xearthlayer.log`.
 
 **Example:**
 ```ini
@@ -640,7 +670,7 @@ brightness = 1.0
 symbols = auto
 
 [network]
-; Network connections: max, high (80%) or low (65%)
+; Network connections: max, high (75%), medium (50%) or low (25%)
 connections = high
 ```
 

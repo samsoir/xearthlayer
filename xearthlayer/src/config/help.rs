@@ -60,16 +60,18 @@ fn paragraphs(key: ConfigKey) -> &'static [&'static str] {
         ],
         ConfigKey::PackagesConcurrentDownloads => &[
             "Number of concurrent part downloads (1-10, default: 5). network.connections \
-             scales it: high uses 80%, low 65%, rounded up.",
+             scales it: high 75%, medium 50%, low 25%, rounded up.",
         ],
         ConfigKey::NetworkConnections => &[
-            "How many network connections XEarthLayer opens: max, high or low \
+            "How many network connections XEarthLayer opens: max, high, medium or low \
              (default: high). max opens the most connections and needs prosumer or \
-             enterprise network hardware (Ubiquiti, Cisco, Juniper, QNAP etc). high opens 80% \
-             as many, optimized for capable home routers (TP-Link, Netgear, Asus, Eero, \
-             Google, Wyze etc). low opens 65% as many, for older or low spec home routers \
-             with limited bandwidth. Covers imagery downloads and package downloads. Set by \
-             `xearthlayer setup`.",
+             enterprise network hardware (Ubiquiti, Cisco, Juniper, QNAP etc). The other \
+             levels open a share of them: high 75%, optimized for capable home routers \
+             (TP-Link, Netgear, Asus, Eero, Google, Wyze etc); medium 50%, for the router or \
+             box your internet provider supplied and mid-range home routers; low 25%, for \
+             older or low spec routers. If your whole network drops out while XEarthLayer \
+             downloads, choose a lower level. Covers imagery downloads and package \
+             downloads. Set by `xearthlayer setup`.",
         ],
         _ => &[],
     }
@@ -190,6 +192,27 @@ mod tests {
                 key.name()
             );
         }
+    }
+
+    #[test]
+    fn network_help_quotes_every_level_at_its_share() {
+        // The help is static text; this keeps it from drifting from
+        // NetworkLevel::percent, as it did once already.
+        use crate::config::NetworkLevel;
+        let connections = help(ConfigKey::NetworkConnections).join(" ");
+        let downloads = help(ConfigKey::PackagesConcurrentDownloads).join(" ");
+        for level in NetworkLevel::ALL {
+            assert!(connections.contains(level.name()), "{level}: {connections}");
+            if level != NetworkLevel::Max {
+                let share = format!("{} {}%", level.name(), level.percent());
+                assert!(connections.contains(&share), "{share}: {connections}");
+                assert!(downloads.contains(&share), "{share}: {downloads}");
+            }
+        }
+        assert!(
+            connections.contains("drop"),
+            "names the symptom: {connections}"
+        );
     }
 
     #[test]

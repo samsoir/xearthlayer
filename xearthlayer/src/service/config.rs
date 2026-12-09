@@ -436,8 +436,9 @@ mod tests {
         assert_eq!(ServiceConfig::default().network_level(), NetworkLevel::High);
         for (level, permits) in [
             (NetworkLevel::Max, DEFAULT_MAX_CONCURRENT_HTTP),
-            (NetworkLevel::High, 820),
-            (NetworkLevel::Low, 666),
+            (NetworkLevel::High, 768),
+            (NetworkLevel::Medium, 512),
+            (NetworkLevel::Low, 256),
         ] {
             let config = ServiceConfig::builder().network_level(level).build();
             assert_eq!(config.network_level(), level);
