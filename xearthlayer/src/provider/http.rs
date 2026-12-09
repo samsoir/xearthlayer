@@ -1,5 +1,6 @@
 //! HTTP client abstraction for testability
 
+use super::connect_limit::ConnectLimitLayer;
 use super::types::ProviderError;
 use std::future::Future;
 use std::time::Duration;
@@ -25,6 +26,22 @@ pub const DEFAULT_POOL_IDLE_TIMEOUT_SECS: u64 = 90;
 
 /// TCP keepalive interval in seconds.
 pub const DEFAULT_TCP_KEEPALIVE_SECS: u64 = 30;
+
+/// Imagery connections being opened at once, TCP and TLS, at `max` (#353).
+///
+/// Scaled by `network.connections` like every other connection limit. It also
+/// bounds the connects hyper's pool finishes in the background, which no HTTP
+/// permit covers (see `connect_limit`).
+pub const DEFAULT_MAX_CONNECTING: usize = 1024;
+
+/// Longest an imagery connection may take to open, in seconds, the wait for
+/// a connect permit included (#353). A healthy connect takes well under a
+/// second; a router that is dropping new connections should not be sent more.
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 5;
+
+// A connect must give up before the chunk download waiting on it does, or the
+// download is cancelled first and its retry opens yet another connect.
+const _: () = assert!(DEFAULT_CONNECT_TIMEOUT_SECS < crate::config::DEFAULT_REQUEST_TIMEOUT_SECS);
 
 /// Trait for synchronous HTTP client operations.
 ///
@@ -275,18 +292,35 @@ impl AsyncReqwestClient {
     /// Creates a client whose idle pool is `network.connections` of the
     /// default (#367): fewer connections kept open per imagery host.
     pub fn at_network_level(level: crate::config::NetworkLevel) -> Result<Self, ProviderError> {
-        Self::build(DEFAULT_HTTP_TIMEOUT_SECS, pool_max_idle_per_host(level))
+        Self::build(
+            DEFAULT_HTTP_TIMEOUT_SECS,
+            pool_max_idle_per_host(level),
+            max_connecting(level),
+        )
     }
 
     /// Creates a new AsyncReqwestClient with custom timeout.
     pub fn with_timeout(timeout_secs: u64) -> Result<Self, ProviderError> {
-        Self::build(timeout_secs, DEFAULT_POOL_MAX_IDLE_PER_HOST)
+        Self::build(
+            timeout_secs,
+            DEFAULT_POOL_MAX_IDLE_PER_HOST,
+            DEFAULT_MAX_CONNECTING,
+        )
     }
 
-    fn build(timeout_secs: u64, pool_max_idle: usize) -> Result<Self, ProviderError> {
+    fn build(
+        timeout_secs: u64,
+        pool_max_idle: usize,
+        max_connecting: usize,
+    ) -> Result<Self, ProviderError> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(timeout_secs))
             .user_agent(DEFAULT_USER_AGENT)
+            // Bound sockets, not only requests (#353): every connect, the ones
+            // the pool finishes in the background included, holds a permit,
+            // and gives up after the connect timeout, its wait included.
+            .connector_layer(ConnectLimitLayer::new(max_connecting))
+            .connect_timeout(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
             // Connection pooling - keep many connections alive for parallel requests
             .pool_max_idle_per_host(pool_max_idle)
             .pool_idle_timeout(Duration::from_secs(DEFAULT_POOL_IDLE_TIMEOUT_SECS))
@@ -305,6 +339,11 @@ impl AsyncReqwestClient {
 /// Idle connections kept per imagery host at a `network.connections` level.
 pub fn pool_max_idle_per_host(level: crate::config::NetworkLevel) -> usize {
     level.scale(DEFAULT_POOL_MAX_IDLE_PER_HOST)
+}
+
+/// Imagery connections opening at once at a `network.connections` level (#353).
+pub fn max_connecting(level: crate::config::NetworkLevel) -> usize {
+    level.scale(DEFAULT_MAX_CONNECTING)
 }
 
 impl Default for AsyncReqwestClient {
@@ -472,6 +511,20 @@ pub mod tests {
         for level in NetworkLevel::ALL {
             assert!(AsyncReqwestClient::at_network_level(level).is_ok());
         }
+    }
+
+    #[test]
+    fn connects_opening_at_once_follow_the_network_level() {
+        use crate::config::NetworkLevel;
+        assert_eq!(max_connecting(NetworkLevel::Max), DEFAULT_MAX_CONNECTING);
+        let limits = NetworkLevel::ALL.map(max_connecting);
+        assert!(
+            limits.windows(2).all(|pair| pair[0] > pair[1]),
+            "each lower level opens fewer at once: {limits:?}"
+        );
+        assert!(NetworkLevel::ALL
+            .iter()
+            .all(|&level| max_connecting(level) <= pool_max_idle_per_host(level)));
     }
 
     /// Mock HTTP client for testing (synchronous)
