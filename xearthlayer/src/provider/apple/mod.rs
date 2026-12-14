@@ -462,11 +462,13 @@ impl<C: AsyncHttpClient + HostProtocols + 'static> Shared<C> {
     /// The due re-test of gspe11; its tile comes from sat-cdn unless gspe11 answers.
     async fn retest(&self, row: u32, col: u32, zoom: u8) -> Result<Vec<u8>, ProviderError> {
         let creds = self.tokens.get_credentials();
-        match self
+        let pending = PendingRetest::arm(&self.selection);
+        let answer = self
             .gspe11
             .fetch(&self.http_client, &creds, row, col, zoom)
-            .await
-        {
+            .await;
+        pending.disarm();
+        match answer {
             TileAnswer::Tile(body) => {
                 self.selection.retest_succeeded();
                 info!("Apple Maps: gspe11 accepts the access key again; back on gspe11");
@@ -491,6 +493,39 @@ impl<C: AsyncHttpClient + HostProtocols + 'static> Shared<C> {
                 );
                 self.tile_from_sat_cdn(row, col, zoom).await
             }
+        }
+    }
+}
+
+/// A re-test out on gspe11. Dropped before its answer (the executor's
+/// attempt timeout or a cancelled job drops the request), it counts as
+/// inconclusive: the same rung again. Otherwise the claimed re-test is never
+/// rescheduled and the shell stays on sat-cdn for the session.
+struct PendingRetest<'a> {
+    selection: Option<&'a Selection>,
+}
+
+impl<'a> PendingRetest<'a> {
+    fn arm(selection: &'a Selection) -> Self {
+        Self {
+            selection: Some(selection),
+        }
+    }
+
+    /// The answer arrived; the caller records its verdict.
+    fn disarm(mut self) {
+        self.selection = None;
+    }
+}
+
+impl Drop for PendingRetest<'_> {
+    fn drop(&mut self) {
+        if let Some(selection) = self.selection {
+            let next = selection.retest_inconclusive(tokio::time::Instant::now());
+            debug!(
+                next_retest_secs = next.as_secs(),
+                "Apple Maps: gspe11 re-test dropped before an answer"
+            );
         }
     }
 }
@@ -709,6 +744,10 @@ mod tests {
         /// Refuses the first key (`key1`) only, as an expired key.
         RefuseFirstKey,
         Missing,
+        /// The request never resolves (a stalled connection).
+        Stall,
+        /// A transport failure: no response at all.
+        Unreachable,
     }
 
     struct FakeState {
@@ -770,6 +809,10 @@ mod tests {
             calls.fetch_add(1, Ordering::SeqCst);
             let key = url.split("accessKey=").nth(1).unwrap_or("");
             let status = match answer {
+                Answer::Stall => return std::future::pending().await,
+                Answer::Unreachable => {
+                    return Err(ProviderError::HttpError("connection reset".to_string()))
+                }
                 Answer::Accept => 200,
                 Answer::Refuse => 403,
                 Answer::RefuseFirstKey if key == "key1" => 403,
@@ -972,6 +1015,57 @@ mod tests {
             fake.calls(),
             (2, 1),
             "refused twice on gspe11, sat-cdn not asked"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_retest_is_rescheduled_on_the_same_rung() {
+        let fake = FakeApple::new(Answer::Refuse, Answer::Accept, None);
+        let provider = shell(&fake).await;
+        provider.download_chunk(1, 2, 16).await.unwrap();
+        assert_eq!(fake.calls(), (2, 1), "fell back to sat-cdn");
+        fake.set_gspe11(Answer::Stall);
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        let dropped =
+            tokio::time::timeout(Duration::from_secs(10), provider.download_chunk(1, 3, 16)).await;
+        assert!(dropped.is_err(), "the stalled re-test was dropped");
+        assert_eq!(fake.calls(), (3, 1), "the re-test went to gspe11");
+        provider.download_chunk(1, 4, 16).await.unwrap();
+        assert_eq!(fake.calls(), (3, 2), "no new re-test before the rung");
+        fake.set_gspe11(Answer::Accept);
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        provider.download_chunk(1, 5, 16).await.unwrap();
+        assert_eq!(
+            fake.calls(),
+            (4, 2),
+            "re-tested again a minute after the drop"
+        );
+        assert_eq!(provider.protocol_reader().current(), Some(Protocol::Http2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retest_that_fails_in_transport_keeps_its_rung() {
+        let fake = FakeApple::new(Answer::Refuse, Answer::Accept, None);
+        let provider = shell(&fake).await;
+        provider.download_chunk(1, 2, 16).await.unwrap();
+        let bootstraps = fake.bootstraps();
+        fake.set_gspe11(Answer::Unreachable);
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        assert_eq!(provider.download_chunk(1, 3, 16).await.unwrap(), b"jpeg");
+        assert_eq!(fake.calls(), (3, 2), "re-test failed, tile from sat-cdn");
+        assert_eq!(
+            fake.bootstraps(),
+            bootstraps,
+            "a transport failure refreshes nothing"
+        );
+        provider.download_chunk(1, 4, 16).await.unwrap();
+        assert_eq!(fake.calls(), (3, 3), "no new re-test before the rung");
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        provider.download_chunk(1, 5, 16).await.unwrap();
+        assert_eq!(
+            fake.calls(),
+            (4, 4),
+            "re-tested again after 1 minute, not 2"
         );
     }
 }
