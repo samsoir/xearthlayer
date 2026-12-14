@@ -22,6 +22,14 @@ pub(super) const APPLE_BOOTSTRAP_URL: &str =
 const REFRESH_AT_NUMERATOR: u32 = 4;
 const REFRESH_AT_DENOMINATOR: u32 = 5;
 
+/// The shortest key lifetime believed: a smaller `expiresInSeconds` would
+/// have the key refreshed every few seconds.
+const MIN_KEY_LIFETIME_SECS: u64 = 60;
+
+/// The longest key lifetime believed (one day): a larger one is remote input
+/// that must not overflow the refresh arithmetic.
+const MAX_KEY_LIFETIME_SECS: u64 = 86_400;
+
 /// The access key and what came with it from Apple's bootstrap.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct AppleCredentials {
@@ -154,7 +162,9 @@ pub(super) fn parse_bootstrap(text: &str) -> Result<AppleCredentials, ProviderEr
         access_key: param("accessKey").ok_or_else(|| invalid("accessKey not found"))?,
         version: param("v").ok_or_else(|| invalid("tile version not found"))?,
         sat_cdn_base,
-        expires_in: bootstrap.expires_in_seconds.map(Duration::from_secs),
+        expires_in: bootstrap.expires_in_seconds.map(|secs| {
+            Duration::from_secs(secs.clamp(MIN_KEY_LIFETIME_SECS, MAX_KEY_LIFETIME_SECS))
+        }),
     })
 }
 
@@ -264,6 +274,25 @@ mod tests {
                 expires_in: Some(Duration::from_secs(1800)),
             }
         );
+    }
+
+    #[test]
+    fn a_tiny_lifetime_is_raised_to_the_minimum() {
+        let text = BOOTSTRAP.replace("\"expiresInSeconds\":1800", "\"expiresInSeconds\":1");
+        let creds = parse_bootstrap(&text).unwrap();
+        assert_eq!(creds.expires_in, Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_huge_lifetime_is_capped_and_ahead_does_not_panic() {
+        let text = BOOTSTRAP.replace(
+            "\"expiresInSeconds\":1800",
+            "\"expiresInSeconds\":18446744073709551615",
+        );
+        let creds = parse_bootstrap(&text).unwrap();
+        assert_eq!(creds.expires_in, Some(Duration::from_secs(86_400)));
+        let manager = AppleTokenManager::with_credentials(creds);
+        assert!(matches!(manager.ahead(Instant::now()), Ahead::RefreshIn(_)));
     }
 
     #[test]
