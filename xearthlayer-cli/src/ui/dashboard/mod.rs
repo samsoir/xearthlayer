@@ -33,6 +33,7 @@ use xearthlayer::aircraft_position::{AircraftPositionProvider, SharedAircraftPos
 use xearthlayer::dds::gpu_health::SharedGpuHealth;
 use xearthlayer::metrics::TelemetrySnapshot;
 use xearthlayer::prefetch::SharedPrefetchStatus;
+use xearthlayer::provider::ProtocolReader;
 use xearthlayer::runtime::{SharedRuntimeHealth, SharedTileProgressTracker};
 use xearthlayer::update::UpdateInfo;
 
@@ -89,6 +90,9 @@ pub struct Dashboard {
     /// The GPU encoder's health, read every tick for the encoder line
     /// (#420); `None` with a CPU encoder.
     gpu_health: Option<SharedGpuHealth>,
+    /// Which protocol the imagery hosts speak, read every tick for the
+    /// Provider line; `None` until services start.
+    imagery_protocol: Option<ProtocolReader>,
     /// Emoji or plain marks on the Status pane, resolved once at start.
     symbols: SymbolSet,
 }
@@ -134,6 +138,7 @@ impl Dashboard {
             feature_status: None,
             sim_state: None,
             gpu_health: None,
+            imagery_protocol: None,
             symbols,
         })
     }
@@ -172,6 +177,12 @@ impl Dashboard {
     /// shows a GPU that failed during the session (#420).
     pub fn with_gpu_health(mut self, health: SharedGpuHealth) -> Self {
         self.gpu_health = Some(health);
+        self
+    }
+
+    /// Read the imagery hosts' protocol every tick for the Provider line.
+    pub fn with_imagery_protocol(mut self, reader: ProtocolReader) -> Self {
+        self.imagery_protocol = Some(reader);
         self
     }
 
@@ -267,7 +278,12 @@ impl Dashboard {
         // Clone histories for use in closure
         let scenery_history = self.scenery_history.clone();
         let disk_history = self.disk_history.clone();
-        let provider_name = self.config.provider_name.clone();
+        let provider_name = render::provider_label(
+            &self.config.provider_name,
+            self.imagery_protocol
+                .as_ref()
+                .and_then(ProtocolReader::current),
+        );
 
         // Calculate confirmation remaining time for display
         let confirmation_remaining = self.confirmation_remaining();

@@ -129,6 +129,17 @@ impl MultiPartDownloader {
         }
     }
 
+    /// A multi-part downloader over `downloader`. For tests that trust a
+    /// loopback server's certificate; the application builds through `new`
+    /// and `with_settings`.
+    #[doc(hidden)]
+    pub fn from_downloader(downloader: HttpDownloader, parallel_downloads: usize) -> Self {
+        Self {
+            downloader,
+            parallel_downloads: parallel_downloads.max(1),
+        }
+    }
+
     /// Get the number of parallel downloads.
     pub fn parallel_downloads(&self) -> usize {
         self.parallel_downloads
@@ -150,15 +161,11 @@ impl MultiPartDownloader {
 
         // Query sizes in parallel using threads
         let urls = state.urls.clone();
-        let timeout = self.downloader.timeout;
-
         let handles: Vec<_> = urls
             .into_iter()
             .map(|url| {
-                thread::spawn(move || {
-                    let downloader = HttpDownloader::with_timeout(timeout);
-                    downloader.get_file_size(&url)
-                })
+                let downloader = self.downloader.clone();
+                thread::spawn(move || downloader.get_file_size(&url))
             })
             .collect();
 
@@ -244,7 +251,7 @@ impl MultiPartDownloader {
             let counters = Arc::clone(&counters);
             let semaphore = Arc::clone(&semaphore);
             let should_abort = Arc::clone(&should_abort);
-            let timeout = self.downloader.timeout;
+            let downloader = self.downloader.clone();
             let tx = result_tx.clone();
 
             let handle = thread::spawn(move || {
@@ -254,7 +261,7 @@ impl MultiPartDownloader {
                     checksum,
                     dest,
                     filename,
-                    timeout,
+                    downloader,
                     counters,
                     semaphore,
                     should_abort,
@@ -398,7 +405,7 @@ fn run_part_worker(
     checksum: String,
     dest: std::path::PathBuf,
     filename: String,
-    timeout: Duration,
+    downloader: HttpDownloader,
     counters: Arc<ProgressCounters>,
     semaphore: Arc<CountingSemaphore>,
     should_abort: Arc<AtomicBool>,
@@ -449,15 +456,21 @@ fn run_part_worker(
             return WorkerOutcome::Aborted;
         }
 
-        let downloader = HttpDownloader::with_timeout(timeout);
-
         // Per-download progress callback updates the shared counter.
         let counters_clone = Arc::clone(&counters);
         let progress_cb: ProgressCallback = Box::new(move |downloaded: u64, _total: u64| {
             counters_clone.update_part(i, downloaded);
         });
 
-        let result = downloader.download_cancellable(
+        // A first attempt shares the downloader's client; a retry gets a
+        // client, and so a connection, of its own, in case the shared
+        // connection is what failed (see `HttpDownloader::for_retry`).
+        let attempt_downloader = if attempt == 1 {
+            downloader.clone()
+        } else {
+            downloader.for_retry()
+        };
+        let result = attempt_downloader.download_cancellable(
             &url,
             &dest,
             Some(checksum.as_str()),
@@ -675,7 +688,7 @@ mod tests {
             "0".repeat(64),
             dest.clone(),
             "p.aa".to_string(),
-            Duration::from_secs(30),
+            HttpDownloader::with_timeout(Duration::from_secs(30)),
             Arc::clone(&counters),
             Arc::new(CountingSemaphore::new(1)),
             should_abort,

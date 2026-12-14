@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+#### Network
+
+- **Imagery over HTTP/2** ([#504](https://github.com/samsoir/xearthlayer/issues/504)): XEarthLayer now downloads imagery over HTTP/2 from every provider whose servers offer it (Bing, Google, GO2, Mapbox and USGS today), carrying up to 100 requests on each connection. A `network.connections` level still sets how many requests are in flight, so it still sets how much of a shared connection XEarthLayer uses, but those requests now travel on a handful of connections per server where they took one each: at `high`, a server used at most 16 sockets where HTTP/1.1 used about 1,800 to 2,100 in measurements against the real providers. Home routers that drop the network when their connection table fills ([#353](https://github.com/samsoir/xearthlayer/issues/353)) see a small fraction of the connections. Which protocol a server speaks is found from its first answer each session, so a provider that turns HTTP/2 on is used that way without an update; Apple and ArcGIS answer HTTP/1.1 today and keep the limits 0.5.2 already set. GO2 now downloads over `https`, which is how its servers offer HTTP/2; its tiles are the same bytes as over `http`, so GO2 caches stay valid. Package downloads also share one client, so parts from one server travel on one HTTP/2 connection. The dashboard's Provider line shows `(http/2)` after the provider's name, `bing (http/2)`, while its servers answer over HTTP/2.
+
 ### Changed
 
 #### Network

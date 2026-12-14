@@ -25,6 +25,7 @@ mod go2;
 mod google;
 mod http;
 mod mapbox;
+pub mod multiplexed;
 mod types;
 mod usgs;
 
@@ -42,6 +43,10 @@ pub use http::{
     ReqwestClient, DEFAULT_CONNECT_TIMEOUT_SECS,
 };
 pub use mapbox::{AsyncMapBoxProvider, MapBoxProvider};
+pub use multiplexed::{
+    http2_connections_per_host, MultiplexedClient, Protocol, ProtocolReader, ReqwestFactory,
+    RouteLimits, STREAMS_PER_CONNECTION,
+};
 pub use types::{AsyncProvider, Provider, ProviderError};
 pub use usgs::{AsyncUsgsProvider, UsgsProvider};
 

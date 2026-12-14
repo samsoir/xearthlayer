@@ -123,6 +123,16 @@ impl ServiceConfig {
         )
     }
 
+    /// Imagery requests both lanes may have in flight at once: the demand
+    /// lane's HTTP permits and the prefetch lane's, each `network.connections`
+    /// of [`DEFAULT_MAX_CONCURRENT_HTTP`](crate::executor::DEFAULT_MAX_CONCURRENT_HTTP).
+    /// The imagery client sizes its HTTP/2 connections per host from it.
+    pub fn imagery_requests_in_flight(&self) -> usize {
+        2 * self
+            .network_level
+            .scale(crate::executor::DEFAULT_MAX_CONCURRENT_HTTP)
+    }
+
     /// Whether the disk cache tiers (DDS, chunk and lit) run this session.
     ///
     /// `false` is `run --no-cache`: no disk tier is created, read, written
@@ -427,6 +437,23 @@ mod tests {
 
         assert_eq!(download.request_timeout, std::time::Duration::from_secs(45));
         assert_eq!(download.max_retries, 7);
+    }
+
+    #[test]
+    fn imagery_requests_in_flight_are_both_lanes_http_permits() {
+        use crate::config::{NetworkLevel, DEFAULT_PREFETCH_CAPACITY_SHARE};
+        use crate::executor::LaneSizing;
+        for level in NetworkLevel::ALL {
+            let config = ServiceConfig::builder().network_level(level).build();
+            let prefetch = LaneSizing::from_configured_share(DEFAULT_PREFETCH_CAPACITY_SHARE)
+                .at_network_level(level)
+                .prefetch_http_permits;
+            assert_eq!(
+                config.imagery_requests_in_flight(),
+                config.chunk_download_config().http_capacity() + prefetch,
+                "{level}"
+            );
+        }
     }
 
     #[test]

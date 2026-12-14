@@ -8,9 +8,11 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, ClientBuilder};
+use tracing::warn;
 
 use super::checksum::{calculate_file_checksum, verify_checksum};
 use crate::manager::error::{ManagerError, ManagerResult};
@@ -28,10 +30,36 @@ const BUFFER_SIZE: usize = 64 * 1024;
 /// - Range requests for resuming downloads
 /// - SHA-256 checksum verification
 /// - Progress reporting
-#[derive(Debug)]
+///
+/// Package downloads share one client across every part worker, so parts to
+/// one host share one HTTP/2 connection where the host offers it (GitHub's
+/// release hosts do). When parallel parts race to connect, hyper keeps the
+/// first connection that agrees on HTTP/2 and cancels the others after
+/// their handshake; parts in flight still follow `network.connections`.
+///
+/// A retry does not share it: [`HttpDownloader::for_retry`] gives a
+/// downloader over a client of its own, built the same way, so a part whose
+/// attempt failed tries again on a new connection. reqwest's blocking client
+/// has no HTTP/2 PING keepalive, so a shared connection that went silent
+/// would otherwise keep taking every part's retries until its timeout. That
+/// is why the downloader remembers how its client was built.
+#[derive(Clone)]
 pub struct HttpDownloader {
     client: Client,
+    /// Builds another client with the same settings, for retries.
+    recipe: ClientRecipe,
     pub(crate) timeout: Duration,
+}
+
+type ClientRecipe = Arc<dyn Fn() -> reqwest::Result<Client> + Send + Sync>;
+
+impl std::fmt::Debug for HttpDownloader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpDownloader")
+            .field("client", &self.client)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for HttpDownloader {
@@ -41,27 +69,70 @@ impl Default for HttpDownloader {
 }
 
 impl HttpDownloader {
-    /// Create a new HTTP downloader with default settings.
-    pub fn new() -> Self {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
-            .build()
-            .expect("Failed to create HTTP client");
+    /// The settings of the package client: the timeout and adaptive HTTP/2
+    /// flow control, which grows the window to the link's bandwidth times
+    /// its delay so parts sharing a connection are not capped on a long path.
+    pub fn client_builder(timeout: Duration) -> reqwest::blocking::ClientBuilder {
+        Client::builder()
+            .timeout(timeout)
+            .http2_adaptive_window(true)
+    }
 
+    /// A downloader over `client`, which its retries share too, as there is
+    /// no recipe to build another. For the HTTP/1.1 baseline measurement;
+    /// the application builds through `new` and `with_timeout`.
+    #[doc(hidden)]
+    pub fn from_client(client: Client, timeout: Duration) -> Self {
+        let shared = client.clone();
         Self {
             client,
-            timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+            recipe: Arc::new(move || Ok(shared.clone())),
+            timeout,
         }
+    }
+
+    /// A downloader over a client from `builder`, which also builds each
+    /// retry's client. For tests that trust a loopback server's
+    /// certificate; the application builds through `new` and `with_timeout`.
+    #[doc(hidden)]
+    pub fn from_builder(
+        timeout: Duration,
+        builder: impl Fn() -> ClientBuilder + Send + Sync + 'static,
+    ) -> reqwest::Result<Self> {
+        let recipe: ClientRecipe = Arc::new(move || builder().build());
+        Ok(Self {
+            client: recipe()?,
+            recipe,
+            timeout,
+        })
+    }
+
+    /// A downloader for a retry: the same settings over a client, and so a
+    /// connection, of its own. If that client cannot be built, the retry
+    /// shares this one's.
+    pub fn for_retry(&self) -> Self {
+        match (self.recipe)() {
+            Ok(client) => Self {
+                client,
+                recipe: Arc::clone(&self.recipe),
+                timeout: self.timeout,
+            },
+            Err(e) => {
+                warn!(error = %e, "Could not build a fresh package client: retrying on the shared one");
+                self.clone()
+            }
+        }
+    }
+
+    /// Create a new HTTP downloader with default settings.
+    pub fn new() -> Self {
+        Self::with_timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
     }
 
     /// Create a new HTTP downloader with custom timeout.
     pub fn with_timeout(timeout: Duration) -> Self {
-        let client = Client::builder()
-            .timeout(timeout)
-            .build()
-            .expect("Failed to create HTTP client");
-
-        Self { client, timeout }
+        Self::from_builder(timeout, move || Self::client_builder(timeout))
+            .expect("Failed to create HTTP client")
     }
 
     /// Get the file size from a URL via HEAD request.

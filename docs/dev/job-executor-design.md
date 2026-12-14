@@ -1009,6 +1009,20 @@ accepts slowly behind a short queue, so the kernel drops SYNs as a struggling
 router does: 3,300 to 3,400 sockets in SYN-SENT without the limit, the limit
 with it.
 
+**Requests in flight, carried on few sockets (HTTP/2).** The imagery client
+(`provider/multiplexed/`) learns each host's protocol from its first answer.
+HTTP/1.1 hosts keep one socket per request under the connect limit above.
+HTTP/2 hosts carry up to 100 requests per connection on at most
+`ceil(both lanes' permits / 100)` connections per host. A new connection opens
+when every live one, still opening or connected, already carries 100 requests,
+so a burst of N requests opens ceil(N / 100) connections and never one per
+request; a retired connection is replaced one at a time. The HTTP permits keep
+bounding requests while sockets fall by about a hundred times (at `high`, 16
+per host against 1,800 to 2,200 on HTTP/1.1 in real-provider runs). Failure
+handling stays with the executor's retries; the client only retires connections
+that keep failing and falls back to HTTP/1.1 for a host whose HTTP/2 path is
+broken.
+
 **Admission gate.** `ExecutorConfig::admission_gate` is an optional
 `watch::Receiver<bool>`. While it reads `true`, the executor admits no queued
 job: new submissions go to `waiting_for_permit` and stay there. Jobs already

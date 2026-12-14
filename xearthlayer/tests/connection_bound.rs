@@ -9,10 +9,15 @@
 //! HTTP permits allow, and the client's sockets are counted from
 //! `/proc/net/tcp`, the view a router has of them.
 //!
+//! The probe's one connection is the only socket outside these bounds; the 5% slack covers it.
+//!
 //! Linux only: the counts are read from `/proc`.
 #![cfg(target_os = "linux")]
 
-use std::collections::HashMap;
+#[path = "support/sockets.rs"]
+#[allow(dead_code)]
+mod sockets;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,7 +26,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use xearthlayer::config::NetworkLevel;
 use xearthlayer::provider::{
-    max_connecting, pool_max_idle_per_host, AsyncHttpClient, AsyncReqwestClient,
+    max_connecting, pool_max_idle_per_host, AsyncHttpClient, MultiplexedClient,
 };
 
 /// The executor's HTTP permits per lane at `max`, scaled by the level.
@@ -49,60 +54,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 /// most about 1% of the limit; without the fix the client went to 4 times it.
 const SNAPSHOT_SLACK_PERCENT: usize = 5;
 
-const SYN_SENT: &str = "02";
-const ESTABLISHED: &str = "01";
-
-#[derive(Debug, Default, Clone, Copy)]
-struct Sockets {
-    syn_sent: usize,
-    established: usize,
-}
-
-impl Sockets {
-    fn total(self) -> usize {
-        self.syn_sent + self.established
-    }
-}
-
-/// The client's sockets to `port`: those whose remote end is the server.
-///
-/// The kernel writes these tables a page at a time and resumes each page where
-/// its hash chain left off, so a socket inserted while it is read can appear
-/// twice. Sockets are keyed by their local address, which is unique per client
-/// socket, so each is counted once, in the last state seen.
-fn client_sockets(port: u16) -> Sockets {
-    let mut states = HashMap::new();
-    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        let Ok(text) = std::fs::read_to_string(table) else {
-            continue;
-        };
-        for line in text.lines().skip(1) {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            let (Some(local), Some(remote), Some(state)) =
-                (fields.get(1), fields.get(2), fields.get(3))
-            else {
-                continue;
-            };
-            let remote_port = remote
-                .rsplit(':')
-                .next()
-                .and_then(|hex| u16::from_str_radix(hex, 16).ok());
-            if remote_port == Some(port) {
-                states.insert(local.to_string(), state.to_string());
-            }
-        }
-    }
-    let mut sockets = Sockets::default();
-    for state in states.values() {
-        match state.as_str() {
-            SYN_SENT => sockets.syn_sent += 1,
-            ESTABLISHED => sockets.established += 1,
-            _ => {}
-        }
-    }
-    sockets
-}
-
 async fn serve(mut stream: TcpStream) {
     let mut buffer = vec![0u8; 4096];
     let mut pending = Vec::new();
@@ -127,22 +78,6 @@ async fn serve(mut stream: TcpStream) {
     }
 }
 
-/// The client and the server together hold a few thousand sockets, more than
-/// a default soft limit of 1024 descriptors; `run` raises it the same way.
-fn raise_fd_limit() {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: getrlimit and setrlimit only read and write `limit`.
-    unsafe {
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 {
-            limit.rlim_cur = limit.rlim_max;
-            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
-        }
-    }
-}
-
 /// Starts the slow server and returns its port.
 async fn slow_server() -> u16 {
     let socket = TcpSocket::new_v4().unwrap();
@@ -162,13 +97,15 @@ async fn slow_server() -> u16 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sockets_stay_bounded_when_connections_open_slowly() {
-    raise_fd_limit();
+    sockets::raise_fd_limit();
     let port = slow_server().await;
     let url = format!("http://127.0.0.1:{port}/tile");
-    let client = AsyncReqwestClient::at_network_level(LEVEL).unwrap();
 
     let permits = LEVEL.scale(LANE_HTTP_PERMITS_AT_MAX);
     let in_flight = LANES * permits;
+    // The client the service builds; the plain-http loopback server makes
+    // its probe answer HTTP/1.1, so this guards the HTTP/1.1 route (#353).
+    let client = MultiplexedClient::for_imagery(LEVEL, in_flight).unwrap();
     let idle = pool_max_idle_per_host(LEVEL);
     let connecting = max_connecting(LEVEL);
 
@@ -176,10 +113,10 @@ async fn sockets_stay_bounded_when_connections_open_slowly() {
     let sampler = {
         let stop = Arc::clone(&stop);
         std::thread::spawn(move || {
-            let mut peak = Sockets::default();
+            let mut peak = sockets::Sockets::default();
             let mut peak_syn_sent = 0;
             while !stop.load(Ordering::Relaxed) {
-                let now = client_sockets(port);
+                let now = sockets::to_port(port);
                 if now.total() > peak.total() {
                     peak = now;
                 }
@@ -220,6 +157,10 @@ async fn sockets_stay_bounded_when_connections_open_slowly() {
         peak.total()
     );
     assert!(ok > 0, "the server answered nothing");
+    assert_eq!(
+        client.protocol(&url),
+        Some(xearthlayer::provider::Protocol::Http1)
+    );
     let slack = |limit: usize| limit + limit * SNAPSHOT_SLACK_PERCENT / 100;
     assert!(
         peak_syn_sent <= slack(connecting),
