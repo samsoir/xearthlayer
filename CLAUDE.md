@@ -376,7 +376,7 @@ downloads are bound by connections in flight). The old shared-pool prefetch quot
 
 - **Network pool (download tasks)**: `clamp(ceil(cpu_capacity * 1.5), 8, 64)` — pipeline-balanced with CPU pool
 - **HTTP semaphore (chunk connections)**: 1024 shared across the demand lane's download tasks
-- **`network.connections`** (#367, `config/network.rs` `NetworkLevel`): `max`, `high`, `low` scale every network connection limit to 100%, 80% or 65% (`NetworkLevel::percent`, field-tested; rounded up, never below 1; two thirds and one third before): both lanes' HTTP permits (`ServiceConfig::chunk_download_config`, `LaneSizing::at_network_level`), the imagery client's idle pool (`AsyncReqwestClient::at_network_level`) and package part downloads (`ConfigFile::package_downloads()`, the only reader of `packages.concurrent_downloads` for downloading). For home routers that drop the network when their connection table fills (#353). The default is `high` (`NetworkLevel::default()`), so the 1024 figures above are `max`. A level, never a number; pools that bound host CPU and disk are not scaled
+- **`network.connections`** (#367, `config/network.rs` `NetworkLevel`): `max`, `high`, `medium`, `low` scale every network connection limit to 100%, 75%, 50% or 25% (`NetworkLevel::percent`, field-tested: an ISP box that dropped the network at 820 per lane held at 256, #353; rounded up, never below 1; 80% and 65% in 0.5.1, two thirds and one third before): both lanes' HTTP permits (`ServiceConfig::chunk_download_config`, `LaneSizing::at_network_level`), the imagery client's idle pool (`AsyncReqwestClient::at_network_level`) and package part downloads (`ConfigFile::package_downloads()`, the only reader of `packages.concurrent_downloads` for downloading). For home routers that drop the network when their connection table fills (#353). The default is `high` (`NetworkLevel::default()`), so the 1024 figures above are `max`. A level, never a number; pools that bound host CPU and disk are not scaled
 - **CPU-bound work** (assemble + encode): `max(num_cpus * 1.25, num_cpus + 2)` shared limiter
 - **Disk I/O pool**: `DEFAULT_DISK_IO_CAPACITY` = 64, flat
 - **Tokio blocking pool**: `LaneSizing::blocking_threads_required()` = demand
@@ -551,7 +551,7 @@ Key sections:
 - `[fuse]` - FUSE kernel limits (max_background, congestion_threshold). No macOS backend setting: macOS mounts through macFUSE's FSKit backend only (`fuse.macos_backend` is in `DEPRECATED_KEYS`)
 - `[night]` - Night lighting (enabled, default true)
 - `[tui]` - Dashboard display (symbols: auto/emoji/plain; `auto` detection in `xearthlayer-cli/src/ui/symbols.rs`)
-- `[network]` - `connections` = max/high/low, default high (#367): scales every network connection limit, imagery and packages; asked by `xearthlayer setup` (step 4, which warns on max)
+- `[network]` - `connections` = max/high/medium/low, default high (#367, #353): scales every network connection limit, imagery and packages; asked by `xearthlayer setup` (step 4, which says first that a network dropping out means this setting, and warns on max)
 - `[packages]` - Package manager settings (concurrent_downloads: parallel part downloads 1-10). `library_url` defaults to library generation v2, `DEFAULT_LIBRARY_URL` (#334); the pre-0.5 root URL (`LEGACY_LIBRARY_URL`) and the alpha staging URL are retired values (`DEPRECATED_VALUES`) the parser reads as v2, and the layout migration keeps the legacy copy of the config on the old URL for a 0.4.x rollback
 
 See `docs/configuration.md` for full reference.

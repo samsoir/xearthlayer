@@ -2086,12 +2086,13 @@ mod tests {
     fn queue_downloads_follow_the_network_level() {
         // #367: the queue downloads packages.concurrent_downloads parts at the
         // network.connections level; the setting itself keeps its value.
-        // 10 parts: 80% is 8 at high (the default), 65% is 6.5, rounded up to 7.
+        // 10 parts: 75% is 7.5 at high (the default), rounded up to 8; 25% is
+        // 2.5 at low, rounded up to 3.
         let mut config = ConfigFile::default();
         config.packages.concurrent_downloads = 10;
         assert_eq!(Settings::from_config(&config).concurrent_downloads, 8);
         config.network.connections = xearthlayer::config::NetworkLevel::Low;
-        assert_eq!(Settings::from_config(&config).concurrent_downloads, 7);
+        assert_eq!(Settings::from_config(&config).concurrent_downloads, 3);
         assert_eq!(config.packages.concurrent_downloads, 10);
     }
 
