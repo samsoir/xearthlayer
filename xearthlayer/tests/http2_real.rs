@@ -1,5 +1,6 @@
-//! Old client against new on real providers, the GO2 scheme comparison, and
-//! package parts over HTTP/1.1 against HTTP/2 (HTTP/2 spec, section 5).
+//! Old client against new on real providers, the GO2 scheme comparison,
+//! package parts over HTTP/1.1 against HTTP/2 (HTTP/2 spec, section 5), and
+//! Apple's two satellite hosts on the same chunks (#506).
 //! Ignored: they download real imagery and packages and report figures; run
 //! by hand:
 //!
@@ -26,8 +27,8 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use xearthlayer::config::NetworkLevel;
 use xearthlayer::provider::{
-    AsyncBingMapsProvider, AsyncGo2Provider, AsyncHttpClient, AsyncProvider, AsyncUsgsProvider,
-    MultiplexedClient, ReqwestFactory, RouteLimits,
+    AppleHost, AsyncAppleMapsProvider, AsyncBingMapsProvider, AsyncGo2Provider, AsyncHttpClient,
+    AsyncProvider, AsyncUsgsProvider, MultiplexedClient, ReqwestFactory, RouteLimits,
 };
 
 /// The executor's chunk timeout.
@@ -593,4 +594,58 @@ fn package_parts_over_http1_against_http2() {
     eprintln!("HTTP/1.1 mean: {:.0} Mbit/s", h1.2);
     eprintln!("HTTP/2 mean:   {:.0} Mbit/s", h2.2);
     assert!(h2.2 >= 0.9 * h1.2, "HTTP/2 below 90% of HTTP/1.1");
+}
+
+/// Apple's two satellite hosts on the same chunks (#506): sat-cdn (MapKit
+/// JS, HTTP/1.1) against gspe11 (Apple's CDN, HTTP/2), each through a
+/// provider pinned to it. One tile's 256 chunks, about 7 MB per host.
+/// Bytes must match after decoding; speed and protocol are reported.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn apple_gspe11_against_sat_cdn() {
+    sockets::raise_fd_limit();
+    let level = NetworkLevel::High;
+    let work: Vec<(u32, u32)> = chunks("apple", 0).into_iter().take(256).collect();
+    let concurrency = 2 * level.scale(1024);
+    let mut digests = Vec::new();
+    for host in [AppleHost::SatCdn, AppleHost::Gspe11] {
+        let provider = Arc::new(
+            AsyncAppleMapsProvider::pinned(client(level, false), host)
+                .await
+                .expect("an Apple access key"),
+        );
+        let op = {
+            let provider = Arc::clone(&provider);
+            move |row: u32, col: u32| {
+                let provider = Arc::clone(&provider);
+                async move {
+                    provider
+                        .download_chunk(row, col, 16)
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+            }
+        };
+        let (figures, host_digests) = measure(op, work.clone(), concurrency).await;
+        let protocol = provider
+            .protocol_reader()
+            .current()
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "none".into());
+        println!("apple {host:?}: {figures:?} protocol {protocol}");
+        digests.push(host_digests);
+        settle().await;
+    }
+    let (sat_cdn, gspe11) = (&digests[0], &digests[1]);
+    let compared = sat_cdn.keys().filter(|k| gspe11.contains_key(*k)).count();
+    let mismatches = sat_cdn
+        .iter()
+        .filter(|(k, v)| gspe11.get(*k).is_some_and(|g| g != *v))
+        .count();
+    println!("apple: compared {compared} chunks, {mismatches} byte mismatches");
+    assert_eq!(mismatches, 0);
+    assert!(
+        compared * 100 >= work.len() * 95,
+        "too few chunks came back from both hosts: {compared}"
+    );
 }
