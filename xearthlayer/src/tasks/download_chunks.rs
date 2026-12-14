@@ -13,6 +13,14 @@
 //! concurrent HTTP requests across all tiles. This prevents the multiplicative
 //! effect where N concurrent tiles × 256 chunks = overwhelming HTTP load.
 //!
+//! # Hedged requests (#491)
+//!
+//! A tile X-Plane is waiting for carries the moment X-Plane stops waiting
+//! (its deadline). A chunk of such a tile whose request is still running a
+//! third of the way to that deadline gets a second request beside it, and
+//! the first usable answer wins: one stalled request in 256 no longer costs
+//! the tile its whole budget. See [`hedge_delay`].
+//!
 //! # Output
 //!
 //! Produces `TaskOutput` with key "chunks" containing `ChunkResults`.
@@ -28,8 +36,10 @@ use bytes::Bytes;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn, Instrument};
 
@@ -58,6 +68,10 @@ where
 
     /// Download configuration (timeout, retries)
     config: DownloadConfig,
+
+    /// When X-Plane stops waiting for the tile, for a demand tile; its
+    /// stalled chunks are hedged. `None` off the demand lane.
+    deadline: Option<Instant>,
 }
 
 impl<P, D> DownloadChunksTask<P, D>
@@ -78,6 +92,7 @@ where
             provider,
             disk_cache,
             config: DownloadConfig::default(),
+            deadline: None,
         }
     }
 
@@ -93,7 +108,15 @@ where
             provider,
             disk_cache,
             config,
+            deadline: None,
         }
+    }
+
+    /// Hedges the chunks that stall before `deadline`, when X-Plane stops
+    /// waiting for the tile (#491).
+    pub fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
     }
 }
 
@@ -147,6 +170,7 @@ where
                     Arc::clone(&self.provider),
                     Arc::clone(&self.disk_cache),
                     &self.config,
+                    self.deadline,
                     metrics,
                     ctx.cancellation_token().clone(),
                 )
@@ -183,6 +207,54 @@ pub(crate) const OUTPUT_KEY_CHUNKS: &str = "chunks";
 // Internal implementation - lifted from pipeline/stages/download
 // ============================================================================
 
+/// The share of the time left to a tile's deadline after which a request
+/// still running gets a hedge: a third (#491).
+const HEDGE_DIVISOR: u32 = 3;
+
+/// The least time a hedge must have before the tile's deadline to be worth
+/// sending.
+const MIN_HEDGE_WINDOW: Duration = Duration::from_secs(1);
+
+/// How long an attempt's request may run before a hedge goes out beside it,
+/// given the time `remaining` to the tile's deadline when the attempt
+/// starts: a third of it, as long as the hedge then still has
+/// [`MIN_HEDGE_WINDOW`] before the deadline. `None` means no hedge.
+///
+/// At the defaults (`generation.timeout` 10 s) a first attempt hedges about
+/// 3.2 s in and leaves its hedge about 6 s; a healthy request answers long
+/// before. The original request keeps running, so a chunk that is slow but
+/// arriving is never thrown away.
+fn hedge_delay(remaining: Duration) -> Option<Duration> {
+    let delay = remaining / HEDGE_DIVISOR;
+    (remaining - delay >= MIN_HEDGE_WINDOW).then_some(delay)
+}
+
+/// How each attempt at one chunk is made.
+struct AttemptPolicy {
+    /// The cap on one request (`executor.request_timeout_secs`).
+    timeout: Duration,
+    /// The cap on attempts (`executor.max_retries`).
+    max_retries: u32,
+    /// When X-Plane stops waiting for the tile; `None` off the demand lane.
+    deadline: Option<Instant>,
+    /// The HTTP permits every request holds; a hedge waits for one too.
+    permits: Arc<Semaphore>,
+}
+
+impl AttemptPolicy {
+    /// [`hedge_delay`] for an attempt starting now.
+    fn hedge_delay_now(&self) -> Option<Duration> {
+        let deadline = self.deadline?;
+        hedge_delay(deadline.saturating_duration_since(Instant::now()))
+    }
+}
+
+/// Why one request for a chunk did not give a usable chunk.
+enum RequestError {
+    Timeout,
+    Failed(ChunkDownloadError),
+}
+
 /// Result of a successful chunk download.
 struct ChunkData {
     row: u8,
@@ -217,6 +289,7 @@ async fn download_all_chunks<P, D>(
     provider: Arc<P>,
     disk_cache: Arc<D>,
     config: &DownloadConfig,
+    deadline: Option<Instant>,
     metrics: Option<MetricsClient>,
     cancellation: CancellationToken,
 ) -> ChunkResults
@@ -229,20 +302,27 @@ where
 
     // Use the SHARED semaphore from config - this limits HTTP requests across
     // ALL concurrent tile downloads, not just within this single tile.
-    let semaphore = Arc::clone(&config.http_semaphore);
+    let policy = Arc::new(AttemptPolicy {
+        timeout: config.request_timeout,
+        max_retries: config.max_retries,
+        deadline,
+        permits: Arc::clone(&config.http_semaphore),
+    });
 
     // Spawn download tasks for all 256 chunks
     for chunk in tile.chunks() {
         let provider = Arc::clone(&provider);
         let disk_cache = Arc::clone(&disk_cache);
-        let timeout = config.request_timeout;
-        let max_retries = config.max_retries;
-        let sem = Arc::clone(&semaphore);
+        let policy = Arc::clone(&policy);
         let chunk_metrics = metrics.clone();
 
         downloads.spawn(async move {
             // Acquire semaphore permit before starting download
-            let _permit = sem.acquire().await.expect("semaphore closed unexpectedly");
+            let _permit = policy
+                .permits
+                .acquire()
+                .await
+                .expect("semaphore closed unexpectedly");
 
             download_chunk_with_cache(
                 tile,
@@ -250,8 +330,7 @@ where
                 chunk.chunk_col,
                 provider,
                 disk_cache,
-                timeout,
-                max_retries,
+                &policy,
                 chunk_metrics,
             )
             .await
@@ -313,15 +392,15 @@ where
 /// - Disk cache hit/miss
 /// - Download started/completed/failed
 /// - Download retries
-#[allow(clippy::too_many_arguments)]
+///
+/// Each attempt may be hedged ([`attempt`]); a hedge is not a retry.
 async fn download_chunk_with_cache<P, D>(
     tile: TileCoord,
     chunk_row: u8,
     chunk_col: u8,
     provider: Arc<P>,
     disk_cache: Arc<D>,
-    timeout: Duration,
-    max_retries: u32,
+    policy: &AttemptPolicy,
     metrics: Option<MetricsClient>,
 ) -> Result<ChunkData, ChunkError>
 where
@@ -374,6 +453,7 @@ where
     // Try downloading with retries
     let download_start = Instant::now();
     let mut last_error = String::new();
+    let max_retries = policy.max_retries;
     for attempt in 1..=max_retries {
         debug!(
             provider = provider.name(),
@@ -384,14 +464,14 @@ where
             "HTTP download attempt"
         );
 
-        match tokio::time::timeout(
-            timeout,
-            provider.download_chunk(global_row, global_col, chunk_zoom),
+        match attempt_once(
+            provider.as_ref(),
+            (global_row, global_col, chunk_zoom),
+            policy,
         )
         .await
-        .map(|downloaded| downloaded.and_then(require_chunk_image))
         {
-            Ok(Ok(data)) => {
+            Ok(data) => {
                 let duration_us = download_start.elapsed().as_micros() as u64;
                 let bytes = data.len() as u64;
 
@@ -424,7 +504,7 @@ where
                     data,
                 });
             }
-            Ok(Err(e)) => {
+            Err(RequestError::Failed(e)) => {
                 warn!(
                     provider = provider.name(),
                     global_row = global_row,
@@ -444,14 +524,14 @@ where
                     metrics.download_retried();
                 }
             }
-            Err(_) => {
+            Err(RequestError::Timeout) => {
                 warn!(
                     provider = provider.name(),
                     global_row = global_row,
                     global_col = global_col,
                     zoom = chunk_zoom,
                     attempt = attempt,
-                    timeout_secs = timeout.as_secs(),
+                    timeout_secs = policy.timeout.as_secs(),
                     "Chunk download timeout"
                 );
                 last_error = "timeout".to_string();
@@ -479,6 +559,80 @@ where
         attempts: max_retries,
         error: last_error,
     })
+}
+
+/// One attempt at a chunk: one request, and a hedge beside it when the
+/// request is still running at [`AttemptPolicy::hedge_delay_now`] and an
+/// HTTP permit comes free before it answers. The first usable answer wins
+/// and the other request is dropped; when one fails the other is awaited,
+/// and when both fail the later failure is the attempt's.
+async fn attempt_once<P: ChunkProvider>(
+    provider: &P,
+    (row, col, zoom): (u32, u32, u8),
+    policy: &AttemptPolicy,
+) -> Result<Bytes, RequestError> {
+    let first = request_once(provider, (row, col, zoom), policy.timeout);
+    tokio::pin!(first);
+    let Some(delay) = policy.hedge_delay_now() else {
+        return first.await;
+    };
+    tokio::select! {
+        biased;
+        answer = &mut first => return answer,
+        _ = tokio::time::sleep(delay) => {}
+    }
+    let _permit = tokio::select! {
+        biased;
+        answer = &mut first => return answer,
+        permit = policy.permits.acquire() => permit.expect("semaphore closed unexpectedly"),
+    };
+    debug!(
+        provider = provider.name(),
+        global_row = row,
+        global_col = col,
+        zoom = zoom,
+        after_ms = delay.as_millis(),
+        "Chunk download hedged"
+    );
+    let hedge = request_once(provider, (row, col, zoom), policy.timeout);
+    tokio::pin!(hedge);
+    let hedge_won = |answer: Result<Bytes, RequestError>| {
+        if answer.is_ok() {
+            debug!(
+                provider = provider.name(),
+                global_row = row,
+                global_col = col,
+                zoom = zoom,
+                "Chunk download won by its hedge"
+            );
+        }
+        answer
+    };
+    tokio::select! {
+        biased;
+        answer = &mut first => match answer {
+            Ok(data) => Ok(data),
+            Err(_) => hedge_won(hedge.await),
+        },
+        answer = &mut hedge => match answer {
+            Ok(data) => hedge_won(Ok(data)),
+            Err(_) => first.await,
+        },
+    }
+}
+
+/// One request for a chunk, capped at `timeout`; a body that is not a
+/// usable chunk is a failed request ([`require_chunk_image`]).
+async fn request_once<P: ChunkProvider>(
+    provider: &P,
+    (row, col, zoom): (u32, u32, u8),
+    timeout: Duration,
+) -> Result<Bytes, RequestError> {
+    match tokio::time::timeout(timeout, provider.download_chunk(row, col, zoom)).await {
+        Ok(Ok(body)) => require_chunk_image(body).map_err(RequestError::Failed),
+        Ok(Err(e)) => Err(RequestError::Failed(e)),
+        Err(_) => Err(RequestError::Timeout),
+    }
 }
 
 /// Passes a downloaded body that is a usable chunk (an image `image` can
@@ -758,11 +912,21 @@ mod tests {
             4,
             Arc::clone(provider),
             Arc::new(cache),
-            Duration::from_secs(10),
-            3,
+            &policy(3, None, 1),
             None,
         )
         .await
+    }
+
+    /// Attempts of 10 s, `max_retries` of them, with `permits` HTTP permits
+    /// free for a hedge.
+    fn policy(max_retries: u32, deadline: Option<Instant>, permits: usize) -> AttemptPolicy {
+        AttemptPolicy {
+            timeout: Duration::from_secs(10),
+            max_retries,
+            deadline,
+            permits: Arc::new(tokio::sync::Semaphore::new(permits)),
+        }
     }
 
     /// The writes that reach the cache within a short wait. The writes are
@@ -923,6 +1087,284 @@ mod tests {
             in_flight.load(Ordering::SeqCst),
             0,
             "every chunk download must be dropped when the task is cancelled"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Hedged demand chunks (#491)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn a_hedge_goes_out_a_third_of_the_way_to_the_deadline() {
+        let ms = Duration::from_millis;
+        for (remaining, expected) in [
+            (ms(10_000), Some(ms(10_000) / 3)),
+            (ms(9_500), Some(ms(9_500) / 3)),
+            // The hedge has exactly MIN_HEDGE_WINDOW left: still sent.
+            (ms(1_500), Some(ms(500))),
+            // Too close to the deadline for a hedge to answer in time.
+            (ms(1_400), None),
+            (ms(0), None),
+        ] {
+            assert_eq!(hedge_delay(remaining), expected, "remaining {remaining:?}");
+        }
+    }
+
+    /// One step of a [`PlannedProvider`]'s plan.
+    #[derive(Clone)]
+    enum Step {
+        /// Never answers, like a stalled connection.
+        Stall,
+        /// Answers with this body after this long.
+        After(Duration, Bytes),
+    }
+
+    /// Answers each download with the next step of its plan, then repeats
+    /// the last one, counting calls and downloads still in flight.
+    struct PlannedProvider {
+        plan: Mutex<Vec<Step>>,
+        calls: AtomicUsize,
+        in_flight: Arc<AtomicUsize>,
+    }
+    impl PlannedProvider {
+        fn new(plan: impl IntoIterator<Item = Step>) -> Arc<Self> {
+            let mut plan: Vec<Step> = plan.into_iter().collect();
+            plan.reverse();
+            Arc::new(Self {
+                plan: Mutex::new(plan),
+                calls: AtomicUsize::new(0),
+                in_flight: Arc::new(AtomicUsize::new(0)),
+            })
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+    impl ChunkProvider for PlannedProvider {
+        fn download_chunk(
+            &self,
+            _row: u32,
+            _col: u32,
+            _zoom: u8,
+        ) -> impl Future<Output = Result<Bytes, crate::executor::ChunkDownloadError>> + Send
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.in_flight.fetch_add(1, Ordering::SeqCst);
+            let guard = InFlightGuard(Arc::clone(&self.in_flight));
+            let step = {
+                let mut plan = self.plan.lock().unwrap();
+                if plan.len() > 1 {
+                    plan.pop().unwrap()
+                } else {
+                    plan[0].clone()
+                }
+            };
+            async move {
+                let _guard = guard;
+                match step {
+                    Step::Stall => std::future::pending().await,
+                    Step::After(delay, body) => {
+                        tokio::time::sleep(delay).await;
+                        Ok(body)
+                    }
+                }
+            }
+        }
+        fn name(&self) -> &str {
+            "planned"
+        }
+    }
+
+    fn at_once() -> Step {
+        Step::After(Duration::ZERO, jpeg())
+    }
+
+    /// Downloads chunk (3, 4) of [`TILE`] under `policy`, returning how
+    /// long it took on the test's clock.
+    async fn download_planned(
+        provider: &Arc<PlannedProvider>,
+        cache: RecordingDiskCache,
+        policy: &AttemptPolicy,
+    ) -> (Result<ChunkData, ChunkError>, Duration) {
+        let start = Instant::now();
+        let result = download_chunk_with_cache(
+            TILE,
+            3,
+            4,
+            Arc::clone(provider),
+            Arc::new(cache),
+            policy,
+            None,
+        )
+        .await;
+        (result, start.elapsed())
+    }
+
+    fn deadline_in(secs: f64) -> Option<Instant> {
+        Some(Instant::now() + Duration::from_secs_f64(secs))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_demand_chunk_is_rescued_by_a_hedge() {
+        let provider = PlannedProvider::new([Step::Stall, at_once()]);
+        let (cache, mut puts) = RecordingDiskCache::new();
+
+        let (result, took) =
+            download_planned(&provider, cache, &policy(3, deadline_in(10.0), 1)).await;
+
+        assert_eq!(result.ok().unwrap().data, jpeg());
+        assert_eq!(provider.calls(), 2, "the stalled request and its hedge");
+        assert!(
+            took < Duration::from_secs(4),
+            "served by the hedge at a third of the budget, took {took:?}"
+        );
+        assert_eq!(
+            provider.in_flight.load(Ordering::SeqCst),
+            0,
+            "the loser is dropped"
+        );
+        assert_eq!(
+            puts_within(&mut puts).await,
+            vec![(3, 4, jpeg())],
+            "one write"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_deadline_a_stalled_chunk_waits_out_its_timeout() {
+        let provider = PlannedProvider::new([Step::Stall, at_once()]);
+        let (cache, _puts) = RecordingDiskCache::new();
+
+        let (result, took) = download_planned(&provider, cache, &policy(3, None, 1)).await;
+
+        assert!(result.is_ok(), "the retry answers");
+        assert_eq!(provider.calls(), 2, "the timed out attempt and its retry");
+        assert!(took >= Duration::from_secs(10), "took {took:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_chunk_that_answers_before_the_hedge_delay_is_not_hedged() {
+        let provider =
+            PlannedProvider::new([Step::After(Duration::from_secs(1), jpeg()), at_once()]);
+        let (cache, _puts) = RecordingDiskCache::new();
+
+        let (result, _) =
+            download_planned(&provider, cache, &policy(3, deadline_in(10.0), 1)).await;
+
+        assert!(result.is_ok());
+        assert_eq!(provider.calls(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_first_request_that_answers_first_is_kept() {
+        let provider =
+            PlannedProvider::new([Step::After(Duration::from_secs(4), jpeg()), Step::Stall]);
+        let (cache, _puts) = RecordingDiskCache::new();
+
+        let (result, took) =
+            download_planned(&provider, cache, &policy(3, deadline_in(10.0), 1)).await;
+
+        assert_eq!(result.ok().unwrap().data, jpeg());
+        assert_eq!(provider.calls(), 2, "a hedge went out beside it");
+        assert_eq!(took, Duration::from_secs(4), "the first request's answer");
+        assert_eq!(
+            provider.in_flight.load(Ordering::SeqCst),
+            0,
+            "the hedge is dropped"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_hedge_is_sent_too_close_to_the_deadline() {
+        let provider = PlannedProvider::new([Step::Stall, at_once()]);
+        let (cache, _puts) = RecordingDiskCache::new();
+
+        let (result, _) = download_planned(&provider, cache, &policy(1, deadline_in(1.4), 1)).await;
+
+        assert_eq!(result.err().unwrap().error, "timeout");
+        assert_eq!(provider.calls(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hedge_waits_for_an_http_permit() {
+        let provider =
+            PlannedProvider::new([Step::After(Duration::from_secs(6), jpeg()), at_once()]);
+        let (cache, _puts) = RecordingDiskCache::new();
+
+        let (result, took) =
+            download_planned(&provider, cache, &policy(3, deadline_in(10.0), 0)).await;
+
+        assert!(result.is_ok());
+        assert_eq!(
+            provider.calls(),
+            1,
+            "no permit came free, so no hedge went out"
+        );
+        assert_eq!(took, Duration::from_secs(6));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn when_both_requests_fail_the_chunk_is_retried() {
+        let provider = PlannedProvider::new([
+            Step::After(Duration::from_secs(4), error_page()),
+            Step::After(Duration::from_secs(1), error_page()),
+            at_once(),
+        ]);
+        let (cache, _puts) = RecordingDiskCache::new();
+
+        let (result, _) =
+            download_planned(&provider, cache, &policy(3, deadline_in(10.0), 1)).await;
+
+        assert!(result.is_ok(), "the second attempt answers");
+        assert_eq!(provider.calls(), 3);
+    }
+
+    /// #300 holds with hedges in flight: a killed job drops both requests of
+    /// every chunk and returns every HTTP permit.
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_aborts_hedges_too() {
+        use crate::executor::JobId;
+        use tokio_util::sync::CancellationToken;
+
+        let provider = PlannedProvider::new([Step::Stall]);
+        let config = DownloadConfig {
+            request_timeout: Duration::from_secs(60),
+            ..DownloadConfig::default()
+        };
+        let permits = Arc::clone(&config.http_semaphore);
+        let capacity = permits.available_permits();
+        let task = DownloadChunksTask::with_config(
+            TILE,
+            Arc::clone(&provider),
+            Arc::new(EmptyDiskCache),
+            config,
+        )
+        .with_deadline(Instant::now() + Duration::from_secs(10));
+        let token = CancellationToken::new();
+        let mut ctx = TaskContext::new(JobId::new("test-job"), token.clone());
+
+        let killer = {
+            let in_flight = Arc::clone(&provider.in_flight);
+            tokio::spawn(async move {
+                while in_flight.load(Ordering::SeqCst) < 2 * 256 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                token.cancel();
+            })
+        };
+
+        let result = tokio::time::timeout(Duration::from_secs(30), task.execute(&mut ctx))
+            .await
+            .expect("a cancelled task returns promptly");
+        killer.await.unwrap();
+
+        assert!(matches!(result, TaskResult::Cancelled), "got {result:?}");
+        assert_eq!(provider.calls(), 2 * 256, "every chunk was hedged once");
+        assert_eq!(provider.in_flight.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            permits.available_permits(),
+            capacity,
+            "every permit is back"
         );
     }
 }

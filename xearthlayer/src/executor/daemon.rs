@@ -630,6 +630,7 @@ where
         let tile = request.tile;
         let priority = request.priority;
         let origin = request.origin;
+        let deadline = request.deadline;
 
         // Calculate geographic context for analysis logging
         let (tile_lat, tile_lon) = tile.to_lat_lon();
@@ -848,7 +849,7 @@ where
         }
 
         // Create and submit job
-        let job = factory.create_job(tile, priority);
+        let job = factory.create_job(tile, priority, deadline);
         let job_id = job.id();
         debug!(job_id = %job_id, tile = ?tile, "Created DDS generation job");
 
@@ -1125,6 +1126,8 @@ mod tests {
     struct MockJobFactory {
         jobs_created: AtomicUsize,
         fail: bool,
+        /// The deadline each job was created with, in order.
+        deadlines: std::sync::Mutex<Vec<Option<tokio::time::Instant>>>,
     }
 
     impl MockJobFactory {
@@ -1132,6 +1135,7 @@ mod tests {
             Self {
                 jobs_created: AtomicUsize::new(0),
                 fail: false,
+                deadlines: Default::default(),
             }
         }
 
@@ -1139,6 +1143,7 @@ mod tests {
             Self {
                 jobs_created: AtomicUsize::new(0),
                 fail: true,
+                deadlines: Default::default(),
             }
         }
 
@@ -1270,8 +1275,14 @@ mod tests {
     }
 
     impl DdsJobFactory for MockJobFactory {
-        fn create_job(&self, tile: TileCoord, priority: Priority) -> Box<dyn Job> {
+        fn create_job(
+            &self,
+            tile: TileCoord,
+            priority: Priority,
+            deadline: Option<tokio::time::Instant>,
+        ) -> Box<dyn Job> {
             self.jobs_created.fetch_add(1, Ordering::SeqCst);
+            self.deadlines.lock().unwrap().push(deadline);
             // Use 50ms delay to simulate real job timing
             let mut job = MockJob::new(tile, priority, Duration::from_millis(50));
             job.fail = self.fail;
@@ -1317,6 +1328,35 @@ mod tests {
         tx.send(request).await.unwrap();
         assert!(rx.await.unwrap().is_success());
         settle(&tracker).await;
+        shutdown.cancel();
+        let _ = run.await;
+    }
+
+    /// #491: the waiter's deadline reaches the job, so its downloads can
+    /// hedge; a request with none creates a job with none.
+    #[tokio::test]
+    async fn the_request_deadline_reaches_the_job() {
+        let factory = Arc::new(MockJobFactory::new());
+        let (daemon, tx, _tracker) = demand_daemon(Arc::clone(&factory));
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(daemon.run(shutdown.clone()));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+
+        let (request, rx) = JobRequest::fuse(test_tile(), CancellationToken::new());
+        tx.send(request.with_deadline(deadline)).await.unwrap();
+        assert!(rx.await.unwrap().is_success());
+        let other = TileCoord {
+            row: test_tile().row + 1,
+            ..test_tile()
+        };
+        let (request, rx) = JobRequest::manual(other);
+        tx.send(request).await.unwrap();
+        assert!(rx.await.unwrap().is_success());
+
+        assert_eq!(
+            *factory.deadlines.lock().unwrap(),
+            vec![Some(deadline), None]
+        );
         shutdown.cancel();
         let _ = run.await;
     }
@@ -1548,7 +1588,12 @@ mod tests {
     }
 
     impl DdsJobFactory for SkippedByProbeFactory {
-        fn create_job(&self, tile: TileCoord, _priority: Priority) -> Box<dyn Job> {
+        fn create_job(
+            &self,
+            tile: TileCoord,
+            _priority: Priority,
+            _deadline: Option<tokio::time::Instant>,
+        ) -> Box<dyn Job> {
             Box::new(SkippedByProbeJob {
                 disk: Arc::clone(&self.disk),
                 tile,

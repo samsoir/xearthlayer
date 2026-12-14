@@ -150,6 +150,12 @@ pub struct JobRequest {
     /// here, not from when the daemon took it off the channel: X-Plane is
     /// already waiting while the request is queued.
     pub created: Instant,
+
+    /// When the waiter stops waiting: for X-Plane's tiles, the FUSE
+    /// handler's own timeout (`generation.timeout`). The tile's chunk
+    /// downloads hedge a stalled request while it is still ahead (#491).
+    /// `None` for requests nobody waits on with a timeout.
+    pub deadline: Option<tokio::time::Instant>,
 }
 
 impl JobRequest {
@@ -178,6 +184,7 @@ impl JobRequest {
             response_tx: Some(tx),
             origin: RequestOrigin::Fuse,
             created: Instant::now(),
+            deadline: None,
         };
         (request, rx)
     }
@@ -198,6 +205,7 @@ impl JobRequest {
             response_tx: None,
             origin: RequestOrigin::Prefetch,
             created: Instant::now(),
+            deadline: None,
         }
     }
 
@@ -218,6 +226,7 @@ impl JobRequest {
             response_tx: Some(tx),
             origin: RequestOrigin::Prewarm,
             created: Instant::now(),
+            deadline: None,
         };
         (request, rx)
     }
@@ -238,8 +247,15 @@ impl JobRequest {
             response_tx: Some(tx),
             origin: RequestOrigin::Manual,
             created: Instant::now(),
+            deadline: None,
         };
         (request, rx)
+    }
+
+    /// Sets when the waiter stops waiting (see [`JobRequest::deadline`]).
+    pub fn with_deadline(mut self, deadline: tokio::time::Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
     }
 
     /// Returns true if this request expects a response.
@@ -254,6 +270,7 @@ impl std::fmt::Debug for JobRequest {
             .field("tile", &self.tile)
             .field("priority", &self.priority)
             .field("origin", &self.origin)
+            .field("deadline", &self.deadline)
             .field("expects_response", &self.expects_response())
             .finish()
     }

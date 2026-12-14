@@ -263,6 +263,8 @@ The base delay is not configurable.
 
 **When to raise the timeout:** a tile is 256 chunks, and a tile with any failed chunk is served to X-Plane but never written to the cache (see [#180](https://github.com/samsoir/xearthlayer/issues/180)). On a slow or lossy connection the same tiles are therefore regenerated on every flight. Raising `request_timeout_secs` lets those chunks complete so the tile can be cached.
 
+**Tiles X-Plane is waiting for** have until `generation.timeout` before X-Plane gets the placeholder. A chunk of such a tile that is still downloading a third of the way to that deadline gets a second request beside the first, and the first usable answer wins ([#491](https://github.com/samsoir/xearthlayer/issues/491)). So a stalled chunk no longer costs the tile its whole budget, and a long `request_timeout_secs` does not hold up X-Plane's tiles: it only caps how long each request may take. The second request takes an HTTP permit like any other, so `network.connections` still bounds the requests in flight.
+
 **Keys removed in [#249](https://github.com/samsoir/xearthlayer/issues/249):** `network_concurrent`, `cpu_concurrent`, `disk_io_concurrent`, `max_concurrent_jobs` and `retry_base_delay_ms`. None of them reached the executor, so no value on disk described anything that ran. `xearthlayer config upgrade` removes them. The first three were pool capacities, which are derived as described above. `max_concurrent_jobs` named no limit at all; it was only the figure the dashboard divided by. `retry_base_delay_ms` had nothing to reach, because the backoff base is a constant in the retry loop.
 
 ### [prefetch]

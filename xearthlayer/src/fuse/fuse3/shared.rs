@@ -466,13 +466,16 @@ pub trait DdsRequestor: FileAttrBuilder {
     ) -> Bytes {
         let client = self.dds_client();
         let cancellation_token = CancellationToken::new();
+        // One instant for both sides: this wait ends at it, and the job
+        // hedges the tile's stalled chunks while it is ahead (#491).
+        let deadline = tokio::time::Instant::now() + timeout;
 
         // Submit request via DdsClient
-        let rx = client.request_dds(tile, cancellation_token.clone());
+        let rx = client.request_dds(tile, cancellation_token.clone(), deadline);
 
         // Await response with timeout (instrumented for profiling)
         let dds_await_span = tracing::debug_span!(target: "profiling", "dds_await", tile_row = tile.row, tile_col = tile.col,);
-        match tokio::time::timeout(timeout, rx)
+        match tokio::time::timeout_at(deadline, rx)
             .instrument(dds_await_span)
             .await
         {

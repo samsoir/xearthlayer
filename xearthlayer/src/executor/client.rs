@@ -24,7 +24,8 @@
 //!
 //! async fn request_tile(client: &dyn DdsClient, tile: TileCoord) -> Result<Vec<u8>, DdsClientError> {
 //!     let cancellation = CancellationToken::new();
-//!     let rx = client.request_dds(tile, cancellation);
+//!     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+//!     let rx = client.request_dds(tile, cancellation, deadline);
 //!
 //!     match rx.await {
 //!         Ok(response) => Ok(response.data),
@@ -101,9 +102,10 @@ impl std::error::Error for DdsClientError {}
 /// impl FuseHandler {
 ///     async fn read_dds(&self, tile: TileCoord) -> Vec<u8> {
 ///         let cancellation = CancellationToken::new();
-///         let rx = self.client.request_dds(tile, cancellation.clone());
+///         let deadline = tokio::time::Instant::now() + self.timeout;
+///         let rx = self.client.request_dds(tile, cancellation.clone(), deadline);
 ///
-///         match tokio::time::timeout(self.timeout, rx).await {
+///         match tokio::time::timeout_at(deadline, rx).await {
 ///             Ok(Ok(response)) => response.data,
 ///             _ => {
 ///                 cancellation.cancel();
@@ -137,6 +139,8 @@ pub trait DdsClient: Send + Sync + 'static {
     ///
     /// * `tile` - The tile coordinates to generate
     /// * `cancellation` - Token for timeout handling
+    /// * `deadline` - When the caller stops waiting; the job hedges the
+    ///   tile's stalled chunk downloads while it is ahead (#491)
     ///
     /// # Returns
     ///
@@ -146,6 +150,7 @@ pub trait DdsClient: Send + Sync + 'static {
         &self,
         tile: TileCoord,
         cancellation: CancellationToken,
+        deadline: tokio::time::Instant,
     ) -> oneshot::Receiver<DdsResponse>;
 
     /// Requests DDS generation with custom priority and origin.
@@ -239,40 +244,12 @@ impl ChannelDdsClient {
     }
 }
 
-impl DdsClient for ChannelDdsClient {
-    fn submit(&self, request: JobRequest) -> Result<(), DdsClientError> {
-        self.tx.try_send(request).map_err(|e| match e {
-            mpsc::error::TrySendError::Full(_) => DdsClientError::ChannelFull,
-            mpsc::error::TrySendError::Closed(_) => DdsClientError::ChannelClosed,
-        })
-    }
-
-    fn request_dds(
-        &self,
-        tile: TileCoord,
-        cancellation: CancellationToken,
-    ) -> oneshot::Receiver<DdsResponse> {
-        self.request_dds_with_options(tile, Priority::ON_DEMAND, RequestOrigin::Fuse, cancellation)
-    }
-
-    fn request_dds_with_options(
-        &self,
-        tile: TileCoord,
-        priority: Priority,
-        origin: RequestOrigin,
-        cancellation: CancellationToken,
-    ) -> oneshot::Receiver<DdsResponse> {
-        let (tx, rx) = oneshot::channel();
-
-        let request = JobRequest {
-            tile,
-            priority,
-            cancellation,
-            response_tx: Some(tx),
-            origin,
-            created: Instant::now(),
-        };
-
+impl ChannelDdsClient {
+    /// Sends a request whose caller awaits its response channel. An
+    /// ON_DEMAND request waits up to [`ON_DEMAND_SEND_TIMEOUT`] for room on
+    /// a full channel; any other is answered empty at once.
+    fn send_awaited(&self, request: JobRequest) {
+        let priority = request.priority;
         // Try non-blocking send first (fast path)
         if let Err(e) = self.tx.try_send(request) {
             let req = match e {
@@ -282,7 +259,7 @@ impl DdsClient for ChannelDdsClient {
                     if let Some(response_tx) = req.response_tx {
                         let _ = response_tx.send(DdsResponse::empty(Duration::ZERO));
                     }
-                    return rx;
+                    return;
                 }
             };
 
@@ -319,7 +296,48 @@ impl DdsClient for ChannelDdsClient {
                 }
             }
         }
+    }
+}
 
+impl DdsClient for ChannelDdsClient {
+    fn submit(&self, request: JobRequest) -> Result<(), DdsClientError> {
+        self.tx.try_send(request).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => DdsClientError::ChannelFull,
+            mpsc::error::TrySendError::Closed(_) => DdsClientError::ChannelClosed,
+        })
+    }
+
+    fn request_dds(
+        &self,
+        tile: TileCoord,
+        cancellation: CancellationToken,
+        deadline: tokio::time::Instant,
+    ) -> oneshot::Receiver<DdsResponse> {
+        let (request, rx) = JobRequest::fuse(tile, cancellation);
+        self.send_awaited(request.with_deadline(deadline));
+        rx
+    }
+
+    fn request_dds_with_options(
+        &self,
+        tile: TileCoord,
+        priority: Priority,
+        origin: RequestOrigin,
+        cancellation: CancellationToken,
+    ) -> oneshot::Receiver<DdsResponse> {
+        let (tx, rx) = oneshot::channel();
+
+        let request = JobRequest {
+            tile,
+            priority,
+            cancellation,
+            response_tx: Some(tx),
+            origin,
+            created: Instant::now(),
+            deadline: None,
+        };
+
+        self.send_awaited(request);
         rx
     }
 
@@ -348,6 +366,11 @@ impl fmt::Debug for ChannelDdsClient {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// A deadline ten seconds out, like the FUSE handler's.
+    fn soon() -> tokio::time::Instant {
+        tokio::time::Instant::now() + Duration::from_secs(10)
+    }
 
     fn test_tile() -> TileCoord {
         TileCoord {
@@ -414,11 +437,17 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(10);
         let client = ChannelDdsClient::new(tx);
 
-        let response_rx = client.request_dds(test_tile(), CancellationToken::new());
+        let deadline = soon();
+        let response_rx = client.request_dds(test_tile(), CancellationToken::new(), deadline);
 
         // Verify request was received
         let received = rx.recv().await.unwrap();
         assert_eq!(received.tile, test_tile());
+        assert_eq!(
+            received.deadline,
+            Some(deadline),
+            "#491: the job hedges by it"
+        );
         assert_eq!(received.origin, RequestOrigin::Fuse);
         assert_eq!(received.priority, Priority::ON_DEMAND);
         assert!(received.response_tx.is_some());
@@ -462,7 +491,7 @@ mod tests {
         // up to 500ms. Since we never drain the channel, the background task
         // times out and drops the request (including response_tx). The oneshot
         // receiver then gets RecvError.
-        let response_rx = client.request_dds(test_tile(), CancellationToken::new());
+        let response_rx = client.request_dds(test_tile(), CancellationToken::new(), soon());
 
         // Wait for the background send to time out (500ms + margin)
         let result = tokio::time::timeout(Duration::from_secs(2), response_rx).await;
@@ -509,7 +538,7 @@ mod tests {
 
         // ON_DEMAND request with full channel — should NOT immediately fail.
         // Instead it spawns a background task that waits for capacity.
-        let response_rx = client.request_dds(test_tile(), CancellationToken::new());
+        let response_rx = client.request_dds(test_tile(), CancellationToken::new(), soon());
 
         // Drain the channel to make room for the background send
         let _first = rx.recv().await.unwrap();

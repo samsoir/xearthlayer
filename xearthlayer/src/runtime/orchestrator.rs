@@ -529,7 +529,12 @@ mod tests {
     }
 
     impl DdsJobFactory for MockJobFactory {
-        fn create_job(&self, tile: TileCoord, priority: Priority) -> Box<dyn Job> {
+        fn create_job(
+            &self,
+            tile: TileCoord,
+            priority: Priority,
+            _deadline: Option<tokio::time::Instant>,
+        ) -> Box<dyn Job> {
             Box::new(MockJob {
                 id: JobId::new(format!("mock-{}_{}_ZL{}", tile.row, tile.col, tile.zoom)),
                 priority,
@@ -665,7 +670,11 @@ mod tests {
         let start = Instant::now();
         let response = runtime
             .dds_client()
-            .request_dds(tile_at(1), CancellationToken::new())
+            .request_dds(
+                tile_at(1),
+                CancellationToken::new(),
+                tokio::time::Instant::now() + Duration::from_secs(10),
+            )
             .await
             .expect("demand lane answers");
         let elapsed = start.elapsed();
