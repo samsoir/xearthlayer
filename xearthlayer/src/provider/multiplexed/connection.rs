@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::route::{ConnectionKind, Protocol};
 use crate::config::NetworkLevel;
@@ -81,7 +81,8 @@ impl Answer {
 pub trait Connection: Send + Sync + 'static {
     /// Sends `request` and reads the whole body, so a request holds its
     /// place until its body is read or the future is dropped. Any status is
-    /// an [`Answer`]; `Err` is a transport failure or a timeout.
+    /// an [`Answer`], an error status whose body cannot be read too (with an
+    /// empty body); `Err` is a transport failure or a timeout.
     fn send(
         &self,
         request: &RequestSpec,
@@ -134,15 +135,27 @@ impl Connection for ReqwestConnection {
             Protocol::Http1
         };
         let status = response.status().as_u16();
-        let body = response.bytes().await.map_err(|e| {
-            warn!(
-                url = %request.url,
-                error = %e,
-                is_timeout = e.is_timeout(),
-                "Failed to read response body"
-            );
-            ProviderError::HttpError(format!("Failed to read response: {e}"))
-        })?;
+        let body = match response.bytes().await {
+            Ok(body) => body,
+            // The status is the answer (#301: a 404 is permanent, never
+            // retried); its body is not read by anyone, so losing it does not
+            // make the request a transport failure.
+            Err(e) if !(200..300).contains(&status) => {
+                debug!(url = %request.url, status, error = %e, "Error status body not read");
+                bytes::Bytes::new()
+            }
+            Err(e) => {
+                warn!(
+                    url = %request.url,
+                    error = %e,
+                    is_timeout = e.is_timeout(),
+                    "Failed to read response body"
+                );
+                return Err(ProviderError::HttpError(format!(
+                    "Failed to read response: {e}"
+                )));
+            }
+        };
         Ok(Answer {
             protocol,
             status,
@@ -215,5 +228,60 @@ impl ConnectionFactory for ReqwestFactory {
             ProviderError::HttpError(format!("Failed to create imagery HTTP client: {e}"))
         })?;
         Ok(Arc::new(ReqwestConnection { client }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    /// Answers one request with `head` and a body shorter than its
+    /// `Content-Length`, then closes: the body read fails after the header.
+    fn truncating_server(head: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/tile", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).map(|n| n > 2).unwrap_or(false) {
+                line.clear();
+            }
+            let mut stream = stream;
+            let response = format!("{head}\r\nContent-Length: 100\r\n\r\nshort");
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        url
+    }
+
+    async fn send_to(url: &str) -> Result<Answer, ProviderError> {
+        let connection = ReqwestFactory::at_network_level(NetworkLevel::High)
+            .open(ConnectionKind::Http1)
+            .unwrap();
+        connection.send(&RequestSpec::get(url)).await
+    }
+
+    #[tokio::test]
+    async fn a_404_whose_body_fails_is_still_an_answer() {
+        let url = truncating_server("HTTP/1.1 404 Not Found");
+        let answer = send_to(&url).await.expect("the status is an answer");
+        assert_eq!(answer.status, 404);
+        assert!(answer.body.is_empty());
+        assert!(matches!(
+            answer.into_body(&url),
+            Err(ProviderError::HttpStatus { status: 404, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_success_whose_body_fails_is_a_transport_error() {
+        let url = truncating_server("HTTP/1.1 200 OK");
+        let result = send_to(&url).await;
+        assert!(
+            matches!(result, Err(ProviderError::HttpError(_))),
+            "{result:?}"
+        );
     }
 }
