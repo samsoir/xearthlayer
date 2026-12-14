@@ -33,8 +33,14 @@ const CHUNK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 8 tiles of 256 chunks at chunk zoom 16 near London, a fresh block per
 /// run and per client so neither benefits from the other's CDN warm-up.
-fn chunks(run_offset: u32) -> Vec<(u32, u32)> {
-    let (x0, y0) = (32_736 + 128 * run_offset, 21_792);
+fn chunks(provider: &str, run_offset: u32) -> Vec<(u32, u32)> {
+    // London, except USGS, which covers only the United States: Los Angeles.
+    let (base_x, y0) = if provider == "usgs" {
+        (11_232, 26_160)
+    } else {
+        (32_736, 21_792)
+    };
+    let x0 = base_x + 128 * run_offset;
     (0..8)
         .flat_map(|t| (0..256).map(move |c| (y0 + (c / 16), x0 + 16 * t + (c % 16))))
         .collect()
@@ -156,7 +162,7 @@ fn client(level: NetworkLevel, http1: bool) -> MultiplexedClient {
 async fn run_provider(name: &str, level: NetworkLevel, http1: bool, offset: u32) -> Figures {
     let c = client(level, http1);
     let concurrency = 2 * level.scale(1024);
-    let work = chunks(offset);
+    let work = chunks(name, offset);
     match name {
         "bing" => measure(Arc::new(AsyncBingMapsProvider::new(c)), work, concurrency).await,
         "go2" => measure(Arc::new(AsyncGo2Provider::new(c)), work, concurrency).await,
@@ -210,7 +216,7 @@ async fn go2_run(
     let concurrency = 2 * level.scale(1024);
     let stop = Arc::new(AtomicBool::new(false));
     let sampler = start_sampler(Arc::clone(&stop));
-    let queue = Arc::new(Mutex::new(chunks(offset)));
+    let queue = Arc::new(Mutex::new(chunks("go2", offset)));
     let counter = Arc::new(AtomicUsize::new(0));
     let (ok, failed, timeouts) = (
         Arc::new(AtomicUsize::new(0)),
