@@ -6,7 +6,9 @@
 //!   cargo test -p xearthlayer --release --test http2_real -- --ignored --nocapture --test-threads=1
 //!
 //! Environment, read by these tests only:
-//! - `XEL_REAL_PROVIDERS`: `bing,go2,usgs` by default.
+//! - `XEL_REAL_PROVIDERS`: `bing,usgs` by default. `go2` stays reachable
+//!   through it, but while GO2 is on `http` that comparison is HTTP/1.1
+//!   against HTTP/1.1; `go2_over_http_against_https` is the GO2 test.
 //! - `XEL_REAL_LEVELS`: `low,high` by default.
 //! - `XEL_REAL_PACKAGE_PARTS`: comma-separated part URLs (four, from one
 //!   package's metadata file); the package test is skipped without it.
@@ -94,11 +96,18 @@ fn p95(mut l: Vec<u128>) -> u128 {
     l.get(l.len() * 95 / 100).copied().unwrap_or(0)
 }
 
-async fn measure<P: AsyncProvider + Send + Sync + 'static>(
-    provider: Arc<P>,
-    work: Vec<(u32, u32)>,
-    concurrency: usize,
-) -> Figures {
+/// SHA-256 of every body that came back, by chunk (row, col).
+type Digests = HashMap<(u32, u32), [u8; 32]>;
+
+/// The one measuring loop: `concurrency` workers pop chunks off `work` and
+/// run `op` on each under the executor's chunk timeout. `op` returns the
+/// body or an error text.
+async fn measure<F, Fut>(op: F, work: Vec<(u32, u32)>, concurrency: usize) -> (Figures, Digests)
+where
+    F: Fn(u32, u32) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<Vec<u8>, String>> + Send + 'static,
+{
+    let op = Arc::new(op);
     let sockets_at_start = settle().await;
     let stop = Arc::new(AtomicBool::new(false));
     let sampler = start_sampler(Arc::clone(&stop));
@@ -109,16 +118,18 @@ async fn measure<P: AsyncProvider + Send + Sync + 'static>(
         Arc::new(AtomicUsize::new(0)),
     );
     let latencies = Arc::new(Mutex::new(Vec::new()));
+    let digests = Arc::new(Mutex::new(Digests::new()));
     let start = Instant::now();
     let tasks: Vec<_> = (0..concurrency)
         .map(|_| {
-            let (provider, queue, ok, failed, timeouts, latencies) = (
-                Arc::clone(&provider),
+            let (op, queue, ok, failed, timeouts, latencies, digests) = (
+                Arc::clone(&op),
                 Arc::clone(&queue),
                 Arc::clone(&ok),
                 Arc::clone(&failed),
                 Arc::clone(&timeouts),
                 Arc::clone(&latencies),
+                Arc::clone(&digests),
             );
             tokio::spawn(async move {
                 loop {
@@ -126,12 +137,12 @@ async fn measure<P: AsyncProvider + Send + Sync + 'static>(
                         break;
                     };
                     let t = Instant::now();
-                    match tokio::time::timeout(CHUNK_TIMEOUT, provider.download_chunk(row, col, 16))
-                        .await
-                    {
-                        Ok(Ok(_)) => {
+                    match tokio::time::timeout(CHUNK_TIMEOUT, op(row, col)).await {
+                        Ok(Ok(body)) => {
                             ok.fetch_add(1, Ordering::SeqCst);
                             latencies.lock().unwrap().push(t.elapsed().as_millis());
+                            let d: [u8; 32] = Sha256::digest(&body).into();
+                            digests.lock().unwrap().insert((row, col), d);
                         }
                         Ok(Err(_)) => {
                             failed.fetch_add(1, Ordering::SeqCst);
@@ -152,7 +163,7 @@ async fn measure<P: AsyncProvider + Send + Sync + 'static>(
     stop.store(true, Ordering::Relaxed);
     let l = latencies.lock().unwrap().clone();
     let ok = ok.load(Ordering::SeqCst);
-    Figures {
+    let figures = Figures {
         ok,
         failed: failed.load(Ordering::SeqCst),
         timeouts: timeouts.load(Ordering::SeqCst),
@@ -161,15 +172,42 @@ async fn measure<P: AsyncProvider + Send + Sync + 'static>(
         p95_ms: p95(l),
         peak_sockets: sampler.join().unwrap(),
         sockets_at_start,
-    }
+    };
+    let digests = digests.lock().unwrap().clone();
+    (figures, digests)
+}
+
+/// `measure` over a provider's `download_chunk`.
+async fn measure_provider<P: AsyncProvider + Send + Sync + 'static>(
+    provider: P,
+    work: Vec<(u32, u32)>,
+    concurrency: usize,
+) -> Figures {
+    let provider = Arc::new(provider);
+    measure(
+        move |row, col| {
+            let provider = Arc::clone(&provider);
+            async move {
+                provider
+                    .download_chunk(row, col, 16)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+        },
+        work,
+        concurrency,
+    )
+    .await
+    .0
 }
 
 fn level(name: &str) -> NetworkLevel {
     match name {
         "low" => NetworkLevel::Low,
         "medium" => NetworkLevel::Medium,
+        "high" => NetworkLevel::High,
         "max" => NetworkLevel::Max,
-        _ => NetworkLevel::High,
+        other => panic!("unknown level {other}"),
     }
 }
 
@@ -185,9 +223,9 @@ async fn run_provider(name: &str, level: NetworkLevel, http1: bool, offset: u32)
     let concurrency = 2 * level.scale(1024);
     let work = chunks(name, offset);
     match name {
-        "bing" => measure(Arc::new(AsyncBingMapsProvider::new(c)), work, concurrency).await,
-        "go2" => measure(Arc::new(AsyncGo2Provider::new(c)), work, concurrency).await,
-        "usgs" => measure(Arc::new(AsyncUsgsProvider::new(c)), work, concurrency).await,
+        "bing" => measure_provider(AsyncBingMapsProvider::new(c), work, concurrency).await,
+        "go2" => measure_provider(AsyncGo2Provider::new(c), work, concurrency).await,
+        "usgs" => measure_provider(AsyncUsgsProvider::new(c), work, concurrency).await,
         other => panic!("unknown provider {other}"),
     }
 }
@@ -196,7 +234,7 @@ async fn run_provider(name: &str, level: NetworkLevel, http1: bool, offset: u32)
 #[ignore]
 async fn old_client_against_new_on_real_providers() {
     sockets::raise_fd_limit();
-    let providers = std::env::var("XEL_REAL_PROVIDERS").unwrap_or_else(|_| "bing,go2,usgs".into());
+    let providers = std::env::var("XEL_REAL_PROVIDERS").unwrap_or_else(|_| "bing,usgs".into());
     let levels = std::env::var("XEL_REAL_LEVELS").unwrap_or_else(|_| "low,high".into());
     let mut offset = 0;
     let mut pair = 0;
@@ -272,7 +310,8 @@ async fn diag_run(name: &str, level: NetworkLevel, http1: bool, offset: u32) {
     let c = client(level, http1);
     let probe_url = match name {
         "usgs" => "https://basemap.nationalmap.gov/x",
-        _ => "https://ecn.t0.tiles.virtualearth.net/x",
+        "bing" => "https://ecn.t0.tiles.virtualearth.net/x",
+        other => panic!("unknown diagnostic provider {other}"),
     };
     let before = sockets::own_connections().len();
     let stop = Arc::new(AtomicBool::new(false));
@@ -280,22 +319,8 @@ async fn diag_run(name: &str, level: NetworkLevel, http1: bool, offset: u32) {
     let concurrency = 2 * level.scale(1024);
     let work = chunks(name, offset);
     let figures = match name {
-        "usgs" => {
-            measure(
-                Arc::new(AsyncUsgsProvider::new(c.clone())),
-                work,
-                concurrency,
-            )
-            .await
-        }
-        _ => {
-            measure(
-                Arc::new(AsyncBingMapsProvider::new(c.clone())),
-                work,
-                concurrency,
-            )
-            .await
-        }
+        "usgs" => measure_provider(AsyncUsgsProvider::new(c.clone()), work, concurrency).await,
+        _ => measure_provider(AsyncBingMapsProvider::new(c.clone()), work, concurrency).await,
     };
     stop.store(true, Ordering::Relaxed);
     let view = sampler.join().unwrap();
@@ -361,98 +386,37 @@ async fn diagnose_new_client_sockets() {
 /// One GO2 run over `scheme`, fetched directly: URLs as `Go2Provider` builds
 /// them. Returns the figures, the protocol recorded and a digest per chunk.
 async fn go2_run(
-    scheme: &str,
+    scheme: &'static str,
     level: NetworkLevel,
     http1: bool,
     offset: u32,
-) -> (Figures, String, HashMap<(u32, u32), [u8; 32]>) {
+) -> (Figures, String, Digests) {
     let c = Arc::new(client(level, http1));
     let concurrency = 2 * level.scale(1024);
-    let sockets_at_start = settle().await;
-    let stop = Arc::new(AtomicBool::new(false));
-    let sampler = start_sampler(Arc::clone(&stop));
-    let queue = Arc::new(Mutex::new(chunks("go2", offset)));
     let counter = Arc::new(AtomicUsize::new(0));
-    let (ok, failed, timeouts) = (
-        Arc::new(AtomicUsize::new(0)),
-        Arc::new(AtomicUsize::new(0)),
-        Arc::new(AtomicUsize::new(0)),
-    );
-    let latencies = Arc::new(Mutex::new(Vec::new()));
-    let digests = Arc::new(Mutex::new(HashMap::new()));
-    let sample_url = Arc::new(Mutex::new(String::new()));
-    let start = Instant::now();
-    let tasks: Vec<_> = (0..concurrency)
-        .map(|_| {
-            let (c, queue, counter, ok, failed, timeouts, latencies, digests, sample_url) = (
-                Arc::clone(&c),
-                Arc::clone(&queue),
-                Arc::clone(&counter),
-                Arc::clone(&ok),
-                Arc::clone(&failed),
-                Arc::clone(&timeouts),
-                Arc::clone(&latencies),
-                Arc::clone(&digests),
-                Arc::clone(&sample_url),
-            );
-            let scheme = scheme.to_string();
-            tokio::spawn(async move {
-                loop {
-                    let Some((row, col)) = queue.lock().unwrap().pop() else {
-                        break;
-                    };
-                    let n = counter.fetch_add(1, Ordering::Relaxed) % 4;
-                    let url = format!("{scheme}://mt{n}.google.com/vt/lyrs=s&x={col}&y={row}&z=16");
-                    *sample_url.lock().unwrap() = url.clone();
-                    let t = Instant::now();
-                    match tokio::time::timeout(CHUNK_TIMEOUT, c.get(&url)).await {
-                        Ok(Ok(body)) => {
-                            ok.fetch_add(1, Ordering::SeqCst);
-                            latencies.lock().unwrap().push(t.elapsed().as_millis());
-                            let d: [u8; 32] = Sha256::digest(&body).into();
-                            digests.lock().unwrap().insert((row, col), d);
-                        }
-                        Ok(Err(_)) => {
-                            failed.fetch_add(1, Ordering::SeqCst);
-                        }
-                        Err(_) => {
-                            failed.fetch_add(1, Ordering::SeqCst);
-                            timeouts.fetch_add(1, Ordering::SeqCst);
-                        }
-                    }
-                }
-            })
-        })
-        .collect();
-    for task in tasks {
-        task.await.unwrap();
-    }
-    let secs = start.elapsed().as_secs_f64();
-    stop.store(true, Ordering::Relaxed);
-    let l = latencies.lock().unwrap().clone();
-    let ok = ok.load(Ordering::SeqCst);
-    let url = sample_url.lock().unwrap().clone();
+    let op = {
+        let c = Arc::clone(&c);
+        move |row: u32, col: u32| {
+            let (c, n) = (Arc::clone(&c), counter.fetch_add(1, Ordering::Relaxed) % 4);
+            async move {
+                let url = format!("{scheme}://mt{n}.google.com/vt/lyrs=s&x={col}&y={row}&z=16");
+                c.get(&url).await.map_err(|e| e.to_string())
+            }
+        }
+    };
+    let (figures, digests) = measure(op, chunks("go2", offset), concurrency).await;
     let protocol = c
-        .protocol(&url)
+        .protocol(&format!("{scheme}://mt0.google.com/x"))
         .map(|p| p.to_string())
         .unwrap_or_else(|| "none".into());
-    let figures = Figures {
-        ok,
-        failed: failed.load(Ordering::SeqCst),
-        timeouts: timeouts.load(Ordering::SeqCst),
-        secs,
-        chunks_per_sec: ok as f64 / secs,
-        p95_ms: p95(l),
-        peak_sockets: sampler.join().unwrap(),
-        sockets_at_start,
-    };
-    let digests = digests.lock().unwrap().clone();
     (figures, protocol, digests)
 }
 
 /// Gives the GO2 scheme decision real-client numbers: `http://` on the
 /// HTTP/1.1 baseline against `https://` on the new client, the same chunks.
-/// Only byte mismatches are asserted; speed informs the decision.
+/// Speed informs the decision and is not asserted; byte mismatches are, and
+/// so is that the comparison had data (at least 95% of the chunks fetched by
+/// both schemes).
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn go2_over_http_against_https() {
@@ -475,6 +439,10 @@ async fn go2_over_http_against_https() {
         }
         let (http, https) = (a, b);
         eprintln!(
+            "go2 {level_name}: {} ran first",
+            if http_first { "http" } else { "https" }
+        );
+        eprintln!(
             "go2 {level_name}: http  {:?} protocol {}\ngo2 {level_name}: https {:?} protocol {}",
             http.0, http.1, https.0, https.1
         );
@@ -490,6 +458,15 @@ async fn go2_over_http_against_https() {
         }
         eprintln!(
             "go2 {level_name}: compared {compared} chunks, {level_mismatches} byte mismatches"
+        );
+        let total = chunks("go2", set).len();
+        assert!(
+            compared > 0,
+            "go2 {level_name}: no chunk came back on both schemes"
+        );
+        assert!(
+            compared * 100 >= total * 95,
+            "go2 {level_name}: only {compared} of {total} chunks compared"
         );
         mismatches += level_mismatches;
     }
@@ -532,15 +509,19 @@ fn package_parts_over_http1_against_http2() {
         let secs = start.elapsed().as_secs_f64();
         (bytes, secs, bytes as f64 * 8.0 / secs / 1e6)
     };
-    let h1 = run(true);
-    let h2 = run(false);
-    eprintln!(
-        "HTTP/1.1: {} bytes in {:.1}s = {:.0} Mbit/s",
-        h1.0, h1.1, h1.2
-    );
-    eprintln!(
-        "HTTP/2:   {} bytes in {:.1}s = {:.0} Mbit/s",
-        h2.0, h2.1, h2.2
-    );
+    // h1, h2, h2, h1: neither protocol always meets the warmer CDN.
+    let runs = [run(true), run(false), run(false), run(true)];
+    let mean = |a: (u64, f64, f64), b: (u64, f64, f64)| (a.0 + b.0, a.1 + b.1, (a.2 + b.2) / 2.0);
+    let (h1, h2) = (mean(runs[0], runs[3]), mean(runs[1], runs[2]));
+    for (name, r) in [
+        ("HTTP/1.1", runs[0]),
+        ("HTTP/2", runs[1]),
+        ("HTTP/2", runs[2]),
+        ("HTTP/1.1", runs[3]),
+    ] {
+        eprintln!("{name}: {} bytes in {:.1}s = {:.0} Mbit/s", r.0, r.1, r.2);
+    }
+    eprintln!("HTTP/1.1 mean: {:.0} Mbit/s", h1.2);
+    eprintln!("HTTP/2 mean:   {:.0} Mbit/s", h2.2);
     assert!(h2.2 >= 0.9 * h1.2, "HTTP/2 below 90% of HTTP/1.1");
 }
