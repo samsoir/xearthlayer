@@ -243,3 +243,71 @@ async fn the_http1_baseline_stays_on_http1_against_an_http2_server() {
     client.get(&server.url("/tile")).await.unwrap();
     assert_eq!(client.protocol(&server.url("/")), Some(Protocol::Http1));
 }
+
+/// The executor's limit on one chunk attempt (`tasks/download_chunks.rs`),
+/// shorter than reqwest's own timeout: a request it drops is never reported.
+const EXECUTOR_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_gone_silent_is_closed_and_replaced() {
+    // Probe on its own connection, then three answers on the HTTP/2 slot's
+    // connection before it goes silent.
+    let server = tls_server::start(ServerOptions {
+        stall_after_requests: Some(3),
+        response_delay: Duration::from_millis(1),
+        ..Default::default()
+    })
+    .await;
+    let client = client_for(&server);
+    let url = server.url("/tile");
+    let begun = Instant::now();
+    let mut answered_before = 0;
+    let mut silent_from = None;
+    let mut recovered_at = None;
+    // Requests one after another, each dropped after the executor's attempt
+    // timeout as the executor drops them.
+    while begun.elapsed() < Duration::from_secs(35) {
+        let attempt = Instant::now();
+        let answered = matches!(
+            tokio::time::timeout(EXECUTOR_ATTEMPT_TIMEOUT, client.get(&url)).await,
+            Ok(Ok(_))
+        );
+        match (answered, silent_from) {
+            (true, None) => answered_before += 1,
+            (false, None) => silent_from = Some(attempt - begun),
+            (true, Some(_)) => {
+                recovered_at = Some(begun.elapsed());
+                break;
+            }
+            (false, Some(_)) => {}
+        }
+    }
+    let after = tokio::time::timeout(EXECUTOR_ATTEMPT_TIMEOUT, client.get(&url)).await;
+    eprintln!(
+        "answered_before={answered_before} silent_from={silent_from:?} \
+         recovered_at={recovered_at:?} served_connections={} max_live={}",
+        server.connections_served(),
+        server.max_live_connections()
+    );
+    assert_eq!(
+        answered_before, 4,
+        "the probe and three answers on the slot"
+    );
+    let silent_from = silent_from.expect("the slot's connection went silent");
+    let recovered_at = recovered_at.expect("requests succeeded again");
+    assert!(
+        recovered_at - silent_from <= Duration::from_secs(25),
+        "recovered {:?} after the connection went silent",
+        recovered_at - silent_from
+    );
+    assert!(
+        matches!(after, Ok(Ok(_))),
+        "a request after recovery succeeds: {after:?}"
+    );
+    assert_eq!(
+        server.connections_served(),
+        3,
+        "the probe's, the silent one and its replacement"
+    );
+    assert_eq!(client.protocol(&url), Some(Protocol::Http2));
+}

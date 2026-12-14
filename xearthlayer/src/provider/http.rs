@@ -39,6 +39,25 @@ pub const DEFAULT_MAX_CONNECTING: usize = 1024;
 /// second; a router that is dropping new connections should not be sent more.
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 5;
 
+/// How long an HTTP/2 imagery connection may go without receiving anything,
+/// while it carries requests, before it is sent a PING, in seconds.
+///
+/// The executor drops a chunk attempt after its own request timeout
+/// (`executor.request_timeout_secs`, 10 s), before reqwest's, so a request on
+/// a connection that has gone silent ends unreported and the slot's
+/// retirement rule never sees it: the connection would be kept until the
+/// kernel gave up on it (about 15 minutes), taking the next requests with
+/// it. A PING that goes unanswered makes hyper close the connection; its
+/// requests then fail and are reported, and the slot reconnects. Pings go
+/// out only while requests are in flight (never `while_idle`), so an idle
+/// connection costs the server nothing.
+pub const DEFAULT_HTTP2_KEEPALIVE_INTERVAL_SECS: u64 = 10;
+
+/// How long an HTTP/2 imagery connection's PING may go unanswered before
+/// hyper closes the connection, in seconds. See
+/// [`DEFAULT_HTTP2_KEEPALIVE_INTERVAL_SECS`].
+pub const DEFAULT_HTTP2_KEEPALIVE_TIMEOUT_SECS: u64 = 10;
+
 // A connect must give up before the chunk download waiting on it does, or the
 // download is cancelled first and its retry opens yet another connect.
 const _: () = assert!(DEFAULT_CONNECT_TIMEOUT_SECS < crate::config::DEFAULT_REQUEST_TIMEOUT_SECS);
@@ -154,9 +173,10 @@ pub trait AsyncHttpClient: Send + Sync {
 
 /// The settings every imagery reqwest client shares, HTTP/1.1 or HTTP/2:
 /// timeouts, the user agent, #353's connect limit (one `ConnectLimitLayer`
-/// passed to every client shares its permits), keepalive and adaptive
-/// HTTP/2 flow control, which grows the window to the link's bandwidth
-/// times its delay so one connection is not capped on a long path.
+/// passed to every client shares its permits), TCP keepalive, HTTP/2 PING
+/// keepalive, which closes a connection gone silent, and adaptive HTTP/2
+/// flow control, which grows the window to the link's bandwidth times its
+/// delay so one connection is not capped on a long path.
 pub(crate) fn imagery_builder(
     timeout_secs: u64,
     connect_limit: ConnectLimitLayer,
@@ -172,6 +192,10 @@ pub(crate) fn imagery_builder(
         .pool_idle_timeout(Duration::from_secs(DEFAULT_POOL_IDLE_TIMEOUT_SECS))
         .tcp_keepalive(Duration::from_secs(DEFAULT_TCP_KEEPALIVE_SECS))
         .tcp_nodelay(true)
+        // A connection gone silent is closed, so its requests are reported
+        // and its slot reconnects (see the constants). Not while idle.
+        .http2_keep_alive_interval(Duration::from_secs(DEFAULT_HTTP2_KEEPALIVE_INTERVAL_SECS))
+        .http2_keep_alive_timeout(Duration::from_secs(DEFAULT_HTTP2_KEEPALIVE_TIMEOUT_SECS))
         .http2_adaptive_window(true)
 }
 

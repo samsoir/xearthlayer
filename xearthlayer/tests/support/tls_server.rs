@@ -1,7 +1,9 @@
 //! An HTTPS server on the loopback for the HTTP/2 client tests: a
 //! certificate made when the test starts, HTTP/2 or HTTP/1.1 offered by
-//! ALPN, a stream limit, a delay per answer, and optionally each connection
-//! closed (HTTP/2 GOAWAY) after so many requests. Included by path.
+//! ALPN, a stream limit, a delay per answer, optionally each connection
+//! closed (HTTP/2 GOAWAY) after so many requests, optionally each HTTP/2
+//! connection gone silent after so many, and optionally the server's first
+//! requests answered 500. Included by path.
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,6 +31,14 @@ pub struct ServerOptions {
     pub max_concurrent_streams: u32,
     pub response_delay: Duration,
     pub close_after_requests: Option<usize>,
+    /// HTTP/2 only: once a connection has answered this many requests, the
+    /// next one makes it go silent. The socket stays open but nothing on it
+    /// is read or written again, PINGs included, as a connection behind a
+    /// dead path looks to the client.
+    pub stall_after_requests: Option<usize>,
+    /// The server's first requests, counted across connections, answered
+    /// 500 with an empty body.
+    pub fail_first_requests: usize,
     pub body: &'static [u8],
 }
 
@@ -39,6 +49,8 @@ impl Default for ServerOptions {
             max_concurrent_streams: 100,
             response_delay: Duration::from_millis(20),
             close_after_requests: None,
+            stall_after_requests: None,
+            fail_first_requests: 0,
             body: b"ok",
         }
     }
@@ -47,6 +59,7 @@ impl Default for ServerOptions {
 /// Counts the server keeps exactly, not by sampling.
 #[derive(Default)]
 struct Stats {
+    requests: AtomicUsize,
     served: AtomicUsize,
     live: AtomicUsize,
     max_live: AtomicUsize,
@@ -178,8 +191,10 @@ async fn serve(
     let requests = Arc::new(AtomicUsize::new(0));
     let in_flight = Arc::new(AtomicUsize::new(0));
     let close = Arc::new(Notify::new());
+    let stall = Arc::new(Notify::new());
     let service = {
         let close = Arc::clone(&close);
+        let stall = Arc::clone(&stall);
         service_fn(move |_request: Request<hyper::body::Incoming>| {
             let n = requests.fetch_add(1, Ordering::SeqCst) + 1;
             if n == 1 {
@@ -188,11 +203,22 @@ async fn serve(
             if options.close_after_requests == Some(n) {
                 close.notify_one();
             }
+            if options.stall_after_requests.map(|after| after + 1) == Some(n) {
+                stall.notify_one();
+            }
+            let fail = stats.requests.fetch_add(1, Ordering::SeqCst) < options.fail_first_requests;
             let guard = InFlight::new(&stats, &in_flight);
             async move {
                 let _guard = guard;
                 tokio::time::sleep(options.response_delay).await;
-                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(options.body))))
+                let response = if fail {
+                    let mut response = Response::new(Full::new(Bytes::new()));
+                    *response.status_mut() = hyper::StatusCode::INTERNAL_SERVER_ERROR;
+                    response
+                } else {
+                    Response::new(Full::new(Bytes::from_static(options.body)))
+                };
+                Ok::<_, Infallible>(response)
             }
         })
     };
@@ -206,6 +232,11 @@ async fn serve(
             _ = close.notified() => {
                 connection.as_mut().graceful_shutdown();
                 let _ = connection.await;
+            }
+            // Hold the connection, and with it the socket, without polling it
+            // again: no answer, no PING acknowledgement, no FIN.
+            _ = stall.notified() => {
+                std::future::pending::<()>().await;
             }
         }
     } else {

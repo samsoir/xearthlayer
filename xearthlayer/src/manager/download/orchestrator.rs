@@ -129,6 +129,17 @@ impl MultiPartDownloader {
         }
     }
 
+    /// A multi-part downloader over `downloader`. For tests that trust a
+    /// loopback server's certificate; the application builds through `new`
+    /// and `with_settings`.
+    #[doc(hidden)]
+    pub fn from_downloader(downloader: HttpDownloader, parallel_downloads: usize) -> Self {
+        Self {
+            downloader,
+            parallel_downloads: parallel_downloads.max(1),
+        }
+    }
+
     /// Get the number of parallel downloads.
     pub fn parallel_downloads(&self) -> usize {
         self.parallel_downloads
@@ -451,7 +462,15 @@ fn run_part_worker(
             counters_clone.update_part(i, downloaded);
         });
 
-        let result = downloader.download_cancellable(
+        // A first attempt shares the downloader's client; a retry gets a
+        // client, and so a connection, of its own, in case the shared
+        // connection is what failed (see `HttpDownloader::for_retry`).
+        let attempt_downloader = if attempt == 1 {
+            downloader.clone()
+        } else {
+            downloader.for_retry()
+        };
+        let result = attempt_downloader.download_cancellable(
             &url,
             &dest,
             Some(checksum.as_str()),
