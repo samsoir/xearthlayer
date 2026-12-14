@@ -152,6 +152,29 @@ pub trait AsyncHttpClient: Send + Sync {
     ) -> impl Future<Output = Result<Vec<u8>, ProviderError>> + Send;
 }
 
+/// The settings every imagery reqwest client shares, HTTP/1.1 or HTTP/2:
+/// timeouts, the user agent, #353's connect limit (one `ConnectLimitLayer`
+/// passed to every client shares its permits), keepalive and adaptive
+/// HTTP/2 flow control, which grows the window to the link's bandwidth
+/// times its delay so one connection is not capped on a long path.
+pub(crate) fn imagery_builder(
+    timeout_secs: u64,
+    connect_limit: ConnectLimitLayer,
+) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent(DEFAULT_USER_AGENT)
+        // Bound sockets, not only requests (#353): every connect, the ones
+        // the pool finishes in the background included, holds a permit,
+        // and gives up after the connect timeout, its wait included.
+        .connector_layer(connect_limit)
+        .connect_timeout(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
+        .pool_idle_timeout(Duration::from_secs(DEFAULT_POOL_IDLE_TIMEOUT_SECS))
+        .tcp_keepalive(Duration::from_secs(DEFAULT_TCP_KEEPALIVE_SECS))
+        .tcp_nodelay(true)
+        .http2_adaptive_window(true)
+}
+
 /// Real HTTP client implementation using reqwest.
 #[derive(Clone)]
 pub struct ReqwestClient {
@@ -313,20 +336,13 @@ impl AsyncReqwestClient {
         pool_max_idle: usize,
         max_connecting: usize,
     ) -> Result<Self, ProviderError> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(timeout_secs))
-            .user_agent(DEFAULT_USER_AGENT)
-            // Bound sockets, not only requests (#353): every connect, the ones
-            // the pool finishes in the background included, holds a permit,
-            // and gives up after the connect timeout, its wait included.
-            .connector_layer(ConnectLimitLayer::new(max_connecting))
-            .connect_timeout(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
-            // Connection pooling - keep many connections alive for parallel requests
+        // HTTP/1.1 only, as before reqwest could speak HTTP/2: with the
+        // feature on, ALPN would otherwise put every request to an h2 host on
+        // one connection of 100 streams. The multiplexed client is the HTTP/2
+        // path; this one is the HTTP/1.1 baseline.
+        let client = imagery_builder(timeout_secs, ConnectLimitLayer::new(max_connecting))
+            .http1_only()
             .pool_max_idle_per_host(pool_max_idle)
-            .pool_idle_timeout(Duration::from_secs(DEFAULT_POOL_IDLE_TIMEOUT_SECS))
-            // TCP optimizations
-            .tcp_keepalive(Duration::from_secs(DEFAULT_TCP_KEEPALIVE_SECS))
-            .tcp_nodelay(true)
             .build()
             .map_err(|e| {
                 ProviderError::HttpError(format!("Failed to create async HTTP client: {}", e))
@@ -526,6 +542,16 @@ pub mod tests {
         assert!(NetworkLevel::ALL
             .iter()
             .all(|&level| max_connecting(level) <= pool_max_idle_per_host(level)));
+    }
+
+    #[test]
+    fn the_imagery_builder_builds_with_http2_compiled_in() {
+        // `http2_prior_knowledge` and `http2_adaptive_window` only exist with
+        // reqwest's `http2` feature; building proves the feature is on.
+        let client = imagery_builder(5, ConnectLimitLayer::new(4))
+            .http2_prior_knowledge()
+            .build();
+        assert!(client.is_ok());
     }
 
     /// Mock HTTP client for testing (synchronous)

@@ -35,7 +35,7 @@ sha2 = "0.10"
 regex = "1.10"
 rayon = "1.10"
 tracing = "0.1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "http2"] }
 tempfile = "3.8"
 # zlib-rs: pure-Rust deflate/inflate that picks SIMD (AVX2, SSE, NEON) at run
 # time, so one binary is fast on every CPU. Package archives are built and
