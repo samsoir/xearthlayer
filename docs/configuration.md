@@ -542,11 +542,11 @@ Every one of those connections is an entry in your router's connection table. Ne
 | Share of `max` | 100% | 75% | 50% | 25% |
 | Imagery requests X-Plane is waiting on | 1024 | 768 | 512 | 256 |
 | Imagery requests for prefetch | 1024 | 768 | 512 | 256 |
-| Idle connections kept per imagery server | 1024 | 768 | 512 | 256 |
+| Idle connections kept per imagery server (HTTP/1.1 servers only) | 1024 | 768 | 512 | 256 |
 | Package part downloads (`packages.concurrent_downloads` = 5) | 5 | 4 | 3 | 2 |
 | Package part downloads (`packages.concurrent_downloads` = 10) | 10 | 8 | 5 | 3 |
 
-A level sets how many image requests XEarthLayer has in flight, so it sets how much of a shared connection it uses. How those requests travel is chosen per server: servers that speak HTTP/2 (Bing, Google, Mapbox and USGS today) carry up to 100 requests on each connection, so even `max` opens up to 21 connections per server, while Apple, ArcGIS and GO2, which answer HTTP/1.1, take one connection per request as before. If your network drops out on a provider that speaks HTTP/2 at `high`, try `medium`; on Apple, ArcGIS or GO2, `low` is the setting that helps most.
+A level sets how many image requests XEarthLayer has in flight, so it sets how much of a shared connection it uses. How those requests travel is chosen per server: servers that speak HTTP/2 (Bing, Google, Mapbox and USGS today) carry up to 100 requests on each connection, so even `max` opens up to 21 connections per server, while Apple and ArcGIS, which answer HTTP/1.1, and GO2, which is HTTP/1.1 because XEarthLayer downloads it over plain `http`, take one connection per request as before. If your network drops out on a provider that speaks HTTP/2 at `high`, try `medium`; on Apple, ArcGIS or GO2, `low` is the setting that helps most.
 
 It does not change how much of your CPU or disk XEarthLayer uses, only how many requests are in flight, which on HTTP/1.1 servers is how many connections it opens.
 

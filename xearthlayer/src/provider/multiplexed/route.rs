@@ -316,11 +316,12 @@ impl<C> HostRoute<C> {
     /// live connection, still opening or connected, already carries a full
     /// connection's requests, and the host is below the cap (retired slots
     /// count, as they are replaced in place). A connection still opening must
-    /// not absorb a whole burst: under real round trips one slow handshake
-    /// queued a cold burst of 1,400 requests inside one connection. A connect
-    /// is still never started per request: at most one per
-    /// `streams_per_connection` requests, bounded by the cap and by #503's
-    /// connect limiter, so a burst of N opens ceil(N / streams) connections.
+    /// not absorb a whole burst: under real round trips, waiting on slow
+    /// handshakes left 1,536 requests in flight on 4 connections, at 43% of
+    /// HTTP/1.1's throughput. A connect is still never started per request:
+    /// at most one per `streams_per_connection` requests, bounded by the cap
+    /// and by #503's connect limiter, so a burst of N opens ceil(N / streams)
+    /// connections.
     fn should_grow(slots: &[Slot<C>], limits: RouteLimits) -> bool {
         slots.is_empty()
             || (slots.len() < limits.max_connections
