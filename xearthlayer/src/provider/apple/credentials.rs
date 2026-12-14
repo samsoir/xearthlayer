@@ -19,9 +19,7 @@ pub(super) const APPLE_BOOTSTRAP_URL: &str =
 
 /// The key is refreshed once this share of its lifetime has passed:
 /// four fifths, 24 minutes of today's 30.
-#[allow(dead_code)] // used by the shell from Task 6
 const REFRESH_AT_NUMERATOR: u32 = 4;
-#[allow(dead_code)] // used by the shell from Task 6
 const REFRESH_AT_DENOMINATOR: u32 = 5;
 
 /// The access key and what came with it from Apple's bootstrap.
@@ -38,7 +36,6 @@ pub(super) struct AppleCredentials {
 
 /// When the key should be refreshed ahead of its expiry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // used by the shell from Task 6
 pub(super) enum Ahead {
     /// Refresh after this long; zero means now.
     RefreshIn(Duration),
@@ -90,7 +87,6 @@ impl AppleTokenManager {
     }
 
     /// When to refresh ahead of expiry, seen at `now`.
-    #[allow(dead_code)] // used by the shell from Task 6
     pub(super) fn ahead(&self, now: Instant) -> Ahead {
         let Some(life) = self.credentials.read().unwrap().expires_in else {
             return Ahead::Never;

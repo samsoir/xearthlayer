@@ -29,21 +29,27 @@
 //! - Z: Zoom level (0 to 20)
 
 mod credentials;
-#[allow(dead_code)] // used by the shell from Task 6
 mod selection;
-#[allow(dead_code)] // used by the shell from Task 6
 mod tile_client;
 
 pub use selection::AppleHost;
-use tile_client::{AppleTileClient, APPLE_ORIGIN, APPLE_REFERER};
 
-use crate::provider::{AsyncHttpClient, AsyncProvider, HttpClient, Provider, ProviderError};
-use credentials::{fetch_credentials_async, fetch_credentials_sync, AppleTokenManager};
+use crate::provider::{
+    AsyncHttpClient, AsyncProvider, HostProtocols, HttpClient, Protocol, ProtocolReader,
+    ProtocolSource, Provider, ProviderError,
+};
+use credentials::{fetch_credentials_async, fetch_credentials_sync, Ahead, AppleTokenManager};
+use selection::{Route, Selection, RETEST_LADDER};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant};
+use tile_client::{AppleTileClient, TileAnswer, GSPE11_TILE_URL};
 use tokio::sync::Mutex as AsyncMutex;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
+
+/// After a failed refresh ahead of expiry, tried again this often until the
+/// key expires (#506).
+const REFRESH_RETRY: Duration = Duration::from_secs(30);
 
 /// Timeout for acquiring the refresh lock.
 /// Prevents indefinite blocking if token refresh hangs.
@@ -237,19 +243,29 @@ impl<C: HttpClient + Clone> Provider for AppleMapsProvider<C> {
     }
 }
 
-/// Async Apple Maps satellite imagery provider.
+/// Async Apple Maps satellite imagery provider (#506): the shell.
 ///
-/// Provides access to Apple Maps satellite imagery with non-blocking I/O.
-/// This is the preferred provider for high-throughput scenarios.
-pub struct AsyncAppleMapsProvider<C: AsyncHttpClient> {
-    http_client: C,
-    token_manager: AppleTokenManager,
-    status: AppleTokenStatus,
-    /// Lock to serialize token refresh attempts
-    refresh_lock: Arc<AsyncMutex<()>>,
+/// Its interface is the one it always had. Inside, a tile client per host:
+/// gspe11 (Apple's own CDN, HTTP/2) first, sat-cdn (the MapKit JS host,
+/// HTTP/1.1) once gspe11 refuses a key sat-cdn accepts, gspe11 re-tested
+/// after 1, 2, 4 ... 64 minutes. One key serves both; it is refreshed at
+/// four fifths of its lifetime and whenever a host refuses it.
+pub struct AsyncAppleMapsProvider<C: AsyncHttpClient + HostProtocols + 'static> {
+    shared: Arc<Shared<C>>,
 }
 
-impl<C: AsyncHttpClient + Clone> AsyncAppleMapsProvider<C> {
+struct Shared<C> {
+    http_client: C,
+    tokens: AppleTokenManager,
+    status: AppleTokenStatus,
+    /// Serializes token refreshes.
+    refresh_lock: AsyncMutex<()>,
+    gspe11: AppleTileClient,
+    sat_cdn: AppleTileClient,
+    selection: Selection,
+}
+
+impl<C: AsyncHttpClient + HostProtocols + 'static> AsyncAppleMapsProvider<C> {
     /// Creates a new async Apple Maps provider.
     ///
     /// This will fetch initial credentials from DuckDuckGo/Apple.
@@ -258,81 +274,82 @@ impl<C: AsyncHttpClient + Clone> AsyncAppleMapsProvider<C> {
     ///
     /// Returns an error if credential acquisition fails.
     pub async fn new(http_client: C) -> Result<Self, ProviderError> {
+        Self::start(http_client, Selection::new()).await
+    }
+
+    /// A provider on one host for good, for measurements.
+    #[doc(hidden)]
+    pub async fn pinned(http_client: C, host: AppleHost) -> Result<Self, ProviderError> {
+        Self::start(http_client, Selection::pinned(host)).await
+    }
+
+    async fn start(http_client: C, selection: Selection) -> Result<Self, ProviderError> {
         info!("Initializing Apple Maps provider - fetching access token");
         let credentials = fetch_credentials_async(&http_client).await?;
         info!("Apple Maps token acquired successfully");
-        Ok(Self {
+        let sat_cdn = AppleTileClient::new(credentials.sat_cdn_base.clone());
+        let shared = Arc::new(Shared {
             http_client,
-            token_manager: AppleTokenManager::with_credentials(credentials),
+            tokens: AppleTokenManager::with_credentials(credentials),
             status: AppleTokenStatus::new_valid(),
-            refresh_lock: Arc::new(AsyncMutex::new(())),
-        })
+            refresh_lock: AsyncMutex::new(()),
+            gspe11: AppleTileClient::new(GSPE11_TILE_URL),
+            sat_cdn,
+            selection,
+        });
+        tokio::spawn(refresh_ahead(Arc::downgrade(&shared)));
+        Ok(Self { shared })
     }
 
     /// Get the shared token status for UI display.
     pub fn token_status(&self) -> AppleTokenStatus {
-        self.status.clone()
+        self.shared.status.clone()
     }
 
-    /// Builds the tile URL for the given coordinates.
-    fn build_url(&self, row: u32, col: u32, zoom: u8) -> String {
-        let creds = self.token_manager.get_credentials();
-        format!(
-            "{}?style=7&size=1&scale=1&z={}&x={}&y={}&v={}&accessKey={}",
-            creds.sat_cdn_base, zoom, col, row, creds.version, creds.access_key
-        )
+    /// The protocol of the host in use, for the dashboard's Provider line.
+    pub fn protocol_reader(&self) -> ProtocolReader {
+        ProtocolReader::new(Arc::new(ActiveHostProtocol {
+            shared: Arc::downgrade(&self.shared),
+        }))
+    }
+}
+
+impl<C: AsyncHttpClient + HostProtocols + 'static> Shared<C> {
+    fn client(&self, host: AppleHost) -> &AppleTileClient {
+        match host {
+            AppleHost::Gspe11 => &self.gspe11,
+            AppleHost::SatCdn => &self.sat_cdn,
+        }
     }
 
-    /// Refresh credentials after an authentication failure.
-    ///
-    /// Uses a lock to ensure only one refresh happens at a time.
-    /// The `failed_generation` parameter is the generation when the failure occurred;
-    /// if the current generation is different, another request already refreshed the token.
-    ///
-    /// Includes a timeout on lock acquisition to prevent indefinite blocking
-    /// if the refresh process hangs.
+    /// Refresh credentials, once across requests: `failed_generation` is
+    /// the generation the caller's key had; if it has moved on, another
+    /// request (or the refresh ahead of expiry) already refreshed.
     async fn refresh_credentials_if_needed(
         &self,
         failed_generation: u64,
     ) -> Result<(), ProviderError> {
-        // Acquire the refresh lock with timeout to prevent deadlock
         let lock_result =
             tokio::time::timeout(REFRESH_LOCK_TIMEOUT, self.refresh_lock.lock()).await;
-
         let _lock = match lock_result {
             Ok(guard) => guard,
             Err(_) => {
-                // Timeout waiting for lock - another refresh is taking too long
-                // Check if credentials were refreshed anyway (generation changed)
-                let current_generation = self.token_manager.get_generation();
-                if current_generation != failed_generation {
-                    // Token was refreshed by another request, we can proceed
+                if self.tokens.get_generation() != failed_generation {
                     return Ok(());
                 }
-                // Still stale - return error to trigger retry with existing credentials
                 warn!("Timeout waiting for Apple Maps token refresh lock");
                 return Err(ProviderError::ProviderSpecific(
                     "Token refresh lock timeout".to_string(),
                 ));
             }
         };
-
-        // Check if another request already refreshed the token while we were waiting
-        let current_generation = self.token_manager.get_generation();
-        if current_generation != failed_generation {
-            // Token was already refreshed by another request, skip
+        if self.tokens.get_generation() != failed_generation {
             return Ok(());
         }
-
-        warn!("Apple Maps token expired - attempting refresh");
-        // Note: We intentionally do NOT clear credentials before fetching.
-        // Clearing creates a window where concurrent requests would fail with
-        // "credentials not available". Instead, set_credentials() atomically
-        // swaps to new credentials.
-
+        info!("Refreshing Apple Maps access key");
         match fetch_credentials_async(&self.http_client).await {
             Ok(credentials) => {
-                self.token_manager.set_credentials(credentials);
+                self.tokens.set_credentials(credentials);
                 self.status.record_success();
                 info!("Apple Maps token refreshed successfully");
                 Ok(())
@@ -345,61 +362,203 @@ impl<C: AsyncHttpClient + Clone> AsyncAppleMapsProvider<C> {
             }
         }
     }
+
+    /// One tile from `host`; refused, the key is refreshed and the tile
+    /// asked for once more.
+    async fn fetch_refreshing(
+        &self,
+        host: AppleHost,
+        row: u32,
+        col: u32,
+        zoom: u8,
+    ) -> Result<TileAnswer, ProviderError> {
+        let client = self.client(host);
+        let generation = self.tokens.get_generation();
+        let answer = client
+            .fetch(
+                &self.http_client,
+                &self.tokens.get_credentials(),
+                row,
+                col,
+                zoom,
+            )
+            .await;
+        let TileAnswer::Refused(_) = answer else {
+            return Ok(answer);
+        };
+        if let Err(e) = self.refresh_credentials_if_needed(generation).await {
+            error!("Failed to refresh Apple Maps token: {}", e);
+            return Err(ProviderError::ProviderSpecific(format!(
+                "Token refresh failed: {}",
+                e
+            )));
+        }
+        Ok(client
+            .fetch(
+                &self.http_client,
+                &self.tokens.get_credentials(),
+                row,
+                col,
+                zoom,
+            )
+            .await)
+    }
+
+    async fn tile_from_gspe11(
+        &self,
+        row: u32,
+        col: u32,
+        zoom: u8,
+    ) -> Result<Vec<u8>, ProviderError> {
+        match self
+            .fetch_refreshing(AppleHost::Gspe11, row, col, zoom)
+            .await?
+        {
+            TileAnswer::Tile(body) => Ok(body),
+            TileAnswer::Failed(e) => Err(e),
+            TileAnswer::Refused(e) if self.selection.is_pinned() => {
+                Err(refused_after_refresh(e, row, col, zoom))
+            }
+            TileAnswer::Refused(_) => {
+                // A fresh key refused: the host or the key? sat-cdn decides.
+                let creds = self.tokens.get_credentials();
+                match self
+                    .sat_cdn
+                    .fetch(&self.http_client, &creds, row, col, zoom)
+                    .await
+                {
+                    TileAnswer::Tile(body) => {
+                        if self.selection.fall_back(tokio::time::Instant::now()) {
+                            warn!(
+                                retest_in_secs = RETEST_LADDER[0].as_secs(),
+                                "Apple Maps: gspe11 refuses the access key sat-cdn accepts; using sat-cdn and re-testing gspe11"
+                            );
+                        }
+                        Ok(body)
+                    }
+                    TileAnswer::Refused(e) => Err(refused_after_refresh(e, row, col, zoom)),
+                    TileAnswer::Failed(e) => Err(e),
+                }
+            }
+        }
+    }
+
+    async fn tile_from_sat_cdn(
+        &self,
+        row: u32,
+        col: u32,
+        zoom: u8,
+    ) -> Result<Vec<u8>, ProviderError> {
+        match self
+            .fetch_refreshing(AppleHost::SatCdn, row, col, zoom)
+            .await?
+        {
+            TileAnswer::Tile(body) => Ok(body),
+            TileAnswer::Refused(e) => Err(refused_after_refresh(e, row, col, zoom)),
+            TileAnswer::Failed(e) => Err(e),
+        }
+    }
+
+    /// The due re-test of gspe11; its tile comes from sat-cdn unless gspe11 answers.
+    async fn retest(&self, row: u32, col: u32, zoom: u8) -> Result<Vec<u8>, ProviderError> {
+        let creds = self.tokens.get_credentials();
+        match self
+            .gspe11
+            .fetch(&self.http_client, &creds, row, col, zoom)
+            .await
+        {
+            TileAnswer::Tile(body) => {
+                self.selection.retest_succeeded();
+                info!("Apple Maps: gspe11 accepts the access key again; back on gspe11");
+                Ok(body)
+            }
+            TileAnswer::Refused(_) => {
+                let next = self.selection.retest_refused(tokio::time::Instant::now());
+                debug!(
+                    next_retest_secs = next.as_secs(),
+                    "Apple Maps: gspe11 still refuses the access key; staying on sat-cdn"
+                );
+                self.tile_from_sat_cdn(row, col, zoom).await
+            }
+            TileAnswer::Failed(e) => {
+                let next = self
+                    .selection
+                    .retest_inconclusive(tokio::time::Instant::now());
+                debug!(
+                    error = %e,
+                    next_retest_secs = next.as_secs(),
+                    "Apple Maps: gspe11 re-test inconclusive"
+                );
+                self.tile_from_sat_cdn(row, col, zoom).await
+            }
+        }
+    }
 }
 
-impl<C: AsyncHttpClient + Clone> AsyncProvider for AsyncAppleMapsProvider<C> {
+/// A refusal after a refreshed key, logged once per tile as before #506.
+fn refused_after_refresh(e: ProviderError, row: u32, col: u32, zoom: u8) -> ProviderError {
+    if row.is_multiple_of(16) && col.is_multiple_of(16) {
+        warn!(row, col, zoom, error = %e, "Apple Maps request failed after token refresh");
+    }
+    e
+}
+
+/// Refreshes the key at four fifths of its lifetime, so the requests in
+/// flight never meet an expired key together. A failed refresh is tried
+/// again every 30 s until the key expires; after that the next refusal
+/// refreshes it. Ends when the provider is dropped.
+async fn refresh_ahead<C: AsyncHttpClient + HostProtocols + 'static>(shared: Weak<Shared<C>>) {
+    loop {
+        let (ahead, generation) = {
+            let Some(s) = shared.upgrade() else { return };
+            (
+                s.tokens.ahead(tokio::time::Instant::now()),
+                s.tokens.get_generation(),
+            )
+        };
+        match ahead {
+            Ahead::Never => {
+                debug!("Apple Maps access key has no lifetime: refreshed only when refused");
+                return;
+            }
+            Ahead::Expired => tokio::time::sleep(REFRESH_RETRY).await,
+            Ahead::RefreshIn(wait) if !wait.is_zero() => tokio::time::sleep(wait).await,
+            Ahead::RefreshIn(_) => {
+                let refreshed = match shared.upgrade() {
+                    Some(s) => s.refresh_credentials_if_needed(generation).await.is_ok(),
+                    None => return,
+                };
+                if !refreshed {
+                    tokio::time::sleep(REFRESH_RETRY).await;
+                }
+            }
+        }
+    }
+}
+
+/// The protocol of the host the shell is using (#506).
+struct ActiveHostProtocol<C> {
+    shared: Weak<Shared<C>>,
+}
+
+impl<C: AsyncHttpClient + HostProtocols + 'static> ProtocolSource for ActiveHostProtocol<C> {
+    fn current(&self) -> Option<Protocol> {
+        let shared = self.shared.upgrade()?;
+        let client = shared.client(shared.selection.active());
+        shared.http_client.protocol(client.base_url())
+    }
+}
+
+impl<C: AsyncHttpClient + HostProtocols + 'static> AsyncProvider for AsyncAppleMapsProvider<C> {
     async fn download_chunk(&self, row: u32, col: u32, zoom: u8) -> Result<Vec<u8>, ProviderError> {
         if !self.supports_zoom(zoom) {
             return Err(ProviderError::UnsupportedZoom(zoom));
         }
-
-        // Required headers - Apple Maps tokens are bound to the DuckDuckGo origin
-        let headers = [("Origin", APPLE_ORIGIN), ("Referer", APPLE_REFERER)];
-
-        // Capture the generation before making the request
-        let generation_before = self.token_manager.get_generation();
-        let url = self.build_url(row, col, zoom);
-
-        match self.http_client.get_with_headers(&url, &headers).await {
-            Ok(data) => Ok(data),
-            Err(ProviderError::HttpStatus {
-                status: error_code @ (400 | 403 | 410),
-                ..
-            }) => {
-                // Token expired or invalid, refresh and retry
-                // Apple Maps may return 400 Bad Request, 403 Forbidden, or 410 Gone
-                // for expired/invalid tokens
-
-                // Use generation-based refresh to avoid concurrent refresh stampede
-                if let Err(e) = self.refresh_credentials_if_needed(generation_before).await {
-                    // Refresh failed - log and return original error
-                    error!("Failed to refresh Apple Maps token: {}", e);
-                    return Err(ProviderError::ProviderSpecific(format!(
-                        "Token refresh failed: {}",
-                        e
-                    )));
-                }
-
-                // Retry with new token (or token refreshed by another request)
-                let url = self.build_url(row, col, zoom);
-                match self.http_client.get_with_headers(&url, &headers).await {
-                    Ok(data) => Ok(data),
-                    Err(e) => {
-                        // Only log once per tile, not per chunk
-                        if row.is_multiple_of(16) && col.is_multiple_of(16) {
-                            warn!(
-                                row = row,
-                                col = col,
-                                zoom = zoom,
-                                error_code = error_code,
-                                "Apple Maps request failed after token refresh"
-                            );
-                        }
-                        Err(e)
-                    }
-                }
-            }
-            Err(e) => Err(e),
+        let shared = &self.shared;
+        match shared.selection.route(tokio::time::Instant::now()) {
+            Route::Gspe11 => shared.tile_from_gspe11(row, col, zoom).await,
+            Route::SatCdn => shared.tile_from_sat_cdn(row, col, zoom).await,
+            Route::Retest => shared.retest(row, col, zoom).await,
         }
     }
 
@@ -533,5 +692,286 @@ mod tests {
         );
         assert_eq!(client.bootstrap_calls.load(Ordering::SeqCst), 1);
         assert_eq!(client.tile_calls.load(Ordering::SeqCst), 1);
+    }
+
+    // #506: the async shell against a fake that answers each host apart.
+
+    use crate::provider::{HostProtocols, Protocol};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    const FAKE_SAT_CDN: &str = "https://sat-cdn.example/tile";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Answer {
+        Accept,
+        Refuse,
+        /// Refuses the first key (`key1`) only, as an expired key.
+        RefuseFirstKey,
+        Missing,
+    }
+
+    struct FakeState {
+        gspe11: Mutex<Answer>,
+        sat_cdn: Mutex<Answer>,
+        gspe11_calls: AtomicUsize,
+        sat_cdn_calls: AtomicUsize,
+        bootstraps: AtomicUsize,
+        expires_in: Option<u64>,
+    }
+
+    /// DuckDuckGo, the bootstrap (key `key{n}` for the n-th) and both hosts.
+    #[derive(Clone)]
+    struct FakeApple(Arc<FakeState>);
+
+    impl FakeApple {
+        fn new(gspe11: Answer, sat_cdn: Answer, expires_in: Option<u64>) -> Self {
+            Self(Arc::new(FakeState {
+                gspe11: Mutex::new(gspe11),
+                sat_cdn: Mutex::new(sat_cdn),
+                gspe11_calls: AtomicUsize::new(0),
+                sat_cdn_calls: AtomicUsize::new(0),
+                bootstraps: AtomicUsize::new(0),
+                expires_in,
+            }))
+        }
+        fn set_gspe11(&self, answer: Answer) {
+            *self.0.gspe11.lock().unwrap() = answer;
+        }
+        /// (gspe11, sat-cdn) tile requests so far.
+        fn calls(&self) -> (usize, usize) {
+            (
+                self.0.gspe11_calls.load(Ordering::SeqCst),
+                self.0.sat_cdn_calls.load(Ordering::SeqCst),
+            )
+        }
+        fn bootstraps(&self) -> usize {
+            self.0.bootstraps.load(Ordering::SeqCst)
+        }
+    }
+
+    impl AsyncHttpClient for FakeApple {
+        async fn get(&self, url: &str) -> Result<Vec<u8>, ProviderError> {
+            assert_eq!(url, credentials::DUCKDUCKGO_TOKEN_URL);
+            Ok(format!("eyJ{}", "a".repeat(60)).into_bytes())
+        }
+        async fn get_with_headers(
+            &self,
+            url: &str,
+            _headers: &[(&str, &str)],
+        ) -> Result<Vec<u8>, ProviderError> {
+            let (answer, calls) = if url.starts_with(tile_client::GSPE11_TILE_URL) {
+                (*self.0.gspe11.lock().unwrap(), &self.0.gspe11_calls)
+            } else if url.starts_with(FAKE_SAT_CDN) {
+                (*self.0.sat_cdn.lock().unwrap(), &self.0.sat_cdn_calls)
+            } else {
+                panic!("unexpected URL {url}")
+            };
+            calls.fetch_add(1, Ordering::SeqCst);
+            let key = url.split("accessKey=").nth(1).unwrap_or("");
+            let status = match answer {
+                Answer::Accept => 200,
+                Answer::Refuse => 403,
+                Answer::RefuseFirstKey if key == "key1" => 403,
+                Answer::RefuseFirstKey => 200,
+                Answer::Missing => 404,
+            };
+            match status {
+                200 => Ok(b"jpeg".to_vec()),
+                status => Err(ProviderError::HttpStatus {
+                    status,
+                    url: url.to_string(),
+                }),
+            }
+        }
+        async fn get_with_bearer(
+            &self,
+            _url: &str,
+            _token: &str,
+        ) -> Result<Vec<u8>, ProviderError> {
+            let n = self.0.bootstraps.fetch_add(1, Ordering::SeqCst) + 1;
+            let expiry = match self.0.expires_in {
+                Some(secs) => format!(",\"expiresInSeconds\":{secs}"),
+                None => String::new(),
+            };
+            Ok(format!(
+                "{{\"tileSources\":[{{\"tileSource\":\"satellite\",\"domains\":[\"sat-cdn.example\"],\"path\":\"/tile?style=7&v=10491&accessKey=key{n}\"}}]{expiry}}}"
+            )
+            .into_bytes())
+        }
+        async fn post_json(&self, _url: &str, _body: &str) -> Result<Vec<u8>, ProviderError> {
+            unreachable!("the Apple provider never POSTs")
+        }
+    }
+
+    impl HostProtocols for FakeApple {
+        /// A host is known once asked: gspe11 HTTP/2, sat-cdn HTTP/1.1.
+        fn protocol(&self, url: &str) -> Option<Protocol> {
+            let (gspe11, sat_cdn) = self.calls();
+            if url.starts_with(tile_client::GSPE11_TILE_URL) && gspe11 > 0 {
+                Some(Protocol::Http2)
+            } else if url.starts_with(FAKE_SAT_CDN) && sat_cdn > 0 {
+                Some(Protocol::Http1)
+            } else {
+                None
+            }
+        }
+    }
+
+    async fn shell(fake: &FakeApple) -> AsyncAppleMapsProvider<FakeApple> {
+        AsyncAppleMapsProvider::new(fake.clone()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn tiles_come_from_gspe11_first() {
+        let fake = FakeApple::new(Answer::Accept, Answer::Accept, None);
+        let provider = shell(&fake).await;
+        assert_eq!(
+            provider.protocol_reader().current(),
+            None,
+            "before any tile"
+        );
+        assert_eq!(provider.download_chunk(1, 2, 16).await.unwrap(), b"jpeg");
+        assert_eq!(fake.calls(), (1, 0));
+        assert_eq!(provider.protocol_reader().current(), Some(Protocol::Http2));
+    }
+
+    #[tokio::test]
+    async fn an_expired_key_is_refreshed_and_stays_on_gspe11() {
+        let fake = FakeApple::new(Answer::RefuseFirstKey, Answer::Accept, None);
+        let provider = shell(&fake).await;
+        assert!(provider.download_chunk(1, 2, 16).await.is_ok());
+        assert_eq!(fake.bootstraps(), 2, "refreshed once");
+        assert_eq!(
+            fake.calls(),
+            (2, 0),
+            "retried on gspe11, sat-cdn never asked"
+        );
+        provider.download_chunk(1, 3, 16).await.unwrap();
+        assert_eq!(fake.calls(), (3, 0));
+    }
+
+    #[tokio::test]
+    async fn a_host_refusal_falls_back_to_sat_cdn_and_keeps_the_tile() {
+        let fake = FakeApple::new(Answer::Refuse, Answer::Accept, None);
+        let provider = shell(&fake).await;
+        assert_eq!(provider.download_chunk(1, 2, 16).await.unwrap(), b"jpeg");
+        assert_eq!(
+            fake.calls(),
+            (2, 1),
+            "gspe11 twice (fresh key), then sat-cdn"
+        );
+        assert_eq!(provider.protocol_reader().current(), Some(Protocol::Http1));
+        provider.download_chunk(1, 3, 16).await.unwrap();
+        assert_eq!(fake.calls(), (2, 2), "straight to sat-cdn");
+    }
+
+    #[tokio::test]
+    async fn both_hosts_refusing_is_an_error_and_no_switch() {
+        let fake = FakeApple::new(Answer::Refuse, Answer::Refuse, None);
+        let provider = shell(&fake).await;
+        let result = provider.download_chunk(1, 2, 16).await;
+        assert!(
+            matches!(result, Err(ProviderError::HttpStatus { status: 403, .. })),
+            "{result:?}"
+        );
+        assert_eq!(fake.calls(), (2, 1));
+        let _ = provider.download_chunk(1, 3, 16).await;
+        assert_eq!(
+            fake.calls(),
+            (4, 2),
+            "still on gspe11: refused, refreshed, refused again, then sat-cdn"
+        );
+        assert_eq!(
+            fake.bootstraps(),
+            3,
+            "each request refreshes its own key once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_tile_is_returned_without_refresh_or_fallback() {
+        let fake = FakeApple::new(Answer::Missing, Answer::Accept, None);
+        let provider = shell(&fake).await;
+        let result = provider.download_chunk(1, 2, 16).await;
+        assert!(
+            matches!(result, Err(ProviderError::HttpStatus { status: 404, .. })),
+            "{result:?}"
+        );
+        assert_eq!(fake.bootstraps(), 1);
+        assert_eq!(fake.calls(), (1, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retest_that_gets_a_tile_moves_back_to_gspe11() {
+        let fake = FakeApple::new(Answer::Refuse, Answer::Accept, None);
+        let provider = shell(&fake).await;
+        provider.download_chunk(1, 2, 16).await.unwrap();
+        fake.set_gspe11(Answer::Accept);
+        provider.download_chunk(1, 3, 16).await.unwrap();
+        assert_eq!(fake.calls(), (2, 2), "no re-test before a minute");
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        provider.download_chunk(1, 4, 16).await.unwrap();
+        assert_eq!(fake.calls(), (3, 2), "the re-test went to gspe11");
+        assert_eq!(provider.protocol_reader().current(), Some(Protocol::Http2));
+        provider.download_chunk(1, 5, 16).await.unwrap();
+        assert_eq!(fake.calls(), (4, 2), "back on gspe11");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_retest_serves_the_tile_from_sat_cdn_and_waits_longer() {
+        let fake = FakeApple::new(Answer::Refuse, Answer::Accept, None);
+        let provider = shell(&fake).await;
+        provider.download_chunk(1, 2, 16).await.unwrap();
+        assert_eq!(fake.calls(), (2, 1));
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        assert_eq!(provider.download_chunk(1, 3, 16).await.unwrap(), b"jpeg");
+        assert_eq!(fake.calls(), (3, 2), "re-test refused, tile from sat-cdn");
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        provider.download_chunk(1, 4, 16).await.unwrap();
+        assert_eq!(fake.calls(), (3, 3), "next re-test is 2 minutes out");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        provider.download_chunk(1, 5, 16).await.unwrap();
+        assert_eq!(fake.calls(), (4, 4), "re-tested at 2 minutes");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_key_is_refreshed_ahead_of_expiry() {
+        let fake = FakeApple::new(Answer::Accept, Answer::Accept, Some(1800));
+        let _provider = shell(&fake).await;
+        assert_eq!(fake.bootstraps(), 1);
+        tokio::time::sleep(Duration::from_secs(23 * 60)).await;
+        assert_eq!(fake.bootstraps(), 1, "not before 24 minutes");
+        tokio::time::sleep(Duration::from_secs(2 * 60)).await;
+        assert_eq!(fake.bootstraps(), 2, "refreshed at 24 minutes");
+        tokio::time::sleep(Duration::from_secs(24 * 60)).await;
+        assert_eq!(fake.bootstraps(), 3, "and 24 minutes after that");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_lifetime_the_key_is_refreshed_only_when_refused() {
+        let fake = FakeApple::new(Answer::Accept, Answer::Accept, None);
+        let _provider = shell(&fake).await;
+        tokio::time::sleep(Duration::from_secs(2 * 60 * 60)).await;
+        assert_eq!(fake.bootstraps(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_provider_pinned_to_a_host_never_asks_the_other() {
+        let fake = FakeApple::new(Answer::Refuse, Answer::Accept, None);
+        let sat_cdn = AsyncAppleMapsProvider::pinned(fake.clone(), AppleHost::SatCdn)
+            .await
+            .unwrap();
+        sat_cdn.download_chunk(1, 2, 16).await.unwrap();
+        assert_eq!(fake.calls(), (0, 1));
+        let gspe11 = AsyncAppleMapsProvider::pinned(fake.clone(), AppleHost::Gspe11)
+            .await
+            .unwrap();
+        assert!(gspe11.download_chunk(1, 2, 16).await.is_err());
+        assert_eq!(
+            fake.calls(),
+            (2, 1),
+            "refused twice on gspe11, sat-cdn not asked"
+        );
     }
 }
