@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The connection limit now holds when a router slows down** ([#353](https://github.com/samsoir/xearthlayer/issues/353)): `network.connections` limited the image requests in flight, but not the connections being opened for them. When a request found a connection free before its own new one was ready, it took the free one, and the new connection went on opening in the background, counted by nothing. While connections open quickly that costs little, but a router that is already struggling answers new connections late, so they piled up and slowed it further: in one flight, 26,000 connections were waiting for an answer at once with the limit at 256, and the whole house lost its internet until the router was restarted. Now every connection being opened counts against a limit that `network.connections` sets with the others, and one that is not open within 5 seconds is given up rather than retried by the router for minutes. Thanks to @Fshrink for the flight logs and connection counts that showed it.
 
+#### Packages
+
+- **A package cancelled as its download finishes is no longer queued for install** ([#500](https://github.com/samsoir/xearthlayer/issues/500)): if a cancel landed just as a package's last part arrived, the package went to the install queue anyway and reported Cancelled only when the installer reached it, after every install ahead of it. Nothing was installed, but the cancel was late. It now ends as Cancelled at once, its downloaded parts deleted first. This also fixes a test that failed now and then in CI.
+
 ## [0.5.1] - 2026-12-04
 
 ### Added
