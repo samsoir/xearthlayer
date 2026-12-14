@@ -195,6 +195,12 @@ pub fn run_tui(config: TuiAppConfig) -> Result<CancellationToken, CliError> {
         dashboard = dashboard.with_gpu_health(gpu_health);
     }
 
+    // The imagery hosts' protocol, read every tick: the Provider line shows
+    // `(http/2)` once the provider's hosts answer over HTTP/2.
+    if let Some(imagery_protocol) = orchestrator.imagery_protocol() {
+        dashboard = dashboard.with_imagery_protocol(imagery_protocol);
+    }
+
     // Wire in tile progress tracker for active tile display
     if let Some(tile_progress_tracker) = orchestrator.tile_progress_tracker() {
         dashboard = dashboard.with_tile_progress_tracker(tile_progress_tracker);

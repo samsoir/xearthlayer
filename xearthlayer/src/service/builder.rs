@@ -5,7 +5,9 @@
 
 use super::config::ServiceConfig;
 use super::error::ServiceError;
-use crate::provider::{AsyncProviderFactory, AsyncProviderType, MultiplexedClient, ProviderConfig};
+use crate::provider::{
+    AsyncProviderFactory, AsyncProviderType, MultiplexedClient, ProtocolReader, ProviderConfig,
+};
 use crate::texture::DdsTextureEncoder;
 use std::sync::Arc;
 
@@ -21,6 +23,8 @@ pub struct AsyncProviderComponents {
     pub name: String,
     /// Maximum zoom level supported
     pub max_zoom: u8,
+    /// Which protocol the imagery client's hosts speak, for the dashboard.
+    pub imagery_protocol: ProtocolReader,
 }
 
 /// Create only the async provider from configuration.
@@ -41,6 +45,8 @@ pub async fn create_async_provider(
     let async_http_client = MultiplexedClient::for_imagery(network_level, requests_in_flight)
         .map_err(|e| ServiceError::HttpClientError(e.to_string()))?;
 
+    let imagery_protocol = async_http_client.protocol_reader();
+
     // Create async provider
     let async_factory = AsyncProviderFactory::new(async_http_client);
     let (async_provider, name, max_zoom) = async_factory
@@ -52,6 +58,7 @@ pub async fn create_async_provider(
         async_provider: Arc::new(async_provider),
         name,
         max_zoom,
+        imagery_protocol,
     })
 }
 

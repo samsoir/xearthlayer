@@ -598,6 +598,13 @@ impl ServiceOrchestrator {
         self.service().and_then(|s| s.gpu_health()).cloned()
     }
 
+    /// Which protocol the imagery hosts speak, or `None` when services are
+    /// not initialized yet. A clone shares the state: the dashboard keeps
+    /// one and reads it every tick.
+    pub fn imagery_protocol(&self) -> Option<crate::provider::ProtocolReader> {
+        self.service().map(|s| s.imagery_protocol().clone())
+    }
+
     /// The encoder policy's warning that GPU encoding shares the GPU X-Plane
     /// renders with, or `None` (#203).
     pub fn gpu_warning(&self) -> Option<&str> {

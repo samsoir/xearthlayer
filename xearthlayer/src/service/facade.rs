@@ -93,6 +93,9 @@ pub struct XEarthLayerService {
     /// The encoder policy's contention warning, when `gpu` was honoured on
     /// a host whose only GPU is the one X-Plane renders with (#203).
     gpu_warning: Option<String>,
+    /// Which protocol the imagery hosts speak (HTTP/2, 0.5.2), read by the
+    /// dashboard's Provider line.
+    imagery_protocol: crate::provider::ProtocolReader,
 }
 
 impl XEarthLayerService {
@@ -151,6 +154,7 @@ impl XEarthLayerService {
             async_provider,
             name: provider_name,
             max_zoom,
+            imagery_protocol,
         } = builder::create_async_provider(
             &provider_config,
             config.network_level(),
@@ -309,6 +313,7 @@ impl XEarthLayerService {
             gpu_adapter,
             gpu_health,
             gpu_warning,
+            imagery_protocol,
         })
     }
 
@@ -448,6 +453,12 @@ impl XEarthLayerService {
     /// the CPU (#420); read it each time, it changes during the session.
     pub fn gpu_health(&self) -> Option<&crate::dds::gpu_health::SharedGpuHealth> {
         self.gpu_health.as_ref()
+    }
+
+    /// Which protocol the imagery hosts speak this session. A clone shares
+    /// the state: the dashboard keeps one and reads it every tick.
+    pub fn imagery_protocol(&self) -> &crate::provider::ProtocolReader {
+        &self.imagery_protocol
     }
 
     /// Why GPU encoding will contend with X-Plane on this host, or `None`

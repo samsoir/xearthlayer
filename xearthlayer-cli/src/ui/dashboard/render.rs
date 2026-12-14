@@ -283,6 +283,19 @@ pub(super) fn displayed_frame_rate(
     }
 }
 
+/// The Provider line: the configured provider, with `(http/2)` while its
+/// imagery hosts speak HTTP/2. HTTP/1.1, and a host not yet answered, show
+/// the name alone.
+pub(super) fn provider_label(
+    provider: &str,
+    protocol: Option<xearthlayer::provider::Protocol>,
+) -> String {
+    match protocol {
+        Some(xearthlayer::provider::Protocol::Http2) => format!("{provider} (http/2)"),
+        _ => provider.to_string(),
+    }
+}
+
 /// The prefetch lane as the dashboard shows and records it: running jobs and
 /// backlog from telemetry, group size from configuration.
 pub(super) fn lane_view(telemetry: &TelemetrySnapshot, group: usize) -> LaneView {
@@ -517,6 +530,19 @@ mod tests {
             None
         );
         assert_eq!(displayed_frame_rate(TelemetryStatus::Connected, None), None);
+    }
+
+    #[test]
+    fn the_provider_line_names_http2_only() {
+        use xearthlayer::provider::Protocol;
+
+        assert_eq!(
+            provider_label("bing", Some(Protocol::Http2)),
+            "bing (http/2)"
+        );
+        assert_eq!(provider_label("go2", Some(Protocol::Http2)), "go2 (http/2)");
+        assert_eq!(provider_label("apple", Some(Protocol::Http1)), "apple");
+        assert_eq!(provider_label("bing", None), "bing", "before any answer");
     }
 
     #[test]
