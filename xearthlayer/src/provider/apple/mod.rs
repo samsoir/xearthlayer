@@ -334,9 +334,13 @@ impl<C: AsyncHttpClient + HostProtocols + 'static> Shared<C> {
     /// Refresh credentials, once across requests: `failed_generation` is
     /// the generation the caller's key had; if it has moved on, another
     /// request (or the refresh ahead of expiry) already refreshed.
+    ///
+    /// `ahead` is a refresh before expiry: the key still works, so a failure
+    /// is a warning (it is tried again), not an error.
     async fn refresh_credentials_if_needed(
         &self,
         failed_generation: u64,
+        ahead: bool,
     ) -> Result<(), ProviderError> {
         let lock_result =
             tokio::time::timeout(REFRESH_LOCK_TIMEOUT, self.refresh_lock.lock()).await;
@@ -365,7 +369,11 @@ impl<C: AsyncHttpClient + HostProtocols + 'static> Shared<C> {
             }
             Err(e) => {
                 let error_msg = format!("Token refresh failed: {}", e);
-                error!("{}", error_msg);
+                if ahead {
+                    warn!("{}; the key still works, trying again", error_msg);
+                } else {
+                    error!("{}", error_msg);
+                }
                 self.status.record_failure(&error_msg);
                 Err(e)
             }
@@ -395,7 +403,7 @@ impl<C: AsyncHttpClient + HostProtocols + 'static> Shared<C> {
         let TileAnswer::Refused(_) = answer else {
             return Ok(answer);
         };
-        if let Err(e) = self.refresh_credentials_if_needed(generation).await {
+        if let Err(e) = self.refresh_credentials_if_needed(generation, false).await {
             error!("Failed to refresh Apple Maps token: {}", e);
             return Err(ProviderError::ProviderSpecific(format!(
                 "Token refresh failed: {}",
@@ -569,7 +577,10 @@ async fn refresh_ahead<C: AsyncHttpClient + HostProtocols + 'static>(shared: Wea
             Ahead::RefreshIn(wait) if !wait.is_zero() => tokio::time::sleep(wait).await,
             Ahead::RefreshIn(_) => {
                 let refreshed = match shared.upgrade() {
-                    Some(s) => s.refresh_credentials_if_needed(generation).await.is_ok(),
+                    Some(s) => s
+                        .refresh_credentials_if_needed(generation, true)
+                        .await
+                        .is_ok(),
                     None => return,
                 };
                 if !refreshed {
