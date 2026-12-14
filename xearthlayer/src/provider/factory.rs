@@ -15,7 +15,7 @@ use super::go2::{AsyncGo2Provider, Go2Provider};
 use super::google::{AsyncGoogleMapsProvider, GoogleMapsProvider};
 use super::http::ReqwestClient;
 use super::mapbox::{AsyncMapBoxProvider, MapBoxProvider};
-use super::multiplexed::MultiplexedClient;
+use super::multiplexed::{MultiplexedClient, ProtocolReader};
 use super::types::{AsyncProvider, Provider, ProviderError};
 use super::usgs::{AsyncUsgsProvider, UsgsProvider};
 use std::sync::Arc;
@@ -281,6 +281,17 @@ pub enum AsyncProviderType {
     Usgs(AsyncUsgsProvider<MultiplexedClient>),
 }
 
+impl AsyncProviderType {
+    /// What the dashboard's Provider line reads: Apple reports the host it
+    /// is using (#506); every other provider, the client's hosts.
+    pub fn protocol_reader(&self, client: &MultiplexedClient) -> ProtocolReader {
+        match self {
+            Self::Apple(provider) => provider.protocol_reader(),
+            _ => client.protocol_reader(),
+        }
+    }
+}
+
 impl AsyncProvider for AsyncProviderType {
     async fn download_chunk(&self, row: u32, col: u32, zoom: u8) -> Result<Vec<u8>, ProviderError> {
         match self {
@@ -405,6 +416,14 @@ impl AsyncProviderFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::NetworkLevel;
+
+    #[test]
+    fn a_provider_without_a_reader_of_its_own_reads_the_client() {
+        let client = MultiplexedClient::for_imagery(NetworkLevel::High, 1536).unwrap();
+        let provider = AsyncProviderType::Bing(AsyncBingMapsProvider::new(client.clone()));
+        assert_eq!(provider.protocol_reader(&client).current(), None);
+    }
 
     #[test]
     fn test_provider_config_apple() {

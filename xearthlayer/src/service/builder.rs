@@ -45,7 +45,7 @@ pub async fn create_async_provider(
     let async_http_client = MultiplexedClient::for_imagery(network_level, requests_in_flight)
         .map_err(|e| ServiceError::HttpClientError(e.to_string()))?;
 
-    let imagery_protocol = async_http_client.protocol_reader();
+    let reader_client = async_http_client.clone();
 
     // Create async provider
     let async_factory = AsyncProviderFactory::new(async_http_client);
@@ -53,6 +53,8 @@ pub async fn create_async_provider(
         .create(config)
         .await
         .map_err(ServiceError::ProviderError)?;
+
+    let imagery_protocol = async_provider.protocol_reader(&reader_client);
 
     Ok(AsyncProviderComponents {
         async_provider: Arc::new(async_provider),
