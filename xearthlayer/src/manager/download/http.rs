@@ -72,10 +72,13 @@ impl HttpDownloader {
     /// The settings of the package client: the timeout and adaptive HTTP/2
     /// flow control, which grows the window to the link's bandwidth times
     /// its delay so parts sharing a connection are not capped on a long path.
+    /// Never gzip: a `.tar.gz` part a server labels `Content-Encoding: gzip`
+    /// would be unpacked in transit and fail its SHA-256 (#506).
     pub fn client_builder(timeout: Duration) -> reqwest::blocking::ClientBuilder {
         Client::builder()
             .timeout(timeout)
             .http2_adaptive_window(true)
+            .no_gzip()
     }
 
     /// A downloader over `client`, which its retries share too, as there is

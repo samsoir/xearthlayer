@@ -176,7 +176,8 @@ pub trait AsyncHttpClient: Send + Sync {
 /// passed to every client shares its permits), TCP keepalive, HTTP/2 PING
 /// keepalive, which closes a connection gone silent, and adaptive HTTP/2
 /// flow control, which grows the window to the link's bandwidth times its
-/// delay so one connection is not capped on a long path.
+/// delay so one connection is not capped on a long path, and gzip, which
+/// Apple's gspe11 sends its JPEGs in whatever the request offered (#506).
 pub(crate) fn imagery_builder(
     timeout_secs: u64,
     connect_limit: ConnectLimitLayer,
@@ -197,6 +198,8 @@ pub(crate) fn imagery_builder(
         .http2_keep_alive_interval(Duration::from_secs(DEFAULT_HTTP2_KEEPALIVE_INTERVAL_SECS))
         .http2_keep_alive_timeout(Duration::from_secs(DEFAULT_HTTP2_KEEPALIVE_TIMEOUT_SECS))
         .http2_adaptive_window(true)
+        // Decode `Content-Encoding: gzip`; chunk checks then see the image.
+        .gzip(true)
 }
 
 /// Real HTTP client implementation using reqwest.
