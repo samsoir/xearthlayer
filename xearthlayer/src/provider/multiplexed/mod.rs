@@ -157,8 +157,10 @@ fn log_change(host: &str, change: RouteChange, limits: RouteLimits) {
 impl<F: ConnectionFactory> AsyncHttpClient for MultiplexedClient<F> {
     async fn get(&self, url: &str) -> Result<Vec<u8>, ProviderError> {
         trace!(url, "HTTP GET request starting");
+        // A transport failure was logged at WARN, with its kind, by the
+        // connection that saw it.
         let answer = self.execute(RequestSpec::get(url)).await.inspect_err(|e| {
-            warn!(url, error = %e, "HTTP request failed");
+            debug!(url, error = %e, "HTTP GET failed");
         })?;
         debug!(url, status = answer.status, protocol = %answer.protocol, "HTTP response received");
         if !(200..300).contains(&answer.status) {

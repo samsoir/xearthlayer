@@ -4,6 +4,8 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use tracing::warn;
+
 use super::route::{ConnectionKind, Protocol};
 use crate::config::NetworkLevel;
 use crate::provider::connect_limit::ConnectLimitLayer;
@@ -112,20 +114,35 @@ impl Connection for ReqwestConnection {
         if let Some(body) = &request.body {
             builder = builder.body(body.clone());
         }
-        let response = builder
-            .send()
-            .await
-            .map_err(|e| ProviderError::HttpError(format!("Request failed: {e}")))?;
+        // The kind of failure is logged here, before it is flattened into a
+        // `ProviderError`: it tells #353's connect-limit waits (timeouts
+        // while connecting) from connect failures and request failures.
+        let response = builder.send().await.map_err(|e| {
+            warn!(
+                url = %request.url,
+                error = %e,
+                is_connect = e.is_connect(),
+                is_timeout = e.is_timeout(),
+                is_request = e.is_request(),
+                "HTTP request failed"
+            );
+            ProviderError::HttpError(format!("Request failed: {e}"))
+        })?;
         let protocol = if response.version() == reqwest::Version::HTTP_2 {
             Protocol::Http2
         } else {
             Protocol::Http1
         };
         let status = response.status().as_u16();
-        let body = response
-            .bytes()
-            .await
-            .map_err(|e| ProviderError::HttpError(format!("Failed to read response: {e}")))?;
+        let body = response.bytes().await.map_err(|e| {
+            warn!(
+                url = %request.url,
+                error = %e,
+                is_timeout = e.is_timeout(),
+                "Failed to read response body"
+            );
+            ProviderError::HttpError(format!("Failed to read response: {e}"))
+        })?;
         Ok(Answer {
             protocol,
             status,
