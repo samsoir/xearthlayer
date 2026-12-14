@@ -44,10 +44,54 @@ impl Default for ServerOptions {
     }
 }
 
+/// Counts the server keeps exactly, not by sampling.
+#[derive(Default)]
+struct Stats {
+    served: AtomicUsize,
+    live: AtomicUsize,
+    max_live: AtomicUsize,
+    max_streams: AtomicUsize,
+}
+
+/// One live TCP connection, from accept to the end of its serve task.
+struct LiveConnection(Arc<Stats>);
+
+impl LiveConnection {
+    fn new(stats: &Arc<Stats>) -> Self {
+        let now = stats.live.fetch_add(1, Ordering::SeqCst) + 1;
+        stats.max_live.fetch_max(now, Ordering::SeqCst);
+        Self(Arc::clone(stats))
+    }
+}
+
+impl Drop for LiveConnection {
+    fn drop(&mut self) {
+        self.0.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// One request in flight on a connection, from the service call to the end
+/// of its answer.
+struct InFlight(Arc<AtomicUsize>);
+
+impl InFlight {
+    fn new(stats: &Stats, on_connection: &Arc<AtomicUsize>) -> Self {
+        let now = on_connection.fetch_add(1, Ordering::SeqCst) + 1;
+        stats.max_streams.fetch_max(now, Ordering::SeqCst);
+        Self(Arc::clone(on_connection))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub struct TlsServer {
     pub port: u16,
     certificate_der: Vec<u8>,
-    served: Arc<AtomicUsize>,
+    stats: Arc<Stats>,
 }
 
 impl TlsServer {
@@ -61,7 +105,18 @@ impl TlsServer {
 
     /// Connections that carried at least one request.
     pub fn connections_served(&self) -> usize {
-        self.served.load(Ordering::SeqCst)
+        self.stats.served.load(Ordering::SeqCst)
+    }
+
+    /// The most TCP connections open at once, counted from accept to the end
+    /// of each connection's task.
+    pub fn max_live_connections(&self) -> usize {
+        self.stats.max_live.load(Ordering::SeqCst)
+    }
+
+    /// The most requests in flight at once on any one connection.
+    pub fn max_streams_seen(&self) -> usize {
+        self.stats.max_streams.load(Ordering::SeqCst)
     }
 }
 
@@ -84,20 +139,27 @@ pub async fn start(options: ServerOptions) -> TlsServer {
     let acceptor = TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let served = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&served);
+    let stats = Arc::new(Stats::default());
+    let counted = Arc::clone(&stats);
     tokio::spawn(async move {
         loop {
             let Ok((tcp, _)) = listener.accept().await else {
                 continue;
             };
-            tokio::spawn(serve(acceptor.clone(), tcp, options, Arc::clone(&counted)));
+            let live = LiveConnection::new(&counted);
+            tokio::spawn(serve(
+                acceptor.clone(),
+                tcp,
+                options,
+                Arc::clone(&counted),
+                live,
+            ));
         }
     });
     TlsServer {
         port,
         certificate_der,
-        served,
+        stats,
     }
 }
 
@@ -105,7 +167,8 @@ async fn serve(
     acceptor: TlsAcceptor,
     tcp: TcpStream,
     options: ServerOptions,
-    served: Arc<AtomicUsize>,
+    stats: Arc<Stats>,
+    _live: LiveConnection,
 ) {
     let Ok(tls) = acceptor.accept(tcp).await else {
         return;
@@ -113,18 +176,21 @@ async fn serve(
     let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
     let io = TokioIo::new(tls);
     let requests = Arc::new(AtomicUsize::new(0));
+    let in_flight = Arc::new(AtomicUsize::new(0));
     let close = Arc::new(Notify::new());
     let service = {
         let close = Arc::clone(&close);
         service_fn(move |_request: Request<hyper::body::Incoming>| {
             let n = requests.fetch_add(1, Ordering::SeqCst) + 1;
             if n == 1 {
-                served.fetch_add(1, Ordering::SeqCst);
+                stats.served.fetch_add(1, Ordering::SeqCst);
             }
             if options.close_after_requests == Some(n) {
                 close.notify_one();
             }
+            let guard = InFlight::new(&stats, &in_flight);
             async move {
+                let _guard = guard;
                 tokio::time::sleep(options.response_delay).await;
                 Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(options.body))))
             }

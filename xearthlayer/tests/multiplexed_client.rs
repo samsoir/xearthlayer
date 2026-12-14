@@ -118,8 +118,10 @@ async fn an_http2_host_carries_high_on_at_most_sixteen_sockets() {
     assert_eq!(cap, 16);
     let result = load(&client, &server.url("/tile"), server.port, in_flight(), 0).await;
     eprintln!(
-        "{result:?} served_connections={}",
-        server.connections_served()
+        "{result:?} served_connections={} max_live={} max_streams={}",
+        server.connections_served(),
+        server.max_live_connections(),
+        server.max_streams_seen()
     );
     assert_eq!(client.protocol(&server.url("/")), Some(Protocol::Http2));
     assert_eq!(result.failed, 0);
@@ -129,6 +131,12 @@ async fn an_http2_host_carries_high_on_at_most_sixteen_sockets() {
         "the work grew more than one connection"
     );
     assert!(server.connections_served() <= cap + PROBE);
+    assert!(
+        server.max_live_connections() <= cap + PROBE,
+        "{} live connections, cap {cap}",
+        server.max_live_connections()
+    );
+    assert!(server.max_streams_seen() <= 100);
     assert!(
         result.peak.total() <= cap + PROBE,
         "{} sockets, cap {cap}",
@@ -146,9 +154,28 @@ async fn a_server_allowing_fewer_streams_makes_requests_wait_not_open_sockets() 
     .await;
     let client = client_for(&server);
     let result = load(&client, &server.url("/tile"), server.port, in_flight(), 0).await;
-    eprintln!("{result:?}");
+    let cap = client.limits().max_connections;
+    eprintln!(
+        "{result:?} served_connections={} max_live={} max_streams={}",
+        server.connections_served(),
+        server.max_live_connections(),
+        server.max_streams_seen()
+    );
+    assert_eq!(client.protocol(&server.url("/")), Some(Protocol::Http2));
     assert_eq!(result.failed, 0);
-    assert!(result.peak.total() <= client.limits().max_connections + PROBE);
+    assert!(server.connections_served() > 1 + PROBE);
+    assert!(result.peak.total() <= cap + PROBE);
+    assert!(
+        server.max_live_connections() <= cap + PROBE,
+        "{} live connections, cap {cap}",
+        server.max_live_connections()
+    );
+    assert!(server.max_streams_seen() <= 32);
+    assert_eq!(
+        server.max_streams_seen(),
+        32,
+        "the load filled a connection"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -163,8 +190,9 @@ async fn connections_the_server_ends_are_replaced_one_per_slot() {
     let cap = client.limits().max_connections;
     let result = load(&client, &server.url("/tile"), server.port, in_flight(), 5).await;
     eprintln!(
-        "{result:?} served_connections={}",
-        server.connections_served()
+        "{result:?} served_connections={} max_live={}",
+        server.connections_served(),
+        server.max_live_connections()
     );
     assert_eq!(
         result.failed, 0,
@@ -182,6 +210,11 @@ async fn connections_the_server_ends_are_replaced_one_per_slot() {
         result.peak.total() <= 2 * cap + PROBE,
         "{} sockets, cap {cap}",
         result.peak.total()
+    );
+    assert!(
+        server.max_live_connections() <= 2 * cap + PROBE,
+        "{} live connections, cap {cap}",
+        server.max_live_connections()
     );
 }
 
