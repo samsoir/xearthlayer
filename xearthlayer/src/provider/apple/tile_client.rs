@@ -18,7 +18,11 @@ pub(super) enum TileAnswer {
     Tile(Vec<u8>),
     /// 400, 403 or 410: the key, or the host, said no.
     Refused(ProviderError),
-    /// Anything else: transport failures and other statuses.
+    /// The host could not be reached (`ProviderError::Connect`): DNS, a
+    /// refused or failed connection.
+    Unreachable(ProviderError),
+    /// Anything else: other transport failures (timeouts, resets) and
+    /// other statuses.
     Failed(ProviderError),
 }
 
@@ -66,6 +70,7 @@ impl AppleTileClient {
                     ..
                 },
             ) => TileAnswer::Refused(e),
+            Err(e @ ProviderError::Connect(_)) => TileAnswer::Unreachable(e),
             Err(e) => TileAnswer::Failed(e),
         }
     }
@@ -86,7 +91,8 @@ mod tests {
         }
     }
 
-    /// Answers every request with `status` (200 a body) and records URL and headers.
+    /// Answers every request with `status` (200 a body, 0 a connect failure)
+    /// and records URL and headers.
     #[derive(Clone)]
     struct Scripted {
         status: u16,
@@ -117,6 +123,7 @@ mod tests {
                 .collect();
             self.seen.lock().unwrap().push((url.to_string(), headers));
             match self.status {
+                0 => Err(ProviderError::Connect(format!("connect refused: {url}"))),
                 200 => Ok(b"jpeg".to_vec()),
                 status => Err(ProviderError::HttpStatus {
                     status,
@@ -176,6 +183,11 @@ mod tests {
                 "{status}: {answer:?}"
             );
         }
+        let answer = client.fetch(&Scripted::new(0), &creds(), 1, 2, 16).await;
+        assert!(
+            matches!(answer, TileAnswer::Unreachable(ProviderError::Connect(_))),
+            "{answer:?}"
+        );
         for status in [404, 500, 503] {
             let answer = client
                 .fetch(&Scripted::new(status), &creds(), 1, 2, 16)

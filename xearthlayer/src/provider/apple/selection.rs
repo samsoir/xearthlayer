@@ -1,6 +1,7 @@
 //! Which Apple tile host a request goes to (#506): gspe11 first; sat-cdn
-//! once gspe11 refuses a key sat-cdn accepts, gspe11 re-tested after 1, 2,
-//! 4 ... 64 minutes. Pure: callers pass the time.
+//! once gspe11 refuses a key sat-cdn accepts, or cannot be reached three
+//! times in a row while sat-cdn answers, gspe11 re-tested after 1, 2, 4 ...
+//! 64 minutes. Pure: callers pass the time.
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -28,6 +29,10 @@ pub(super) const RETEST_LADDER: [Duration; 7] = [
     Duration::from_secs(64 * 60),
 ];
 
+/// Connection failures on gspe11 in a row, each while sat-cdn served the
+/// tile, before the selection moves to sat-cdn.
+pub(super) const UNREACHABLE_BEFORE_FALLBACK: u32 = 3;
+
 /// Where one request goes, decided when it starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Route {
@@ -39,7 +44,10 @@ pub(super) enum Route {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
-    OnGspe11,
+    OnGspe11 {
+        /// gspe11 connection failures in a row, sat-cdn answering each.
+        unreachable_in_a_row: u32,
+    },
     OnSatCdn {
         retest_at: Instant,
         step: usize,
@@ -50,6 +58,23 @@ enum State {
     Pinned(AppleHost),
 }
 
+impl State {
+    fn on_gspe11() -> Self {
+        State::OnGspe11 {
+            unreachable_in_a_row: 0,
+        }
+    }
+
+    /// Just switched to sat-cdn at `now`: the first rung.
+    fn on_sat_cdn(now: Instant) -> Self {
+        State::OnSatCdn {
+            retest_at: now + RETEST_LADDER[0],
+            step: 0,
+            claimed: false,
+        }
+    }
+}
+
 pub(super) struct Selection {
     state: Mutex<State>,
 }
@@ -57,7 +82,7 @@ pub(super) struct Selection {
 impl Selection {
     pub(super) fn new() -> Self {
         Self {
-            state: Mutex::new(State::OnGspe11),
+            state: Mutex::new(State::on_gspe11()),
         }
     }
 
@@ -74,7 +99,7 @@ impl Selection {
     /// The host in use (sat-cdn while a re-test is out).
     pub(super) fn active(&self) -> AppleHost {
         match *self.state.lock().unwrap() {
-            State::OnGspe11 => AppleHost::Gspe11,
+            State::OnGspe11 { .. } => AppleHost::Gspe11,
             State::OnSatCdn { .. } => AppleHost::SatCdn,
             State::Pinned(host) => host,
         }
@@ -85,7 +110,7 @@ impl Selection {
     pub(super) fn route(&self, now: Instant) -> Route {
         let mut state = self.state.lock().unwrap();
         match &mut *state {
-            State::OnGspe11 | State::Pinned(AppleHost::Gspe11) => Route::Gspe11,
+            State::OnGspe11 { .. } | State::Pinned(AppleHost::Gspe11) => Route::Gspe11,
             State::Pinned(AppleHost::SatCdn) => Route::SatCdn,
             State::OnSatCdn {
                 retest_at, claimed, ..
@@ -104,14 +129,41 @@ impl Selection {
     /// call made the switch; requests concluding at once switch once.
     pub(super) fn fall_back(&self, now: Instant) -> bool {
         let mut state = self.state.lock().unwrap();
-        if *state != State::OnGspe11 {
+        if !matches!(*state, State::OnGspe11 { .. }) {
             return false;
         }
-        *state = State::OnSatCdn {
-            retest_at: now + RETEST_LADDER[0],
-            step: 0,
-            claimed: false,
+        *state = State::on_sat_cdn(now);
+        true
+    }
+
+    /// gspe11 answered (a tile, a refusal, any other failure that is not a
+    /// connection failure): the unreachable streak starts again.
+    pub(super) fn gspe11_answered(&self) {
+        let mut state = self.state.lock().unwrap();
+        if let State::OnGspe11 {
+            unreachable_in_a_row,
+        } = &mut *state
+        {
+            *unreachable_in_a_row = 0;
+        }
+    }
+
+    /// gspe11 could not be reached and sat-cdn served the tile. The
+    /// [`UNREACHABLE_BEFORE_FALLBACK`]th in a row switches as
+    /// [`fall_back`](Self::fall_back) does; true when this call switched.
+    pub(super) fn gspe11_unreachable(&self, now: Instant) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let State::OnGspe11 {
+            unreachable_in_a_row,
+        } = &mut *state
+        else {
+            return false;
         };
+        *unreachable_in_a_row += 1;
+        if *unreachable_in_a_row < UNREACHABLE_BEFORE_FALLBACK {
+            return false;
+        }
+        *state = State::on_sat_cdn(now);
         true
     }
 
@@ -119,7 +171,7 @@ impl Selection {
     pub(super) fn retest_succeeded(&self) {
         let mut state = self.state.lock().unwrap();
         if matches!(*state, State::OnSatCdn { .. }) {
-            *state = State::OnGspe11;
+            *state = State::on_gspe11();
         }
     }
 
@@ -245,6 +297,78 @@ mod tests {
         assert_eq!(selection.retest_refused(t0 + minutes(1)), minutes(2));
         selection.route(t0 + minutes(3));
         assert_eq!(selection.retest_inconclusive(t0 + minutes(3)), minutes(2));
+    }
+
+    #[test]
+    fn a_gspe11_answer_resets_the_unreachable_streak() {
+        let selection = Selection::new();
+        let now = Instant::now();
+        assert!(!selection.gspe11_unreachable(now));
+        assert!(!selection.gspe11_unreachable(now));
+        selection.gspe11_answered();
+        assert!(!selection.gspe11_unreachable(now));
+        assert!(!selection.gspe11_unreachable(now));
+        assert_eq!(selection.active(), AppleHost::Gspe11);
+        assert_eq!(selection.route(now), Route::Gspe11);
+    }
+
+    #[test]
+    fn three_unreachable_in_a_row_switch_once_and_retest_after_a_minute() {
+        let selection = Selection::new();
+        let t0 = Instant::now();
+        assert!(!selection.gspe11_unreachable(t0));
+        assert!(!selection.gspe11_unreachable(t0));
+        assert!(selection.gspe11_unreachable(t0), "the third switches");
+        assert!(!selection.gspe11_unreachable(t0), "already switched");
+        assert!(!selection.fall_back(t0), "already switched");
+        assert_eq!(selection.active(), AppleHost::SatCdn);
+        assert_eq!(selection.route(t0 + Duration::from_secs(59)), Route::SatCdn);
+        assert_eq!(selection.route(t0 + minutes(1)), Route::Retest);
+    }
+
+    #[test]
+    fn concurrent_unreachable_answers_switch_once() {
+        let selection = Selection::new();
+        let now = Instant::now();
+        let switched = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..12)
+                .map(|_| scope.spawn(|| selection.gspe11_unreachable(now)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .filter(|&switched| switched)
+                .count()
+        });
+        assert_eq!(switched, 1);
+        assert_eq!(selection.active(), AppleHost::SatCdn);
+    }
+
+    #[test]
+    fn a_retest_success_starts_a_fresh_streak() {
+        let selection = Selection::new();
+        let t0 = Instant::now();
+        for _ in 0..UNREACHABLE_BEFORE_FALLBACK {
+            selection.gspe11_unreachable(t0);
+        }
+        selection.route(t0 + minutes(1));
+        selection.retest_succeeded();
+        assert!(!selection.gspe11_unreachable(t0 + minutes(2)));
+        assert!(!selection.gspe11_unreachable(t0 + minutes(2)));
+        assert_eq!(selection.active(), AppleHost::Gspe11);
+    }
+
+    #[test]
+    fn a_pinned_selection_never_falls_back_on_unreachable() {
+        let t0 = Instant::now();
+        for host in [AppleHost::Gspe11, AppleHost::SatCdn] {
+            let selection = Selection::pinned(host);
+            for _ in 0..10 {
+                assert!(!selection.gspe11_unreachable(t0));
+                selection.gspe11_answered();
+            }
+            assert_eq!(selection.active(), host);
+        }
     }
 
     #[test]

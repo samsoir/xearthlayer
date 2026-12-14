@@ -9,7 +9,9 @@
 //! Tiles come from `gspe11-ssl.ls.apple.com` (Apple's CDN, HTTP/2) first.
 //! `sat-cdn.apple-mapkit.com` (the MapKit JS host the bootstrap names,
 //! HTTP/1.1) is the fallback, used once gspe11 refuses a fresh key that
-//! sat-cdn accepts. gspe11 is tried again after 1, 2, 4 ... 64 minutes.
+//! sat-cdn accepts. gspe11 is also left after three connection failures in a
+//! row (DNS, a refused connection) while sat-cdn answers. gspe11 is tried
+//! again after 1, 2, 4 ... 64 minutes.
 //! One key serves both hosts. sat-cdn URLs look like:
 //!
 //! `https://sat-cdn.apple-mapkit.com/tile?style=7&size=1&scale=1&z={zoom}&x={col}&y={row}&v={version}&accessKey={token}`
@@ -48,7 +50,7 @@ use crate::provider::{
     ProtocolSource, Provider, ProviderError,
 };
 use credentials::{fetch_credentials_async, fetch_credentials_sync, Ahead, AppleTokenManager};
-use selection::{Route, Selection, RETEST_LADDER};
+use selection::{Route, Selection, RETEST_LADDER, UNREACHABLE_BEFORE_FALLBACK};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -256,8 +258,9 @@ impl<C: HttpClient + Clone> Provider for AppleMapsProvider<C> {
 ///
 /// Its interface is the one it always had. Inside, a tile client per host:
 /// gspe11 (Apple's own CDN, HTTP/2) first, sat-cdn (the MapKit JS host,
-/// HTTP/1.1) once gspe11 refuses a key sat-cdn accepts, gspe11 re-tested
-/// after 1, 2, 4 ... 64 minutes. One key serves both; it is refreshed at
+/// HTTP/1.1) once gspe11 refuses a key sat-cdn accepts or cannot be reached
+/// three times in a row while sat-cdn answers, gspe11 re-tested after 1, 2,
+/// 4 ... 64 minutes. One key serves both; it is refreshed at
 /// four fifths of its lifetime and whenever a host refuses it.
 pub struct AsyncAppleMapsProvider<C: AsyncHttpClient + HostProtocols + 'static> {
     shared: Arc<Shared<C>>,
@@ -427,12 +430,36 @@ impl<C: AsyncHttpClient + HostProtocols + 'static> Shared<C> {
         col: u32,
         zoom: u8,
     ) -> Result<Vec<u8>, ProviderError> {
-        match self
+        let answer = self
             .fetch_refreshing(AppleHost::Gspe11, row, col, zoom)
-            .await?
-        {
+            .await?;
+        if !matches!(answer, TileAnswer::Unreachable(_)) {
+            // The host answered: a tile, a refusal or another failure.
+            self.selection.gspe11_answered();
+        }
+        match answer {
             TileAnswer::Tile(body) => Ok(body),
             TileAnswer::Failed(e) => Err(e),
+            TileAnswer::Unreachable(e) if self.selection.is_pinned() => Err(e),
+            TileAnswer::Unreachable(e) => {
+                // gspe11 or the network? sat-cdn decides; both failing is the
+                // network, and counts nothing.
+                let body = self
+                    .tile_from_sat_cdn(row, col, zoom)
+                    .await
+                    .map_err(|_| e)?;
+                if self
+                    .selection
+                    .gspe11_unreachable(tokio::time::Instant::now())
+                {
+                    warn!(
+                        retest_in_secs = RETEST_LADDER[0].as_secs(),
+                        "Apple Maps: gspe11 unreachable {} times in a row while sat-cdn answers; using sat-cdn and re-testing gspe11",
+                        UNREACHABLE_BEFORE_FALLBACK
+                    );
+                }
+                Ok(body)
+            }
             TileAnswer::Refused(e) if self.selection.is_pinned() => {
                 Err(refused_after_refresh(e, row, col, zoom))
             }
@@ -454,7 +481,7 @@ impl<C: AsyncHttpClient + HostProtocols + 'static> Shared<C> {
                         Ok(body)
                     }
                     TileAnswer::Refused(e) => Err(refused_after_refresh(e, row, col, zoom)),
-                    TileAnswer::Failed(e) => Err(e),
+                    TileAnswer::Failed(e) | TileAnswer::Unreachable(e) => Err(e),
                 }
             }
         }
@@ -472,7 +499,7 @@ impl<C: AsyncHttpClient + HostProtocols + 'static> Shared<C> {
         {
             TileAnswer::Tile(body) => Ok(body),
             TileAnswer::Refused(e) => Err(refused_after_refresh(e, row, col, zoom)),
-            TileAnswer::Failed(e) => Err(e),
+            TileAnswer::Failed(e) | TileAnswer::Unreachable(e) => Err(e),
         }
     }
 
@@ -496,6 +523,17 @@ impl<C: AsyncHttpClient + HostProtocols + 'static> Shared<C> {
                 debug!(
                     next_retest_secs = next.as_secs(),
                     "Apple Maps: gspe11 still refuses the access key; staying on sat-cdn"
+                );
+                self.tile_from_sat_cdn(row, col, zoom).await
+            }
+            TileAnswer::Unreachable(e) => {
+                // A host that cannot be reached is no better than one that
+                // refuses: the next rung.
+                let next = self.selection.retest_refused(tokio::time::Instant::now());
+                debug!(
+                    error = %e,
+                    next_retest_secs = next.as_secs(),
+                    "Apple Maps: gspe11 re-test could not connect; staying on sat-cdn"
                 );
                 self.tile_from_sat_cdn(row, col, zoom).await
             }
@@ -766,7 +804,9 @@ mod tests {
         Missing,
         /// The request never resolves (a stalled connection).
         Stall,
-        /// A transport failure: no response at all.
+        /// A transport failure after connecting: no response at all.
+        Reset,
+        /// The host cannot be reached: DNS or a refused connection.
         Unreachable,
     }
 
@@ -830,8 +870,11 @@ mod tests {
             let key = url.split("accessKey=").nth(1).unwrap_or("");
             let status = match answer {
                 Answer::Stall => return std::future::pending().await,
-                Answer::Unreachable => {
+                Answer::Reset => {
                     return Err(ProviderError::HttpError("connection reset".to_string()))
+                }
+                Answer::Unreachable => {
+                    return Err(ProviderError::Connect(format!("connect refused: {url}")))
                 }
                 Answer::Accept => 200,
                 Answer::Refuse => 403,
@@ -1069,7 +1112,7 @@ mod tests {
         let provider = shell(&fake).await;
         provider.download_chunk(1, 2, 16).await.unwrap();
         let bootstraps = fake.bootstraps();
-        fake.set_gspe11(Answer::Unreachable);
+        fake.set_gspe11(Answer::Reset);
         tokio::time::sleep(Duration::from_secs(61)).await;
         assert_eq!(provider.download_chunk(1, 3, 16).await.unwrap(), b"jpeg");
         assert_eq!(fake.calls(), (3, 2), "re-test failed, tile from sat-cdn");
@@ -1087,5 +1130,108 @@ mod tests {
             (4, 4),
             "re-tested again after 1 minute, not 2"
         );
+    }
+
+    // gspe11 unreachable (a DNS blocklist, a firewall): sat-cdn serves.
+
+    #[tokio::test]
+    async fn an_unreachable_gspe11_serves_the_tile_from_sat_cdn() {
+        let fake = FakeApple::new(Answer::Unreachable, Answer::Accept, None);
+        let provider = shell(&fake).await;
+        assert_eq!(provider.download_chunk(1, 2, 16).await.unwrap(), b"jpeg");
+        assert_eq!(fake.calls(), (1, 1), "gspe11 once, then sat-cdn");
+        assert_eq!(fake.bootstraps(), 1, "a connect failure refreshes nothing");
+        provider.download_chunk(1, 3, 16).await.unwrap();
+        assert_eq!(fake.calls(), (2, 2), "no switch: gspe11 asked again");
+    }
+
+    #[tokio::test]
+    async fn three_unreachable_in_a_row_switch_to_sat_cdn() {
+        let fake = FakeApple::new(Answer::Unreachable, Answer::Accept, None);
+        let provider = shell(&fake).await;
+        for col in 0..2 {
+            provider.download_chunk(1, col, 16).await.unwrap();
+        }
+        assert_eq!(provider.protocol_reader().current(), Some(Protocol::Http2));
+        provider.download_chunk(1, 2, 16).await.unwrap();
+        assert_eq!(fake.calls(), (3, 3));
+        assert_eq!(provider.protocol_reader().current(), Some(Protocol::Http1));
+        provider.download_chunk(1, 3, 16).await.unwrap();
+        assert_eq!(fake.calls(), (3, 4), "straight to sat-cdn");
+    }
+
+    #[tokio::test]
+    async fn a_gspe11_answer_between_resets_the_unreachable_streak() {
+        let fake = FakeApple::new(Answer::Unreachable, Answer::Accept, None);
+        let provider = shell(&fake).await;
+        provider.download_chunk(1, 1, 16).await.unwrap();
+        provider.download_chunk(1, 2, 16).await.unwrap();
+        fake.set_gspe11(Answer::Accept);
+        provider.download_chunk(1, 3, 16).await.unwrap();
+        fake.set_gspe11(Answer::Unreachable);
+        provider.download_chunk(1, 4, 16).await.unwrap();
+        provider.download_chunk(1, 5, 16).await.unwrap();
+        assert_eq!(fake.calls(), (5, 4));
+        assert_eq!(
+            provider.protocol_reader().current(),
+            Some(Protocol::Http2),
+            "still on gspe11"
+        );
+    }
+
+    #[tokio::test]
+    async fn both_hosts_unreachable_is_the_gspe11_error_and_no_switch() {
+        let fake = FakeApple::new(Answer::Unreachable, Answer::Unreachable, None);
+        let provider = shell(&fake).await;
+        for col in 0..3 {
+            let result = provider.download_chunk(1, col, 16).await;
+            match result {
+                Err(ProviderError::Connect(msg)) => {
+                    assert!(msg.contains("gspe11"), "the gspe11 error: {msg}")
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(fake.calls(), (3, 3));
+        let _ = provider.download_chunk(1, 3, 16).await;
+        assert_eq!(fake.calls(), (4, 4), "still asks gspe11 first");
+    }
+
+    #[tokio::test]
+    async fn a_pinned_gspe11_unreachable_never_asks_sat_cdn() {
+        let fake = FakeApple::new(Answer::Unreachable, Answer::Accept, None);
+        let provider = AsyncAppleMapsProvider::pinned(fake.clone(), AppleHost::Gspe11)
+            .await
+            .unwrap();
+        for col in 0..4 {
+            let result = provider.download_chunk(1, col, 16).await;
+            assert!(
+                matches!(result, Err(ProviderError::Connect(_))),
+                "{result:?}"
+            );
+        }
+        assert_eq!(fake.calls(), (4, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unreachable_retest_counts_as_a_refusal() {
+        let fake = FakeApple::new(Answer::Refuse, Answer::Accept, None);
+        let provider = shell(&fake).await;
+        provider.download_chunk(1, 2, 16).await.unwrap();
+        assert_eq!(fake.calls(), (2, 1), "fell back to sat-cdn");
+        fake.set_gspe11(Answer::Unreachable);
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        assert_eq!(provider.download_chunk(1, 3, 16).await.unwrap(), b"jpeg");
+        assert_eq!(
+            fake.calls(),
+            (3, 2),
+            "re-test unreachable, tile from sat-cdn"
+        );
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        provider.download_chunk(1, 4, 16).await.unwrap();
+        assert_eq!(fake.calls(), (3, 3), "next re-test is 2 minutes out");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        provider.download_chunk(1, 5, 16).await.unwrap();
+        assert_eq!(fake.calls(), (4, 4), "re-tested at 2 minutes");
     }
 }
