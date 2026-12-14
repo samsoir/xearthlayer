@@ -406,10 +406,43 @@ impl<C> HostRoute<C> {
     }
 }
 
+/// Requests one HTTP/2 connection carries: the lowest stream limit any
+/// provider advertised on 2026-12-13 (Bing and Google 100, Mapbox and USGS
+/// 128). reqwest cannot read a server's own SETTINGS, so this is a planning
+/// figure: a server allowing more leaves streams unused, one allowing fewer
+/// makes requests wait inside their connection, never opens more sockets.
+pub const STREAMS_PER_CONNECTION: usize = 100;
+
+/// HTTP/2 connections per host for `requests_in_flight` (both lanes' HTTP
+/// permits): low 512 -> 6, medium 1,024 -> 11, high 1,536 -> 16, max 2,048 -> 21.
+pub fn http2_connections_per_host(requests_in_flight: usize) -> usize {
+    requests_in_flight.div_ceil(STREAMS_PER_CONNECTION).max(1)
+}
+
+impl RouteLimits {
+    /// The caps for a client carrying at most `requests_in_flight` at once.
+    pub fn for_requests_in_flight(requests_in_flight: usize) -> Self {
+        Self {
+            streams_per_connection: STREAMS_PER_CONNECTION,
+            max_connections: http2_connections_per_host(requests_in_flight),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn connections_per_host_follow_the_levels() {
+        use crate::config::NetworkLevel;
+        let at = |level: NetworkLevel| http2_connections_per_host(2 * level.scale(1024));
+        assert_eq!(at(NetworkLevel::Low), 6);
+        assert_eq!(at(NetworkLevel::Medium), 11);
+        assert_eq!(at(NetworkLevel::High), 16);
+        assert_eq!(at(NetworkLevel::Max), 21);
+    }
 
     /// A connection that is only an identity.
     #[derive(Debug, PartialEq, Eq)]
