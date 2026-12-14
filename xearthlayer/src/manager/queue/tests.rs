@@ -936,6 +936,49 @@ fn cancelling_a_downloaded_job_skips_its_install() {
     assert!(!stages.0.logged("installed B"));
 }
 
+/// #500: a download that completes after its job was cancelled (its last
+/// part arriving just as the cancel lands) ends as Cancelled at once, its
+/// temp tree deleted first, instead of joining the install queue and
+/// reporting only when the installer reaches it.
+#[test]
+fn a_download_that_finishes_after_its_cancel_is_not_queued_for_install() {
+    let stages = FakeStages::new(u64::MAX);
+    let install_x = Fake::hold(&stages.0.hold_install, "X");
+    let download_a = Fake::hold(&stages.0.hold_download, "A");
+    stages.0.ignore_cancel.lock().unwrap().insert("A".into());
+    Fake::hold(&stages.0.hold_drop, "A").open(); // logs A's temp-tree delete
+    let (queue, events) = start(&stages);
+    let x = queue.submit(Job::Install(meta("X"))).unwrap();
+    let a = queue.submit(Job::Install(meta("A"))).unwrap();
+    eventually("A downloading", || stages.0.logged("download started A"));
+
+    assert_eq!(queue.cancel(a), CancelResult::Cancelled);
+    download_a.open(); // the download completes anyway
+    let queue = Arc::new(queue);
+    let waiter = {
+        let queue = Arc::clone(&queue);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(queue.wait_for(&[a])).unwrap());
+        rx
+    };
+
+    // X's install is still held, so A cannot have waited for the installer.
+    let outcome = waiter
+        .recv_timeout(Duration::from_secs(5))
+        .expect("A was queued behind X's install instead of ending as Cancelled");
+    assert!(matches!(outcome[0], JobOutcome::Cancelled), "{outcome:?}");
+    assert!(stages.0.logged("downloaded A"));
+    assert!(
+        stages.0.logged("dropped A"),
+        "A finished before its temp tree was deleted"
+    );
+    assert!(!events.of(a).contains(&"downloaded".to_string()));
+
+    install_x.open();
+    queue.wait_for(&[x]);
+    assert!(!stages.0.logged("installed A"));
+}
+
 #[test]
 fn cancelling_an_install_before_its_swap_leaves_nothing_installed() {
     let stages = FakeStages::new(u64::MAX);

@@ -103,6 +103,19 @@ fn download_one<S: Stages>(
             // queue and left, so a download that finished anyway ends here.
             if state.shutting_down {
                 shared.finish(&mut state, id, JobOutcome::Cancelled);
+            } else if token.is_cancelled() {
+                // Cancelled while its last part arrived (#500): it ends here,
+                // not in the install queue where it would wait for every
+                // install ahead of it. Its temp tree goes first, so a waiter
+                // that returns finds it gone; an abandon may have finished
+                // the job meanwhile.
+                drop(state);
+                drop(downloaded);
+                let mut state = shared.lock();
+                if state.jobs.contains_key(&id) {
+                    shared.finish(&mut state, id, JobOutcome::Cancelled);
+                }
+                return;
             } else if let Some(entry) = state.jobs.get_mut(&id) {
                 entry.phase = Phase::Downloaded;
                 shared.emit(id, JobEvent::Downloaded);
