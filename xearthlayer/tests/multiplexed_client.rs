@@ -174,7 +174,15 @@ async fn connections_the_server_ends_are_replaced_one_per_slot() {
         server.connections_served() > cap,
         "connections were ended and replaced"
     );
-    assert!(result.peak.total() <= cap + PROBE);
+    // The bound a connection drain allows: a connection the server ended
+    // drains its accepted requests on the old socket while its replacement
+    // connects, so a slot holds at most two sockets at once. HTTP/1.1 at this
+    // level would hold over a thousand.
+    assert!(
+        result.peak.total() <= 2 * cap + PROBE,
+        "{} sockets, cap {cap}",
+        result.peak.total()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
