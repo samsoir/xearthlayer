@@ -282,7 +282,14 @@ impl<C> HostRoute<C> {
     where
         F: Fn(ConnectionKind) -> Result<Arc<C>, ProviderError>,
     {
-        if Self::should_grow(slots, limits) {
+        let mut replaced = false;
+        for slot in slots.iter_mut().filter(|slot| slot.retired) {
+            // Requests already on the retired connection keep their own
+            // handle to it and finish or time out there.
+            *slot = Slot::open(next_slot_id, open)?;
+            replaced = true;
+        }
+        if !replaced && Self::should_grow(slots, limits) {
             slots.push(Slot::open(next_slot_id, open)?);
         }
         let slot = slots
@@ -342,14 +349,42 @@ impl<C> HostRoute<C> {
         }
     }
 
-    fn report_http2(state: &mut State<C>, slot_id: u64, _outcome: Outcome) -> Option<RouteChange> {
-        let Mode::Http2 { slots, .. } = &mut state.mode else {
+    fn report_http2(state: &mut State<C>, slot_id: u64, outcome: Outcome) -> Option<RouteChange> {
+        let Mode::Http2 {
+            slots,
+            retirements_in_a_row,
+        } = &mut state.mode
+        else {
             return None;
         };
-        if let Some(slot) = slots.iter_mut().find(|s| s.id == slot_id) {
-            slot.connected = true;
+        let slot = slots
+            .iter_mut()
+            .find(|slot| slot.id == slot_id && !slot.retired)?;
+        slot.connected = true;
+        if let Outcome::Answered(_) = outcome {
+            slot.failures_in_a_row = 0;
+            *retirements_in_a_row = 0;
+            return None;
         }
-        None
+        slot.failures_in_a_row += 1;
+        if slot.failures_in_a_row < FAILURES_TO_RETIRE {
+            return None;
+        }
+        slot.retired = true;
+        *retirements_in_a_row += 1;
+        if *retirements_in_a_row < RETIREMENTS_TO_REPROBE {
+            return Some(RouteChange::Retired);
+        }
+        state.fallbacks += 1;
+        if state.fallbacks >= FALLBACKS_TO_PIN {
+            // A broken HTTP/2 path (a middlebox, say) would otherwise bounce
+            // between probing and failing for the whole flight.
+            state.mode = Mode::Http1 { conn: None };
+            Some(RouteChange::Pinned)
+        } else {
+            state.mode = Mode::Probing { probing: false };
+            Some(RouteChange::Reprobing)
+        }
     }
 
     /// A probe dropped unreported (its request cancelled): the next waiting
@@ -584,5 +619,93 @@ mod tests {
             1,
             "A had room again; no B"
         );
+    }
+
+    /// Fails `n` requests in a row on the connection the next lease gets.
+    async fn fail_on_next(
+        route: &Arc<HostRoute<Fake>>,
+        opener: &Opener,
+        n: u32,
+    ) -> Vec<Option<RouteChange>> {
+        let mut changes = Vec::new();
+        for _ in 0..n {
+            let lease = route.lease(|k| opener.open(k)).await.unwrap();
+            changes.push(route.report(lease, Outcome::Failed));
+        }
+        changes
+    }
+
+    #[tokio::test]
+    async fn three_failures_in_a_row_retire_a_connection() {
+        let route = HostRoute::<Fake>::new(LIMITS);
+        let opener = Opener::default();
+        decide(&route, &opener, Protocol::Http2).await;
+        let changes = fail_on_next(&route, &opener, 3).await;
+        assert_eq!(changes, vec![None, None, Some(RouteChange::Retired)]);
+        let _fresh = route.lease(|k| opener.open(k)).await.unwrap();
+        assert_eq!(
+            opener.count(ConnectionKind::Http2),
+            2,
+            "the slot got a fresh connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_between_failures_keeps_the_connection() {
+        // A 404 is an answer: it says the connection works (spec section 4).
+        let route = HostRoute::<Fake>::new(LIMITS);
+        let opener = Opener::default();
+        decide(&route, &opener, Protocol::Http2).await;
+        fail_on_next(&route, &opener, 2).await;
+        let lease = route.lease(|k| opener.open(k)).await.unwrap();
+        route.report(lease, Outcome::Answered(Protocol::Http2));
+        assert_eq!(fail_on_next(&route, &opener, 2).await, vec![None, None]);
+        assert_eq!(opener.count(ConnectionKind::Http2), 1);
+    }
+
+    #[tokio::test]
+    async fn three_retirements_in_a_row_send_the_host_back_to_probing() {
+        let route = HostRoute::<Fake>::new(LIMITS);
+        let opener = Opener::default();
+        decide(&route, &opener, Protocol::Http2).await;
+        fail_on_next(&route, &opener, 3).await;
+        fail_on_next(&route, &opener, 3).await;
+        let last = fail_on_next(&route, &opener, 3).await;
+        assert_eq!(last[2], Some(RouteChange::Reprobing));
+        assert_eq!(route.protocol(), None);
+        let next = route.lease(|k| opener.open(k)).await.unwrap();
+        assert_eq!(next.kind(), ConnectionKind::Probe);
+    }
+
+    #[tokio::test]
+    async fn the_second_fallback_pins_the_host_to_http1() {
+        let route = HostRoute::<Fake>::new(LIMITS);
+        let opener = Opener::default();
+        for round in 0..2 {
+            decide(&route, &opener, Protocol::Http2).await;
+            for _ in 0..2 {
+                fail_on_next(&route, &opener, 3).await;
+            }
+            let last = fail_on_next(&route, &opener, 3).await;
+            let expected = if round == 0 {
+                RouteChange::Reprobing
+            } else {
+                RouteChange::Pinned
+            };
+            assert_eq!(last[2], Some(expected));
+        }
+        assert_eq!(route.protocol(), Some(Protocol::Http1));
+        let lease = route.lease(|k| opener.open(k)).await.unwrap();
+        assert_eq!(lease.kind(), ConnectionKind::Http1);
+    }
+
+    #[tokio::test]
+    async fn reports_from_a_retired_connection_are_ignored() {
+        let route = HostRoute::<Fake>::new(LIMITS);
+        let opener = Opener::default();
+        decide(&route, &opener, Protocol::Http2).await;
+        let late = route.lease(|k| opener.open(k)).await.unwrap(); // on A
+        fail_on_next(&route, &opener, 3).await; // A retired
+        assert_eq!(route.report(late, Outcome::Failed), None);
     }
 }
