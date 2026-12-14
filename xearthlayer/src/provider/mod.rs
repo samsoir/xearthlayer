@@ -30,7 +30,8 @@ mod types;
 mod usgs;
 
 pub use apple::{
-    AppleMapsProvider, AppleTokenStatus, AppleTokenStatusSnapshot, AsyncAppleMapsProvider,
+    AppleHost, AppleMapsProvider, AppleTokenStatus, AppleTokenStatusSnapshot,
+    AsyncAppleMapsProvider,
 };
 pub use arcgis::{ArcGisProvider, AsyncArcGisProvider};
 pub use bing::{AsyncBingMapsProvider, BingMapsProvider};

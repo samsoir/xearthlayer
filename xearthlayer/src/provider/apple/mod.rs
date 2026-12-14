@@ -29,6 +29,10 @@
 //! - Z: Zoom level (0 to 20)
 
 mod credentials;
+#[allow(dead_code)] // used by the shell from Task 6
+mod selection;
+
+pub use selection::AppleHost;
 
 use crate::provider::{AsyncHttpClient, AsyncProvider, HttpClient, Provider, ProviderError};
 use credentials::{fetch_credentials_async, fetch_credentials_sync, AppleTokenManager};
