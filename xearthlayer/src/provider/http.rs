@@ -62,6 +62,18 @@ pub const DEFAULT_HTTP2_KEEPALIVE_TIMEOUT_SECS: u64 = 10;
 // download is cancelled first and its retry opens yet another connect.
 const _: () = assert!(DEFAULT_CONNECT_TIMEOUT_SECS < crate::config::DEFAULT_REQUEST_TIMEOUT_SECS);
 
+/// A request's reqwest error as a `ProviderError`, the same for every
+/// provider client: a connect failure is `Connect`, anything else
+/// `HttpError`. `context` says what failed ("Request failed",
+/// "POST request failed", "Failed to read response").
+pub(crate) fn request_error(context: &str, e: reqwest::Error) -> ProviderError {
+    if e.is_connect() {
+        ProviderError::Connect(format!("{context}: {e}"))
+    } else {
+        ProviderError::HttpError(format!("{context}: {e}"))
+    }
+}
+
 /// Trait for synchronous HTTP client operations.
 ///
 /// This abstraction allows for dependency injection and easier testing
@@ -253,7 +265,7 @@ impl HttpClient for ReqwestClient {
             .client
             .get(url)
             .send()
-            .map_err(|e| ProviderError::HttpError(format!("Request failed: {}", e)))?;
+            .map_err(|e| request_error("Request failed", e))?;
 
         // Check HTTP status
         if !response.status().is_success() {
@@ -267,7 +279,7 @@ impl HttpClient for ReqwestClient {
         response
             .bytes()
             .map(|b| b.to_vec())
-            .map_err(|e| ProviderError::HttpError(format!("Failed to read response: {}", e)))
+            .map_err(|e| request_error("Failed to read response", e))
     }
 
     fn get_with_bearer(&self, url: &str, bearer_token: &str) -> Result<Vec<u8>, ProviderError> {
@@ -276,7 +288,7 @@ impl HttpClient for ReqwestClient {
             .get(url)
             .header("Authorization", format!("Bearer {}", bearer_token))
             .send()
-            .map_err(|e| ProviderError::HttpError(format!("Request failed: {}", e)))?;
+            .map_err(|e| request_error("Request failed", e))?;
 
         // Check HTTP status
         if !response.status().is_success() {
@@ -290,7 +302,7 @@ impl HttpClient for ReqwestClient {
         response
             .bytes()
             .map(|b| b.to_vec())
-            .map_err(|e| ProviderError::HttpError(format!("Failed to read response: {}", e)))
+            .map_err(|e| request_error("Failed to read response", e))
     }
 
     fn post_json(&self, url: &str, json_body: &str) -> Result<Vec<u8>, ProviderError> {
@@ -300,7 +312,7 @@ impl HttpClient for ReqwestClient {
             .header("Content-Type", "application/json")
             .body(json_body.to_string())
             .send()
-            .map_err(|e| ProviderError::HttpError(format!("POST request failed: {}", e)))?;
+            .map_err(|e| request_error("POST request failed", e))?;
 
         // Check HTTP status
         if !response.status().is_success() {
@@ -314,7 +326,7 @@ impl HttpClient for ReqwestClient {
         response
             .bytes()
             .map(|b| b.to_vec())
-            .map_err(|e| ProviderError::HttpError(format!("Failed to read response: {}", e)))
+            .map_err(|e| request_error("Failed to read response", e))
     }
 }
 
@@ -417,7 +429,7 @@ impl AsyncHttpClient for AsyncReqwestClient {
                     is_request = e.is_request(),
                     "HTTP request failed"
                 );
-                return Err(ProviderError::HttpError(format!("Request failed: {}", e)));
+                return Err(request_error("Request failed", e));
             }
         };
 
@@ -442,10 +454,7 @@ impl AsyncHttpClient for AsyncReqwestClient {
             }
             Err(e) => {
                 warn!(url = url, error = %e, "Failed to read response body");
-                Err(ProviderError::HttpError(format!(
-                    "Failed to read response: {}",
-                    e
-                )))
+                Err(request_error("Failed to read response", e))
             }
         }
     }
@@ -464,7 +473,7 @@ impl AsyncHttpClient for AsyncReqwestClient {
         let response = request
             .send()
             .await
-            .map_err(|e| ProviderError::HttpError(format!("Request failed: {}", e)))?;
+            .map_err(|e| request_error("Request failed", e))?;
 
         // Check HTTP status
         if !response.status().is_success() {
@@ -479,7 +488,7 @@ impl AsyncHttpClient for AsyncReqwestClient {
             .bytes()
             .await
             .map(|b| b.to_vec())
-            .map_err(|e| ProviderError::HttpError(format!("Failed to read response: {}", e)))
+            .map_err(|e| request_error("Failed to read response", e))
     }
 
     async fn get_with_bearer(
@@ -493,7 +502,7 @@ impl AsyncHttpClient for AsyncReqwestClient {
             .header("Authorization", format!("Bearer {}", bearer_token))
             .send()
             .await
-            .map_err(|e| ProviderError::HttpError(format!("Request failed: {}", e)))?;
+            .map_err(|e| request_error("Request failed", e))?;
 
         // Check HTTP status
         if !response.status().is_success() {
@@ -508,7 +517,7 @@ impl AsyncHttpClient for AsyncReqwestClient {
             .bytes()
             .await
             .map(|b| b.to_vec())
-            .map_err(|e| ProviderError::HttpError(format!("Failed to read response: {}", e)))
+            .map_err(|e| request_error("Failed to read response", e))
     }
 
     async fn post_json(&self, url: &str, json_body: &str) -> Result<Vec<u8>, ProviderError> {
@@ -519,7 +528,7 @@ impl AsyncHttpClient for AsyncReqwestClient {
             .body(json_body.to_string())
             .send()
             .await
-            .map_err(|e| ProviderError::HttpError(format!("POST request failed: {}", e)))?;
+            .map_err(|e| request_error("POST request failed", e))?;
 
         // Check HTTP status
         if !response.status().is_success() {
@@ -534,13 +543,40 @@ impl AsyncHttpClient for AsyncReqwestClient {
             .bytes()
             .await
             .map(|b| b.to_vec())
-            .map_err(|e| ProviderError::HttpError(format!("Failed to read response: {}", e)))
+            .map_err(|e| request_error("Failed to read response", e))
     }
 }
 
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    /// A URL on a loopback port nothing listens on: a refused connection.
+    pub fn refused_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}/x")
+    }
+
+    #[test]
+    fn the_sync_client_reports_a_refused_connection_as_connect() {
+        let result = ReqwestClient::new().unwrap().get(&refused_url());
+        assert!(
+            matches!(result, Err(ProviderError::Connect(_))),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_async_client_reports_a_refused_connection_as_connect() {
+        let client = AsyncReqwestClient::new().unwrap();
+        let result = client.get(&refused_url()).await;
+        assert!(
+            matches!(result, Err(ProviderError::Connect(_))),
+            "{result:?}"
+        );
+    }
 
     #[test]
     fn the_idle_pool_follows_the_network_level() {

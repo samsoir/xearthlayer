@@ -91,7 +91,9 @@ impl ChunkProvider for ProviderAdapter {
 fn map_provider_error(err: ProviderError) -> ChunkDownloadError {
     match err {
         // Transport failures (connect, send, read) are transient
-        ProviderError::HttpError(msg) => ChunkDownloadError::retryable(msg),
+        ProviderError::HttpError(msg) | ProviderError::Connect(msg) => {
+            ChunkDownloadError::retryable(msg)
+        }
         // No imagery at this position: retrying cannot succeed
         ProviderError::HttpStatus { status: 404, url } => {
             ChunkDownloadError::permanent(format!("HTTP 404 from {}", url))
@@ -281,6 +283,17 @@ mod tests {
         let result = adapter.download_chunk(100, 200, 16).await;
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn test_provider_adapter_connect_failure_is_retryable() {
+        let provider = Arc::new(MockProvider::failing(ProviderError::Connect(
+            "refused".to_string(),
+        )));
+        let adapter = ProviderAdapter::new(provider);
+
+        let err = adapter.download_chunk(100, 200, 16).await.unwrap_err();
+        assert!(err.is_retryable);
     }
 
     #[tokio::test]
