@@ -139,6 +139,8 @@ impl XEarthLayerService {
             demand_http_permits = config.chunk_download_config().http_capacity(),
             idle_connections_per_host =
                 crate::provider::pool_max_idle_per_host(network_level),
+            max_connecting = crate::provider::max_connecting(network_level),
+            connect_timeout_secs = crate::provider::DEFAULT_CONNECT_TIMEOUT_SECS,
             "Network connections"
         );
 
