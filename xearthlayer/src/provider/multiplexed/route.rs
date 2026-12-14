@@ -276,16 +276,32 @@ impl<C> HostRoute<C> {
     fn lease_http2<F>(
         slots: &mut Vec<Slot<C>>,
         next_slot_id: &mut u64,
-        _limits: RouteLimits,
+        limits: RouteLimits,
         open: &F,
     ) -> Result<Lease<C>, ProviderError>
     where
         F: Fn(ConnectionKind) -> Result<Arc<C>, ProviderError>,
     {
-        if slots.is_empty() {
+        if Self::should_grow(slots, limits) {
             slots.push(Slot::open(next_slot_id, open)?);
         }
-        Ok(slots[0].lease())
+        let slot = slots
+            .iter()
+            .min_by_key(|slot| slot.in_flight())
+            .expect("an HTTP/2 host has a connection once should_grow has run");
+        Ok(slot.lease())
+    }
+
+    /// A new connection opens only when every open one is connected and
+    /// carries a full connection's requests, below the cap: one connection
+    /// opening per host at a time, so a burst at a full host cannot start a
+    /// connect per request (the race behind #353, on a smaller scale).
+    fn should_grow(slots: &[Slot<C>], limits: RouteLimits) -> bool {
+        slots.is_empty()
+            || (slots.len() < limits.max_connections
+                && slots.iter().all(|slot| {
+                    slot.connected && slot.in_flight() >= limits.streams_per_connection
+                }))
     }
 
     /// Records what a request learned, and releases its place.
@@ -467,5 +483,106 @@ mod tests {
         let lease = route.lease(|k| opener.open(k)).await.unwrap();
         assert_eq!(lease.kind(), ConnectionKind::Http2);
         assert_eq!(opener.count(ConnectionKind::Http2), 1);
+    }
+
+    /// Leases `n` places on an HTTP/2 route and keeps them.
+    async fn hold(route: &Arc<HostRoute<Fake>>, opener: &Opener, n: usize) -> Vec<Lease<Fake>> {
+        let mut leases = Vec::new();
+        for _ in 0..n {
+            leases.push(route.lease(|k| opener.open(k)).await.unwrap());
+        }
+        leases
+    }
+
+    #[tokio::test]
+    async fn a_connection_fills_before_another_opens() {
+        let route = HostRoute::<Fake>::new(LIMITS); // 2 streams, 3 connections
+        let opener = Opener::default();
+        decide(&route, &opener, Protocol::Http2).await;
+        let mut held = hold(&route, &opener, 3).await; // the third waits on A, which is not connected yet
+        assert_eq!(opener.count(ConnectionKind::Http2), 1);
+        let first = held.remove(0);
+        route.report(first, Outcome::Answered(Protocol::Http2)); // A connected, 2 in flight
+        let _more = hold(&route, &opener, 1).await;
+        assert_eq!(
+            opener.count(ConnectionKind::Http2),
+            2,
+            "A full and connected: B opens"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_burst_at_a_full_host_opens_exactly_one_connection() {
+        let limits = RouteLimits {
+            streams_per_connection: 100,
+            max_connections: 16,
+        };
+        let route = HostRoute::<Fake>::new(limits);
+        let opener = Opener::default();
+        decide(&route, &opener, Protocol::Http2).await;
+        let mut held = hold(&route, &opener, 101).await;
+        route.report(held.remove(0), Outcome::Answered(Protocol::Http2)); // A connected, 100 in flight
+        let _burst = hold(&route, &opener, 1000).await;
+        assert_eq!(
+            opener.count(ConnectionKind::Http2),
+            2,
+            "B opens; the burst waits for it to connect"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_cap_is_never_exceeded() {
+        let limits = RouteLimits {
+            streams_per_connection: 1,
+            max_connections: 3,
+        };
+        let route = HostRoute::<Fake>::new(limits);
+        let opener = Opener::default();
+        decide(&route, &opener, Protocol::Http2).await;
+        let mut held = Vec::new();
+        for _ in 0..50 {
+            let lease = route.lease(|k| opener.open(k)).await.unwrap();
+            // Report on a fresh lease of the same slot to mark it connected, keep the rest.
+            let again = route.lease(|k| opener.open(k)).await.unwrap();
+            route.report(again, Outcome::Answered(Protocol::Http2));
+            held.push(lease);
+        }
+        assert_eq!(opener.count(ConnectionKind::Http2), 3);
+    }
+
+    #[tokio::test]
+    async fn requests_go_to_the_least_busy_connection() {
+        let limits = RouteLimits {
+            streams_per_connection: 2,
+            max_connections: 2,
+        };
+        let route = HostRoute::<Fake>::new(limits);
+        let opener = Opener::default();
+        decide(&route, &opener, Protocol::Http2).await;
+        let mut held = hold(&route, &opener, 3).await;
+        route.report(held.remove(0), Outcome::Answered(Protocol::Http2)); // A: 2 in flight, connected
+        let b = route.lease(|k| opener.open(k)).await.unwrap(); // grows B
+        let next = route.lease(|k| opener.open(k)).await.unwrap();
+        assert_eq!(next.connection(), b.connection(), "B has 1, A has 2");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_lease_releases_its_place() {
+        let limits = RouteLimits {
+            streams_per_connection: 2,
+            max_connections: 2,
+        };
+        let route = HostRoute::<Fake>::new(limits);
+        let opener = Opener::default();
+        decide(&route, &opener, Protocol::Http2).await;
+        let mut held = hold(&route, &opener, 3).await;
+        route.report(held.remove(0), Outcome::Answered(Protocol::Http2)); // A: 2, connected
+        drop(held); // both cancelled: A is empty again
+        let _one = hold(&route, &opener, 2).await;
+        assert_eq!(
+            opener.count(ConnectionKind::Http2),
+            1,
+            "A had room again; no B"
+        );
     }
 }
