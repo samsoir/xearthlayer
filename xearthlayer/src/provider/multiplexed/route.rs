@@ -105,6 +105,7 @@ struct Slot<C> {
     in_flight: Arc<AtomicUsize>,
     failures_in_a_row: u32,
     /// Set by the first report on this connection: until then it is opening.
+    /// Only replacement reads it: a retired slot waits while a live one opens.
     connected: bool,
     /// Replaced by a fresh connection on the next lease.
     retired: bool,
@@ -284,8 +285,12 @@ impl<C> HostRoute<C> {
         F: Fn(ConnectionKind) -> Result<Arc<C>, ProviderError>,
     {
         // A retired connection is replaced by one fresh connection, and only
-        // while no other connection is opening: one opening per host at a time.
-        // Requests already on the retired one keep their own handle to it.
+        // while no live connection is still opening: replacements go one at a
+        // time, so a host failing its connections is not hammered with
+        // reconnects. Requests already on the retired one keep their own
+        // handle to it. Growth, below, is not held back by a connection still
+        // opening, only by load: another connection opens once every live one
+        // has a full load, so a burst spreads as it fills them.
         let mut replaced = false;
         if !slots.iter().any(|slot| !slot.retired && !slot.connected) {
             if let Some(slot) = slots.iter_mut().find(|slot| slot.retired) {
@@ -307,16 +312,22 @@ impl<C> HostRoute<C> {
         Ok(slot.lease())
     }
 
-    /// A new connection opens (besides replacing a retired one) only when every open one is connected and
-    /// carries a full connection's requests, below the cap: one connection
-    /// opening per host at a time, so a burst at a full host cannot start a
-    /// connect per request (the race behind #353, on a smaller scale).
+    /// A new connection opens (besides replacing a retired one) when every
+    /// live connection, still opening or connected, already carries a full
+    /// connection's requests, and the host is below the cap (retired slots
+    /// count, as they are replaced in place). A connection still opening must
+    /// not absorb a whole burst: under real round trips one slow handshake
+    /// queued a cold burst of 1,400 requests inside one connection. A connect
+    /// is still never started per request: at most one per
+    /// `streams_per_connection` requests, bounded by the cap and by #503's
+    /// connect limiter, so a burst of N opens ceil(N / streams) connections.
     fn should_grow(slots: &[Slot<C>], limits: RouteLimits) -> bool {
         slots.is_empty()
             || (slots.len() < limits.max_connections
-                && slots.iter().all(|slot| {
-                    slot.connected && slot.in_flight() >= limits.streams_per_connection
-                }))
+                && slots
+                    .iter()
+                    .filter(|slot| !slot.retired)
+                    .all(|slot| slot.in_flight() >= limits.streams_per_connection))
     }
 
     /// Records what a request learned, and releases its place.
@@ -575,20 +586,40 @@ mod tests {
         let route = HostRoute::<Fake>::new(LIMITS); // 2 streams, 3 connections
         let opener = Opener::default();
         decide(&route, &opener, Protocol::Http2).await;
-        let mut held = hold(&route, &opener, 3).await; // the third waits on A, which is not connected yet
-        assert_eq!(opener.count(ConnectionKind::Http2), 1);
-        let first = held.remove(0);
-        route.report(first, Outcome::Answered(Protocol::Http2)); // A connected, 2 in flight
+        let mut held = hold(&route, &opener, 2).await; // A: 2 in flight
+        assert_eq!(
+            opener.count(ConnectionKind::Http2),
+            1,
+            "A takes a full load"
+        );
+        route.report(held.remove(0), Outcome::Answered(Protocol::Http2)); // A connected, 1 in flight
+        held.extend(hold(&route, &opener, 1).await); // A: 2 again
+        assert_eq!(opener.count(ConnectionKind::Http2), 1, "A had room: no B");
         let _more = hold(&route, &opener, 1).await;
+        assert_eq!(opener.count(ConnectionKind::Http2), 2, "A full: B opens");
+    }
+
+    #[tokio::test]
+    async fn a_connection_still_opening_takes_no_more_than_a_full_load() {
+        let route = HostRoute::<Fake>::new(LIMITS); // 2 streams, 3 connections
+        let opener = Opener::default();
+        decide(&route, &opener, Protocol::Http2).await;
+        let held = hold(&route, &opener, 3).await; // no reports: A is still opening
         assert_eq!(
             opener.count(ConnectionKind::Http2),
             2,
-            "A full and connected: B opens"
+            "A opening and full: B opens"
+        );
+        assert_eq!(held[0].connection(), held[1].connection());
+        assert_ne!(
+            held[2].connection(),
+            held[0].connection(),
+            "the third request goes on B"
         );
     }
 
     #[tokio::test]
-    async fn a_burst_at_a_full_host_opens_exactly_one_connection() {
+    async fn a_burst_opens_a_connection_per_full_load_up_to_the_cap() {
         let limits = RouteLimits {
             streams_per_connection: 100,
             max_connections: 16,
@@ -596,13 +627,17 @@ mod tests {
         let route = HostRoute::<Fake>::new(limits);
         let opener = Opener::default();
         decide(&route, &opener, Protocol::Http2).await;
-        let mut held = hold(&route, &opener, 101).await;
-        route.report(held.remove(0), Outcome::Answered(Protocol::Http2)); // A connected, 100 in flight
-        let _burst = hold(&route, &opener, 1000).await;
+        let _burst = hold(&route, &opener, 1000).await; // no reports: all still opening
         assert_eq!(
             opener.count(ConnectionKind::Http2),
-            2,
-            "B opens; the burst waits for it to connect"
+            10,
+            "one connection per 100 requests, never one per request"
+        );
+        let _more = hold(&route, &opener, 1000).await;
+        assert_eq!(
+            opener.count(ConnectionKind::Http2),
+            16,
+            "the cap, and never more"
         );
     }
 
@@ -615,14 +650,12 @@ mod tests {
         let route = HostRoute::<Fake>::new(limits);
         let opener = Opener::default();
         decide(&route, &opener, Protocol::Http2).await;
-        let mut held = Vec::new();
-        for _ in 0..50 {
-            let lease = route.lease(|k| opener.open(k)).await.unwrap();
-            // Report on a fresh lease of the same slot to mark it connected, keep the rest.
-            let again = route.lease(|k| opener.open(k)).await.unwrap();
-            route.report(again, Outcome::Answered(Protocol::Http2));
-            held.push(lease);
+        let mut held = hold(&route, &opener, 50).await; // all still opening
+        assert_eq!(opener.count(ConnectionKind::Http2), 3);
+        for lease in held.drain(..3) {
+            route.report(lease, Outcome::Answered(Protocol::Http2)); // all three connected
         }
+        held.extend(hold(&route, &opener, 50).await);
         assert_eq!(opener.count(ConnectionKind::Http2), 3);
     }
 
@@ -635,11 +668,15 @@ mod tests {
         let route = HostRoute::<Fake>::new(limits);
         let opener = Opener::default();
         decide(&route, &opener, Protocol::Http2).await;
-        let mut held = hold(&route, &opener, 3).await;
-        route.report(held.remove(0), Outcome::Answered(Protocol::Http2)); // A: 2 in flight, connected
-        let b = route.lease(|k| opener.open(k)).await.unwrap(); // grows B
+        let mut held = hold(&route, &opener, 3).await; // A: 2, B: 1
+        let (a, b) = (Arc::clone(&held[0].conn), Arc::clone(&held[2].conn));
+        assert_ne!(a, b);
         let next = route.lease(|k| opener.open(k)).await.unwrap();
-        assert_eq!(next.connection(), b.connection(), "B has 1, A has 2");
+        assert_eq!(*next.connection(), *b, "B has 1, A has 2");
+        held.drain(..2); // A: 0, B: 2
+        let after = route.lease(|k| opener.open(k)).await.unwrap();
+        assert_eq!(*after.connection(), *a, "A has 0, B has 2");
+        assert_eq!(opener.count(ConnectionKind::Http2), 2);
     }
 
     #[tokio::test]
@@ -651,10 +688,9 @@ mod tests {
         let route = HostRoute::<Fake>::new(limits);
         let opener = Opener::default();
         decide(&route, &opener, Protocol::Http2).await;
-        let mut held = hold(&route, &opener, 3).await;
-        route.report(held.remove(0), Outcome::Answered(Protocol::Http2)); // A: 2, connected
+        let held = hold(&route, &opener, 2).await; // A: 2, full
         drop(held); // both cancelled: A is empty again
-        let _one = hold(&route, &opener, 2).await;
+        let _two = hold(&route, &opener, 2).await;
         assert_eq!(
             opener.count(ConnectionKind::Http2),
             1,
@@ -755,12 +791,11 @@ mod tests {
         let route = HostRoute::<Fake>::new(LIMITS); // 2 streams, 3 connections
         let opener = Opener::default();
         decide(&route, &opener, Protocol::Http2).await;
-        // Slot A, connected and full; slot B grown, connected.
-        let mut held = hold(&route, &opener, 3).await; // two on A, third waits on A
-        route.report(held.remove(0), Outcome::Answered(Protocol::Http2)); // A connected
-        let b_lease = route.lease(|k| opener.open(k)).await.unwrap(); // grows B
+        // Slot A takes a full load, slot B the third request; both connected.
+        let mut held = hold(&route, &opener, 3).await; // A: 2, B: 1
         assert_eq!(opener.count(ConnectionKind::Http2), 2);
-        route.report(b_lease, Outcome::Answered(Protocol::Http2)); // B connected
+        route.report(held.remove(2), Outcome::Answered(Protocol::Http2)); // B connected
+        route.report(held.remove(0), Outcome::Answered(Protocol::Http2)); // A connected
         drop(held);
         // Retire both: four leases (two each) then two more (one each), all
         // reported failed, with no lease in between that could replace a slot.
@@ -788,6 +823,36 @@ mod tests {
             opener.count(ConnectionKind::Http2),
             before + 2,
             "the second replacement opens once the first has connected"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retired_connection_still_counts_toward_the_cap() {
+        let limits = RouteLimits {
+            streams_per_connection: 1,
+            max_connections: 2,
+        };
+        let route = HostRoute::<Fake>::new(limits);
+        let opener = Opener::default();
+        decide(&route, &opener, Protocol::Http2).await;
+        let a = route.lease(|k| opener.open(k)).await.unwrap(); // A: 1, full, still opening
+        let changes = fail_on_next(&route, &opener, 3).await; // B grown, then retired
+        assert_eq!(changes, vec![None, None, Some(RouteChange::Retired)]);
+        assert_eq!(opener.count(ConnectionKind::Http2), 2);
+        let c = route.lease(|k| opener.open(k)).await.unwrap();
+        assert_eq!(
+            opener.count(ConnectionKind::Http2),
+            2,
+            "A full, but A and retired B fill the cap, and B waits while A opens"
+        );
+        assert_eq!(c.connection(), a.connection());
+        drop(c);
+        route.report(a, Outcome::Answered(Protocol::Http2)); // A connected
+        let _d = route.lease(|k| opener.open(k)).await.unwrap();
+        assert_eq!(
+            opener.count(ConnectionKind::Http2),
+            3,
+            "B is replaced in place once nothing is opening"
         );
     }
 
