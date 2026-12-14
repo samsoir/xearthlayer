@@ -119,7 +119,7 @@ type = usgs
 - **Bing Maps** - Recommended for general use due to reliability and global coverage.
 - **GO2** - Recommended for most users, the same Google tile servers.
 - **Google official API** - Strict rate limits (15,000 requests/day). With 256 chunks per tile, allows ~58 tiles/day.
-- **Apple Maps** - Automatically acquires access tokens via DuckDuckGo's MapKit integration. Tokens refresh automatically on authentication errors.
+- **Apple Maps** - Automatically acquires access tokens via DuckDuckGo's MapKit integration. Tokens are renewed before they expire and again on an authentication error.
 - **ArcGIS** - ESRI's World Imagery service, good global coverage with no authentication required.
 - **MapBox** - Requires a free account at mapbox.com. Free tier includes 200,000 tile requests/month.
 - **USGS** - Excellent quality orthoimagery for the United States only. Will fail for non-US locations.

@@ -1,25 +1,34 @@
 //! Apple Maps satellite imagery provider.
 //!
-//! Provides access to Apple Maps satellite imagery via their MapKit JS API.
-//! Uses DuckDuckGo's map integration to obtain access tokens.
+//! Provides access to Apple Maps satellite imagery from the MapKit JS
+//! service. DuckDuckGo's map integration supplies the token that opens
+//! Apple's bootstrap, which gives the access key.
 //!
-//! # URL Pattern
+//! # Hosts
+//!
+//! Tiles come from `gspe11-ssl.ls.apple.com` (Apple's CDN, HTTP/2) first.
+//! `sat-cdn.apple-mapkit.com` (the MapKit JS host the bootstrap names,
+//! HTTP/1.1) is the fallback, used once gspe11 refuses a fresh key that
+//! sat-cdn accepts. gspe11 is tried again after 1, 2, 4 ... 64 minutes.
+//! One key serves both hosts. sat-cdn URLs look like:
 //!
 //! `https://sat-cdn.apple-mapkit.com/tile?style=7&size=1&scale=1&z={zoom}&x={col}&y={row}&v={version}&accessKey={token}`
 //!
 //! - `style=7` - Satellite imagery
 //! - `size=1` and `scale=1` - Standard tile size
-//! - `v` - API version number
-//! - `accessKey` - Dynamic access token
+//! - `v` - Tile version number
+//! - `accessKey` - Dynamic access key
 //!
-//! # Token Acquisition
+//! # Key Acquisition
 //!
-//! Tokens are obtained through a two-step process:
+//! The key is obtained in three steps:
 //! 1. Fetch a bearer token from DuckDuckGo's local.js endpoint
 //! 2. Use that to authenticate with Apple's MapKit bootstrap API
-//! 3. Extract the access key and version from the satellite tile source
+//! 3. Extract the access key, version, host and `expiresInSeconds` from the
+//!    satellite tile source
 //!
-//! Tokens may expire, requiring automatic refresh on 400/403/410 responses.
+//! The key is refreshed at four fifths of its lifetime, ahead of expiry, and
+//! again on a 400/403/410 response.
 //!
 //! # Coordinate System
 //!
