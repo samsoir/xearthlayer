@@ -1547,7 +1547,7 @@ mod tests {
         assert!(ConfigKey::all().contains(&ConfigKey::NetworkConnections));
         let mut config = ConfigFile::default();
         assert_eq!(ConfigKey::NetworkConnections.get(&config), "high");
-        for value in ["max", "low", "high"] {
+        for value in ["max", "low", "medium", "high"] {
             ConfigKey::NetworkConnections
                 .set(&mut config, value)
                 .unwrap();
@@ -1558,7 +1558,7 @@ mod tests {
             .unwrap();
         assert_eq!(config.network.connections, NetworkLevel::Low);
         assert!(ConfigKey::NetworkConnections
-            .set(&mut config, "medium")
+            .set(&mut config, "turbo")
             .is_err());
         assert_eq!(
             config.network.connections,

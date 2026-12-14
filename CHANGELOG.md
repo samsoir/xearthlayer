@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+#### Network
+
+- **Lower connection levels, and a new `medium` level** ([#353](https://github.com/samsoir/xearthlayer/issues/353)): `network.connections` has four levels now. `high` (still the default) opens 75% of `max`, the new `medium` 50% and `low` 25%, where 0.5.1 opened 80% at `high` and 65% at `low`. For the imagery X-Plane is waiting on that is 768, 512 and 256 requests in flight, and as many again for prefetch. @Fshrink's internet provider box dropped the whole network at `high` within a minute of a scene load, while `low` in 0.5.1 still opened 666 connections; with a test build limited to 256 the same scene loaded in about six minutes with no failed downloads and the network stayed up, so `low` now opens 256. **After upgrading, `high` opens a quarter fewer connections than `max` rather than a fifth fewer, and `low` opens far fewer than before**; to keep the old limits, choose `max`. `xearthlayer setup` now says, before it asks, that a network dropping out while XEarthLayer downloads is what this setting fixes, and how to change it later. See [Configuration](docs/configuration.md#if-your-network-drops-out). Thanks to @Fshrink for the test runs.
+
 ## [0.5.1] - 2026-12-04
 
 ### Added

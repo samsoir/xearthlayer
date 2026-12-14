@@ -661,13 +661,13 @@ mod tests {
         assert_eq!(
             RuntimeBuilder::lane_sizing(builder.capacity_share, builder.network_level)
                 .prefetch_http_permits,
-            820
+            768
         );
         let builder = builder.with_network_level(NetworkLevel::Low);
         assert_eq!(
             RuntimeBuilder::lane_sizing(builder.capacity_share, builder.network_level)
                 .prefetch_http_permits,
-            666
+            256
         );
     }
 
