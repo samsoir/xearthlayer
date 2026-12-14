@@ -150,15 +150,11 @@ impl MultiPartDownloader {
 
         // Query sizes in parallel using threads
         let urls = state.urls.clone();
-        let timeout = self.downloader.timeout;
-
         let handles: Vec<_> = urls
             .into_iter()
             .map(|url| {
-                thread::spawn(move || {
-                    let downloader = HttpDownloader::with_timeout(timeout);
-                    downloader.get_file_size(&url)
-                })
+                let downloader = self.downloader.clone();
+                thread::spawn(move || downloader.get_file_size(&url))
             })
             .collect();
 
@@ -244,7 +240,7 @@ impl MultiPartDownloader {
             let counters = Arc::clone(&counters);
             let semaphore = Arc::clone(&semaphore);
             let should_abort = Arc::clone(&should_abort);
-            let timeout = self.downloader.timeout;
+            let downloader = self.downloader.clone();
             let tx = result_tx.clone();
 
             let handle = thread::spawn(move || {
@@ -254,7 +250,7 @@ impl MultiPartDownloader {
                     checksum,
                     dest,
                     filename,
-                    timeout,
+                    downloader,
                     counters,
                     semaphore,
                     should_abort,
@@ -398,7 +394,7 @@ fn run_part_worker(
     checksum: String,
     dest: std::path::PathBuf,
     filename: String,
-    timeout: Duration,
+    downloader: HttpDownloader,
     counters: Arc<ProgressCounters>,
     semaphore: Arc<CountingSemaphore>,
     should_abort: Arc<AtomicBool>,
@@ -448,8 +444,6 @@ fn run_part_worker(
             std::fs::remove_file(&dest).ok();
             return WorkerOutcome::Aborted;
         }
-
-        let downloader = HttpDownloader::with_timeout(timeout);
 
         // Per-download progress callback updates the shared counter.
         let counters_clone = Arc::clone(&counters);
@@ -675,7 +669,7 @@ mod tests {
             "0".repeat(64),
             dest.clone(),
             "p.aa".to_string(),
-            Duration::from_secs(30),
+            HttpDownloader::with_timeout(Duration::from_secs(30)),
             Arc::clone(&counters),
             Arc::new(CountingSemaphore::new(1)),
             should_abort,

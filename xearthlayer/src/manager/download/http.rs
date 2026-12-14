@@ -28,7 +28,13 @@ const BUFFER_SIZE: usize = 64 * 1024;
 /// - Range requests for resuming downloads
 /// - SHA-256 checksum verification
 /// - Progress reporting
-#[derive(Debug)]
+///
+/// Package downloads share one client across every part worker, so parts to
+/// one host share one HTTP/2 connection where the host offers it (GitHub's
+/// release hosts do). When parallel parts race to connect, hyper keeps the
+/// first connection that agrees on HTTP/2 and cancels the others after
+/// their handshake; parts in flight still follow `network.connections`.
+#[derive(Debug, Clone)]
 pub struct HttpDownloader {
     client: Client,
     pub(crate) timeout: Duration,
@@ -41,23 +47,31 @@ impl Default for HttpDownloader {
 }
 
 impl HttpDownloader {
+    /// The settings of the package client: the timeout and adaptive HTTP/2
+    /// flow control, which grows the window to the link's bandwidth times
+    /// its delay so parts sharing a connection are not capped on a long path.
+    pub fn client_builder(timeout: Duration) -> reqwest::blocking::ClientBuilder {
+        Client::builder()
+            .timeout(timeout)
+            .http2_adaptive_window(true)
+    }
+
+    /// A downloader over `client`. For tests that trust a loopback server's
+    /// certificate and for the HTTP/1.1 baseline measurement; the
+    /// application builds through `new` and `with_timeout`.
+    #[doc(hidden)]
+    pub fn from_client(client: Client, timeout: Duration) -> Self {
+        Self { client, timeout }
+    }
+
     /// Create a new HTTP downloader with default settings.
     pub fn new() -> Self {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
-            .build()
-            .expect("Failed to create HTTP client");
-
-        Self {
-            client,
-            timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
-        }
+        Self::with_timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
     }
 
     /// Create a new HTTP downloader with custom timeout.
     pub fn with_timeout(timeout: Duration) -> Self {
-        let client = Client::builder()
-            .timeout(timeout)
+        let client = Self::client_builder(timeout)
             .build()
             .expect("Failed to create HTTP client");
 
