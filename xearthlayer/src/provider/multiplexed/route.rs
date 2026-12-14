@@ -164,6 +164,7 @@ impl<C> Lease<C> {
         &self.conn
     }
 
+    #[cfg(test)]
     pub(crate) fn kind(&self) -> ConnectionKind {
         match self.ticket {
             Ticket::Probe => ConnectionKind::Probe,
