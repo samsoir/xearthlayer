@@ -57,6 +57,25 @@ struct Figures {
     chunks_per_sec: f64,
     p95_ms: u128,
     peak_sockets: usize,
+    /// Established or opening when the run began: 0 unless the previous
+    /// client's sockets outlived the wait in [`settle`].
+    sockets_at_start: usize,
+}
+
+/// Waits until this process holds no established or opening socket, at
+/// most 30 s, and returns how many are left. A dropped reqwest client's pool,
+/// with every idle socket in it, lives on while a background connect it
+/// started is still running: after the HTTP/1.1 client, 770 sockets stayed
+/// established for 3.7 s and the next client was charged with them.
+async fn settle() -> usize {
+    let start = Instant::now();
+    loop {
+        let n = sockets::own().total();
+        if n == 0 || start.elapsed() >= Duration::from_secs(30) {
+            return n;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 fn start_sampler(stop: Arc<AtomicBool>) -> std::thread::JoinHandle<usize> {
@@ -80,6 +99,7 @@ async fn measure<P: AsyncProvider + Send + Sync + 'static>(
     work: Vec<(u32, u32)>,
     concurrency: usize,
 ) -> Figures {
+    let sockets_at_start = settle().await;
     let stop = Arc::new(AtomicBool::new(false));
     let sampler = start_sampler(Arc::clone(&stop));
     let queue = Arc::new(Mutex::new(work));
@@ -140,6 +160,7 @@ async fn measure<P: AsyncProvider + Send + Sync + 'static>(
         chunks_per_sec: ok as f64 / secs,
         p95_ms: p95(l),
         peak_sockets: sampler.join().unwrap(),
+        sockets_at_start,
     }
 }
 
@@ -178,12 +199,14 @@ async fn old_client_against_new_on_real_providers() {
     let providers = std::env::var("XEL_REAL_PROVIDERS").unwrap_or_else(|_| "bing,go2,usgs".into());
     let levels = std::env::var("XEL_REAL_LEVELS").unwrap_or_else(|_| "low,high".into());
     let mut offset = 0;
+    let mut pair = 0;
     let mut misses = Vec::new();
     for provider in providers.split(',') {
         for level_name in levels.split(',') {
             let l = level(level_name);
             // Alternate which client goes first.
-            let first_http1 = offset % 2 == 0;
+            let first_http1 = pair % 2 == 0;
+            pair += 1;
             let a = run_provider(provider, l, first_http1, offset).await;
             offset += 1;
             let b = run_provider(provider, l, !first_http1, offset).await;
@@ -204,6 +227,137 @@ async fn old_client_against_new_on_real_providers() {
     assert!(misses.is_empty(), "missed: {misses:?}");
 }
 
+/// A remote address from `/proc/net/tcp` hex, readable for IPv4.
+fn remote_name(hex: &str) -> String {
+    let (addr, port) = hex.split_once(':').unwrap_or((hex, "0"));
+    let port = u16::from_str_radix(port, 16).unwrap_or(0);
+    if addr.len() == 8 {
+        let n = u32::from_str_radix(addr, 16).unwrap_or(0).to_le_bytes();
+        format!("{}.{}.{}.{}:{port}", n[0], n[1], n[2], n[3])
+    } else {
+        format!("[{addr}]:{port}")
+    }
+}
+
+/// What the diagnostic sampler saw: the peak, grouped by remote address,
+/// and every distinct connection (local address) seen during the run.
+#[derive(Default)]
+struct SocketView {
+    peak: usize,
+    peak_by_remote: HashMap<String, usize>,
+    distinct: std::collections::HashSet<(String, String)>,
+}
+
+fn start_diag_sampler(stop: Arc<AtomicBool>) -> std::thread::JoinHandle<SocketView> {
+    std::thread::spawn(move || {
+        let mut view = SocketView::default();
+        while !stop.load(Ordering::Relaxed) {
+            let now = sockets::own_connections();
+            if now.len() > view.peak {
+                view.peak = now.len();
+                view.peak_by_remote.clear();
+                for (_, remote) in &now {
+                    *view.peak_by_remote.entry(remote_name(remote)).or_default() += 1;
+                }
+            }
+            view.distinct.extend(now);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        view
+    })
+}
+
+/// One provider run with the socket view and the host's protocol after it.
+async fn diag_run(name: &str, level: NetworkLevel, http1: bool, offset: u32) {
+    let c = client(level, http1);
+    let probe_url = match name {
+        "usgs" => "https://basemap.nationalmap.gov/x",
+        _ => "https://ecn.t0.tiles.virtualearth.net/x",
+    };
+    let before = sockets::own_connections().len();
+    let stop = Arc::new(AtomicBool::new(false));
+    let sampler = start_diag_sampler(Arc::clone(&stop));
+    let concurrency = 2 * level.scale(1024);
+    let work = chunks(name, offset);
+    let figures = match name {
+        "usgs" => {
+            measure(
+                Arc::new(AsyncUsgsProvider::new(c.clone())),
+                work,
+                concurrency,
+            )
+            .await
+        }
+        _ => {
+            measure(
+                Arc::new(AsyncBingMapsProvider::new(c.clone())),
+                work,
+                concurrency,
+            )
+            .await
+        }
+    };
+    stop.store(true, Ordering::Relaxed);
+    let view = sampler.join().unwrap();
+    let label = if http1 { "old" } else { "new" };
+    eprintln!(
+        "{name} {label}: {figures:?}\n  sockets before {before}, peak {}, distinct {}, protocol {:?}",
+        view.peak,
+        view.distinct.len(),
+        c.protocol(probe_url)
+    );
+    let mut by_remote: Vec<_> = view.peak_by_remote.into_iter().collect();
+    by_remote.sort_by_key(|r| std::cmp::Reverse(r.1));
+    for (remote, n) in by_remote.iter().take(8) {
+        eprintln!("  at peak: {n:>5} to {remote}");
+    }
+}
+
+/// Diagnostics for the new client's socket count through a provider: one
+/// provider (`XEL_DIAG_PROVIDER`, bing or usgs) at one level
+/// (`XEL_DIAG_LEVEL`), the new client alone unless `XEL_DIAG_OLD_FIRST=1`,
+/// which runs the old client first in the same runtime. Tracing follows
+/// `RUST_LOG` (route changes are `xearthlayer::provider` info, hyper-util
+/// logs each connect at debug).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn diagnose_new_client_sockets() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("xearthlayer::provider=info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
+    sockets::raise_fd_limit();
+    let provider = std::env::var("XEL_DIAG_PROVIDER").unwrap_or_else(|_| "bing".into());
+    let l = level(&std::env::var("XEL_DIAG_LEVEL").unwrap_or_else(|_| "high".into()));
+    let old_first = std::env::var("XEL_DIAG_OLD_FIRST").is_ok_and(|v| v == "1");
+    let offset = std::env::var("XEL_DIAG_OFFSET")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    if old_first {
+        diag_run(&provider, l, true, offset).await;
+        if std::env::var("XEL_DIAG_DECAY").is_ok_and(|v| v == "1") {
+            // How long the dropped old client's sockets stay established.
+            let start = Instant::now();
+            let mut last = usize::MAX;
+            while start.elapsed() < Duration::from_secs(30) {
+                let n = sockets::own_connections().len();
+                if n != last && (last == usize::MAX || n * 10 < last * 9 || n == 0) {
+                    eprintln!("  decay: {n} at {} ms", start.elapsed().as_millis());
+                    last = n;
+                }
+                if n == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+    diag_run(&provider, l, false, offset + 1).await;
+}
+
 /// One GO2 run over `scheme`, fetched directly: URLs as `Go2Provider` builds
 /// them. Returns the figures, the protocol recorded and a digest per chunk.
 async fn go2_run(
@@ -214,6 +368,7 @@ async fn go2_run(
 ) -> (Figures, String, HashMap<(u32, u32), [u8; 32]>) {
     let c = Arc::new(client(level, http1));
     let concurrency = 2 * level.scale(1024);
+    let sockets_at_start = settle().await;
     let stop = Arc::new(AtomicBool::new(false));
     let sampler = start_sampler(Arc::clone(&stop));
     let queue = Arc::new(Mutex::new(chunks("go2", offset)));
@@ -289,6 +444,7 @@ async fn go2_run(
         chunks_per_sec: ok as f64 / secs,
         p95_ms: p95(l),
         peak_sockets: sampler.join().unwrap(),
+        sockets_at_start,
     };
     let digests = digests.lock().unwrap().clone();
     (figures, protocol, digests)

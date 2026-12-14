@@ -104,3 +104,28 @@ pub fn raise_fd_limit() {
         }
     }
 }
+
+/// This process's own sockets in `ESTABLISHED` or `SYN_SENT`, as (local,
+/// remote) address pairs in `/proc/net` hex: which hosts and how many
+/// distinct connections.
+pub fn own_connections() -> Vec<(String, String)> {
+    let inodes: HashSet<String> = std::fs::read_dir("/proc/self/fd")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+        .filter_map(|link| {
+            link.to_str()
+                .and_then(|s| s.strip_prefix("socket:["))
+                .and_then(|s| s.strip_suffix(']'))
+                .map(str::to_string)
+        })
+        .collect();
+    let mut rows = HashMap::new();
+    for (local, remote, state, inode) in table_rows() {
+        if inodes.contains(&inode) && (state == SYN_SENT || state == ESTABLISHED) {
+            rows.insert(local, remote);
+        }
+    }
+    rows.into_iter().collect()
+}
