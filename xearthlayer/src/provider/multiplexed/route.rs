@@ -282,24 +282,31 @@ impl<C> HostRoute<C> {
     where
         F: Fn(ConnectionKind) -> Result<Arc<C>, ProviderError>,
     {
+        // A retired connection is replaced by one fresh connection, and only
+        // while no other connection is opening: one opening per host at a time.
+        // Requests already on the retired one keep their own handle to it.
         let mut replaced = false;
-        for slot in slots.iter_mut().filter(|slot| slot.retired) {
-            // Requests already on the retired connection keep their own
-            // handle to it and finish or time out there.
-            *slot = Slot::open(next_slot_id, open)?;
-            replaced = true;
+        if !slots.iter().any(|slot| !slot.retired && !slot.connected) {
+            if let Some(slot) = slots.iter_mut().find(|slot| slot.retired) {
+                *slot = Slot::open(next_slot_id, open)?;
+                replaced = true;
+            }
         }
         if !replaced && Self::should_grow(slots, limits) {
             slots.push(Slot::open(next_slot_id, open)?);
         }
         let slot = slots
             .iter()
+            .filter(|slot| !slot.retired)
             .min_by_key(|slot| slot.in_flight())
-            .expect("an HTTP/2 host has a connection once should_grow has run");
+            .expect(
+                "when every slot is retired none is opening, so one was replaced; \
+                 otherwise a live slot exists",
+            );
         Ok(slot.lease())
     }
 
-    /// A new connection opens only when every open one is connected and
+    /// A new connection opens (besides replacing a retired one) only when every open one is connected and
     /// carries a full connection's requests, below the cap: one connection
     /// opening per host at a time, so a burst at a full host cannot start a
     /// connect per request (the race behind #353, on a smaller scale).
@@ -707,5 +714,61 @@ mod tests {
         let late = route.lease(|k| opener.open(k)).await.unwrap(); // on A
         fail_on_next(&route, &opener, 3).await; // A retired
         assert_eq!(route.report(late, Outcome::Failed), None);
+    }
+
+    #[tokio::test]
+    async fn retired_connections_are_replaced_one_at_a_time() {
+        let route = HostRoute::<Fake>::new(LIMITS); // 2 streams, 3 connections
+        let opener = Opener::default();
+        decide(&route, &opener, Protocol::Http2).await;
+        // Slot A, connected and full; slot B grown, connected.
+        let mut held = hold(&route, &opener, 3).await; // two on A, third waits on A
+        route.report(held.remove(0), Outcome::Answered(Protocol::Http2)); // A connected
+        let b_lease = route.lease(|k| opener.open(k)).await.unwrap(); // grows B
+        assert_eq!(opener.count(ConnectionKind::Http2), 2);
+        route.report(b_lease, Outcome::Answered(Protocol::Http2)); // B connected
+        drop(held);
+        // Retire both: four leases (two each) then two more (one each), all
+        // reported failed, with no lease in between that could replace a slot.
+        let mut retired = 0;
+        for n in [4, 2] {
+            for lease in hold(&route, &opener, n).await {
+                if route.report(lease, Outcome::Failed) == Some(RouteChange::Retired) {
+                    retired += 1;
+                }
+            }
+        }
+        assert_eq!(retired, 2, "both slots retired");
+        let before = opener.count(ConnectionKind::Http2);
+        let first = route.lease(|k| opener.open(k)).await.unwrap();
+        let second = route.lease(|k| opener.open(k)).await.unwrap();
+        assert_eq!(
+            opener.count(ConnectionKind::Http2),
+            before + 1,
+            "one replacement opens while it is still connecting"
+        );
+        drop(second);
+        route.report(first, Outcome::Answered(Protocol::Http2)); // replacement connected
+        let _third = route.lease(|k| opener.open(k)).await.unwrap();
+        assert_eq!(
+            opener.count(ConnectionKind::Http2),
+            before + 2,
+            "the second replacement opens once the first has connected"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_between_retirements_keeps_the_host_on_http2() {
+        let route = HostRoute::<Fake>::new(LIMITS);
+        let opener = Opener::default();
+        decide(&route, &opener, Protocol::Http2).await;
+        fail_on_next(&route, &opener, 3).await;
+        fail_on_next(&route, &opener, 3).await;
+        let lease = route.lease(|k| opener.open(k)).await.unwrap();
+        route.report(lease, Outcome::Answered(Protocol::Http2));
+        let mut changes = fail_on_next(&route, &opener, 3).await;
+        changes.extend(fail_on_next(&route, &opener, 3).await);
+        assert!(!changes.contains(&Some(RouteChange::Reprobing)));
+        assert_eq!(route.protocol(), Some(Protocol::Http2));
     }
 }
