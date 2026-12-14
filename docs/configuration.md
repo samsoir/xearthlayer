@@ -546,6 +546,8 @@ Every one of those connections is an entry in your router's connection table. Ne
 | Package part downloads (`packages.concurrent_downloads` = 5) | 5 | 4 | 3 | 2 |
 | Package part downloads (`packages.concurrent_downloads` = 10) | 10 | 8 | 5 | 3 |
 
+A level sets how many image requests XEarthLayer has in flight, so it sets how much of a shared connection it uses. How those requests travel is chosen per server: servers that speak HTTP/2 (Bing, Google, Mapbox and USGS today) carry up to 100 requests on each connection, so even `max` opens about 21 connections per server, while Apple, ArcGIS and GO2, which answer HTTP/1.1, take one connection per request as before. If your network drops out on a provider that speaks HTTP/2 at `high`, try `medium`; on Apple, ArcGIS or GO2, `low` is the setting that helps most.
+
 It does not change how much of your CPU or disk XEarthLayer uses, only how many connections it opens.
 
 #### Choosing a level
