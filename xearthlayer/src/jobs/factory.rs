@@ -21,7 +21,7 @@
 //!
 //! // Use factory to create jobs without knowing dependency details
 //! // All jobs share the same HTTP semaphore for concurrency control
-//! let job = factory.create_job(tile, Priority::PREFETCH);
+//! let job = factory.create_job(tile, Priority::PREFETCH, None);
 //! ```
 
 use crate::coord::TileCoord;
@@ -52,11 +52,19 @@ pub trait DdsJobFactory: Send + Sync + 'static {
     ///
     /// * `tile` - The tile coordinates to generate
     /// * `priority` - Priority for the job (affects scheduling order)
+    /// * `deadline` - When the requester stops waiting, for a tile X-Plane
+    ///   waits for (`JobRequest::deadline`); its stalled chunk downloads
+    ///   are hedged while it is ahead (#491)
     ///
     /// # Returns
     ///
     /// A boxed Job that can be submitted to the executor.
-    fn create_job(&self, tile: TileCoord, priority: Priority) -> Box<dyn Job>;
+    fn create_job(
+        &self,
+        tile: TileCoord,
+        priority: Priority,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Box<dyn Job>;
 }
 
 /// Default factory implementation that creates `DdsGenerateJob` instances.
@@ -215,8 +223,13 @@ where
     D: DiskCache,
     X: BlockingExecutor,
 {
-    fn create_job(&self, tile: TileCoord, priority: Priority) -> Box<dyn Job> {
-        let job = DdsGenerateJob::new(
+    fn create_job(
+        &self,
+        tile: TileCoord,
+        priority: Priority,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Box<dyn Job> {
+        let mut job = DdsGenerateJob::new(
             tile,
             priority,
             Arc::clone(&self.provider),
@@ -227,6 +240,9 @@ where
             Arc::clone(&self.executor),
             self.download_config.clone(), // Clone shares the Arc<Semaphore>
         );
+        if let Some(deadline) = deadline {
+            job = job.with_deadline(deadline);
+        }
         if self.probe_cache {
             Box::new(job.with_cache_probe())
         } else {
@@ -294,7 +310,12 @@ mod tests {
     }
 
     impl DdsJobFactory for MockDdsJobFactory {
-        fn create_job(&self, tile: TileCoord, priority: Priority) -> Box<dyn Job> {
+        fn create_job(
+            &self,
+            tile: TileCoord,
+            priority: Priority,
+            _deadline: Option<tokio::time::Instant>,
+        ) -> Box<dyn Job> {
             self.jobs_created
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::new(MockJob {
@@ -317,7 +338,7 @@ mod tests {
             zoom: 14,
         };
 
-        let job = factory.create_job(tile, Priority::PREFETCH);
+        let job = factory.create_job(tile, Priority::PREFETCH, None);
 
         assert_eq!(job.name(), "MockDdsGenerate");
         assert_eq!(job.priority(), Priority::PREFETCH);
@@ -334,7 +355,7 @@ mod tests {
                 col: i * 2,
                 zoom: 14,
             };
-            factory.create_job(tile, Priority::PREFETCH);
+            factory.create_job(tile, Priority::PREFETCH, None);
         }
 
         assert_eq!(factory.jobs_created(), 10);
@@ -350,7 +371,7 @@ mod tests {
             zoom: 16,
         };
 
-        let job = factory.create_job(tile, Priority::ON_DEMAND);
+        let job = factory.create_job(tile, Priority::ON_DEMAND, None);
 
         let id = job.id();
         assert!(id.as_str().contains("12345"), "Job ID should contain row");
@@ -368,13 +389,13 @@ mod tests {
             zoom: 10,
         };
 
-        let prefetch_job = factory.create_job(tile, Priority::PREFETCH);
+        let prefetch_job = factory.create_job(tile, Priority::PREFETCH, None);
         assert_eq!(prefetch_job.priority(), Priority::PREFETCH);
 
-        let on_demand_job = factory.create_job(tile, Priority::ON_DEMAND);
+        let on_demand_job = factory.create_job(tile, Priority::ON_DEMAND, None);
         assert_eq!(on_demand_job.priority(), Priority::ON_DEMAND);
 
-        let housekeeping_job = factory.create_job(tile, Priority::HOUSEKEEPING);
+        let housekeeping_job = factory.create_job(tile, Priority::HOUSEKEEPING, None);
         assert_eq!(housekeeping_job.priority(), Priority::HOUSEKEEPING);
     }
 }

@@ -1414,6 +1414,7 @@ mod tests {
             &self,
             tile: TileCoord,
             cancellation: CancellationToken,
+            deadline: tokio::time::Instant,
         ) -> oneshot::Receiver<DdsResponse> {
             let (tx, rx) = oneshot::channel();
             let request = JobRequest {
@@ -1423,6 +1424,7 @@ mod tests {
                 response_tx: Some(tx),
                 origin: RequestOrigin::Fuse,
                 created: std::time::Instant::now(),
+                deadline: Some(deadline),
             };
             let _ = self.tx.try_send(request);
             rx
@@ -1443,6 +1445,7 @@ mod tests {
                 response_tx: Some(tx),
                 origin,
                 created: std::time::Instant::now(),
+                deadline: None,
             };
             let _ = self.tx.try_send(request);
             rx
@@ -1725,6 +1728,7 @@ mod tests {
             &self,
             _tile: TileCoord,
             _cancellation: CancellationToken,
+            _deadline: tokio::time::Instant,
         ) -> oneshot::Receiver<DdsResponse> {
             self.requests
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1743,7 +1747,7 @@ mod tests {
             _origin: RequestOrigin,
             cancellation: CancellationToken,
         ) -> oneshot::Receiver<DdsResponse> {
-            self.request_dds(tile, cancellation)
+            self.request_dds(tile, cancellation, tokio::time::Instant::now())
         }
 
         fn is_connected(&self) -> bool {
@@ -3351,6 +3355,47 @@ mod tests {
             reply.flags, 0,
             "real passthrough files should have default flags (no DIRECT_IO)"
         );
+    }
+
+    /// #491: FUSE gives the job the instant it stops waiting, and stops
+    /// waiting at that same instant: the placeholder, and a cancel.
+    #[tokio::test(start_paused = true)]
+    async fn the_fuse_wait_and_the_job_share_one_deadline() {
+        let temp = TempDir::new().unwrap();
+        let index = OrthoUnionIndexBuilder::new()
+            .add_package(create_test_package(&temp, "na"))
+            .build()
+            .unwrap();
+        let (client, mut rx) = MockDdsClient::new();
+        let fs = Fuse3OrthoUnionFS::new(index, client as Arc<dyn DdsClient>, 1024)
+            .with_timeout(Duration::from_secs(7));
+
+        // Stand in for an executor that never answers; hand the request back.
+        let (back, request) = oneshot::channel();
+        tokio::spawn(async move {
+            let _ = back.send(rx.recv().await.expect("FUSE submits a request"));
+        });
+        let tile = crate::coord::to_tile_coords(33.5, -118.5, 12).unwrap();
+        let coords = crate::fuse::DdsFilename {
+            row: tile.row * 16,
+            col: tile.col * 16,
+            zoom: tile.zoom + 4,
+            map_type: "BI".to_string(),
+            kind: crate::fuse::TextureKind::Ortho,
+        };
+        let start = tokio::time::Instant::now();
+
+        let _ = fs.request_dds_impl(&coords).await;
+
+        let waited = start.elapsed();
+        let request = request.await.unwrap();
+        assert_eq!(request.deadline, Some(start + Duration::from_secs(7)));
+        assert_eq!(
+            waited,
+            Duration::from_secs(7),
+            "the wait ends at the deadline"
+        );
+        assert!(request.cancellation.is_cancelled(), "and the job is killed");
     }
 
     // ─────────────────────────────────────────────────────────────────────────

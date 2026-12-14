@@ -1023,6 +1023,28 @@ handling stays with the executor's retries; the client only retires connections
 that keep failing and falls back to HTTP/1.1 for a host whose HTTP/2 path is
 broken.
 
+**A stalled demand chunk is hedged (#491).** A tile X-Plane waits for is
+served as the magenta placeholder after `generation.timeout`, and each chunk
+request may run for `request_timeout_secs`, both 10 s by default: one stalled
+request in 256 used the tile's whole budget, and its retry began after the
+placeholder. So the FUSE handler computes one deadline, `now +
+generation_timeout`, waits on it (`timeout_at`) and passes it down
+(`DdsClient::request_dds`, `JobRequest::deadline`, `DdsJobFactory::create_job`,
+`DdsGenerateJob::with_deadline`, `DownloadChunksTask::with_deadline`). Each
+attempt at a chunk of such a tile asks `hedge_delay(remaining)`
+(`tasks/download_chunks.rs`): with `remaining` the time to the deadline when
+the attempt starts, a request still running after `remaining / 3` gets a second
+request beside it, if that leaves the hedge at least `MIN_HEDGE_WINDOW` (1 s)
+before the deadline. The hedge waits for an HTTP permit like any request (a
+hedge that skipped when permits were taken would almost never fire during a
+scene load, when stalls cost most), the first usable answer wins and the other
+is dropped, and only the winner reaches the chunk cache. The first request is
+never cut short, so a chunk that is slow but arriving is kept, unlike a shorter
+first attempt. A hedge is not a retry: `max_retries` still caps attempts (so at
+most twice as many requests), `request_timeout_secs` still caps each request,
+and a killed job drops both requests (#300). Prefetch, prewarm and manual
+requests carry no deadline and never hedge; past the deadline nothing hedges.
+
 **Admission gate.** `ExecutorConfig::admission_gate` is an optional
 `watch::Receiver<bool>`. While it reads `true`, the executor admits no queued
 job: new submissions go to `waiting_for_permit` and stay there. Jobs already

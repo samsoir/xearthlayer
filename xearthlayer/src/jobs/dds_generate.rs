@@ -85,6 +85,10 @@ where
     /// Prepend a cache re-check so a tile cached since queueing is skipped
     /// (prefetch lane only, #296)
     probe_cache: bool,
+
+    /// When X-Plane stops waiting for the tile, on the demand lane; the
+    /// download hedges stalled chunks while it is ahead (#491)
+    deadline: Option<tokio::time::Instant>,
 }
 
 impl<P, E, M, DD, D, X> DdsGenerateJob<P, E, M, DD, D, X>
@@ -134,6 +138,7 @@ where
             executor,
             download_config,
             probe_cache: false,
+            deadline: None,
         }
     }
 
@@ -141,6 +146,13 @@ where
     /// tile is already cached by the time the job is admitted.
     pub fn with_cache_probe(mut self) -> Self {
         self.probe_cache = true;
+        self
+    }
+
+    /// Hedges the tile's stalled chunk downloads while `deadline`, when
+    /// X-Plane stops waiting for it, is ahead (#491).
+    pub fn with_deadline(mut self, deadline: tokio::time::Instant) -> Self {
+        self.deadline = Some(deadline);
         self
     }
 
@@ -191,13 +203,17 @@ where
                 Arc::clone(&self.dds_disk_cache),
             )));
         }
+        let mut download = DownloadChunksTask::with_config(
+            self.tile,
+            Arc::clone(&self.provider),
+            Arc::clone(&self.disk_cache),
+            self.download_config.clone(),
+        );
+        if let Some(deadline) = self.deadline {
+            download = download.with_deadline(deadline);
+        }
         tasks.extend([
-            Box::new(DownloadChunksTask::with_config(
-                self.tile,
-                Arc::clone(&self.provider),
-                Arc::clone(&self.disk_cache),
-                self.download_config.clone(),
-            )) as Box<dyn Task>,
+            Box::new(download) as Box<dyn Task>,
             Box::new(BuildAndCacheDdsTask::new(
                 self.tile,
                 Arc::clone(&self.encoder),
