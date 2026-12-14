@@ -120,10 +120,11 @@ struct Bootstrap {
 #[serde(rename_all = "camelCase")]
 struct TileSource {
     /// `name` in the older shape.
-    #[serde(alias = "name")]
+    #[serde(alias = "name", default)]
     tile_source: String,
     #[serde(default)]
     domains: Vec<String>,
+    #[serde(default)]
     path: String,
 }
 
@@ -293,6 +294,16 @@ mod tests {
         assert_eq!(creds.expires_in, Some(Duration::from_secs(86_400)));
         let manager = AppleTokenManager::with_credentials(creds);
         assert!(matches!(manager.ahead(Instant::now()), Ahead::RefreshIn(_)));
+    }
+
+    #[test]
+    fn entries_without_a_path_or_name_do_not_stop_the_parse() {
+        let text = BOOTSTRAP.replace(
+            "{\"tileSource\":\"standard\"",
+            "{\"tileSource\":\"weather\"},{},{\"tileSource\":\"standard\"",
+        );
+        let creds = parse_bootstrap(&text).unwrap();
+        assert_eq!(creds.version, "10491");
     }
 
     #[test]
