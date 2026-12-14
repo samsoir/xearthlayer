@@ -6,9 +6,9 @@
 //!   cargo test -p xearthlayer --release --test http2_real -- --ignored --nocapture --test-threads=1
 //!
 //! Environment, read by these tests only:
-//! - `XEL_REAL_PROVIDERS`: `bing,usgs` by default. `go2` stays reachable
-//!   through it, but while GO2 is on `http` that comparison is HTTP/1.1
-//!   against HTTP/1.1; `go2_over_http_against_https` is the GO2 test.
+//! - `XEL_REAL_PROVIDERS`: `bing,usgs` by default; `go2` is reachable
+//!   through it too. `go2_over_http_against_https` compares GO2's old
+//!   `http` URLs with the `https` ones it uses since 0.5.2.
 //! - `XEL_REAL_LEVELS`: `low,high` by default.
 //! - `XEL_REAL_PACKAGE_PARTS`: comma-separated part URLs (four, from one
 //!   package's metadata file); the package test is skipped without it.
@@ -452,8 +452,8 @@ async fn diagnose_new_client_sockets() {
     diag_run(&provider, l, false, offset + 1).await;
 }
 
-/// One GO2 run over `scheme`, fetched directly: URLs as `Go2Provider` builds
-/// them. Returns the figures, the protocol recorded and a digest per chunk.
+/// One GO2 run over `scheme`, fetched directly: URLs in `Go2Provider`'s
+/// pattern with the scheme given. Returns the figures, the protocol recorded and a digest per chunk.
 async fn go2_run(
     scheme: &'static str,
     level: NetworkLevel,
