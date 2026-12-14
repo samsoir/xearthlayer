@@ -252,12 +252,13 @@ max_retries = 3                  ; Retry attempts
 
 **Retry behaviour:**
 
-A failed chunk download is retried with exponential backoff, `100ms * 2^attempt`:
+A failed chunk download is retried with exponential backoff: after attempt `n` fails, the next waits `100ms * 2^n`. With the default `max_retries = 3`:
 
 - Attempt 1: immediate
-- Attempt 2: 100ms delay
-- Attempt 3: 200ms delay
-- Attempt 4: 400ms delay
+- Attempt 2: 200ms after attempt 1 fails
+- Attempt 3: 400ms after attempt 2 fails
+
+A higher `max_retries` continues the doubling (800ms before attempt 4, and so on).
 
 The base delay is not configurable.
 
