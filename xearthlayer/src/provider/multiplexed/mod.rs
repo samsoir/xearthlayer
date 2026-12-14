@@ -128,11 +128,18 @@ pub struct ProtocolReader {
 }
 
 impl ProtocolReader {
+    /// A reader over any source, such as a provider that chooses between
+    /// hosts itself (Apple, #506).
+    pub fn new(source: Arc<dyn ProtocolSource>) -> Self {
+        Self { source }
+    }
+
     /// HTTP/2 only while every host that has answered is on HTTP/2; HTTP/1.1
     /// once any host is (a provider with several hosts, GO2's four, shows a
-    /// fallback on one of them); `None` until a host has answered.
+    /// fallback on one of them); `None` until a host has answered. A source
+    /// of a provider's own may answer differently (Apple: its active host).
     pub fn current(&self) -> Option<Protocol> {
-        self.source.summary()
+        self.source.current()
     }
 }
 
@@ -145,14 +152,26 @@ impl std::fmt::Debug for ProtocolReader {
 }
 
 /// What a [`ProtocolReader`] reads, so it need not carry the factory type.
-trait ProtocolSource: Send + Sync {
-    fn summary(&self) -> Option<Protocol>;
+pub trait ProtocolSource: Send + Sync {
+    fn current(&self) -> Option<Protocol>;
 }
 
 impl<F: ConnectionFactory> ProtocolSource for Inner<F> {
-    fn summary(&self) -> Option<Protocol> {
+    fn current(&self) -> Option<Protocol> {
         let routes = self.routes.lock().unwrap();
         summarize(routes.values().map(|route| route.protocol()))
+    }
+}
+
+/// The protocol a client found each host to speak, asked by URL: a
+/// provider that chooses its host reports the one it uses.
+pub trait HostProtocols: Send + Sync {
+    fn protocol(&self, url: &str) -> Option<Protocol>;
+}
+
+impl<F: ConnectionFactory> HostProtocols for MultiplexedClient<F> {
+    fn protocol(&self, url: &str) -> Option<Protocol> {
+        MultiplexedClient::protocol(self, url)
     }
 }
 
@@ -408,6 +427,31 @@ mod tests {
         let reader = client.protocol_reader();
         client.get("https://tiles.example/a").await.unwrap();
         assert_eq!(reader.current(), Some(Protocol::Http1));
+    }
+
+    #[test]
+    fn a_reader_can_wrap_any_source() {
+        struct Fixed(Option<Protocol>);
+        impl ProtocolSource for Fixed {
+            fn current(&self) -> Option<Protocol> {
+                self.0
+            }
+        }
+        let reader = ProtocolReader::new(Arc::new(Fixed(Some(Protocol::Http2))));
+        assert_eq!(reader.current(), Some(Protocol::Http2));
+        assert_eq!(ProtocolReader::new(Arc::new(Fixed(None))).current(), None);
+    }
+
+    #[tokio::test]
+    async fn host_protocols_answers_per_host() {
+        let client = client(Protocol::Http2, 200);
+        client.get("https://mt0.example/a").await.unwrap();
+        let hosts: &dyn HostProtocols = &client;
+        assert_eq!(
+            hosts.protocol("https://mt0.example/b"),
+            Some(Protocol::Http2)
+        );
+        assert_eq!(hosts.protocol("https://mt1.example/b"), None);
     }
 
     #[tokio::test]
