@@ -39,6 +39,9 @@ pub struct ServerOptions {
     /// The server's first requests, counted across connections, answered
     /// 500 with an empty body.
     pub fail_first_requests: usize,
+    /// The body sent gzip-compressed with `Content-Encoding: gzip`, as
+    /// Apple's gspe11 sends its JPEGs whatever the request offered (#506).
+    pub gzip: bool,
     pub body: &'static [u8],
 }
 
@@ -51,6 +54,7 @@ impl Default for ServerOptions {
             close_after_requests: None,
             stall_after_requests: None,
             fail_first_requests: 0,
+            gzip: false,
             body: b"ok",
         }
     }
@@ -215,6 +219,13 @@ async fn serve(
                     let mut response = Response::new(Full::new(Bytes::new()));
                     *response.status_mut() = hyper::StatusCode::INTERNAL_SERVER_ERROR;
                     response
+                } else if options.gzip {
+                    let mut response = Response::new(Full::new(Bytes::from(gzip(options.body))));
+                    response.headers_mut().insert(
+                        hyper::header::CONTENT_ENCODING,
+                        hyper::header::HeaderValue::from_static("gzip"),
+                    );
+                    response
                 } else {
                     Response::new(Full::new(Bytes::from_static(options.body)))
                 };
@@ -244,4 +255,12 @@ async fn serve(
             .serve_connection(io, service)
             .await;
     }
+}
+
+/// `body` gzip-compressed. Deterministic: flate2 writes no timestamp.
+pub fn gzip(body: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(body).unwrap();
+    encoder.finish().unwrap()
 }

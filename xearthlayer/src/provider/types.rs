@@ -14,6 +14,10 @@ pub enum ProviderError {
     /// by searching the message: a 404 is a permanent "no imagery here"
     /// (#301) while a 5xx is worth retrying.
     HttpStatus { status: u16, url: String },
+    /// The host could not be reached: DNS, a refused or failed connection
+    /// (`reqwest::Error::is_connect`). Retryable like `HttpError`; a
+    /// provider with another host may try that one (Apple, #506).
+    Connect(String),
     /// Coordinates outside provider's supported range
     UnsupportedCoordinates { row: u32, col: u32, zoom: u8 },
     /// Zoom level not supported by this provider
@@ -28,6 +32,7 @@ impl fmt::Display for ProviderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ProviderError::HttpError(msg) => write!(f, "HTTP error: {}", msg),
+            ProviderError::Connect(msg) => write!(f, "Connection failed: {}", msg),
             ProviderError::HttpStatus { status, url } => {
                 write!(f, "HTTP {} from {}", status, url)
             }

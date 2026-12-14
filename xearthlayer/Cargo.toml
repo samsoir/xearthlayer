@@ -100,7 +100,7 @@ futures = "0.3"
 naga = { version = "=30.0.1", features = ["wgsl-in", "msl-out", "spv-out"] }
 filetime = "0.2"
 # The connection bound test (#353) runs a slow HTTP server on the loopback.
-tokio = { version = "1", features = ["net", "io-util"] }
+tokio = { version = "1", features = ["net", "io-util", "test-util"] }
 # A loopback HTTPS server for the HTTP/2 client tests: hyper's server over
 # tokio-rustls with a certificate made at test time. Default features off so
 # rustls stays on `ring`, as reqwest's: no aws-lc C build.

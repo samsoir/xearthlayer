@@ -119,7 +119,7 @@ type = usgs
 - **Bing Maps** - Recommended for general use due to reliability and global coverage.
 - **GO2** - Recommended for most users, the same Google tile servers.
 - **Google official API** - Strict rate limits (15,000 requests/day). With 256 chunks per tile, allows ~58 tiles/day.
-- **Apple Maps** - Automatically acquires access tokens via DuckDuckGo's MapKit integration. Tokens refresh automatically on authentication errors.
+- **Apple Maps** - Automatically acquires access tokens via DuckDuckGo's MapKit integration. Tokens are renewed before they expire and again on an authentication error.
 - **ArcGIS** - ESRI's World Imagery service, good global coverage with no authentication required.
 - **MapBox** - Requires a free account at mapbox.com. Free tier includes 200,000 tile requests/month.
 - **USGS** - Excellent quality orthoimagery for the United States only. Will fail for non-US locations.
@@ -546,7 +546,7 @@ Every one of those connections is an entry in your router's connection table. Ne
 | Package part downloads (`packages.concurrent_downloads` = 5) | 5 | 4 | 3 | 2 |
 | Package part downloads (`packages.concurrent_downloads` = 10) | 10 | 8 | 5 | 3 |
 
-A level sets how many image requests XEarthLayer has in flight, so it sets how much of a shared connection it uses. How those requests travel is chosen per server: servers that speak HTTP/2 (Bing, Google, GO2, Mapbox and USGS today) carry up to 100 requests on each connection, so even `max` opens up to 21 connections per server, while Apple and ArcGIS, which answer HTTP/1.1, take one connection per request as before. If your network drops out on a provider that speaks HTTP/2 at `high`, try `medium`; on Apple or ArcGIS, `low` is the setting that helps most.
+A level sets how many image requests XEarthLayer has in flight, so it sets how much of a shared connection it uses. How those requests travel is chosen per server: servers that speak HTTP/2 (Apple, Bing, Google, GO2, Mapbox and USGS today) carry up to 100 requests on each connection, so even `max` opens up to 21 connections per server, while ArcGIS, which answers HTTP/1.1, takes one connection per request as before, as does Apple while it has fallen back to its MapKit JS servers. If your network drops out on a provider that speaks HTTP/2 at `high`, try `medium`; on ArcGIS, `low` is the setting that helps most.
 
 It does not change how much of your CPU or disk XEarthLayer uses, only how many requests are in flight, which on HTTP/1.1 servers is how many connections it opens.
 

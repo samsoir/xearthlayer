@@ -10,7 +10,8 @@ use super::route::{ConnectionKind, Protocol};
 use crate::config::NetworkLevel;
 use crate::provider::connect_limit::ConnectLimitLayer;
 use crate::provider::http::{
-    imagery_builder, max_connecting, pool_max_idle_per_host, DEFAULT_HTTP_TIMEOUT_SECS,
+    imagery_builder, max_connecting, pool_max_idle_per_host, request_error,
+    DEFAULT_HTTP_TIMEOUT_SECS,
 };
 use crate::provider::ProviderError;
 
@@ -127,7 +128,7 @@ impl Connection for ReqwestConnection {
                 is_request = e.is_request(),
                 "HTTP request failed"
             );
-            ProviderError::HttpError(format!("Request failed: {e}"))
+            request_error("Request failed", e)
         })?;
         let protocol = if response.version() == reqwest::Version::HTTP_2 {
             Protocol::Http2
@@ -151,9 +152,7 @@ impl Connection for ReqwestConnection {
                     is_timeout = e.is_timeout(),
                     "Failed to read response body"
                 );
-                return Err(ProviderError::HttpError(format!(
-                    "Failed to read response: {e}"
-                )));
+                return Err(request_error("Failed to read response", e));
             }
         };
         Ok(Answer {
@@ -281,6 +280,21 @@ mod tests {
         let result = send_to(&url).await;
         assert!(
             matches!(result, Err(ProviderError::HttpError(_))),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_imagery_client_reports_a_refused_connection_as_connect() {
+        use crate::provider::AsyncHttpClient;
+        let client =
+            crate::provider::multiplexed::MultiplexedClient::for_imagery(NetworkLevel::High, 64)
+                .unwrap();
+        let result = client
+            .get(&crate::provider::http::tests::refused_url())
+            .await;
+        assert!(
+            matches!(result, Err(ProviderError::Connect(_))),
             "{result:?}"
         );
     }
