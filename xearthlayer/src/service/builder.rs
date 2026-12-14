@@ -5,9 +5,7 @@
 
 use super::config::ServiceConfig;
 use super::error::ServiceError;
-use crate::provider::{
-    AsyncProviderFactory, AsyncProviderType, AsyncReqwestClient, ProviderConfig,
-};
+use crate::provider::{AsyncProviderFactory, AsyncProviderType, MultiplexedClient, ProviderConfig};
 use crate::texture::DdsTextureEncoder;
 use std::sync::Arc;
 
@@ -36,9 +34,11 @@ pub struct AsyncProviderComponents {
 pub async fn create_async_provider(
     config: &ProviderConfig,
     network_level: crate::config::NetworkLevel,
+    requests_in_flight: usize,
 ) -> Result<AsyncProviderComponents, ServiceError> {
-    // Create async HTTP client, its idle pool sized by network.connections (#367)
-    let async_http_client = AsyncReqwestClient::at_network_level(network_level)
+    // The imagery client: requests in flight follow network.connections
+    // (#367), carried on HTTP/2 where the host allows it.
+    let async_http_client = MultiplexedClient::for_imagery(network_level, requests_in_flight)
         .map_err(|e| ServiceError::HttpClientError(e.to_string()))?;
 
     // Create async provider

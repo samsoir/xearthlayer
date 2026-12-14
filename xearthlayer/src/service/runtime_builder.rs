@@ -565,8 +565,9 @@ impl RuntimeBuilder {
 mod tests {
     use super::*;
     use crate::cache::MemoryCache;
+    use crate::config::NetworkLevel;
     use crate::dds::DdsFormat;
-    use crate::provider::{AsyncBingMapsProvider, AsyncProviderType, AsyncReqwestClient};
+    use crate::provider::{AsyncBingMapsProvider, AsyncProviderType, MultiplexedClient};
     use crate::texture::DdsTextureEncoder;
     use std::time::Duration;
 
@@ -581,7 +582,8 @@ mod tests {
     /// Creates a test provider using the real HTTP client.
     /// The client is only constructed, not used - no network calls are made.
     fn create_test_provider() -> Arc<AsyncProviderType> {
-        let http_client = AsyncReqwestClient::new().expect("Failed to create HTTP client");
+        let http_client = MultiplexedClient::for_imagery(NetworkLevel::High, 1536)
+            .expect("Failed to create HTTP client");
         let provider = AsyncBingMapsProvider::new(http_client);
         Arc::new(AsyncProviderType::Bing(provider))
     }

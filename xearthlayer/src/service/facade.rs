@@ -141,6 +141,8 @@ impl XEarthLayerService {
                 crate::provider::pool_max_idle_per_host(network_level),
             max_connecting = crate::provider::max_connecting(network_level),
             connect_timeout_secs = crate::provider::DEFAULT_CONNECT_TIMEOUT_SECS,
+            http2_connections_per_host =
+                crate::provider::http2_connections_per_host(config.imagery_requests_in_flight()),
             "Network connections"
         );
 
@@ -149,7 +151,12 @@ impl XEarthLayerService {
             async_provider,
             name: provider_name,
             max_zoom,
-        } = builder::create_async_provider(&provider_config, config.network_level()).await?;
+        } = builder::create_async_provider(
+            &provider_config,
+            config.network_level(),
+            config.imagery_requests_in_flight(),
+        )
+        .await?;
 
         // 3. Create CacheLayer WITH metrics for GC reporting
         let cache_layer = CacheLayer::new(&config, &provider_name, metrics_client.clone()).await?;
