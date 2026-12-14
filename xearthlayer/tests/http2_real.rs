@@ -265,6 +265,75 @@ async fn old_client_against_new_on_real_providers() {
     assert!(misses.is_empty(), "missed: {misses:?}");
 }
 
+/// Bing at `high`: does a smaller `streams_per_connection` (more
+/// connections) beat 100? Five configurations, three repeats in rotated
+/// order, a fresh chunk block per run. `XEL_SWEEP_OFFSET` is the block base.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn bing_streams_per_connection_sweep() {
+    sockets::raise_fd_limit();
+    let l = NetworkLevel::High;
+    let concurrency = 2 * l.scale(1024);
+    // None is the HTTP/1.1 baseline.
+    let configs: Vec<(String, Option<usize>)> = std::iter::once(("http1".to_string(), None))
+        .chain([100, 50, 25, 10].map(|s| (format!("h2 s={s}"), Some(s))))
+        .collect();
+    let base: u32 = std::env::var("XEL_SWEEP_OFFSET")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1000);
+    let mut offset = base;
+    let mut runs: Vec<Vec<Figures>> = configs.iter().map(|_| Vec::new()).collect();
+    for r in 0..3 {
+        for i in 0..configs.len() {
+            let idx = (r + i) % configs.len();
+            let (name, streams) = &configs[idx];
+            let factory = ReqwestFactory::at_network_level(l);
+            let c = match streams {
+                None => MultiplexedClient::with_factory(
+                    factory.http1_only(),
+                    RouteLimits::for_requests_in_flight(concurrency),
+                ),
+                Some(s) => MultiplexedClient::with_factory(
+                    factory,
+                    RouteLimits {
+                        streams_per_connection: *s,
+                        max_connections: concurrency.div_ceil(*s),
+                    },
+                ),
+            };
+            let f = measure_provider(
+                AsyncBingMapsProvider::new(c),
+                chunks("bing", offset),
+                concurrency,
+            )
+            .await;
+            offset += 1;
+            eprintln!("repeat {r} {name}: {f:?}");
+            assert!(f.ok > 0, "{name} fetched no chunks");
+            runs[idx].push(f);
+        }
+    }
+    fn median<T: PartialOrd + Copy>(mut v: Vec<T>) -> T {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[v.len() / 2]
+    }
+    eprintln!(
+        "{:<10} {:>12} {:>10} {:>13} {:>7}",
+        "config", "chunks/s", "p95 ms", "peak sockets", "failed"
+    );
+    for ((name, _), fs) in configs.iter().zip(&runs) {
+        eprintln!(
+            "{:<10} {:>12.1} {:>10} {:>13} {:>7}",
+            name,
+            median(fs.iter().map(|f| f.chunks_per_sec).collect()),
+            median(fs.iter().map(|f| f.p95_ms).collect()),
+            median(fs.iter().map(|f| f.peak_sockets).collect()),
+            fs.iter().map(|f| f.failed).sum::<usize>(),
+        );
+    }
+}
+
 /// A remote address from `/proc/net/tcp` hex, readable for IPv4.
 fn remote_name(hex: &str) -> String {
     let (addr, port) = hex.split_once(':').unwrap_or((hex, "0"));
