@@ -1,0 +1,463 @@
+//! Per-host routing for the multiplexed imagery client.
+//!
+//! A host starts in `Probing`: its first request goes alone on a client that
+//! offers HTTP/2 and HTTP/1.1, and the host's other requests wait for the
+//! answer, so a cold burst never opens a socket per request before anyone
+//! knows the host speaks HTTP/2 (the race behind #353). The answer moves the
+//! host to `Http1` (one shared client, #503's limits) or `Http2` (a few
+//! multiplexed connections, each exactly one socket). Every connection is
+//! opened in [`HostRoute::lease`]; [`HostRoute::report`] only records what a
+//! request learned, so opening a connection can fail only where a request is
+//! there to carry the error.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::Notify;
+
+use crate::provider::ProviderError;
+
+/// Failed requests in a row, with no answer between, that retire a connection.
+pub(crate) const FAILURES_TO_RETIRE: u32 = 3;
+/// Retirements in a row on a host, with no answer between, that send it back to probing.
+pub(crate) const RETIREMENTS_TO_REPROBE: u32 = 3;
+/// Fallbacks from HTTP/2 in a session after which the host stays on HTTP/1.1.
+pub(crate) const FALLBACKS_TO_PIN: u32 = 2;
+
+/// The protocol a response came back on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    Http1,
+    Http2,
+}
+
+impl std::fmt::Display for Protocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Protocol::Http1 => "HTTP/1.1",
+            Protocol::Http2 => "HTTP/2",
+        })
+    }
+}
+
+/// The kind of connection a route asks its factory for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionKind {
+    /// Offers HTTP/2 and HTTP/1.1, and carries the host's first request.
+    Probe,
+    /// HTTP/1.1 only, shared by every request to the host.
+    Http1,
+    /// HTTP/2 only: exactly one socket.
+    Http2,
+}
+
+/// How many requests one HTTP/2 connection carries and how many a host may have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteLimits {
+    pub streams_per_connection: usize,
+    pub max_connections: usize,
+}
+
+/// What a request learned about its connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// A response arrived, whatever its status: the connection works.
+    Answered(Protocol),
+    /// A transport error or timeout: no response.
+    Failed,
+}
+
+/// A change to a host's route, for the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteChange {
+    Decided(Protocol),
+    Retired,
+    Reprobing,
+    Pinned,
+}
+
+pub(crate) struct HostRoute<C> {
+    limits: RouteLimits,
+    state: Mutex<State<C>>,
+    changed: Notify,
+}
+
+struct State<C> {
+    mode: Mode<C>,
+    fallbacks: u32,
+    next_slot_id: u64,
+}
+
+enum Mode<C> {
+    /// `probing` is true while the host's probe is in flight.
+    Probing { probing: bool },
+    /// `None` until the next lease opens it.
+    Http1 { conn: Option<Arc<C>> },
+    Http2 {
+        slots: Vec<Slot<C>>,
+        retirements_in_a_row: u32,
+    },
+}
+
+struct Slot<C> {
+    id: u64,
+    conn: Arc<C>,
+    in_flight: Arc<AtomicUsize>,
+    failures_in_a_row: u32,
+    /// Set by the first report on this connection: until then it is opening.
+    connected: bool,
+    /// Replaced by a fresh connection on the next lease.
+    retired: bool,
+}
+
+impl<C> Slot<C> {
+    fn open<F>(next_slot_id: &mut u64, open: &F) -> Result<Self, ProviderError>
+    where
+        F: Fn(ConnectionKind) -> Result<Arc<C>, ProviderError>,
+    {
+        let id = *next_slot_id;
+        *next_slot_id += 1;
+        Ok(Self {
+            id,
+            conn: open(ConnectionKind::Http2)?,
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            failures_in_a_row: 0,
+            connected: false,
+            retired: false,
+        })
+    }
+
+    fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
+    fn lease(&self) -> Lease<C> {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        Lease {
+            conn: Arc::clone(&self.conn),
+            ticket: Ticket::Http2 { slot_id: self.id },
+            in_flight: Some(Arc::clone(&self.in_flight)),
+            probe: None,
+        }
+    }
+}
+
+enum Ticket {
+    Probe,
+    Http1,
+    Http2 { slot_id: u64 },
+}
+
+/// One request's place on a connection. Dropping it releases the place,
+/// so a cancelled request never leaves its connection looking busy.
+pub(crate) struct Lease<C> {
+    conn: Arc<C>,
+    ticket: Ticket,
+    in_flight: Option<Arc<AtomicUsize>>,
+    /// The route, while this lease is an unreported probe: dropping it
+    /// unreported hands the probe to the next request.
+    probe: Option<Arc<HostRoute<C>>>,
+}
+
+impl<C> Lease<C> {
+    pub(crate) fn connection(&self) -> &C {
+        &self.conn
+    }
+
+    pub(crate) fn kind(&self) -> ConnectionKind {
+        match self.ticket {
+            Ticket::Probe => ConnectionKind::Probe,
+            Ticket::Http1 => ConnectionKind::Http1,
+            Ticket::Http2 { .. } => ConnectionKind::Http2,
+        }
+    }
+}
+
+impl<C> Drop for Lease<C> {
+    fn drop(&mut self) {
+        if let Some(in_flight) = &self.in_flight {
+            in_flight.fetch_sub(1, Ordering::AcqRel);
+        }
+        if let Some(route) = self.probe.take() {
+            route.abandon_probe();
+        }
+    }
+}
+
+impl<C> HostRoute<C> {
+    pub(crate) fn new(limits: RouteLimits) -> Arc<Self> {
+        Arc::new(Self {
+            limits,
+            state: Mutex::new(State {
+                mode: Mode::Probing { probing: false },
+                fallbacks: 0,
+                next_slot_id: 0,
+            }),
+            changed: Notify::new(),
+        })
+    }
+
+    /// The protocol this host was found to speak, `None` while probing.
+    pub(crate) fn protocol(&self) -> Option<Protocol> {
+        match self.state.lock().unwrap().mode {
+            Mode::Probing { .. } => None,
+            Mode::Http1 { .. } => Some(Protocol::Http1),
+            Mode::Http2 { .. } => Some(Protocol::Http2),
+        }
+    }
+
+    /// A place on a connection for one request, opening the connection when
+    /// the route needs one. Waits only while the host's probe is in flight.
+    pub(crate) async fn lease<F>(self: &Arc<Self>, open: F) -> Result<Lease<C>, ProviderError>
+    where
+        F: Fn(ConnectionKind) -> Result<Arc<C>, ProviderError>,
+    {
+        loop {
+            // Registered before the state is read, so a report between the
+            // read and the wait still wakes this request.
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self.state.lock().unwrap();
+                if let Some(lease) = self.try_lease(&mut state, &open)? {
+                    return Ok(lease);
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn try_lease<F>(
+        self: &Arc<Self>,
+        state: &mut State<C>,
+        open: &F,
+    ) -> Result<Option<Lease<C>>, ProviderError>
+    where
+        F: Fn(ConnectionKind) -> Result<Arc<C>, ProviderError>,
+    {
+        let State {
+            mode, next_slot_id, ..
+        } = state;
+        match mode {
+            Mode::Probing { probing: true } => Ok(None),
+            Mode::Probing { probing } => {
+                let conn = open(ConnectionKind::Probe)?;
+                *probing = true;
+                Ok(Some(Lease {
+                    conn,
+                    ticket: Ticket::Probe,
+                    in_flight: None,
+                    probe: Some(Arc::clone(self)),
+                }))
+            }
+            Mode::Http1 { conn } => {
+                let conn = match conn {
+                    Some(conn) => Arc::clone(conn),
+                    None => {
+                        let opened = open(ConnectionKind::Http1)?;
+                        *conn = Some(Arc::clone(&opened));
+                        opened
+                    }
+                };
+                Ok(Some(Lease {
+                    conn,
+                    ticket: Ticket::Http1,
+                    in_flight: None,
+                    probe: None,
+                }))
+            }
+            Mode::Http2 { slots, .. } => {
+                Self::lease_http2(slots, next_slot_id, self.limits, open).map(Some)
+            }
+        }
+    }
+
+    fn lease_http2<F>(
+        slots: &mut Vec<Slot<C>>,
+        next_slot_id: &mut u64,
+        _limits: RouteLimits,
+        open: &F,
+    ) -> Result<Lease<C>, ProviderError>
+    where
+        F: Fn(ConnectionKind) -> Result<Arc<C>, ProviderError>,
+    {
+        if slots.is_empty() {
+            slots.push(Slot::open(next_slot_id, open)?);
+        }
+        Ok(slots[0].lease())
+    }
+
+    /// Records what a request learned, and releases its place.
+    pub(crate) fn report(&self, mut lease: Lease<C>, outcome: Outcome) -> Option<RouteChange> {
+        let was_probe = lease.probe.take().is_some();
+        let mut state = self.state.lock().unwrap();
+        // By reference: `Lease` implements `Drop`, so its fields cannot be
+        // moved out.
+        let change = match &lease.ticket {
+            Ticket::Probe => Self::report_probe(&mut state, outcome),
+            Ticket::Http1 => None,
+            Ticket::Http2 { slot_id } => Self::report_http2(&mut state, *slot_id, outcome),
+        };
+        drop(state);
+        if was_probe || change.is_some() {
+            self.changed.notify_waiters();
+        }
+        change
+    }
+
+    fn report_probe(state: &mut State<C>, outcome: Outcome) -> Option<RouteChange> {
+        match outcome {
+            Outcome::Answered(Protocol::Http2) => {
+                state.mode = Mode::Http2 {
+                    slots: Vec::new(),
+                    retirements_in_a_row: 0,
+                };
+                Some(RouteChange::Decided(Protocol::Http2))
+            }
+            Outcome::Answered(Protocol::Http1) => {
+                state.mode = Mode::Http1 { conn: None };
+                Some(RouteChange::Decided(Protocol::Http1))
+            }
+            Outcome::Failed => {
+                state.mode = Mode::Probing { probing: false };
+                None
+            }
+        }
+    }
+
+    fn report_http2(state: &mut State<C>, slot_id: u64, _outcome: Outcome) -> Option<RouteChange> {
+        let Mode::Http2 { slots, .. } = &mut state.mode else {
+            return None;
+        };
+        if let Some(slot) = slots.iter_mut().find(|s| s.id == slot_id) {
+            slot.connected = true;
+        }
+        None
+    }
+
+    /// A probe dropped unreported (its request cancelled): the next waiting
+    /// request probes instead.
+    fn abandon_probe(&self) {
+        let mut state = self.state.lock().unwrap();
+        if let Mode::Probing { probing } = &mut state.mode {
+            *probing = false;
+        }
+        drop(state);
+        self.changed.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A connection that is only an identity.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) struct Fake(pub usize);
+
+    /// Opens fakes and records every kind it was asked for.
+    #[derive(Default)]
+    pub(super) struct Opener {
+        opened: Mutex<Vec<ConnectionKind>>,
+    }
+
+    impl Opener {
+        pub(super) fn open(&self, kind: ConnectionKind) -> Result<Arc<Fake>, ProviderError> {
+            let mut opened = self.opened.lock().unwrap();
+            opened.push(kind);
+            Ok(Arc::new(Fake(opened.len())))
+        }
+
+        pub(super) fn count(&self, kind: ConnectionKind) -> usize {
+            self.opened.lock().unwrap().iter().filter(|k| **k == kind).count()
+        }
+    }
+
+    pub(super) const LIMITS: RouteLimits = RouteLimits {
+        streams_per_connection: 2,
+        max_connections: 3,
+    };
+
+    /// Probes the route and reports `protocol`.
+    pub(super) async fn decide(route: &Arc<HostRoute<Fake>>, opener: &Opener, protocol: Protocol) {
+        let probe = route.lease(|k| opener.open(k)).await.unwrap();
+        assert_eq!(probe.kind(), ConnectionKind::Probe);
+        route.report(probe, Outcome::Answered(protocol));
+    }
+
+    #[tokio::test]
+    async fn the_first_request_probes_and_the_others_wait_for_its_answer() {
+        let route = HostRoute::<Fake>::new(LIMITS);
+        let opener = Arc::new(Opener::default());
+        let probe = route.lease(|k| opener.open(k)).await.unwrap();
+        assert_eq!(probe.kind(), ConnectionKind::Probe);
+
+        let waiting = {
+            let (route, opener) = (Arc::clone(&route), Arc::clone(&opener));
+            tokio::spawn(async move { route.lease(|k| opener.open(k)).await.unwrap().kind() })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished(), "a second request waits while the probe is out");
+        assert_eq!(opener.count(ConnectionKind::Probe), 1);
+
+        let change = route.report(probe, Outcome::Answered(Protocol::Http2));
+        assert_eq!(change, Some(RouteChange::Decided(Protocol::Http2)));
+        assert_eq!(waiting.await.unwrap(), ConnectionKind::Http2);
+        assert_eq!(route.protocol(), Some(Protocol::Http2));
+    }
+
+    #[tokio::test]
+    async fn a_failed_probe_hands_the_probe_to_a_waiting_request() {
+        let route = HostRoute::<Fake>::new(LIMITS);
+        let opener = Arc::new(Opener::default());
+        let probe = route.lease(|k| opener.open(k)).await.unwrap();
+        let waiting = {
+            let (route, opener) = (Arc::clone(&route), Arc::clone(&opener));
+            tokio::spawn(async move { route.lease(|k| opener.open(k)).await.unwrap().kind() })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(route.report(probe, Outcome::Failed), None);
+        assert_eq!(waiting.await.unwrap(), ConnectionKind::Probe);
+        assert_eq!(opener.count(ConnectionKind::Probe), 2);
+        assert_eq!(route.protocol(), None);
+    }
+
+    #[tokio::test]
+    async fn a_probe_dropped_unanswered_hands_the_probe_on() {
+        let route = HostRoute::<Fake>::new(LIMITS);
+        let opener = Arc::new(Opener::default());
+        let probe = route.lease(|k| opener.open(k)).await.unwrap();
+        let waiting = {
+            let (route, opener) = (Arc::clone(&route), Arc::clone(&opener));
+            tokio::spawn(async move { route.lease(|k| opener.open(k)).await.unwrap().kind() })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(probe); // a cancelled job (#300) drops its request mid-probe
+        assert_eq!(waiting.await.unwrap(), ConnectionKind::Probe);
+    }
+
+    #[tokio::test]
+    async fn an_http1_host_shares_one_connection() {
+        let route = HostRoute::<Fake>::new(LIMITS);
+        let opener = Opener::default();
+        decide(&route, &opener, Protocol::Http1).await;
+        let a = route.lease(|k| opener.open(k)).await.unwrap();
+        let b = route.lease(|k| opener.open(k)).await.unwrap();
+        assert_eq!(a.kind(), ConnectionKind::Http1);
+        assert_eq!(a.connection(), b.connection());
+        assert_eq!(opener.count(ConnectionKind::Http1), 1);
+        assert_eq!(route.protocol(), Some(Protocol::Http1));
+    }
+
+    #[tokio::test]
+    async fn an_http2_host_gets_an_http2_connection() {
+        let route = HostRoute::<Fake>::new(LIMITS);
+        let opener = Opener::default();
+        decide(&route, &opener, Protocol::Http2).await;
+        let lease = route.lease(|k| opener.open(k)).await.unwrap();
+        assert_eq!(lease.kind(), ConnectionKind::Http2);
+        assert_eq!(opener.count(ConnectionKind::Http2), 1);
+    }
+}
