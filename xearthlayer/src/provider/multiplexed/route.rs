@@ -371,7 +371,12 @@ mod tests {
         }
 
         pub(super) fn count(&self, kind: ConnectionKind) -> usize {
-            self.opened.lock().unwrap().iter().filter(|k| **k == kind).count()
+            self.opened
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|k| **k == kind)
+                .count()
         }
     }
 
@@ -399,7 +404,10 @@ mod tests {
             tokio::spawn(async move { route.lease(|k| opener.open(k)).await.unwrap().kind() })
         };
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!waiting.is_finished(), "a second request waits while the probe is out");
+        assert!(
+            !waiting.is_finished(),
+            "a second request waits while the probe is out"
+        );
         assert_eq!(opener.count(ConnectionKind::Probe), 1);
 
         let change = route.report(probe, Outcome::Answered(Protocol::Http2));

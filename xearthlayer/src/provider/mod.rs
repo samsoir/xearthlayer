@@ -20,12 +20,12 @@ mod arcgis;
 mod bing;
 pub mod catalog;
 mod connect_limit;
-pub mod multiplexed;
 mod factory;
 mod go2;
 mod google;
 mod http;
 mod mapbox;
+pub mod multiplexed;
 mod types;
 mod usgs;
 
