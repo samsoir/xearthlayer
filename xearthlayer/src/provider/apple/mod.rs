@@ -31,8 +31,11 @@
 mod credentials;
 #[allow(dead_code)] // used by the shell from Task 6
 mod selection;
+#[allow(dead_code)] // used by the shell from Task 6
+mod tile_client;
 
 pub use selection::AppleHost;
+use tile_client::{AppleTileClient, APPLE_ORIGIN, APPLE_REFERER};
 
 use crate::provider::{AsyncHttpClient, AsyncProvider, HttpClient, Provider, ProviderError};
 use credentials::{fetch_credentials_async, fetch_credentials_sync, AppleTokenManager};
@@ -45,12 +48,6 @@ use tracing::{error, info, warn};
 /// Timeout for acquiring the refresh lock.
 /// Prevents indefinite blocking if token refresh hangs.
 const REFRESH_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Origin header required by Apple Maps (tokens are bound to this origin).
-const APPLE_ORIGIN: &str = "https://duckduckgo.com";
-
-/// Referer header required by Apple Maps.
-const APPLE_REFERER: &str = "https://duckduckgo.com/";
 
 /// Minimum zoom level supported by Apple Maps.
 const MIN_ZOOM: u8 = 0;
@@ -182,13 +179,11 @@ impl<C: HttpClient + Clone> AppleMapsProvider<C> {
         })
     }
 
-    /// Builds the tile URL for the given coordinates.
+    /// Builds the tile URL for the given coordinates (sat-cdn: the sync
+    /// provider stays on the MapKit JS host).
     fn build_url(&self, row: u32, col: u32, zoom: u8) -> String {
         let creds = self.token_manager.get_credentials();
-        format!(
-            "{}?style=7&size=1&scale=1&z={}&x={}&y={}&v={}&accessKey={}",
-            creds.sat_cdn_base, zoom, col, row, creds.version, creds.access_key
-        )
+        AppleTileClient::new(creds.sat_cdn_base.clone()).url(&creds, row, col, zoom)
     }
 
     /// Refresh credentials after an authentication failure.
