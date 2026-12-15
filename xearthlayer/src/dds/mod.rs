@@ -89,6 +89,7 @@ mod bc1;
 mod compressor;
 mod conversion;
 mod encoder;
+mod gpu_bc1;
 pub mod gpu_channel;
 pub mod gpu_health;
 mod gpu_mips;

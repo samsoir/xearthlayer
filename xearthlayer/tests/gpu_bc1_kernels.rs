@@ -1,6 +1,7 @@
 //! BC1 kernel microbenchmark (#476, phase 1 of #475): how fast and how good
 //! `block_compression`'s BC1 kernel is, against a minimal GPU-native BC1
-//! kernel (`support/bc1_native.wgsl`, prototype only) and against ISPC on
+//! kernel (`support/bc1_native.wgsl`, prototype only), the kernel the
+//! worker ships (`src/dds/gpu_bc1.wgsl`) and against ISPC on
 //! one thread and on every thread, on the same images.
 //!
 //! GPU figures are kernel time only, from timestamp queries around each
@@ -41,13 +42,16 @@ enum Kernel {
     NativeFit,
     /// The native prototype with one least-squares refit.
     NativeFitRefine,
+    /// The kernel the worker ships: the fit with one checked refit.
+    Shipped,
 }
 
 impl Kernel {
-    const ALL: [Kernel; 3] = [
+    const ALL: [Kernel; 4] = [
         Kernel::BlockCompression,
         Kernel::NativeFit,
         Kernel::NativeFitRefine,
+        Kernel::Shipped,
     ];
 
     fn name(self) -> &'static str {
@@ -55,6 +59,7 @@ impl Kernel {
             Kernel::BlockCompression => "block_compression BC1",
             Kernel::NativeFit => "native fit",
             Kernel::NativeFitRefine => "native fit+refine",
+            Kernel::Shipped => "shipped BC1",
         }
     }
 }
@@ -149,6 +154,8 @@ impl KernelRun {
 struct Native {
     fit: wgpu::ComputePipeline,
     refine: wgpu::ComputePipeline,
+    /// The worker's kernel, its level at offset 0.
+    shipped: wgpu::ComputePipeline,
 }
 
 impl Native {
@@ -161,7 +168,18 @@ impl Native {
             });
         let fit = pipeline(gpu, &module, "bc1_fit");
         let refine = pipeline(gpu, &module, "bc1_fit_refine");
-        Self { fit, refine }
+        let module = gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("bc1-shipped"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("../src/dds/gpu_bc1.wgsl").into()),
+            });
+        let shipped = pipeline(gpu, &module, "bc1");
+        Self {
+            fit,
+            refine,
+            shipped,
+        }
     }
 }
 
@@ -188,11 +206,11 @@ fn run_kernel(
                 bc.add_compression_task(CompressionVariant::BC1, &view, w, h, &out, None, None);
                 bc.compress(pass);
             }),
-            Kernel::NativeFit | Kernel::NativeFitRefine => {
-                let pipe = if kernel == Kernel::NativeFit {
-                    &native.fit
-                } else {
-                    &native.refine
+            Kernel::NativeFit | Kernel::NativeFitRefine | Kernel::Shipped => {
+                let pipe = match kernel {
+                    Kernel::NativeFit => &native.fit,
+                    Kernel::NativeFitRefine => &native.refine,
+                    _ => &native.shipped,
                 };
                 let params = gpu.uniform(&[w, h, 0, 0]);
                 let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {

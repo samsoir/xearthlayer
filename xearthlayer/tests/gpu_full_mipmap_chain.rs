@@ -1,10 +1,11 @@
 //! GPU full mipmap chain integration test (issue #212).
 //!
 //! The GPU backend is the one path whose sub-block behaviour cannot be
-//! covered by unit tests: the upstream `block_compression` kernel asserts
-//! both dimensions are multiples of 4, and its panic handler shuts the
-//! encoder worker down for the rest of the process lifetime. The 2x2 and 1x1
-//! tail of a full chain therefore has to be exercised against real hardware.
+//! covered by unit tests: the BC1 kernel needs whole 4 x 4 blocks, so
+//! every level is padded to them (the first kernel used here asserted it,
+//! and its panic handler shut the encoder worker down for the rest of the
+//! process lifetime). The 2x2 and 1x1 tail of a full chain therefore has to
+//! be exercised against real hardware.
 //!
 //! Requires a GPU. Run with:
 //!   cargo test -p xearthlayer --test gpu_full_mipmap_chain -- --ignored --nocapture
@@ -355,9 +356,9 @@ async fn tiles_in_flight_together_do_not_change_a_tile() {
 }
 
 /// Two tiles of different sizes in flight together (#425): each begin
-/// records its own kernel work through the one `GpuBlockCompressor`, whose
-/// per-task uniforms the second begin writes while the first tile's work
-/// may still be on the GPU. Each must still be the tile encoded alone,
+/// records its own kernel work on its own resource set's bind groups and
+/// uniforms, which the second begin must not touch while the first tile's
+/// work may still be on the GPU. Each must still be the tile encoded alone,
 /// byte for byte. The pair is sent again (up to five times) until the
 /// worker had both in flight at once, which the stats show.
 #[tokio::test]
