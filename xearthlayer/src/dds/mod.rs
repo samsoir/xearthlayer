@@ -72,7 +72,8 @@
 //!
 //! A [`MipmapCompressor`] may hand an image back ([`ChainOutcome::Returned`])
 //! instead of compressing it: the GPU channel does when its worker has
-//! failed (#420, health in [`gpu_health`]). [`DdsEncoder`] then encodes it
+//! failed (#420, health in [`gpu_health`]) or its demand channel is full.
+//! [`DdsEncoder`] then encodes it
 //! with its fallback [`ImageCompressor`] through the same in-place loop as
 //! an [`ImageCompressor`] backend, so the file is byte for byte that
 //! compressor's.
