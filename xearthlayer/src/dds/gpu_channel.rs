@@ -4619,6 +4619,32 @@ mod tests {
         assert_eq!(*started.lock().unwrap(), [4]);
     }
 
+    /// A stop that runs out of time while the tile in progress is held says
+    /// so (None) and leaves the worker running: nothing aborts it (#447).
+    #[tokio::test]
+    async fn a_stop_past_its_deadline_reports_the_worker_still_running() {
+        let clock = FakeClock::new();
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let (inner, _started) = recording();
+        let (processor, open) = gated(inner);
+        let busy = one(&tx, &clock, 4);
+        let mut handle = spawn_with(
+            processor,
+            rx,
+            CancellationToken::new(),
+            SharedGpuHealth::new(),
+            &clock,
+        );
+        waits_for("the tile is taken", || all_taken(&tx)).await;
+
+        assert!(handle.stop(Duration::from_millis(50)).await.is_none());
+        assert!(!handle.is_finished());
+
+        open.send(()).unwrap();
+        assert!(handle.stop(GUARD).await.is_some());
+        processed(reply_of(busy).await).0.unwrap();
+    }
+
     /// The blocking stop, as the service's `Drop` uses it: an idle worker
     /// ends; a second wait finds it ended.
     #[test]
