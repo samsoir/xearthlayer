@@ -35,8 +35,12 @@ jobs:
             *) echo "curl exit $rc: not blocked by the egress rules (0: reached; others: reached or failed for another reason)" >&2; exit 1 ;;
           esac
 
+  # After the cask runs: they go first, so both Mac slots are idle when they
+  # are queued and the two overlap.
   macos:
     name: Probe (macOS)
+    needs: casks
+    if: ${{ !cancelled() }}
     runs-on: [self-hosted, homelab, macos, arm64]
     steps:
       - name: Kernel and user
@@ -63,12 +67,10 @@ jobs:
 
   # The cask check as a job account, twice at once (one job per Mac slot):
   # Homebrew from a job account passes (spec D16 of the homelab's runner
-  # design), and two runs on one Mac do not collide over the tap. After the
-  # probe job, so both slots are free and the two start together.
+  # design), and two runs on one Mac do not collide over the tap. First of the
+  # Mac's jobs, so both slots are idle and the two start together.
   casks:
     name: Homebrew casks (macOS, slot run ${{ matrix.run }})
-    needs: macos
-    if: ${{ !cancelled() }}
     runs-on: [self-hosted, homelab, macos, arm64]
     strategy:
       fail-fast: false
