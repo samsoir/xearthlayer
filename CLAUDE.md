@@ -548,7 +548,7 @@ Key sections:
 - `[generation]` - Thread count, timeout
 - `[texture]` - Compressor backend (software/ispc/gpu), GPU device selection. No format key: BC1 only, `texture.format` retired and in `DEPRECATED_KEYS` (#395)
 - `[prefetch]` - Boundary-driven prefetch, mode, web_api_port (default 8086), transition ramp
-- `[prewarm]` - Cold-start cache warming (grid_rows/grid_cols for DSF tile grid around airport)
+- `[prewarm]` - No settings since #508: `prefetch/prewarm/grid.rs` `prewarm_area` takes X-Plane's window (`XPLANE_WINDOW_DEG`, 3° lat by 3/cos(lat)° lon) centred on the airport's position, grows it by `PREWARM_BUFFER_DEG` (0.5°) on every side and prepares every 1° DSF tile it touches (5 by 6 at KSFO). `prewarm.grid_rows`/`grid_cols` are in `DEPRECATED_KEYS`
 - `[executor]` - Per-chunk download behaviour only: `request_timeout_secs` and `max_retries`, which reach the executor through `ServiceConfig::chunk_download_config()`. Concurrency is NOT configurable: pool capacities, task dispatch limits and channel capacities are derived from logical core count by `ResourcePoolConfig::default()`. `max_concurrent_jobs` and `retry_base_delay_ms` were removed in #249; the backoff base is a literal in `tasks/download_chunks.rs`
 - `[fuse]` - FUSE kernel limits (max_background, congestion_threshold). No macOS backend setting: macOS mounts through macFUSE's FSKit backend only (`fuse.macos_backend` is in `DEPRECATED_KEYS`)
 - `[night]` - Night lighting (enabled, default true)

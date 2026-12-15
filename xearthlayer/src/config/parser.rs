@@ -339,34 +339,9 @@ pub(super) fn parse_ini(ini: &Ini) -> Result<ConfigFile, ConfigFileError> {
         }
     }
 
-    // [prewarm] section
-    if let Some(section) = ini.section(Some("prewarm")) {
-        if let Some(v) = section.get("grid_rows") {
-            config.prewarm.grid_rows = v.parse().map_err(|_| ConfigFileError::InvalidValue {
-                section: "prewarm".to_string(),
-                key: "grid_rows".to_string(),
-                value: v.to_string(),
-                reason: "must be a positive integer (DSF tiles)".to_string(),
-            })?;
-        }
-        if let Some(v) = section.get("grid_cols") {
-            config.prewarm.grid_cols = v.parse().map_err(|_| ConfigFileError::InvalidValue {
-                section: "prewarm".to_string(),
-                key: "grid_cols".to_string(),
-                value: v.to_string(),
-                reason: "must be a positive integer (DSF tiles)".to_string(),
-            })?;
-        }
-        // Legacy fallback: if old "grid_size" is present, use for both
-        if let Some(v) = section.get("grid_size") {
-            if section.get("grid_rows").is_none() && section.get("grid_cols").is_none() {
-                if let Ok(size) = v.parse::<u32>() {
-                    config.prewarm.grid_rows = size;
-                    config.prewarm.grid_cols = size;
-                }
-            }
-        }
-    }
+    // [prewarm] has no settings since #508: its area is X-Plane's window
+    // around the airport plus a buffer. `grid_rows`, `grid_cols` and the
+    // older `grid_size` are in DEPRECATED_KEYS.
 
     // [patches] section
     if let Some(section) = ini.section(Some("patches")) {

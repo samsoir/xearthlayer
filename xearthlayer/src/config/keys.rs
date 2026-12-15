@@ -95,10 +95,6 @@ pub enum ConfigKey {
     PrefetchBoxMaxBias,
     PrefetchCapacityShare,
 
-    // Prewarm settings
-    PrewarmGridRows,
-    PrewarmGridCols,
-
     // Patches settings
     PatchesEnabled,
     PatchesDirectory,
@@ -173,8 +169,6 @@ impl FromStr for ConfigKey {
             "prefetch.capacity_share" => Ok(ConfigKey::PrefetchCapacityShare),
 
             // Prewarm settings
-            "prewarm.grid_rows" => Ok(ConfigKey::PrewarmGridRows),
-            "prewarm.grid_cols" => Ok(ConfigKey::PrewarmGridCols),
 
             // Patches settings
             "patches.enabled" => Ok(ConfigKey::PatchesEnabled),
@@ -238,8 +232,6 @@ impl ConfigKey {
             ConfigKey::PrefetchBoxMaxBias => "prefetch.box_max_bias",
             ConfigKey::PrefetchCapacityShare => "prefetch.capacity_share",
             // Prewarm settings
-            ConfigKey::PrewarmGridRows => "prewarm.grid_rows",
-            ConfigKey::PrewarmGridCols => "prewarm.grid_cols",
 
             // Patches settings
             ConfigKey::PatchesEnabled => "patches.enabled",
@@ -363,8 +355,6 @@ impl ConfigKey {
             ConfigKey::PrefetchBoxMaxBias => config.prefetch.box_max_bias.to_string(),
             ConfigKey::PrefetchCapacityShare => config.prefetch.capacity_share.to_string(),
             // Prewarm settings
-            ConfigKey::PrewarmGridRows => config.prewarm.grid_rows.to_string(),
-            ConfigKey::PrewarmGridCols => config.prewarm.grid_cols.to_string(),
 
             // Patches settings
             ConfigKey::PatchesEnabled => config.patches.enabled.to_string(),
@@ -521,13 +511,6 @@ impl ConfigKey {
             ConfigKey::PrefetchCapacityShare => {
                 config.prefetch.capacity_share = value.parse().unwrap();
             }
-            // Prewarm settings
-            ConfigKey::PrewarmGridRows => {
-                config.prewarm.grid_rows = value.parse().unwrap();
-            }
-            ConfigKey::PrewarmGridCols => {
-                config.prewarm.grid_cols = value.parse().unwrap();
-            }
 
             // Patches settings
             ConfigKey::PatchesEnabled => {
@@ -638,8 +621,6 @@ impl ConfigKey {
                 crate::executor::MAX_PREFETCH_CAPACITY_SHARE,
             )),
             // Prewarm settings
-            ConfigKey::PrewarmGridRows => Box::new(PositiveIntegerSpec),
-            ConfigKey::PrewarmGridCols => Box::new(PositiveIntegerSpec),
 
             // Patches settings
             ConfigKey::PatchesEnabled => Box::new(BooleanSpec),
@@ -704,9 +685,6 @@ impl ConfigKey {
             ConfigKey::PrefetchBoxExtent,
             ConfigKey::PrefetchBoxMaxBias,
             ConfigKey::PrefetchCapacityShare,
-            // Prewarm settings
-            ConfigKey::PrewarmGridRows,
-            ConfigKey::PrewarmGridCols,
             // Patches settings
             ConfigKey::PatchesEnabled,
             ConfigKey::PatchesDirectory,

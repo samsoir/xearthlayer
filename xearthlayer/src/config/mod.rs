@@ -54,7 +54,6 @@ pub use file::{
     PackagesSettings,
     PatchesSettings,
     PrefetchSettings,
-    PrewarmSettings,
     ProviderSettings,
     TextureSettings,
     TuiSettings,
