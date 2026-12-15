@@ -245,6 +245,18 @@ Before the folded table (the two shared tables, `quarter_half_to_even` per
 channel) the in-place chain took 14.87 to 15.11 ms on the noise tile with
 either malloc setting, and 13.01 to 13.56 ms on the six real tiles.
 
+**Opaque blocks skip the alpha mean:** when the alpha of all four texels is
+255, `downsample_row` writes 255 without averaging. The mean of four 255s is
+255, so the bytes are the same, and every tile assembled from JPEG chunks is
+opaque throughout. `time_the_4096_mip_chain` times a second tile for it, the
+noise tile made opaque: in place 12.10 to 12.21 ms with the threshold set
+(12.19 ms with glibc's default) against 12.88 ms without the skip; the noise
+tile itself, whose alpha is random, is unchanged (12.76 to 12.94 ms). On the
+six real tiles in the benchmark outside this repository it took the chain
+from 12.05 to 12.44 ms to 11.05 to 11.61 ms. The test reads each row's two
+texels as one 64-bit word; written byte by byte it gained nothing on the
+opaque tile and cost 0.3 ms on the noise tile.
+
 **Measured and not built:**
 
 - Copying uniform 2×2 blocks instead of averaging them: on land tiles fewer
@@ -252,13 +264,6 @@ either malloc setting, and 13.01 to 13.56 ms on the six real tiles.
   water tiles gain (54 to 80% uniform blocks; 13.3 to 7.4 ms on the one with
   80%).
 - A smaller encode table: 13% slower in an earlier measurement.
-- An opaque shortcut: when the alpha of all four texels is 255, write 255
-  without averaging. On the six real tiles, whose alpha is all 255, the
-  in-place chain takes 11.05 to 11.61 ms with the threshold set (11.09 to
-  11.67 ms with glibc's default) against 12.05 to 12.44 ms (12.09 to 12.51 ms)
-  without it. On the noise tile, whose alpha is random, it gains nothing
-  (`time_the_4096_mip_chain` in place 12.73 to 12.90 ms against 12.90 to
-  12.93 ms). Not built.
 
 The GPU worker builds its levels on the GPU with the same filter and the same
 two tables (`MipmapGenerator::FILTER`, `dds/gpu_mips.rs`), byte for byte, so
