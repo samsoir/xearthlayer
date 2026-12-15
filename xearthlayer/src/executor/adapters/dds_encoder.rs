@@ -1,47 +1,19 @@
-//! Texture encoder adapter for the executor framework.
+//! The executor's encode port on `DdsEncoder` (#446).
 //!
-//! Adapts the `TextureEncoder` trait to the `TextureEncoderAsync` trait.
+//! A job's encode goes in two steps (#422): `DdsEncoder::encode_awaiting`
+//! is awaited, so a GPU encoder's wait for its worker parks no thread, and
+//! whatever CPU work is left ([`AwaitedEncode::Cpu`]: the whole encode with
+//! a CPU encoder, or an image the GPU handed back) runs on the task's
+//! blocking executor, under its CPU permit.
 
-use crate::dds::AwaitedEncode;
+use crate::dds::{AwaitedEncode, DdsEncoder};
 use crate::executor::{BlockingExecutor, ExecutorError, TextureEncodeError, TextureEncoderAsync};
-use crate::texture::{TextureEncoder, TextureError};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-/// Adapts a `TextureEncoder` to the `TextureEncoderAsync` trait.
-///
-/// A job's encode goes in two steps (#422): the encoder's
-/// [`encode_awaiting`](TextureEncoder::encode_awaiting) is awaited, so a
-/// GPU encoder's wait for its worker parks no thread, and whatever CPU work
-/// is left ([`AwaitedEncode::Cpu`]: the whole encode with a CPU encoder, or
-/// an image the GPU handed back) runs on the task's blocking executor, under
-/// its CPU permit, as before.
-///
-/// # Example
-///
-/// ```ignore
-/// use xearthlayer::texture::DdsTextureEncoder;
-/// use xearthlayer::dds::DdsFormat;
-/// use xearthlayer::executor::adapters::TextureEncoderAdapter;
-///
-/// let encoder = DdsTextureEncoder::new(DdsFormat::BC1).with_mipmap_count(5);
-/// let adapter = TextureEncoderAdapter::new(encoder);
-/// // adapter implements TextureEncoderAsync
-/// ```
-pub struct TextureEncoderAdapter<E> {
-    encoder: E,
-}
-
-impl<E> TextureEncoderAdapter<E> {
-    /// Creates a new texture encoder adapter.
-    pub fn new(encoder: E) -> Self {
-        Self { encoder }
-    }
-}
-
-impl<E: TextureEncoder + 'static> TextureEncoderAsync for TextureEncoderAdapter<E> {
+impl TextureEncoderAsync for DdsEncoder {
     fn encode_blocking(&self, image: image::RgbaImage) -> Result<Vec<u8>, TextureEncodeError> {
-        self.encoder.encode(image).map_err(map_texture_error)
+        DdsEncoder::encode(self, image).map_err(TextureEncodeError::from)
     }
 
     async fn encode<X: BlockingExecutor>(
@@ -50,7 +22,7 @@ impl<E: TextureEncoder + 'static> TextureEncoderAsync for TextureEncoderAdapter<
         cancel: &CancellationToken,
         blocking: &X,
     ) -> Result<Result<Vec<u8>, TextureEncodeError>, ExecutorError> {
-        let image = match self.encoder.encode_awaiting(image, cancel).await {
+        let image = match self.encode_awaiting(image, cancel).await {
             Ok(AwaitedEncode::Cpu(image)) => image,
             Ok(AwaitedEncode::Encoded(data)) => return Ok(Ok(data)),
             Ok(AwaitedEncode::Cancelled) => {
@@ -58,94 +30,40 @@ impl<E: TextureEncoder + 'static> TextureEncoderAsync for TextureEncoderAdapter<
                     "encode skipped: the job was cancelled before it started",
                 )))
             }
-            Err(e) => return Ok(Err(map_texture_error(e))),
+            Err(e) => return Ok(Err(e.into())),
         };
-        let adapter = Arc::clone(self);
+        let encoder = Arc::clone(self);
         blocking
             .execute_blocking(move || {
-                adapter
-                    .encoder
+                encoder
                     .encode_on_cpu(image)
-                    .map_err(map_texture_error)
+                    .map_err(TextureEncodeError::from)
             })
             .await
     }
 }
 
-/// Maps texture errors to executor encode errors.
-fn map_texture_error(err: TextureError) -> TextureEncodeError {
-    TextureEncodeError::new(err.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dds::DdsError;
 
-    struct MockTextureEncoder {
-        size: usize,
-        should_fail: bool,
-    }
-
-    impl MockTextureEncoder {
-        fn new(size: usize) -> Self {
-            Self {
-                size,
-                should_fail: false,
-            }
-        }
-
-        fn failing() -> Self {
-            Self {
-                size: 0,
-                should_fail: true,
-            }
-        }
-    }
-
-    impl TextureEncoder for MockTextureEncoder {
-        fn encode(&self, _image: image::RgbaImage) -> Result<Vec<u8>, TextureError> {
-            if self.should_fail {
-                Err(TextureError::EncodingFailed("mock failure".to_string()))
-            } else {
-                Ok(vec![0xDD, 0x53])
-            }
-        }
-
-        fn expected_size(&self, _width: u32, _height: u32) -> usize {
-            self.size
-        }
-
-        fn extension(&self) -> &str {
-            "dds"
-        }
-
-        fn name(&self) -> &str {
-            "mock"
-        }
+    /// A failing backend's error reads with one prefix once the build task
+    /// formats it (#446: it read "Encoding failed: Encoding failed: ...").
+    #[test]
+    fn an_encode_error_carries_the_dds_error_once() {
+        let err = TextureEncodeError::from(DdsError::CompressionFailed(
+            "GPU worker is not running".into(),
+        ));
+        assert_eq!(err.message, "Compression failed: GPU worker is not running");
     }
 
     #[test]
-    fn test_texture_encoder_adapter_encode_success() {
-        let encoder = MockTextureEncoder::new(1024);
-        let adapter = TextureEncoderAdapter::new(encoder);
-
-        let image = image::RgbaImage::new(4, 4);
-        let result = TextureEncoderAsync::encode_blocking(&adapter, image);
-
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), vec![0xDD, 0x53]);
-    }
-
-    #[test]
-    fn test_texture_encoder_adapter_encode_failure() {
-        let encoder = MockTextureEncoder::failing();
-        let adapter = TextureEncoderAdapter::new(encoder);
-
-        let image = image::RgbaImage::new(4, 4);
-        let result = TextureEncoderAsync::encode_blocking(&adapter, image);
-
-        assert!(result.is_err());
-        assert!(result.unwrap_err().message.contains("mock failure"));
+    fn expected_size_is_the_read_gate_size_for_a_4096_tile() {
+        assert_eq!(
+            DdsEncoder::new(DdsFormat::BC1).expected_size(4096, 4096),
+            crate::fuse::EXPECTED_DDS_SIZE
+        );
     }
 
     // ------------------------------------------------------------------
@@ -154,7 +72,6 @@ mod tests {
 
     use crate::dds::{ChainOutcome, DdsFormat, IspcCompressor, MipmapCompressor};
     use crate::executor::traits::BlockingExecutor;
-    use crate::texture::DdsTextureEncoder;
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -208,21 +125,25 @@ mod tests {
         })
     }
 
-    fn ispc() -> DdsTextureEncoder {
-        DdsTextureEncoder::new(DdsFormat::BC1).with_compressor(Arc::new(IspcCompressor))
+    fn ispc() -> DdsEncoder {
+        DdsEncoder::new(DdsFormat::BC1).with_compressor(Arc::new(IspcCompressor))
     }
 
     /// A CPU encoder's job encode is its synchronous encode, byte for byte,
     /// on one blocking-executor call: the same thread use as before #422.
     #[tokio::test]
     async fn a_cpu_encode_is_the_same_bytes_on_one_blocking_call() {
-        let adapter = Arc::new(TextureEncoderAdapter::new(ispc()));
+        let adapter = Arc::new(ispc());
         let blocking = CountingExecutor::default();
-        let dds = adapter
-            .encode(varied(64, 64), &CancellationToken::new(), &blocking)
-            .await
-            .unwrap()
-            .unwrap();
+        let dds = TextureEncoderAsync::encode(
+            &adapter,
+            varied(64, 64),
+            &CancellationToken::new(),
+            &blocking,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(
             dds == ispc().encode(varied(64, 64)).unwrap(),
             "the bytes differ"
@@ -235,14 +156,19 @@ mod tests {
     /// ISPC makes.
     #[tokio::test]
     async fn a_handed_back_image_is_the_ispc_encode_on_one_blocking_call() {
-        let gpu = ispc().with_mipmap_compressor(Arc::new(HandsBack));
-        let adapter = Arc::new(TextureEncoderAdapter::new(gpu));
+        let gpu = DdsEncoder::new(DdsFormat::BC1)
+            .with_mipmap_compressor(Arc::new(HandsBack), Arc::new(IspcCompressor));
+        let adapter = Arc::new(gpu);
         let blocking = CountingExecutor::default();
-        let dds = adapter
-            .encode(varied(64, 64), &CancellationToken::new(), &blocking)
-            .await
-            .unwrap()
-            .unwrap();
+        let dds = TextureEncoderAsync::encode(
+            &adapter,
+            varied(64, 64),
+            &CancellationToken::new(),
+            &blocking,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(
             dds == ispc().encode(varied(64, 64)).unwrap(),
             "the bytes differ"
@@ -255,13 +181,13 @@ mod tests {
     /// job as cancelled.
     #[tokio::test]
     async fn a_handed_back_image_of_a_cancelled_job_takes_no_blocking_call() {
-        let gpu = ispc().with_mipmap_compressor(Arc::new(HandsBack));
-        let adapter = Arc::new(TextureEncoderAdapter::new(gpu));
+        let gpu = DdsEncoder::new(DdsFormat::BC1)
+            .with_mipmap_compressor(Arc::new(HandsBack), Arc::new(IspcCompressor));
+        let adapter = Arc::new(gpu);
         let blocking = CountingExecutor::default();
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let result = adapter
-            .encode(varied(64, 64), &cancel, &blocking)
+        let result = TextureEncoderAsync::encode(&adapter, varied(64, 64), &cancel, &blocking)
             .await
             .unwrap();
         assert!(result.unwrap_err().message.contains("cancelled"));

@@ -4405,7 +4405,7 @@ mod tests {
     /// threads, as before #422, none of them could start.
     #[test]
     fn an_encode_waiting_on_the_gpu_occupies_no_blocking_thread() {
-        use crate::executor::{TextureEncoderAdapter, TextureEncoderAsync, TokioExecutor};
+        use crate::executor::{TextureEncoderAsync, TokioExecutor};
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -4423,11 +4423,11 @@ mod tests {
         };
         let channel =
             GpuEncoderChannel::new(tx, health, CancellationToken::new()).with_clock(clock.shared());
-        let adapter = Arc::new(TextureEncoderAdapter::new(Arc::new(
-            crate::texture::DdsTextureEncoder::new(DdsFormat::BC1)
+        let adapter = Arc::new(
+            crate::dds::DdsEncoder::new(DdsFormat::BC1)
                 .with_mipmap_count(1)
-                .with_mipmap_compressor(Arc::new(channel)),
-        )));
+                .with_mipmap_compressor(Arc::new(channel), Arc::new(crate::dds::IspcCompressor)),
+        );
 
         let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
         runtime.block_on(async {
@@ -4437,9 +4437,13 @@ mod tests {
                     let adapter = Arc::clone(&adapter);
                     tokio::spawn(async move {
                         let cancel = CancellationToken::new();
-                        adapter
-                            .encode(RgbaImage::new(4 * i, 4), &cancel, &TokioExecutor::new())
-                            .await
+                        TextureEncoderAsync::encode(
+                            &adapter,
+                            RgbaImage::new(4 * i, 4),
+                            &cancel,
+                            &TokioExecutor::new(),
+                        )
+                        .await
                     })
                 })
                 .collect();

@@ -7,6 +7,7 @@ use super::error::ServiceError;
 use super::runtime_builder::RuntimeBuilder;
 use crate::cache::adapters::MemoryCacheBridge;
 use crate::cache::GcSchedulerDaemon;
+use crate::dds::DdsEncoder;
 use crate::executor::DdsClient;
 use crate::metrics::{MetricsSystem, TelemetrySnapshot, TuiReporter};
 use crate::pinned_budget::PinnedTileBudget;
@@ -15,7 +16,6 @@ use crate::provider::ProviderConfig;
 use crate::runtime::{
     PrefetchLane, SharedRuntimeHealth, SharedTileProgressTracker, XEarthLayerRuntime,
 };
-use crate::texture::{DdsTextureEncoder, TextureEncoder};
 use std::sync::Arc;
 use tokio::runtime::{Handle, Runtime};
 use tokio::task::JoinHandle;
@@ -66,7 +66,7 @@ pub struct XEarthLayerService {
     runtime_handle: Handle,
 
     /// Texture encoder for DDS generation
-    dds_encoder: Arc<DdsTextureEncoder>,
+    dds_encoder: Arc<DdsEncoder>,
     /// Metrics system for event-based telemetry
     metrics_system: Option<MetricsSystem>,
     /// XEarthLayer runtime (job executor daemon)

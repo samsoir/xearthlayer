@@ -1562,11 +1562,9 @@ mod tests {
         GpuTileTiming, HangRule, TileProcessor, CHANNEL_CAPACITY,
     };
     use crate::dds::gpu_health::SharedGpuHealth;
-    use crate::dds::{DdsError, DdsFormat};
-    use crate::executor::TextureEncoderAdapter;
-    use crate::texture::DdsTextureEncoder;
+    use crate::dds::{DdsEncoder, DdsError, DdsFormat};
 
-    type GpuEncoder = TextureEncoderAdapter<Arc<DdsTextureEncoder>>;
+    type GpuEncoder = DdsEncoder;
 
     /// A fake GPU: reports each tile's width as it starts, then waits for
     /// one release per tile.
@@ -1632,11 +1630,8 @@ mod tests {
         );
         let channel =
             GpuEncoderChannel::new(tx.clone(), health, CancellationToken::new()).with_clock(clock);
-        let encoder = TextureEncoderAdapter::new(Arc::new(
-            DdsTextureEncoder::new(DdsFormat::BC1)
-                .with_compressor(Arc::new(crate::dds::IspcCompressor))
-                .with_mipmap_compressor(Arc::new(channel)),
-        ));
+        let encoder = DdsEncoder::new(DdsFormat::BC1)
+            .with_mipmap_compressor(Arc::new(channel), Arc::new(crate::dds::IspcCompressor));
         GpuRig {
             encoder,
             raw: tx,

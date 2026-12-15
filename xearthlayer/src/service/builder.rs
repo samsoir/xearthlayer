@@ -5,10 +5,10 @@
 
 use super::config::ServiceConfig;
 use super::error::ServiceError;
+use crate::dds::DdsEncoder;
 use crate::provider::{
     AsyncProviderFactory, AsyncProviderType, MultiplexedClient, ProtocolReader, ProviderConfig,
 };
-use crate::texture::DdsTextureEncoder;
 use std::sync::Arc;
 
 /// Result of async-only provider initialization.
@@ -67,12 +67,12 @@ pub async fn create_async_provider(
 /// Result of [`create_encoder`], including optional GPU worker handle.
 pub struct EncoderComponents {
     /// The demand lane's texture encoder (and the service's, for sizes).
-    pub encoder: Arc<DdsTextureEncoder>,
+    pub encoder: Arc<DdsEncoder>,
     /// The prefetch lane's texture encoder (#421). With a CPU backend it is
     /// [`encoder`](Self::encoder) itself; with the GPU it sends on the
     /// prefetch channel, which the worker reads only while the demand
     /// channel is empty.
-    pub prefetch_encoder: Arc<DdsTextureEncoder>,
+    pub prefetch_encoder: Arc<DdsEncoder>,
     /// The GPU worker (present when `texture.compressor = gpu`): its
     /// thread and shutdown token. Stop it at shutdown
     /// ([`GpuWorkerHandle::stop`](crate::dds::gpu_channel::GpuWorkerHandle::stop))
@@ -95,7 +95,7 @@ pub struct EncoderComponents {
 ///
 /// `None` leaves the encoder on its default: the full chain derived from the
 /// texture dimensions at encode time.
-fn apply_mipmap_count(encoder: DdsTextureEncoder, count: Option<usize>) -> DdsTextureEncoder {
+fn apply_mipmap_count(encoder: DdsEncoder, count: Option<usize>) -> DdsEncoder {
     match count {
         Some(count) => encoder.with_mipmap_count(count),
         None => encoder,
@@ -118,12 +118,11 @@ pub(crate) fn gpu_lane_encoders(
     channels: crate::dds::gpu_channel::GpuEncoderChannels,
     format: crate::dds::DdsFormat,
     mipmap_count: Option<usize>,
-) -> (Arc<DdsTextureEncoder>, Arc<DdsTextureEncoder>) {
+) -> (Arc<DdsEncoder>, Arc<DdsEncoder>) {
     let on = |channel: crate::dds::gpu_channel::GpuEncoderChannel| {
         Arc::new(
-            apply_mipmap_count(DdsTextureEncoder::new(format), mipmap_count)
-                .with_compressor(Arc::new(crate::dds::IspcCompressor))
-                .with_mipmap_compressor(Arc::new(channel)),
+            apply_mipmap_count(DdsEncoder::new(format), mipmap_count)
+                .with_mipmap_compressor(Arc::new(channel), Arc::new(crate::dds::IspcCompressor)),
         )
     };
     (on(channels.demand), on(channels.prefetch))
@@ -163,7 +162,7 @@ pub fn create_encoder(config: &ServiceConfig) -> Result<EncoderComponents, Servi
     let cpu_components = |compressor: Arc<dyn crate::dds::ImageCompressor>| {
         let encoder = Arc::new(
             apply_mipmap_count(
-                DdsTextureEncoder::new(config.texture().format()),
+                DdsEncoder::new(config.texture().format()),
                 config.texture().mipmap_count(),
             )
             .with_compressor(compressor),
@@ -286,8 +285,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_encoder_gpu_compiles() {
-        use crate::texture::TextureEncoder;
-
         // Verify the GPU code path compiles and handles missing GPU gracefully.
         // On CI without GPU, this returns an error — that's fine.
         // Needs a Tokio runtime because GpuEncoderChannel spawns a worker task.
@@ -297,7 +294,7 @@ mod tests {
         let result = create_encoder(&config);
         match result {
             Ok(components) => {
-                assert_eq!(components.encoder.extension(), "dds");
+                assert!(components.encoder.has_gpu());
                 // The dashboard names the adapter the worker actually chose.
                 let adapter = components
                     .gpu_adapter
@@ -310,7 +307,7 @@ mod tests {
                 // The WARN and the Status pane say a failed GPU falls back
                 // to ISPC: the encoder must name it.
                 let debug = format!("{:?}", components.encoder);
-                assert!(debug.contains(r#"fallback: "ispc""#), "{debug}");
+                assert!(debug.contains(r#"cpu: "ispc""#), "{debug}");
                 // The policy's verdict must match the host: a lone GPU is the
                 // one X-Plane renders with and warns, two or more do not (#203).
                 let host = crate::system::HardwareProfile::new(crate::system::enumerate_gpus());

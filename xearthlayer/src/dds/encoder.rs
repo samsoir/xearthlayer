@@ -63,6 +63,17 @@ impl std::fmt::Debug for AwaitedEncode {
     }
 }
 
+impl std::fmt::Debug for DdsEncoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DdsEncoder")
+            .field("format", &self.format)
+            .field("mipmap_count", &self.mipmap_count)
+            .field("cpu", &self.cpu.name())
+            .field("gpu", &self.gpu.as_ref().map(|gpu| gpu.name()))
+            .finish()
+    }
+}
+
 /// DDS encoder configuration.
 pub struct DdsEncoder {
     format: DdsFormat,
@@ -88,6 +99,9 @@ impl DdsEncoder {
     }
 
     /// Use a specific CPU compressor (ISPC, Software).
+    ///
+    /// Called after [`with_mipmap_compressor`](Self::with_mipmap_compressor),
+    /// it keeps the GPU backend and replaces its fallback.
     ///
     /// The encoder manages mipmap iteration internally via [`MipmapStream`].
     ///
@@ -122,6 +136,17 @@ impl DdsEncoder {
         self.gpu = Some(compressor);
         self.cpu = fallback;
         self
+    }
+
+    /// The size of the DDS file an encode of a `width` x `height` image makes:
+    /// what FUSE reports as `st_size` (`XEarthLayerService::expected_dds_size`).
+    pub fn expected_size(&self, width: u32, height: u32) -> usize {
+        layout::file_len(
+            width,
+            height,
+            self.resolve_mipmap_count(width, height) as u32,
+            self.format,
+        )
     }
 
     /// The format this encoder writes.
@@ -240,7 +265,8 @@ impl DdsEncoder {
     /// The CPU step of a job's encode (#422), for an image
     /// [`encode_awaiting`](Self::encode_awaiting) answered
     /// [`AwaitedEncode::Cpu`]: the CPU compressor's encode, byte for byte what
-    /// that compressor alone makes (with no GPU backend, [`encode`](Self::encode)'s). CPU work: run it on a blocking thread.
+    /// that compressor alone makes (with no GPU backend, that is
+    /// [`encode`](Self::encode)'s). CPU work: run it on a blocking thread.
     pub fn encode_on_cpu(&self, image: RgbaImage) -> Result<Vec<u8>, DdsError> {
         let (width, height) = image.dimensions();
         let count = self.levels_for(width, height)?;
@@ -506,6 +532,59 @@ mod tests {
     use crate::dds::compressor::tests::varied;
     use crate::dds::mipmap::MipmapGenerator;
     use crate::dds::{compress_level, IspcCompressor, SoftwareCompressor};
+
+    #[test]
+    fn test_expected_size_4096_bc1_5_mipmaps() {
+        let encoder = DdsEncoder::new(DdsFormat::BC1).with_mipmap_count(5);
+        // 5 levels: 8388608 + 2097152 + 524288 + 131072 + 32768 + 128 header.
+        assert_eq!(encoder.expected_size(4096, 4096), 11_174_016);
+    }
+
+    #[test]
+    fn test_expected_size_256_bc1_no_mipmaps() {
+        let encoder = DdsEncoder::new(DdsFormat::BC1).with_mipmap_count(1);
+        assert_eq!(encoder.expected_size(256, 256), 32_896);
+    }
+
+    #[test]
+    fn test_expected_size_small_image() {
+        let encoder = DdsEncoder::new(DdsFormat::BC1).with_mipmap_count(1);
+        assert_eq!(encoder.expected_size(4, 4), 136);
+    }
+
+    #[test]
+    fn expected_size_is_the_length_of_an_encode() {
+        let encoder = DdsEncoder::new(DdsFormat::BC1).with_mipmap_count(5);
+        let dds = encoder.encode(RgbaImage::new(256, 256)).unwrap();
+        assert_eq!(dds.len(), encoder.expected_size(256, 256));
+    }
+
+    /// With a mipmap backend, the debug output names its fallback too.
+    #[test]
+    fn debug_names_the_fallback_of_a_mipmap_backend() {
+        struct Backend;
+        impl MipmapCompressor for Backend {
+            fn compress_mipmap_chain(
+                &self,
+                _image: RgbaImage,
+                _format: DdsFormat,
+                _mipmap_count: usize,
+                output: Vec<u8>,
+            ) -> Result<ChainOutcome, DdsError> {
+                Ok(ChainOutcome::Compressed(output))
+            }
+            fn name(&self) -> &str {
+                "backend"
+            }
+        }
+
+        let encoder = DdsEncoder::new(DdsFormat::BC1)
+            .with_mipmap_compressor(Arc::new(Backend), Arc::new(SoftwareCompressor));
+        let debug_str = format!("{encoder:?}");
+        assert!(debug_str.contains("DdsEncoder"), "{debug_str}");
+        assert!(debug_str.contains(r#"cpu: "software""#), "{debug_str}");
+        assert!(debug_str.contains(r#"gpu: Some("backend")"#), "{debug_str}");
+    }
 
     #[test]
     fn a_gpu_encoder_encodes_on_cpu_with_its_fallback_and_a_cpu_encoder_with_its_compressor() {

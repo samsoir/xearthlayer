@@ -24,7 +24,7 @@
 //! │                                                              │
 //! │  Concrete types that implement these traits:                │
 //! │  • AsyncProviderAdapter → ChunkProvider                     │
-//! │  • TextureEncoderAdapter → TextureEncoderAsync              │
+//! │  • DdsEncoder → TextureEncoderAsync                        │
 //! │  • MemoryCacheBridge → MemoryCache                          │
 //! │  • DdsDiskCacheBridge → DdsDiskCache                        │
 //! │  • DiskCacheBridge → DiskCache                              │
@@ -180,6 +180,12 @@ impl std::fmt::Display for TextureEncodeError {
 }
 
 impl std::error::Error for TextureEncodeError {}
+
+impl From<crate::dds::DdsError> for TextureEncodeError {
+    fn from(e: crate::dds::DdsError) -> Self {
+        Self::new(e.to_string())
+    }
+}
 
 // ============================================================================
 // Memory Cache Trait

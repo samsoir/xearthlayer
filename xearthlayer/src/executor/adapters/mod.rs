@@ -7,13 +7,11 @@
 //! # Adapters
 //!
 //! - [`AsyncProviderAdapter`] - Adapts `AsyncProvider` to `ChunkProvider`
-//! - [`TextureEncoderAdapter`] - Adapts `TextureEncoder` to `TextureEncoderAsync`
 //! - [`NullDiskCache`], [`NullDdsDiskCache`] - No-op disk caches (`run --no-cache`, tests)
 
+mod dds_encoder;
 mod disk_cache;
 mod provider;
-mod texture_encoder;
 
 pub use disk_cache::{NullDdsDiskCache, NullDiskCache};
 pub use provider::AsyncProviderAdapter;
-pub use texture_encoder::TextureEncoderAdapter;

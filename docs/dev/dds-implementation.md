@@ -37,7 +37,7 @@ fns: `HEADER_LEN` (128), `BLOCK_DIM` (4), `DdsFormat::block_bytes`, `level_len`
 block each), `full_chain_levels` (`floor(log2(min(w, h))) + 1`: the chain stops at
 the smaller side), `chain_levels` (a requested count clamped to the full chain),
 `chain_len` and `file_len`. The header, both CPU compressors, the GPU worker,
-`DdsTextureEncoder::expected_size` (FUSE `st_size`), `EXPECTED_DDS_SIZE`, the night
+`DdsEncoder::expected_size` (FUSE `st_size`), `EXPECTED_DDS_SIZE`, the night
 lighting layout (`LitLayout`, `minimal_black_dds`), the BC1 repair pass, the Laminar
 pattern decoder and the magenta placeholder all call it; none writes the arithmetic
 out. It is not `cache::layout`, which places the cache tiers on disk.
@@ -120,7 +120,7 @@ Adding a format requires:
 1. A kernel arm in each backend: ISPC, software and GPU.
 2. A format-aware expected size for the read gate (`validate_dds_or_placeholder`)
    and the DDS disk validator. `dds::layout` and FUSE `st_size`
-   (`DdsTextureEncoder::expected_size`) already take the format.
+   (`DdsEncoder::expected_size`) already take the format.
 3. A magenta placeholder in that format: one solid block of the format repeated
    for the whole chain (`solid_bc1_full_chain` in `fuse/placeholder.rs` is the
    BC1 one), no encoder needed.
