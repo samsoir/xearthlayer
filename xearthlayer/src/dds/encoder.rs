@@ -184,6 +184,10 @@ impl DdsEncoder {
     /// # Errors
     ///
     /// Returns error if image dimensions are invalid or compression fails.
+    ///
+    /// Jobs encode through `TextureEncoderAsync::encode`, which is awaited
+    /// so the GPU parks no thread; this synchronous form is for blocking
+    /// threads and tests.
     pub fn encode(&self, image: RgbaImage) -> Result<Vec<u8>, DdsError> {
         let (width, height) = image.dimensions();
         let count = self.levels_for(width, height)?;

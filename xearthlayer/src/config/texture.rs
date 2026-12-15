@@ -41,7 +41,6 @@ pub struct TextureConfig {
 
 impl TextureConfig {
     /// Create a new texture configuration with the specified format.
-    ///
     pub fn new(format: DdsFormat) -> Self {
         Self {
             format,

@@ -865,13 +865,13 @@ mod tests {
     }
 
     /// `encode` of `srgb`, rounded and clamped: what `ByteEncoder` gives.
-    fn led_encode_round(c: f32) -> u8 {
+    fn srgb_encode_round(c: f32) -> u8 {
         srgb::encode([c; 3])[0].round().clamp(0.0, 255.0) as u8
     }
 
     /// Floats on which an encode is most likely to differ: specials, the
     /// float steps either side of every byte boundary, and a dense sweep of
-    /// [0, 1.25]. A superset of the inputs `led`'s
+    /// [0, 1.25]. A superset of the inputs `srgb`'s
     /// `the_byte_encoder_is_encode_rounded_for_every_kind_of_input` builds
     /// inline, for its tests to share.
     fn encode_probe_inputs() -> Vec<f32> {
@@ -917,7 +917,7 @@ mod tests {
     }
 
     #[test]
-    fn the_chain_encode_is_led_encode_rounded() {
+    fn the_chain_encode_is_srgb_encode_rounded() {
         // With `srgb`'s tests of `ByteEncoder` against the same rounding (on
         // these inputs, and on every float from 0 to 1 in
         // `the_byte_encoder_exhaustive`), this makes `ByteEncoder` the
@@ -925,7 +925,7 @@ mod tests {
         for x in encode_probe_inputs() {
             assert_eq!(
                 chain_encode_reference(x),
-                led_encode_round(x),
+                srgb_encode_round(x),
                 "linear {x:e} ({:#x})",
                 x.to_bits()
             );

@@ -1,5 +1,8 @@
 //! The GPU worker's BC1 kernel (#484): `gpu_bc1.wgsl`, one 4 x 4 block per
-//! invocation, which replaced a crate's general-purpose BCn kernel.
+//! invocation. It is one of the GPU worker's two BC1 kernels
+//! (`Bc1Kernel::FitRefine`), beside `block_compression`'s
+//! (`Bc1Kernel::BlockCompression`, the default until the scheduler's start
+//! trial chooses per device).
 //!
 //! Every level of a tile's chain is one dispatch of the one pipeline over
 //! that level's texture ([`MipChain`](crate::dds::gpu_mips::MipChain)),

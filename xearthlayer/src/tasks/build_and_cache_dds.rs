@@ -1436,7 +1436,14 @@ mod tests {
 
         let (result, events) = execute_with_metrics(&task, ctx).await;
 
-        assert!(matches!(result, TaskResult::Failed(_)), "got {result:?}");
+        let TaskResult::Failed(error) = &result else {
+            panic!("got {result:?}");
+        };
+        // One prefix, not "Encoding failed: Encoding failed: ..." (#446).
+        assert_eq!(
+            error.to_string(),
+            "Encoding failed: encoder refused the image"
+        );
         assert_eq!(encodes_active(&events), 0, "events: {events:?}");
         assert!(encodes_completed(&events).is_empty(), "events: {events:?}");
     }

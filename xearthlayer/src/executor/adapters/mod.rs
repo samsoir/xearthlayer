@@ -7,6 +7,7 @@
 //! # Adapters
 //!
 //! - [`AsyncProviderAdapter`] - Adapts `AsyncProvider` to `ChunkProvider`
+//! - `dds_encoder` - `TextureEncoderAsync` on `DdsEncoder` (the awaited encode)
 //! - [`NullDiskCache`], [`NullDdsDiskCache`] - No-op disk caches (`run --no-cache`, tests)
 
 mod dds_encoder;

@@ -46,7 +46,11 @@ impl TextureEncoderAsync for DdsEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dds::DdsError;
+    use crate::dds::{ChainOutcome, DdsError, DdsFormat, IspcCompressor, MipmapCompressor};
+    use crate::executor::traits::BlockingExecutor;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A failing backend's error reads with one prefix once the build task
     /// formats it (#446: it read "Encoding failed: Encoding failed: ...").
@@ -69,12 +73,6 @@ mod tests {
     // ------------------------------------------------------------------
     // The awaited encode (#422)
     // ------------------------------------------------------------------
-
-    use crate::dds::{ChainOutcome, DdsFormat, IspcCompressor, MipmapCompressor};
-    use crate::executor::traits::BlockingExecutor;
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Runs each closure inline and counts them: the blocking threads an
     /// encode would take.

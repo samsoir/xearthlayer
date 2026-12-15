@@ -151,7 +151,7 @@ pub fn create_encoder(config: &ServiceConfig) -> Result<EncoderComponents, Servi
         .ensure_supported()
         .map_err(|e| ServiceError::ConfigError(format!("Texture format: {e}")))?;
 
-    let backend = CompressorKind::parse(config.texture().compressor()).ok_or_else(|| {
+    let kind = CompressorKind::parse(config.texture().compressor()).ok_or_else(|| {
         ServiceError::ConfigError(format!(
             "Unknown texture compressor '{}'. Valid options: software, ispc, gpu",
             config.texture().compressor()
@@ -171,7 +171,7 @@ pub fn create_encoder(config: &ServiceConfig) -> Result<EncoderComponents, Servi
         }
     };
 
-    match backend {
+    match kind {
         CompressorKind::Gpu => {
             use crate::dds::gpu_channel::create_gpu_encoder_channels;
 

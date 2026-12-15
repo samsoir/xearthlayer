@@ -24,7 +24,7 @@
 //! │                                                              │
 //! │  Concrete types that implement these traits:                │
 //! │  • AsyncProviderAdapter → ChunkProvider                     │
-//! │  • DdsEncoder → TextureEncoderAsync                        │
+//! │  • DdsEncoder → TextureEncoderAsync                         │
 //! │  • MemoryCacheBridge → MemoryCache                          │
 //! │  • DdsDiskCacheBridge → DdsDiskCache                        │
 //! │  • DiskCacheBridge → DiskCache                              │

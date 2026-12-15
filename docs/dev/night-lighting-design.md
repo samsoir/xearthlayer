@@ -322,7 +322,7 @@ Each level is now averaged from the linear values of the level above, not
 from its rounded bytes, so every level keeps the light and colour of the
 first.
 The linear values come from the shared 256-entry table (`linear_table`),
-and each averaged level is stored through `led::ByteEncoder`, which gives
+and each averaged level is stored through `srgb::ByteEncoder`, which gives
 exactly the byte the sRGB encode followed by rounding gives, without a
 `powf` per channel (#439). Every generated texel is opaque, so an alpha of
 exactly 1.0 is stored as 255 without rounding.
@@ -351,7 +351,7 @@ x86 the kernels with FMA (AVX2, AVX-512) round differently from those
 without (SSE2, SSE4, AVX) and give other bytes for most images, though they
 agree on the golden test's fixture. `powf`, `exp`, `log`, `tan`, `atan`,
 `sinh` and `cos` come from the platform's libm (glibc on Linux), and
-`led::ByteEncoder` builds its thresholds at first use by bisection with
+`srgb::ByteEncoder` builds its thresholds at first use by bisection with
 `powf`, so the chain's encode still depends on libm although it no longer
 calls `powf` per texel. `ByteEncoder` is exact wherever the platform's
 `powf(x, 1/2.2)` never decreases, which `the_byte_encoder_exhaustive` has
@@ -1009,7 +1009,7 @@ the request alone once (`PreparedTone`: the clamped mix, the white of its
 temperature and the gain), and the generator decodes each texel's pattern
 sum to linear light once (`Decoded`), for both the sodium tone and the LED
 recolour. The byte rule's luminance of bytes reads the decode of every
-byte from `led::linear_table()` (shared with road light and the lit chain),
+byte from `srgb::linear_table()` (shared with road light and the lit chain),
 and each of its steps hands the luminance it settles on to the next as its
 floor. The same `f32` values come from the same operations, so no byte
 changed and `LIT_GENERATOR_VERSION` stayed. `powf` per toned texel went
@@ -1862,11 +1862,11 @@ lights).
   (exact length, no introduced tint, light at every level). The payload
   is allocated at exactly its length, and an empty level is an error.
   The table encode is checked against the code it replaced (#439): the
-  shared decode table bit for bit, the chain encode against `led::encode`
+  shared decode table bit for bit, the chain encode against `srgb::encode`
   and rounding on special values and on floats either side of every byte
   boundary, `lit_chain` and `dim` against their former forms on every
   byte value at each fade gain, and `encode_visible` on six images.
-  `led::ByteEncoder` itself is checked on every float from 0 to 1 by an
+  `srgb::ByteEncoder` itself is checked on every float from 0 to 1 by an
   ignored test, `the_byte_encoder_exhaustive`, run in release.
   The hoisted sampling is checked against copies of the code before #437
   (`field/lookup_reference.rs`, `tiling/sample_reference.rs`) bit for bit

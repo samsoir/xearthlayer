@@ -314,12 +314,11 @@ impl RuntimeBuilder {
         D: DiskCache,
     {
         let provider_adapter = Arc::new(AsyncProviderAdapter::from_arc(async_provider));
-        let encoder_adapter = encoder;
         let executor = Arc::new(TokioExecutor::new());
 
         DefaultDdsJobFactory::with_config(
             provider_adapter,
-            encoder_adapter,
+            encoder,
             memory_bridge,
             dds_disk_bridge,
             disk_bridge,

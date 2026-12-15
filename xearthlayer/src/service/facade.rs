@@ -18,7 +18,6 @@ use crate::runtime::{
 };
 use std::sync::Arc;
 use tokio::runtime::{Handle, Runtime};
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 /// High-level facade for XEarthLayer operations.
@@ -77,11 +76,6 @@ pub struct XEarthLayerService {
     /// Memory cache bridge from new cache service architecture.
     /// Used by prefetch system when cache bridges are enabled.
     memory_cache_bridge: Option<Arc<MemoryCacheBridge>>,
-    /// GC scheduler daemon handles (chunk + DDS disk).
-    /// Kept alive for ownership - dropping would stop the schedulers.
-    _gc_scheduler_handles: Vec<JoinHandle<()>>,
-    /// GC scheduler shutdown token for graceful shutdown (shared by all daemons).
-    _gc_scheduler_shutdown: Option<CancellationToken>,
     /// What the encoder selected, for display.
     encoder_backend: crate::service::EncoderBackend,
     /// The GPU pipeline worker (present exactly when the backend is `Gpu`),
@@ -207,7 +201,7 @@ impl XEarthLayerService {
         // GC is housekeeping, so it runs on the prefetch lane and never
         // competes with FUSE for the demand lane's pools.
         let gc_shutdown = CancellationToken::new();
-        let mut gc_scheduler_handles = Vec::new();
+        let mut gc_daemons_started = 0usize;
 
         // Chunk disk GC daemon
         if let Some(chunk_provider) = cache_layer.disk_provider() {
@@ -220,9 +214,11 @@ impl XEarthLayerService {
                 .with_metrics(gc_metrics_client.clone());
 
             let gc_shutdown_clone = gc_shutdown.clone();
-            gc_scheduler_handles.push(runtime_handle.spawn(async move {
+            // Detached on purpose: the daemon ends with the runtime.
+            runtime_handle.spawn(async move {
                 gc_daemon.run(gc_shutdown_clone).await;
-            }));
+            });
+            gc_daemons_started += 1;
 
             tracing::info!("Chunk disk GC scheduler daemon started");
         }
@@ -238,9 +234,11 @@ impl XEarthLayerService {
                 .with_metrics(gc_metrics_client);
 
             let gc_shutdown_clone = gc_shutdown.clone();
-            gc_scheduler_handles.push(runtime_handle.spawn(async move {
+            // Detached on purpose: the daemon ends with the runtime.
+            runtime_handle.spawn(async move {
                 gc_daemon.run(gc_shutdown_clone).await;
-            }));
+            });
+            gc_daemons_started += 1;
 
             tracing::info!("DDS disk GC scheduler daemon started");
         }
@@ -257,25 +255,24 @@ impl XEarthLayerService {
             let gc_daemon = GcSchedulerDaemon::new(lru_index, cache_dir, max_size, job_submitter);
 
             let gc_shutdown_clone = gc_shutdown.clone();
-            gc_scheduler_handles.push(runtime_handle.spawn(async move {
+            // Detached on purpose: the daemon ends with the runtime.
+            runtime_handle.spawn(async move {
                 gc_daemon.run(gc_shutdown_clone).await;
-            }));
+            });
+            gc_daemons_started += 1;
 
             tracing::info!("Lit disk GC scheduler daemon started");
         }
 
         // With disk caching off there is no disk provider, so no daemon was
         // spawned: nothing to collect.
-        let gc_scheduler_shutdown = if gc_scheduler_handles.is_empty() {
+        if gc_daemons_started == 0 {
             if cache_layer.disk_caching() {
                 tracing::warn!("No disk providers available, GC schedulers not started");
             } else {
                 tracing::info!("Disk caching off: no GC schedulers");
             }
-            None
-        } else {
-            Some(gc_shutdown)
-        };
+        }
 
         tracing::info!(
             provider = %provider_name,
@@ -296,8 +293,6 @@ impl XEarthLayerService {
 
             memory_cache_bridge: Some(cache_layer.memory_bridge()),
             cache_layer: Some(cache_layer),
-            _gc_scheduler_handles: gc_scheduler_handles,
-            _gc_scheduler_shutdown: gc_scheduler_shutdown,
             encoder_backend,
             gpu_worker,
             imagery_protocol,
@@ -625,7 +620,6 @@ mod tests {
                 assert!(service.memory_cache_bridge().is_some());
                 assert!(service.dds_disk_checker().is_none());
                 assert!(service.lit_disk_cache().is_none());
-                assert!(service._gc_scheduler_handles.is_empty());
 
                 drop(service);
                 assert!(!cache_dir.exists());
@@ -746,8 +740,8 @@ fn log_gpu_worker_end(ended: Option<std::thread::Result<()>>) {
 
 impl Drop for XEarthLayerService {
     fn drop(&mut self) {
-        // Stop the GPU worker and wait for it: its thread is not the runtime's, so nothing else ends it while
-        // an encoder is alive.
+        // Stop the GPU worker and wait for it: its thread is not the
+        // runtime's, so nothing else ends it while an encoder is alive.
         if let Some(mut handle) = self.gpu_worker.take() {
             log_gpu_worker_end(handle.stop_blocking(GPU_WORKER_STOP));
         }

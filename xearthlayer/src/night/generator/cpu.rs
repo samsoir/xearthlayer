@@ -1293,7 +1293,7 @@ mod tests {
     }
 
     fn lum(p: &image::Rgba<u8>) -> f32 {
-        let l = |v: u8| (f32::from(v) / 255.0).powf(crate::night::generator::srgb::SRGB_GAMMA);
+        let l = |v: u8| (f32::from(v) / 255.0).powf(srgb::SRGB_GAMMA);
         0.2126 * l(p[0]) + 0.7152 * l(p[1]) + 0.0722 * l(p[2])
     }
 
