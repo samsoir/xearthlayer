@@ -171,14 +171,18 @@ mod gpu_stress {
         let device = gpu_device();
 
         let shutdown = tokio_util::sync::CancellationToken::new();
-        let (channels, mut worker, selection) =
-            match create_gpu_encoder_channels(&device, CHANNEL_CAPACITY, shutdown) {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("Skipping stress test: {e}");
-                    return;
-                }
-            };
+        let (channels, mut worker, selection) = match create_gpu_encoder_channels(
+            &device,
+            CHANNEL_CAPACITY,
+            shutdown,
+            xearthlayer::dds::Bc1Kernel::default(),
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("Skipping stress test: {e}");
+                return;
+            }
+        };
 
         let channel = Arc::new(channels.demand);
         let stats = Arc::clone(channel.stats());
@@ -504,6 +508,7 @@ mod gpu_stress {
         let mut worker = spawn_gpu_worker(
             device,
             queue,
+            xearthlayer::dds::Bc1Kernel::default(),
             rx,
             tokio_util::sync::CancellationToken::new(),
             health.clone(),

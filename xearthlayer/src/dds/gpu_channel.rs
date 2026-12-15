@@ -92,7 +92,7 @@ mod inner {
     use tokio_util::sync::CancellationToken;
 
     use crate::dds::compressor::{ChainOutcome, MipmapCompressor};
-    use crate::dds::gpu_bc1::Bc1Pipeline;
+    use crate::dds::gpu_bc1::{Bc1Encoder, Bc1Kernel};
     use crate::dds::gpu_health::SharedGpuHealth;
     use crate::dds::gpu_mips::{
         chain_bytes, chain_plan, gpu_filter, upload_row_bytes, write_level0, LevelPlan, MipChain,
@@ -1178,7 +1178,7 @@ mod inner {
             device: &wgpu::Device,
             queue: &wgpu::Queue,
             mips: &MipPipeline,
-            bc1: &Bc1Pipeline,
+            bc1: &Bc1Encoder,
             width: u32,
             height: u32,
             format: DdsFormat,
@@ -1344,7 +1344,7 @@ mod inner {
         device: wgpu::Device,
         queue: wgpu::Queue,
         mips: MipPipeline,
-        bc1: Bc1Pipeline,
+        bc1: Bc1Encoder,
         sets: [Option<TileResources>; RESOURCE_SETS],
         /// Which sets a begun tile holds.
         busy: [bool; RESOURCE_SETS],
@@ -1356,9 +1356,10 @@ mod inner {
     impl WgpuTileProcessor {
         /// The processor for `device`, building the mip chain with the CPU
         /// chain's filter ([`gpu_filter`]).
-        pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
+        pub fn new(device: wgpu::Device, queue: wgpu::Queue, kernel: Bc1Kernel) -> Self {
             let mips = MipPipeline::new(&device, &queue, gpu_filter());
-            let bc1 = Bc1Pipeline::new(&device);
+            let bc1 = Bc1Encoder::new(kernel, &device, &queue);
+            tracing::info!(kernel = ?bc1.kernel(), "GPU BC1 kernel");
             Self {
                 device,
                 queue,
@@ -1498,7 +1499,13 @@ mod inner {
                             label: Some("tile-bc1"),
                             timestamp_writes: timer.map(|t| t.pass_writes(BC1_PASS)),
                         });
-                        bc1.record(&mut pass, &resources.bc1, plan);
+                        bc1.record(
+                            &mut pass,
+                            &resources.bc1,
+                            &resources.chain,
+                            &resources.output,
+                            plan,
+                        );
                     }
                     encoder.copy_buffer_to_buffer(
                         &resources.output,
@@ -2734,12 +2741,13 @@ mod inner {
     pub fn spawn_gpu_worker(
         device: wgpu::Device,
         queue: wgpu::Queue,
+        kernel: Bc1Kernel,
         queues: impl Into<WorkerQueues>,
         shutdown: CancellationToken,
         health: SharedGpuHealth,
     ) -> Result<GpuWorkerHandle, DdsError> {
         try_spawn_tile_worker(
-            WgpuTileProcessor::new(device, queue),
+            WgpuTileProcessor::new(device, queue, kernel),
             queues,
             shutdown,
             health,
@@ -2772,6 +2780,7 @@ mod inner {
         gpu_device: &str,
         prefetch_capacity: usize,
         shutdown: CancellationToken,
+        kernel: Bc1Kernel,
     ) -> Result<
         (
             GpuEncoderChannels,
@@ -2786,7 +2795,7 @@ mod inner {
         tracing::info!(adapter = %selection.adapter, "GPU pipeline worker starting");
 
         let (channels, queues) = gpu_lanes(prefetch_capacity, health.clone(), shutdown.clone());
-        let handle = spawn_gpu_worker(device, queue, queues, shutdown, health)?;
+        let handle = spawn_gpu_worker(device, queue, kernel, queues, shutdown, health)?;
         Ok((channels, handle, selection))
     }
 }
@@ -2799,6 +2808,7 @@ mod tests {
     use super::*;
     use crate::dds::compressor::tests::varied;
     use crate::dds::compressor::{ChainOutcome, MipmapCompressor};
+    use crate::dds::gpu_bc1::Bc1Kernel;
     use crate::dds::gpu_health::{device_lost, GpuHealth, SharedGpuHealth};
     use crate::dds::gpu_stats::GpuEncodeStats;
     use crate::dds::{
@@ -5736,11 +5746,15 @@ mod tests {
     #[ignore] // Requires GPU hardware
     async fn test_create_gpu_encoder_channels_convenience() {
         let shutdown = tokio_util::sync::CancellationToken::new();
-        let (channels, worker_handle, _adapter) =
-            match create_gpu_encoder_channels(&test_gpu_device(), 4, shutdown) {
-                Ok(r) => r,
-                Err(_) => return,
-            };
+        let (channels, worker_handle, _adapter) = match create_gpu_encoder_channels(
+            &test_gpu_device(),
+            4,
+            shutdown,
+            Bc1Kernel::default(),
+        ) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
 
         // Verify both channels are connected
         assert!(channels.demand.is_connected());
@@ -6654,8 +6668,15 @@ mod tests {
         let (tx, rx) = mpsc::channel::<GpuEncodeRequest>(CHANNEL_CAPACITY);
         let health = SharedGpuHealth::new();
         let shutdown = CancellationToken::new();
-        let worker = spawn_gpu_worker(device, queue, rx, shutdown.clone(), health.clone())
-            .expect("a worker thread");
+        let worker = spawn_gpu_worker(
+            device,
+            queue,
+            Bc1Kernel::default(),
+            rx,
+            shutdown.clone(),
+            health.clone(),
+        )
+        .expect("a worker thread");
         (GpuEncoderChannel::new(tx, health, shutdown), worker)
     }
 
@@ -6817,8 +6838,8 @@ mod tests {
         let Some((fresh_device, fresh_queue)) = gpu_resources_or_skip() else {
             return;
         };
-        let mut worker = WgpuTileProcessor::new(device, queue);
-        let mut fresh = WgpuTileProcessor::new(fresh_device, fresh_queue);
+        let mut worker = WgpuTileProcessor::new(device, queue, Bc1Kernel::default());
+        let mut fresh = WgpuTileProcessor::new(fresh_device, fresh_queue, Bc1Kernel::default());
         let encode = |processor: &mut WgpuTileProcessor, deadline: Instant| {
             let mut payload =
                 vec![0; crate::dds::layout::chain_len(SIZE, SIZE, levels, DdsFormat::BC1)];
@@ -6856,7 +6877,8 @@ mod tests {
     /// The payload the GPU path wrote before #424, for comparison: the
     /// CPU's chain (`MipmapGenerator`, padded as the CPU pads a level),
     /// each level uploaded as its own texture and compressed by the same
-    /// BC1 kernel into its place.
+    /// BC1 kernel into its place. The reference is the native kernel
+    /// ([`Bc1Kernel::FitRefine`]), so the tests that compare with it run that kernel.
     fn cpu_chain_on_the_gpu_kernel(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -6948,7 +6970,7 @@ mod tests {
             eprintln!("Skipping: no usable GPU");
             return;
         };
-        let mut processor = WgpuTileProcessor::new(device, queue);
+        let mut processor = WgpuTileProcessor::new(device, queue, Bc1Kernel::default());
         let image = RgbaImage::from_fn(4, 4, |x, _| {
             if x < 2 {
                 image::Rgba([160, 0, 0, 255])
@@ -6998,7 +7020,8 @@ mod tests {
             eprintln!("Skipping: no usable GPU");
             return;
         };
-        let mut processor = WgpuTileProcessor::new(device.clone(), queue.clone());
+        let mut processor =
+            WgpuTileProcessor::new(device.clone(), queue.clone(), Bc1Kernel::FitRefine);
         let full = |w, h| crate::dds::layout::full_chain_levels(w, h) as usize;
         for (w, h, levels) in [
             (4096, 4096, full(4096, 4096)),
@@ -7048,7 +7071,8 @@ mod tests {
             eprintln!("Skipping: no usable GPU");
             return;
         };
-        let mut processor = WgpuTileProcessor::new(device.clone(), queue.clone());
+        let mut processor =
+            WgpuTileProcessor::new(device.clone(), queue.clone(), Bc1Kernel::FitRefine);
         let levels = |w: u32| crate::dds::layout::full_chain_levels(w, w) as usize;
         let tile = |size: u32, seed: u32| {
             RgbaImage::from_fn(size, size, |x, y| {

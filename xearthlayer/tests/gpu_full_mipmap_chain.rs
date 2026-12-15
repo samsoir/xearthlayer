@@ -15,7 +15,7 @@
 
 use image::RgbaImage;
 use std::sync::Arc;
-use xearthlayer::dds::{ChainOutcome, DdsFormat, MipmapCompressor, MipmapGenerator};
+use xearthlayer::dds::{Bc1Kernel, ChainOutcome, DdsFormat, MipmapCompressor, MipmapGenerator};
 
 /// The adapter these tests run on; read by the test, never the library.
 fn gpu_device() -> String {
@@ -59,12 +59,24 @@ fn expected_bc1_payload(width: u32, height: u32, levels: usize) -> usize {
 #[tokio::test]
 #[ignore]
 async fn gpu_emits_full_mipmap_chain_for_4096_tile() {
+    full_chain_for_4096_tile(Bc1Kernel::default()).await;
+}
+
+/// The native fit and refine kernel (#484) fills the same chain.
+#[tokio::test]
+#[ignore]
+async fn the_fit_refine_kernel_fills_the_full_chain() {
+    full_chain_for_4096_tile(Bc1Kernel::FitRefine).await;
+}
+
+async fn full_chain_for_4096_tile(kernel: Bc1Kernel) {
     let shutdown = tokio_util::sync::CancellationToken::new();
     let (channels, mut worker, _adapter) =
         match xearthlayer::dds::gpu_channel::create_gpu_encoder_channels(
             &gpu_device(),
             xearthlayer::dds::gpu_channel::CHANNEL_CAPACITY,
             shutdown,
+            kernel,
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -141,6 +153,7 @@ async fn gpu_worker_survives_sub_block_levels() {
             &gpu_device(),
             xearthlayer::dds::gpu_channel::CHANNEL_CAPACITY,
             shutdown,
+            xearthlayer::dds::Bc1Kernel::default(),
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -214,6 +227,7 @@ async fn on_one_worker(images: Vec<RgbaImage>) -> Option<Vec<Vec<u8>>> {
             &gpu_device(),
             xearthlayer::dds::gpu_channel::CHANNEL_CAPACITY,
             shutdown.clone(),
+            xearthlayer::dds::Bc1Kernel::default(),
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -279,6 +293,7 @@ async fn sent_at_once(images: &[RgbaImage]) -> Option<(Vec<Vec<u8>>, u64)> {
             &gpu_device(),
             xearthlayer::dds::gpu_channel::CHANNEL_CAPACITY,
             shutdown.clone(),
+            xearthlayer::dds::Bc1Kernel::default(),
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -439,6 +454,7 @@ async fn every_tile_carries_its_kernel_time_on_a_device_with_timestamps() {
             &gpu_device(),
             xearthlayer::dds::gpu_channel::CHANNEL_CAPACITY,
             shutdown,
+            xearthlayer::dds::Bc1Kernel::default(),
         )
         .expect("the GPU that was just opened");
     eprintln!("Adapter: {}", selection.adapter);

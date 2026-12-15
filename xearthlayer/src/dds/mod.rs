@@ -106,6 +106,7 @@ pub use compressor::{
     ImageCompressor, IspcCompressor, MipmapCompressor, SoftwareCompressor,
 };
 pub use encoder::{AwaitedEncode, DdsEncoder};
+pub use gpu_bc1::Bc1Kernel;
 pub use gpu_channel::create_gpu_encoder_channels;
 pub use types::{DdsError, DdsFormat, DdsHeader};
 

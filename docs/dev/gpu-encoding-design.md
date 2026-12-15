@@ -12,7 +12,7 @@ Many systems have an idle integrated GPU (e.g., AMD Radeon on Ryzen processors) 
 
 > **Note:** The `gpu-encode` feature flag was removed in v0.4.2. GPU encoding is now compiled unconditionally into every XEarthLayer binary. Select it at runtime via `texture.compressor = gpu` — no special build flags required.
 
-The BC1 kernel is XEarthLayer's own compute shader, `dds/gpu_bc1.wgsl` (#484, see "The BC1 kernel"). Until then the worker ran the `block_compression` crate's BC1, the ISPC kernel ported to WGSL; the crate is now a dev-dependency, for the kernel benchmark only.
+The BC1 kernel is XEarthLayer's own compute shader, `dds/gpu_bc1.wgsl` (#484, see "The BC1 kernel"). Until then the worker ran the `block_compression` crate's BC1, the ISPC kernel ported to WGSL; both kernels stay selectable (`Bc1Kernel`, `BlockCompression` by default, `FitRefine` the native one), because neither wins on every driver.
 
 ## Configuration
 
@@ -455,6 +455,8 @@ ISPC in the three calibration runs made (before, and after with and without the 
 
 Quality is judged against ISPC by the PSNR of the whole chain, not by bytes (about half the blocks are ISPC's). Over 14 real ortho tiles, encoded by the real worker, the kernel was 0.02 to 0.18 dB above ISPC, 0.08 dB on average; on the synthetic tile 41.19 dB against 41.00 dB. `tests/gpu_bc1_quality.rs` holds a tile from the real worker to no more than 0.1 dB below ISPC.
 
+Neither kernel wins on every driver. Measured later on the same iGPU with RADV on Mesa 26.2.4, `block_compression` took 5.11 ms against 10.08 ms for the native kernel; a lone tile took 16.6 ms against 21.6, and bursts ran at 73.6 tiles/s against 54.4. On the RTX 5090 (NVIDIA 615.71) the figures were 0.072 ms against 0.103 ms. The figures depend on the driver version, which is why the worker takes a `Bc1Kernel` (`Bc1Encoder` in `gpu_bc1.rs` holds the chosen kernel's state). `Bc1Kernel::default()` is `BlockCompression`, what 0.5.1 shipped, until the scheduler's start trial chooses per device; only tests choose `FitRefine` today. `block_compression` is a normal dependency again.
+
 The variants measured (the test shader's, on the same 14 tiles, before the seed's fallback, which costs 0.06 ms):
 
 | Kernel | Kernel, ms | Mean to ISPC, dB | Worst tile, dB |
@@ -469,7 +471,7 @@ A refit that is always kept makes some blocks worse, which put 5 of the 14 tiles
 
 - **On the iGPU the CPU pays more as the GPU encodes more.** One ISPC thread ran 9 to 12% slower (two runs: 37.7 to 41.0 ms and 37.5 to 41.9 ms) while the iGPU encoded about 48.5 tiles/s with the new kernel, and 1.4% slower at 31.2 tiles/s with the old one. Beside the RTX 4090 at 39.8 tiles/s it was not slowed (37.5 ms against 38.4 ms idle).
 - **On an RTX 4090** (same desktop, NVIDIA 620.73, kernel benchmark and calibration run once): 0.49 ms against `block_compression`'s 0.73 ms for a real tile's chain, the new kernel's PSNR the same as on RADV to 0.01 dB, a lone tile in 6.7 ms.
-- **Not measured here:** the Radeon 890M, the RTX 5070 and Metal. The prototype of this kernel was 10 to 25% slower than `block_compression` there, at 0.3 to 1.6 ms per tile. `gpu_bc1_kernels` measures both kernels side by side ("shipped BC1"), and `block_compression` stays a dev-dependency for that.
+- **Not measured here:** the Radeon 890M, the RTX 5070 and Metal. The prototype of this kernel was 10 to 25% slower than `block_compression` there, at 0.3 to 1.6 ms per tile. `gpu_bc1_kernels` measures both kernels side by side ("shipped BC1").
 
 ## Diagnostics
 

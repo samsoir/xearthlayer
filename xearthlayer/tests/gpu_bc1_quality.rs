@@ -23,6 +23,7 @@ use std::sync::Arc;
 use gpu_bench::*;
 use image::RgbaImage;
 use xearthlayer::dds::gpu_channel::{create_gpu_encoder_channels, CHANNEL_CAPACITY};
+use xearthlayer::dds::Bc1Kernel;
 use xearthlayer::dds::{DdsEncoder, DdsFormat, IspcCompressor, MipmapCompressor, MipmapGenerator};
 
 /// How far below ISPC's chain PSNR the worker's may fall. Measured on 14
@@ -84,11 +85,19 @@ fn report(name: &str, levels: &[RgbaImage], decoded: &[RgbaImage]) -> f64 {
 #[test]
 #[ignore]
 fn whole_tile_quality_gpu_against_ispc() {
-    eprintln!("Machine: {}", machine_label());
+    for kernel in [Bc1Kernel::BlockCompression, Bc1Kernel::FitRefine] {
+        quality_of(kernel);
+    }
+}
+
+/// One kernel's whole-tile quality against ISPC's.
+fn quality_of(kernel: Bc1Kernel) {
+    eprintln!("Machine: {}, kernel {kernel:?}", machine_label());
     let selector = gpu_selectors().remove(0);
     let shutdown = tokio_util::sync::CancellationToken::new();
     let (channels, mut worker, _sel) =
-        create_gpu_encoder_channels(&selector, CHANNEL_CAPACITY, shutdown).expect("the GPU");
+        create_gpu_encoder_channels(&selector, CHANNEL_CAPACITY, shutdown, kernel)
+            .expect("the GPU");
     let channel = Arc::new(channels.demand);
     let gpu = DdsEncoder::new(DdsFormat::BC1)
         .with_mipmap_compressor(
@@ -109,8 +118,8 @@ fn whole_tile_quality_gpu_against_ispc() {
             .collect();
         let g = gpu.encode(image.clone()).expect("GPU encodes");
         let i = ispc.encode(image).expect("ISPC encodes");
-        assert_eq!(g.len(), i.len());
-        assert_eq!(g[..HEADER], i[..HEADER], "the same header");
+        assert_eq!(g.len(), i.len(), "{kernel:?}");
+        assert_eq!(g[..HEADER], i[..HEADER], "{kernel:?}: the same header");
         let (dg, di) = (decode_levels(&g, &levels), decode_levels(&i, &levels));
         let gpu_psnr = report("GPU worker", &levels, &dg);
         let ispc_psnr = report("ISPC", &levels, &di);
@@ -132,7 +141,7 @@ fn whole_tile_quality_gpu_against_ispc() {
         );
         if gpu_psnr < ispc_psnr - TOLERANCE_DB {
             below.push(format!(
-                "{name}: GPU {gpu_psnr:.3} dB, ISPC {ispc_psnr:.3} dB"
+                "{kernel:?} {name}: GPU {gpu_psnr:.3} dB, ISPC {ispc_psnr:.3} dB"
             ));
         }
     }
@@ -143,12 +152,16 @@ fn whole_tile_quality_gpu_against_ispc() {
             s.failed,
             s.fallback
         );
-        assert_eq!((s.failed, s.fallback), (0, 0), "every tile ran on the GPU");
+        assert_eq!(
+            (s.failed, s.fallback),
+            (0, 0),
+            "{kernel:?}: every tile ran on the GPU"
+        );
     }
     drop(gpu);
     worker.stop_blocking(std::time::Duration::from_secs(10));
     assert!(
         below.is_empty(),
-        "the GPU chain is more than {TOLERANCE_DB} dB below ISPC's: {below:?}"
+        "{kernel:?}: the GPU chain is more than {TOLERANCE_DB} dB below ISPC's: {below:?}"
     );
 }

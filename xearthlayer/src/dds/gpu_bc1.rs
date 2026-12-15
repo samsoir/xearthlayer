@@ -129,11 +129,100 @@ impl Bc1Pipeline {
     }
 }
 
+/// Which BC1 kernel the GPU worker runs (#484). Neither is faster
+/// everywhere: on one 2-CU RADV iGPU the native kernel took 11.6 ms
+/// against 22.6 for `block_compression` with Mesa 25.0.7, and 10.1 against
+/// 5.1 with Mesa 26.2.4. The scheduler's start trial chooses per device;
+/// until then the worker runs the kernel 0.5.1 shipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Bc1Kernel {
+    /// `block_compression`'s BC1 kernel, a port of the ISPC algorithm.
+    #[default]
+    BlockCompression,
+    /// The native fit and refine kernel, `gpu_bc1.wgsl` (#484, mmaechtel).
+    FitRefine,
+}
+
+/// The worker's BC1 kernel, made once per device.
+pub(crate) enum Bc1Encoder {
+    BlockCompression(block_compression::GpuBlockCompressor),
+    FitRefine(Bc1Pipeline),
+}
+
+impl Bc1Encoder {
+    pub(crate) fn new(kernel: Bc1Kernel, device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        match kernel {
+            Bc1Kernel::BlockCompression => Self::BlockCompression(
+                block_compression::GpuBlockCompressor::new(device.clone(), queue.clone()),
+            ),
+            Bc1Kernel::FitRefine => Self::FitRefine(Bc1Pipeline::new(device)),
+        }
+    }
+
+    pub(crate) fn kernel(&self) -> Bc1Kernel {
+        match self {
+            Self::BlockCompression(_) => Bc1Kernel::BlockCompression,
+            Self::FitRefine(_) => Bc1Kernel::FitRefine,
+        }
+    }
+
+    /// The bind groups a tile's resource set keeps: one per level for the
+    /// native kernel; none for `block_compression`, which binds per tile.
+    pub(crate) fn bind_chain(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        chain: &MipChain,
+        output: &wgpu::Buffer,
+    ) -> Vec<wgpu::BindGroup> {
+        match self {
+            Self::FitRefine(pipeline) => pipeline.bind_chain(device, queue, chain, output),
+            Self::BlockCompression(_) => Vec::new(),
+        }
+    }
+
+    /// Records every level's BC1 work into `pass`, each level written at
+    /// its offset in `output`.
+    pub(crate) fn record(
+        &mut self,
+        pass: &mut wgpu::ComputePass,
+        binds: &[wgpu::BindGroup],
+        chain: &MipChain,
+        output: &wgpu::Buffer,
+        plan: &[LevelPlan],
+    ) {
+        match self {
+            Self::FitRefine(pipeline) => pipeline.record(pass, binds, plan),
+            Self::BlockCompression(compressor) => {
+                for (index, level) in plan.iter().enumerate() {
+                    compressor.add_compression_task(
+                        block_compression::CompressionVariant::BC1,
+                        &chain.level(index).view,
+                        level.padded_width,
+                        level.padded_height,
+                        output,
+                        None,
+                        Some(level.offset as u32),
+                    );
+                }
+                compressor.compress(pass);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dds::gpu_mips::chain_plan;
     use crate::dds::{layout, DdsFormat};
+
+    #[test]
+    fn the_default_kernel_is_the_one_0_5_1_shipped() {
+        // Neither kernel wins on every driver (#484): until the start trial
+        // picks one per device, the worker runs block_compression's.
+        assert_eq!(Bc1Kernel::default(), Bc1Kernel::BlockCompression);
+    }
 
     /// The shader compiles, with no GPU, for Metal (MSL, at the versions
     /// macOS 15 and 26 give wgpu) and Vulkan's SPIR-V, with its entry

@@ -84,13 +84,13 @@ memory-stats = "1.2"
 tracing-chrome = { version = "0.7", optional = true }
 axum = { version = "0.7", optional = true }
 
+block_compression = { version = "0.10", default-features = false, features = ["bc15", "wgpu"] }
+
 [features]
 profiling = ["tracing-chrome"]
 debug-map = ["dep:axum"]
 
 [dev-dependencies]
-# Only the BC1 kernel benchmark (`tests/gpu_bc1_kernels.rs`) measures it.
-block_compression = { version = "0.10", default-features = false, features = ["bc15", "wgpu"] }
 # The FUSE passthrough test builds a 7z DSF fixture itself rather than
 # depending on the publisher, which would reintroduce the coupling #284 removes.
 sevenz-rust2 = { version = "0.23.0", default-features = false, features = ["compress"] }

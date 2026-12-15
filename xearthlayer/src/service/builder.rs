@@ -188,6 +188,7 @@ pub fn create_encoder(config: &ServiceConfig) -> Result<EncoderComponents, Servi
                 config.texture().gpu_device(),
                 prefetch_gpu_capacity(config),
                 shutdown_token.clone(),
+                crate::dds::Bc1Kernel::default(),
             )
             .map_err(|e| ServiceError::ConfigError(format!("GPU compressor: {e}")))?;
 
