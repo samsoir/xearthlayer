@@ -253,7 +253,7 @@ noise tile made opaque: in place 12.10 to 12.21 ms with the threshold set
 (12.19 ms with glibc's default) against 12.88 ms without the skip; the noise
 tile itself, whose alpha is random, is unchanged (12.76 to 12.94 ms). On the
 six real tiles in the benchmark outside this repository it took the chain
-from 12.05 to 12.44 ms to 11.05 to 11.61 ms. The test reads each row's two
+from 12.05 to 12.44 ms to 11.05 to 11.61 ms. The check reads each row's two
 texels as one 64-bit word; written byte by byte it gained nothing on the
 opaque tile and cost 0.3 ms on the noise tile.
 
