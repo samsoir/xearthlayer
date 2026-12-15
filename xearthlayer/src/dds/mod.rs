@@ -85,7 +85,7 @@
 //! - OpenGL texture compression extensions
 //! - Most DDS viewing/editing tools
 
-mod bc1;
+pub(crate) mod bc1;
 mod compressor;
 mod conversion;
 mod encoder;
