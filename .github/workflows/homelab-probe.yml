@@ -1,0 +1,48 @@
+# Manual probe of the homelab runners: identity, version, and LAN isolation.
+name: Homelab probe
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Probe (Linux)
+    runs-on: [self-hosted, homelab, linux, x64]
+    steps:
+      - name: Kernel and user
+        run: |
+          uname -a
+          id
+      - name: Runner version
+        run: |
+          echo "RUNNER_NAME=$RUNNER_NAME RUNNER_OS=$RUNNER_OS RUNNER_ARCH=$RUNNER_ARCH"
+          cat "$RUNNER_TEMP/../../bin/Runner.Listener.version" 2>/dev/null || find "$RUNNER_TEMP/../.." -maxdepth 1 -name "bin*"
+      - name: LAN curl to 10.0.10.11 must FAIL (status inverted; step passes only if curl fails)
+        run: |
+          if curl -m 5 https://10.0.10.11/; then
+            echo "curl succeeded: the LAN is reachable from the runner" >&2
+            exit 1
+          fi
+          echo "curl failed as expected"
+
+  macos:
+    name: Probe (macOS)
+    runs-on: [self-hosted, homelab, macos, arm64]
+    steps:
+      - name: Kernel and user
+        run: |
+          uname -a
+          id
+      - name: Runner version
+        run: |
+          echo "RUNNER_NAME=$RUNNER_NAME RUNNER_OS=$RUNNER_OS RUNNER_ARCH=$RUNNER_ARCH"
+          cat "$RUNNER_TEMP/../../bin/Runner.Listener.version" 2>/dev/null || find "$RUNNER_TEMP/../.." -maxdepth 1 -name "bin*"
+      - name: LAN curl to 10.0.10.11 must FAIL (status inverted; step passes only if curl fails)
+        run: |
+          if curl -m 5 https://10.0.10.11/; then
+            echo "curl succeeded: the LAN is reachable from the runner" >&2
+            exit 1
+          fi
+          echo "curl failed as expected"
