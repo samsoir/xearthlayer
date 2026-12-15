@@ -44,7 +44,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
    - Parallel download of 256 chunks (16×16) per tile
    - Configurable concurrency, timeout, and retry logic
    - Failed chunks are not cached (retry on next request); see Cache System for tile-level rules
-   - A usable chunk is a 256×256 image (`tasks/chunk_image.rs`, #388, the one statement of it): a 200 response whose header is not one (any format `image` reads, not JPEG only) is a failed, retryable attempt and never cached (`check_header`, no pixel decode); at assembly a chunk that does not decode to one (`decode`) is painted magenta, counted in `AssembledTile::rejected`, and discarded from the chunk disk tier through `DiskCache::discard`
+   - A usable chunk is a 256×256 image (`tasks/chunk_image.rs`, #388, the one statement of it): a 200 response whose header is not one (JPEG or PNG, the only decoders `image` is built with, #443) is a failed, retryable attempt and never cached (`check_header`, no pixel decode); at assembly a chunk that does not decode to one (`decode`) is painted magenta, counted in `AssembledTile::rejected`, and discarded from the chunk disk tier through `DiskCache::discard`
    - Assembly decodes through `chunk_image::decode_into` (#390): a 3-component YCbCr or 1-component grayscale JPEG goes straight to `zune-jpeg` as RGBA into one reusable `ChunkPixels` per tile, and chunks and magenta are copied onto the canvas by row. Everything else (PNG, RGB, CMYK and YCCK JPEGs, frames whose component count does not fit their colour space) and any JPEG zune does not convert whole (the last alpha of every row is cleared first and must read 255 after) goes to `decode`, which decides every reject, so the canvas and `rejected` are byte for byte `decode`'s. `zune-jpeg`/`zune-core` stay at the versions `image` resolves
    - Retry classification lives in `executor/adapters/provider.rs` `map_provider_error`: transport failures and non-404 statuses are retryable (every provider HTTP client reports a failure to reach the host as `ProviderError::Connect`, one mapping, `provider/http.rs` `request_error`, retryable like `HttpError`), HTTP 404 is permanent (one attempt) because every shipped provider answers 404 only for "no tile here" (#301). The HTTP clients emit `ProviderError::HttpStatus { status, url }` for non-success responses, so callers match on the code, never on message text
    - A demand tile's chunks are hedged (#491): the FUSE handler computes one deadline (`now + generation_timeout`), waits on it and passes it down (`DdsClient::request_dds`, `JobRequest::deadline`, `DdsJobFactory::create_job`, `DownloadChunksTask::with_deadline`); an attempt whose request is still running after `hedge_delay(remaining)` (a third of the time left to the deadline, only while the hedge keeps `MIN_HEDGE_WINDOW`, 1 s) gets a second request, which waits for an HTTP permit; the first usable answer wins, only it is cached, and the first request is never cut short. A hedge is not a retry (`max_retries` and `request_timeout_secs` still cap). Prefetch, prewarm and manual requests carry no deadline and never hedge
@@ -475,7 +475,7 @@ xearthlayer-publish --library <gen> <command>              # Any command in anot
 | `xearthlayer/src/executor/task.rs` | Task trait and TaskContext, TaskOutput |
 | `xearthlayer/src/jobs/dds_generate.rs` | DdsGenerateJob - tile generation job |
 | `xearthlayer/src/jobs/factory.rs` | DdsJobFactory trait for job creation |
-| `xearthlayer/src/tasks/chunk_image.rs` | What a usable chunk is: `check_header` (download path), `decode` (the reference) and `decode_into` (assembly: zune-jpeg fast path for YCbCr and grayscale JPEGs, `decode` otherwise), 256×256, any format `image` reads |
+| `xearthlayer/src/tasks/chunk_image.rs` | What a usable chunk is: `check_header` (download path), `decode` (the reference) and `decode_into` (assembly: zune-jpeg fast path for YCbCr and grayscale JPEGs, `decode` otherwise), 256×256, JPEG or PNG |
 | `xearthlayer/src/tasks/` | Task implementations (CachedTileProbe, DownloadChunks, BuildAndCacheDds, CacheGcBatch) |
 | `xearthlayer/src/provider/factory.rs` | Provider factories (sync + async) |
 | `xearthlayer/src/dds/layout.rs` | DDS file geometry: every size in a DDS file (#391) |
@@ -624,7 +624,7 @@ the two `[package.metadata.deb]` `copyright` fields: bump them together.
 
 - `fuse3` - Async FUSE filesystem (multi-threaded)
 - `reqwest` - HTTP client with connection pooling; built with `http2` and `gzip` (imagery decodes gzip, packages turn it off); imagery through `MultiplexedClient`, package parts on one shared client
-- `image` - JPEG decoding and image manipulation
+- `image` - JPEG and PNG decoding (built with those two decoders only, `default-features = false`, #443: a chunk body reaches whichever decoder its first bytes name, so every format built in is reachable from the network) and image manipulation. Declared by `xearthlayer` alone; a second declaration with default features would turn every format back on through feature unification
 - `zune-jpeg` + `zune-core` - The JPEG decoder `image` itself uses, called directly for chunk assembly (#390). Pinned to the versions `image` resolves, so `Cargo.lock` holds one copy; bump them with `image`
 - `clap` - CLI argument parsing
 - `ini` - Configuration file parsing

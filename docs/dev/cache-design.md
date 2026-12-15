@@ -76,7 +76,8 @@ Each tier has its own completeness rule.
 **Chunk disk.** `DownloadChunksTask` writes a chunk after a successful HTTP
 download, in a spawned task (`spawn_cache_write`), and only when the body's
 header is that of a 256×256 image (`tasks/chunk_image.rs` `check_header`, #388;
-any format the `image` crate reads, not JPEG only, and no pixels are decoded).
+JPEG or PNG, the only decoders the `image` crate is built with (#443), and no
+pixels are decoded).
 A body that is not, such as an error page sent with status 200 by the provider
 or by a proxy, CDN or captive portal in between, is a failed attempt, retried
 like a transport error. A chunk that failed every attempt is never written, so

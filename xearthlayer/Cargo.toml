@@ -21,7 +21,10 @@ reqwest.workspace = true
 # Layer and Service for the imagery connector's connect limit (#353); the
 # version reqwest already brings in.
 tower = { version = "0.5", default-features = false }
-image = "0.25"
+# JPEG and PNG decoders only (#443): every provider serves one of the two,
+# and `tasks/chunk_image.rs` hands a body to whichever decoder its first
+# bytes name, so every format built here is reachable from the network.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 # Imagery chunks are decoded straight to RGBA with the JPEG decoder `image`
 # itself uses (#390). Keep these at the versions `image` resolves in
 # Cargo.lock, so they add no crate and the fast path and its `image` fallback

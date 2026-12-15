@@ -36,6 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A package cancelled as its download finishes is no longer queued for install** ([#500](https://github.com/samsoir/xearthlayer/issues/500)): if a cancel landed just as a package's last part arrived, the package went to the install queue anyway and reported Cancelled only when the installer reached it, after every install ahead of it. Nothing was installed, but the cancel was late. It now ends as Cancelled at once, its downloaded parts deleted first. This also fixes a test that failed now and then in CI.
 
+### Security
+
+- **Imagery is decoded as JPEG or PNG only** ([#443](https://github.com/samsoir/xearthlayer/issues/443)): every provider serves one of the two, but XEarthLayer was built with the image library's decoders for fifteen formats, and a downloaded tile was handed to whichever decoder its first bytes named. A body in WebP, GIF, TIFF or any of the other formats, from a provider or from a proxy, CDN or captive portal in between, reached a decoder nothing needed. Such a body is now refused before any decoder sees it, retried like an error page and, if every attempt answers the same, shown as a magenta square with a warning. Leaving the other decoders out also removes 48 libraries from the build. Imagery from every provider decodes exactly as before.
+
 ## [0.5.1] - 2026-12-04
 
 ### Added
