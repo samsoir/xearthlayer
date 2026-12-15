@@ -209,9 +209,7 @@ pub use chunk_results::{ChunkFailure, ChunkResults, ChunkSuccess};
 pub use download_config::{DownloadConfig, DEFAULT_MAX_CONCURRENT_HTTP};
 
 // Adapters (bridge external implementations to executor traits)
-pub use adapters::{
-    AsyncProviderAdapter, NullDdsDiskCache, NullDiskCache, ProviderAdapter, TextureEncoderAdapter,
-};
+pub use adapters::{AsyncProviderAdapter, NullDdsDiskCache, NullDiskCache, TextureEncoderAdapter};
 
 // Storage concurrency limiter (semaphore-based I/O limiting)
 pub use storage_limiter::{

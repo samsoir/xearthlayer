@@ -75,7 +75,7 @@ pub use clients::{ChunkCacheClient, TileCacheClient};
 
 // Legacy exports (backward compatibility)
 pub use stats::{CacheStatistics, CacheStats};
-pub use types::{CacheError, DiskCacheConfig, DiskTier, MemoryCacheConfig};
+pub use types::{CacheError, DiskTier};
 
 // Re-export path utilities for convenience
 pub use path::{cache_path, provider_directory, row_directory};
