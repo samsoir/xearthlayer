@@ -10,6 +10,7 @@ pub mod field;
 pub mod gain;
 pub mod led;
 pub mod noise;
+pub mod srgb;
 pub mod tiling;
 
 use std::sync::Arc;
@@ -26,6 +27,7 @@ use crate::fuse::DdsFilename;
 pub use cpu::CpuLitGenerator;
 pub use gain::{gain, GAIN_CEILING_NW, GAIN_FLOOR_NW, GAIN_GAMMA};
 pub use led::{LedModel, LedRegion};
+pub use srgb::SRGB_GAMMA;
 
 /// The recipe of the 1 degree tile whose south-west corner is `(lat, lon)`.
 pub type RecipeLookup<'a> = &'a (dyn Fn(i32, i32) -> Option<Arc<Recipe>> + Sync);
@@ -80,9 +82,6 @@ pub trait LitGenerator: Send + Sync {
 /// 9: texels below [`BC1_FLOOR`] encoded black.
 /// 10: BC1 endpoints repaired where they tint dim texels ([`bc1_repair`]).
 pub const LIT_GENERATOR_VERSION: u32 = 10;
-
-/// Gamma of the sRGB decode X-Plane applies to a texture's stored values.
-pub const SRGB_GAMMA: f32 = 2.2;
 
 /// Scale of the stored values of the first visible levels, nearest first;
 /// every level after them is full. X-Plane pages a lit texture's levels in
@@ -239,8 +238,8 @@ fn map_and_floor(level: &mut RgbaImage, scale: impl Fn(u8) -> u8) {
 /// dims it in place) without changing the levels below.
 ///
 /// Stored values decode through the process-wide table of
-/// `led::linear_table` and linear values encode through
-/// [`led::ByteEncoder`], which gives exactly the byte `led::encode` rounded
+/// `srgb::linear_table` and linear values encode through
+/// [`srgb::ByteEncoder`], which gives exactly the byte `srgb::encode` rounded
 /// to nearest gives, with no `powf` or `round` per channel.
 ///
 /// Level 0 is `image` itself. Below it only R, G and B are carried, and
@@ -259,9 +258,9 @@ fn lit_chain<E>(
     image: RgbaImage,
     mut visit: impl FnMut(usize, &mut RgbaImage) -> Result<(), E>,
 ) -> Result<(), E> {
-    let encoder = led::ByteEncoder::get();
+    let encoder = srgb::ByteEncoder::get();
     let (mut w, mut h) = image.dimensions();
-    let mut linear = (w > 1 && h > 1).then(|| halve_stored(&image, led::linear_table()));
+    let mut linear = (w > 1 && h > 1).then(|| halve_stored(&image, srgb::linear_table()));
     let mut level = image;
     visit(0, &mut level)?;
     let mut n = 1;
@@ -337,7 +336,7 @@ fn stored_level(
     w: u32,
     h: u32,
     values: &[[f32; 3]],
-    encoder: &led::ByteEncoder,
+    encoder: &srgb::ByteEncoder,
 ) -> RgbaImage {
     debug_assert_eq!(values.len(), w as usize * h as usize);
     buffer.truncate(values.len() * 4);
@@ -865,9 +864,9 @@ mod tests {
         bc1_levels(&chain).unwrap()
     }
 
-    /// `encode` of `led`, rounded and clamped: what `ByteEncoder` gives.
+    /// `encode` of `srgb`, rounded and clamped: what `ByteEncoder` gives.
     fn led_encode_round(c: f32) -> u8 {
-        led::encode([c; 3])[0].round().clamp(0.0, 255.0) as u8
+        srgb::encode([c; 3])[0].round().clamp(0.0, 255.0) as u8
     }
 
     /// Floats on which an encode is most likely to differ: specials, the
@@ -907,7 +906,7 @@ mod tests {
 
     #[test]
     fn the_shared_decode_table_is_the_one_lit_chain_built() {
-        let table = led::linear_table();
+        let table = srgb::linear_table();
         for v in 0..=255u8 {
             assert_eq!(
                 table[usize::from(v)].to_bits(),
@@ -919,7 +918,7 @@ mod tests {
 
     #[test]
     fn the_chain_encode_is_led_encode_rounded() {
-        // With `led`'s tests of `ByteEncoder` against the same rounding (on
+        // With `srgb`'s tests of `ByteEncoder` against the same rounding (on
         // these inputs, and on every float from 0 to 1 in
         // `the_byte_encoder_exhaustive`), this makes `ByteEncoder` the
         // chain's encode.
