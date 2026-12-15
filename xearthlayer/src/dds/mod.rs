@@ -108,5 +108,6 @@ pub use encoder::{AwaitedEncode, DdsEncoder};
 pub use gpu_channel::create_gpu_encoder_channels;
 pub use types::{DdsError, DdsFormat, DdsHeader};
 
-// Re-export for advanced usage
+// Public for the integration tests (`tests/gpu_*.rs`), which compare the GPU
+// chain against the CPU one; production reaches them inside `dds` only.
 pub use mipmap::{MipFilter, MipmapGenerator, MipmapStream};

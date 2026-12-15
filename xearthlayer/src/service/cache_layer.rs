@@ -943,9 +943,6 @@ mod tests {
             dds[0..4].copy_from_slice(b"DDS ");
             Ok(dds)
         }
-        fn expected_size(&self, _w: u32, _h: u32) -> usize {
-            EXPECTED_DDS_SIZE
-        }
     }
 
     struct Inline;

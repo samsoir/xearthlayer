@@ -432,15 +432,16 @@ These remain in `xearthlayer/src/cache/` and `executor/` but are not used by
 
 - `cache::path::cache_path`, `row_directory` and `provider_directory`: the old
   `{provider}/{format}/{zoom}/{row}/` layout.
-- `cache::MemoryCache` and `CacheKey` (`cache/memory.rs`, `cache/types.rs`), with
-  `ExecutorCacheAdapter`, `executor::adapters::DiskCacheAdapter` and
-  `RuntimeBuilder::build`. Production builds the runtime with
-  `RuntimeBuilder::build_with_cache_service`.
-- `MemoryCacheConfig` and `DiskCacheConfig` (including `max_age_days`).
 - `DiskProviderConfig::gc_interval`, filled from
   `ServiceConfig::disk_gc_interval_secs`: logged, but the GC daemons use
   `DEFAULT_CHECK_INTERVAL_SECS`.
 - `DiskCacheProvider::gc`, which returns an empty result.
+
+#442 removed the legacy memory cache (`cache::MemoryCache`, `CacheKey`) with
+the adapters that wrapped it (`MemoryCacheAdapter`, `ExecutorCacheAdapter`,
+`DiskCacheAdapter`), `RuntimeBuilder::build`, and the unused
+`MemoryCacheConfig` and `DiskCacheConfig`: the runtime is built only by
+`RuntimeBuilder::build_with_cache_service`, on the `CacheLayer` bridges.
 
 ## Related Documents
 

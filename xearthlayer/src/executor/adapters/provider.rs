@@ -1,70 +1,13 @@
 //! Provider adapter for the executor framework.
 //!
-//! Provides adapters to bridge provider traits to the executor's `ChunkProvider` trait:
-//!
-//! - [`ProviderAdapter`] - Adapts sync `Provider` using `spawn_blocking` (legacy)
-//! - [`AsyncProviderAdapter`] - Adapts `AsyncProvider` directly (preferred)
-//!
-//! # Choosing an Adapter
-//!
-//! For new code, prefer `AsyncProviderAdapter` with `AsyncProvider` implementations.
-//! This avoids thread pool exhaustion under high load by using non-blocking I/O.
+//! [`AsyncProviderAdapter`] adapts an `AsyncProvider` to the executor's
+//! `ChunkProvider` trait, with non-blocking I/O throughout, and
+//! `map_provider_error` decides which provider errors are retried.
 
 use crate::executor::{ChunkDownloadError, ChunkProvider};
-use crate::provider::{AsyncProvider, Provider, ProviderError};
+use crate::provider::{AsyncProvider, ProviderError};
 use bytes::Bytes;
 use std::sync::Arc;
-
-/// Adapts a synchronous `Provider` to the async `ChunkProvider` trait.
-///
-/// The existing providers use blocking HTTP calls. This adapter wraps them
-/// in `tokio::task::spawn_blocking` to make them async-compatible.
-///
-/// # Example
-///
-/// ```ignore
-/// use xearthlayer::provider::{ProviderFactory, ProviderConfig, ReqwestClient};
-/// use xearthlayer::executor::ProviderAdapter;
-///
-/// let http = ReqwestClient::new()?;
-/// let factory = ProviderFactory::new(http);
-/// let (provider, _, _) = factory.create(&ProviderConfig::Bing)?;
-///
-/// let adapter = ProviderAdapter::new(provider);
-/// // adapter implements ChunkProvider
-/// ```
-pub struct ProviderAdapter {
-    provider: Arc<dyn Provider>,
-}
-
-impl ProviderAdapter {
-    /// Creates a new provider adapter.
-    pub fn new(provider: Arc<dyn Provider>) -> Self {
-        Self { provider }
-    }
-}
-
-impl ChunkProvider for ProviderAdapter {
-    async fn download_chunk(
-        &self,
-        row: u32,
-        col: u32,
-        zoom: u8,
-    ) -> Result<Bytes, ChunkDownloadError> {
-        let provider = Arc::clone(&self.provider);
-
-        // Run blocking HTTP call on the blocking thread pool
-        tokio::task::spawn_blocking(move || provider.download_chunk(row, col, zoom))
-            .await
-            .map_err(|e| ChunkDownloadError::permanent(format!("task panicked: {}", e)))?
-            .map_err(map_provider_error)
-            .map(Bytes::from)
-    }
-
-    fn name(&self) -> &str {
-        self.provider.name()
-    }
-}
 
 /// Maps provider errors to chunk download errors with retry semantics.
 ///
@@ -124,9 +67,7 @@ fn map_provider_error(err: ProviderError) -> ChunkDownloadError {
 
 /// Adapts an async `AsyncProvider` to the `ChunkProvider` trait.
 ///
-/// This is the preferred adapter for production use. Unlike `ProviderAdapter`,
-/// this adapter uses non-blocking I/O throughout, avoiding thread pool exhaustion
-/// under high concurrent load.
+/// Non-blocking I/O throughout, so downloads never hold a blocking thread.
 ///
 /// # Example
 ///
@@ -183,51 +124,6 @@ impl<P: AsyncProvider + 'static> ChunkProvider for AsyncProviderAdapter<P> {
 mod tests {
     use super::*;
 
-    // Mock for sync Provider
-    struct MockProvider {
-        name: String,
-        response: Result<Vec<u8>, ProviderError>,
-    }
-
-    impl MockProvider {
-        fn success(data: Vec<u8>) -> Self {
-            Self {
-                name: "mock".to_string(),
-                response: Ok(data),
-            }
-        }
-
-        fn failing(err: ProviderError) -> Self {
-            Self {
-                name: "mock".to_string(),
-                response: Err(err),
-            }
-        }
-    }
-
-    impl Provider for MockProvider {
-        fn download_chunk(
-            &self,
-            _row: u32,
-            _col: u32,
-            _zoom: u8,
-        ) -> Result<Vec<u8>, ProviderError> {
-            self.response.clone()
-        }
-
-        fn name(&self) -> &str {
-            &self.name
-        }
-
-        fn min_zoom(&self) -> u8 {
-            0
-        }
-
-        fn max_zoom(&self) -> u8 {
-            22
-        }
-    }
-
     // Mock for async AsyncProvider
     struct MockAsyncProvider {
         name: String,
@@ -273,60 +169,6 @@ mod tests {
         }
     }
 
-    // Sync ProviderAdapter tests
-
-    #[tokio::test]
-    async fn test_provider_adapter_success() {
-        let provider = Arc::new(MockProvider::success(vec![1, 2, 3]));
-        let adapter = ProviderAdapter::new(provider);
-
-        let result = adapter.download_chunk(100, 200, 16).await;
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), vec![1, 2, 3]);
-    }
-
-    #[tokio::test]
-    async fn test_provider_adapter_connect_failure_is_retryable() {
-        let provider = Arc::new(MockProvider::failing(ProviderError::Connect(
-            "refused".to_string(),
-        )));
-        let adapter = ProviderAdapter::new(provider);
-
-        let err = adapter.download_chunk(100, 200, 16).await.unwrap_err();
-        assert!(err.is_retryable);
-    }
-
-    #[tokio::test]
-    async fn test_provider_adapter_http_error_is_retryable() {
-        let provider = Arc::new(MockProvider::failing(ProviderError::HttpError(
-            "timeout".to_string(),
-        )));
-        let adapter = ProviderAdapter::new(provider);
-
-        let result = adapter.download_chunk(100, 200, 16).await;
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(err.is_retryable);
-    }
-
-    #[tokio::test]
-    async fn test_provider_adapter_unsupported_zoom_is_permanent() {
-        let provider = Arc::new(MockProvider::failing(ProviderError::UnsupportedZoom(25)));
-        let adapter = ProviderAdapter::new(provider);
-
-        let result = adapter.download_chunk(100, 200, 25).await;
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(!err.is_retryable);
-    }
-
-    #[test]
-    fn test_provider_adapter_name() {
-        let provider = Arc::new(MockProvider::success(vec![]));
-        let adapter = ProviderAdapter::new(provider);
-        assert_eq!(adapter.name(), "mock");
-    }
-
     // AsyncProviderAdapter tests
 
     #[tokio::test]
@@ -337,6 +179,24 @@ mod tests {
         let result = adapter.download_chunk(100, 200, 16).await;
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn test_async_provider_adapter_connect_failure_is_retryable() {
+        let provider = MockAsyncProvider::failing(ProviderError::Connect("refused".to_string()));
+        let adapter = AsyncProviderAdapter::new(provider);
+
+        let err = adapter.download_chunk(100, 200, 16).await.unwrap_err();
+        assert!(err.is_retryable);
+    }
+
+    #[tokio::test]
+    async fn test_async_provider_adapter_unsupported_zoom_is_permanent() {
+        let provider = MockAsyncProvider::failing(ProviderError::UnsupportedZoom(25));
+        let adapter = AsyncProviderAdapter::new(provider);
+
+        let err = adapter.download_chunk(100, 200, 25).await.unwrap_err();
+        assert!(!err.is_retryable);
     }
 
     #[tokio::test]

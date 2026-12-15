@@ -129,14 +129,6 @@ pub(super) fn parse_ini(ini: &Ini) -> Result<ConfigFile, ConfigFileError> {
 
     // [generation] section
     if let Some(section) = ini.section(Some("generation")) {
-        if let Some(v) = section.get("threads") {
-            config.generation.threads = v.parse().map_err(|_| ConfigFileError::InvalidValue {
-                section: "generation".to_string(),
-                key: "threads".to_string(),
-                value: v.to_string(),
-                reason: "must be a positive integer".to_string(),
-            })?;
-        }
         if let Some(v) = section.get("timeout") {
             config.generation.timeout = v.parse().map_err(|_| ConfigFileError::InvalidValue {
                 section: "generation".to_string(),

@@ -78,7 +78,6 @@ enum CompressorBackend {
 /// DDS encoder configuration.
 pub struct DdsEncoder {
     format: DdsFormat,
-    generate_mipmaps: bool,
     mipmap_count: Option<usize>,
     backend: CompressorBackend,
 }
@@ -91,7 +90,6 @@ impl DdsEncoder {
     pub fn new(format: DdsFormat) -> Self {
         Self {
             format,
-            generate_mipmaps: true,
             mipmap_count: None,
             backend: CompressorBackend::Image(default_compressor()),
         }
@@ -136,15 +134,8 @@ impl DdsEncoder {
         self
     }
 
-    /// Disable mipmap generation.
-    pub fn without_mipmaps(mut self) -> Self {
-        self.generate_mipmaps = false;
-        self
-    }
-
     /// Set specific number of mipmap levels to generate.
     pub fn with_mipmap_count(mut self, count: usize) -> Self {
-        self.generate_mipmaps = true;
         self.mipmap_count = Some(count);
         self
     }
@@ -275,15 +266,11 @@ impl DdsEncoder {
         if width == 0 || height == 0 {
             return Err(DdsError::InvalidDimensions(width, height));
         }
-        Ok(if self.generate_mipmaps {
-            self.resolve_mipmap_count(width, height)
-        } else {
-            1
-        })
+        Ok(self.resolve_mipmap_count(width, height))
     }
 
-    /// Compress an image with its first `count` mipmap levels (1 without
-    /// mipmaps) using a streaming pipeline, into one buffer.
+    /// Compress an image with its first `count` mipmap levels using a
+    /// streaming pipeline, into one buffer.
     ///
     /// The file's size is known before the first level is compressed
     /// ([`layout::file_len`]), so the output is allocated once at exactly
@@ -534,27 +521,19 @@ mod tests {
     #[test]
     fn test_encoder_new() {
         let encoder = DdsEncoder::new(DdsFormat::BC1);
-        assert!(encoder.generate_mipmaps);
         assert_eq!(encoder.mipmap_count, None);
-    }
-
-    #[test]
-    fn test_encoder_without_mipmaps() {
-        let encoder = DdsEncoder::new(DdsFormat::BC1).without_mipmaps();
-        assert!(!encoder.generate_mipmaps);
     }
 
     #[test]
     fn test_encoder_with_mipmap_count() {
         let encoder = DdsEncoder::new(DdsFormat::BC1).with_mipmap_count(5);
-        assert!(encoder.generate_mipmaps);
         assert_eq!(encoder.mipmap_count, Some(5));
     }
 
     #[test]
     fn test_encode_4x4_bc1() {
         let image = RgbaImage::new(4, 4);
-        let encoder = DdsEncoder::new(DdsFormat::BC1).without_mipmaps();
+        let encoder = DdsEncoder::new(DdsFormat::BC1).with_mipmap_count(1);
 
         let result = encoder.encode(image);
         assert!(result.is_ok());
@@ -612,7 +591,7 @@ mod tests {
     #[test]
     fn test_encode_256x256_bc1() {
         let image = RgbaImage::new(256, 256);
-        let encoder = DdsEncoder::new(DdsFormat::BC1).without_mipmaps();
+        let encoder = DdsEncoder::new(DdsFormat::BC1).with_mipmap_count(1);
 
         let result = encoder.encode(image);
         assert!(result.is_ok());
@@ -661,7 +640,7 @@ mod tests {
 
         let image = RgbaImage::new(256, 256);
         let encoder = DdsEncoder::new(DdsFormat::BC1)
-            .without_mipmaps()
+            .with_mipmap_count(1)
             .with_compressor(Arc::new(SoftwareCompressor));
 
         let result = encoder.encode(image);
@@ -679,7 +658,7 @@ mod tests {
 
         let image = RgbaImage::new(256, 256);
         let encoder = DdsEncoder::new(DdsFormat::BC1)
-            .without_mipmaps()
+            .with_mipmap_count(1)
             .with_compressor(Arc::new(IspcCompressor));
 
         let result = encoder.encode(image);
@@ -693,7 +672,7 @@ mod tests {
     fn test_encode_non_power_of_2() {
         // DDS can handle non-power-of-2 dimensions
         let image = RgbaImage::new(100, 100);
-        let encoder = DdsEncoder::new(DdsFormat::BC1).without_mipmaps();
+        let encoder = DdsEncoder::new(DdsFormat::BC1).with_mipmap_count(1);
 
         let result = encoder.encode(image);
         assert!(result.is_ok());
@@ -1136,14 +1115,14 @@ mod tests {
     }
 
     #[test]
-    fn encode_without_mipmaps_is_the_first_level_byte_for_byte() {
+    fn encode_with_one_level_is_the_first_level_byte_for_byte() {
         for kernel in cpu_kernels() {
             for (w, h) in SHAPES {
                 let image = varied(w, h);
                 let expected = encode_by_appending(kernel.as_ref(), image.clone(), Some(1));
                 let dds = DdsEncoder::new(DdsFormat::BC1)
                     .with_compressor(Arc::clone(&kernel))
-                    .without_mipmaps()
+                    .with_mipmap_count(1)
                     .encode(image)
                     .unwrap();
                 assert_eq!(dds, expected, "{} {w}x{h}", kernel.name());
@@ -1238,7 +1217,7 @@ mod tests {
                 }
                 let single = DdsEncoder::new(DdsFormat::BC1)
                     .with_compressor(Arc::clone(&kernel))
-                    .without_mipmaps()
+                    .with_mipmap_count(1)
                     .encode(varied(w, h))
                     .unwrap();
                 assert_eq!(single.capacity(), single.len(), "{} {w}x{h}", kernel.name());

@@ -254,7 +254,6 @@ impl Default for ConfigFile {
                 gpu_device: DEFAULT_GPU_DEVICE.to_string(),
             },
             generation: GenerationSettings {
-                threads: (num_cpus() / 2).max(2),
                 timeout: DEFAULT_GENERATION_TIMEOUT_SECS,
             },
             xplane: XPlaneSettings { scenery_dir: None },

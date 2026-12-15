@@ -820,9 +820,6 @@ mod tests {
         fn encode_blocking(&self, _image: image::RgbaImage) -> Result<Vec<u8>, TextureEncodeError> {
             Ok(stub_dds())
         }
-        fn expected_size(&self, _w: u32, _h: u32) -> usize {
-            128
-        }
     }
 
     /// Encodes successfully, cancelling the tokens it holds while it runs:
@@ -840,18 +837,12 @@ mod tests {
             self.job.cancel();
             Ok(stub_dds())
         }
-        fn expected_size(&self, _w: u32, _h: u32) -> usize {
-            128
-        }
     }
 
     struct FailingEncoder;
     impl TextureEncoderAsync for FailingEncoder {
         fn encode_blocking(&self, _image: image::RgbaImage) -> Result<Vec<u8>, TextureEncodeError> {
             Err(TextureEncodeError::new("encoder refused the image"))
-        }
-        fn expected_size(&self, _w: u32, _h: u32) -> usize {
-            128
         }
     }
 
@@ -861,9 +852,6 @@ mod tests {
     impl TextureEncoderAsync for PanickingEncoder {
         fn encode_blocking(&self, _image: image::RgbaImage) -> Result<Vec<u8>, TextureEncodeError> {
             panic!("encoder panicked (test)");
-        }
-        fn expected_size(&self, _w: u32, _h: u32) -> usize {
-            128
         }
     }
 

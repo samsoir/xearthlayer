@@ -212,23 +212,21 @@ display. The shell that launched XEarthLayer is not affected.
 
 ### [generation]
 
-Controls parallel tile generation.
+Controls how long X-Plane waits for a tile.
 
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
-| `threads` | integer | `num_cpus / 2` | Number of worker threads for parallel tile generation — leaves headroom for X-Plane |
 | `timeout` | integer | `10` | Timeout in seconds for generating a single tile. If exceeded, returns a magenta placeholder. |
 
 **Example:**
 ```ini
 [generation]
-threads = 8
 timeout = 10
 ```
 
-**Performance Notes:**
-- `threads` defaults to half the number of CPU cores, leaving headroom for X-Plane
-- Do not set `threads` higher than your CPU core count
+There is no thread setting: how many tiles are generated at once is derived from the host's logical core count, as described under `[executor]`. `threads` was never read and is no longer a setting (#442); `xearthlayer config upgrade` removes it from `config.ini`, and a file that still sets it loads as before.
+
+**Notes:**
 - The timeout prevents X-Plane from hanging if a tile download stalls
 - Magenta placeholder tiles indicate timeouts or download failures
 
@@ -592,7 +590,6 @@ disk_size = 50GB
 ; gpu_device = integrated  ; integrated, discrete, or adapter name substring
 
 [generation]
-threads = 8
 timeout = 10
 
 [executor]
@@ -743,7 +740,6 @@ Run 'xearthlayer config upgrade' to update your configuration.
 | `cache.dds_disk_ratio` | float (e.g., `0.6`) | Fraction of disk for DDS tiles (0.0-1.0), after any night lighting share |
 | `texture.compressor` | `software`, `ispc`, `gpu` | Compression backend |
 | `texture.gpu_device` | `integrated`, `discrete`, or name | GPU adapter selection (used when compressor = gpu) |
-| `generation.threads` | positive integer | Worker threads |
 | `generation.timeout` | positive integer | Tile generation timeout (seconds) |
 | `executor.request_timeout_secs` | positive integer | Per-chunk HTTP timeout (seconds) |
 | `executor.max_retries` | positive integer | Max retry attempts per chunk |

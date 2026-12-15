@@ -643,6 +643,7 @@ pub struct JobHandle {
     job_id: JobId,
     status: watch::Receiver<JobStatus>,
     signal_sender: mpsc::Sender<Signal>,
+    cancellation: CancellationToken,
 }
 
 impl JobHandle {
@@ -669,23 +670,10 @@ impl JobHandle {
 
     // --- Signalling API ---
 
-    /// Pause the job: no new tasks start, in-flight tasks continue.
-    pub fn pause(&self) {
-        let _ = self.signal_sender.try_send(Signal::Pause);
-    }
-
-    /// Resume from paused state.
-    pub fn resume(&self) {
-        let _ = self.signal_sender.try_send(Signal::Resume);
-    }
-
-    /// Graceful stop: finish current tasks, don't start new ones.
-    pub fn stop(&self) {
-        let _ = self.signal_sender.try_send(Signal::Stop);
-    }
-
-    /// Immediate cancellation: cancel all in-flight tasks.
+    /// Immediate cancellation: cancels the job's token at once (#407), then
+    /// sends `Signal::Kill`, which sets the status on the executor's next turn.
     pub fn kill(&self) {
+        self.cancellation.cancel();
         let _ = self.signal_sender.try_send(Signal::Kill);
     }
 }
@@ -699,9 +687,6 @@ pub enum JobStatus {
     /// Currently executing.
     Running,
 
-    /// Paused (no new tasks dispatched).
-    Paused,
-
     /// Completed successfully.
     Succeeded,
 
@@ -710,80 +695,32 @@ pub enum JobStatus {
 
     /// Cancelled before completion.
     Cancelled,
-
-    /// Stopped gracefully (finished current work).
-    Stopped,
 }
 
 impl JobStatus {
     pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled | Self::Stopped)
-    }
-
-    pub fn is_paused(&self) -> bool {
-        matches!(self, Self::Paused)
+        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
     }
 }
 ```
 
 ### Signalling
 
-Jobs can be controlled via signals sent through the `JobHandle`. This enables clean shutdown, burst detection pause, and task cancellation.
+A job is controlled through its `JobHandle` by one signal, `Kill`. `pause`,
+`resume` and a graceful `stop` (with the `Paused` and `Stopped` states) were
+designed for a prefetcher that paused itself during X-Plane's bursts, never had
+a production caller, and were removed in #442: prefetch is held back by the
+prefetch lane's admission gate instead, and shutdown cancels.
 
 ```rust
 /// Signal that can be sent to a running job.
 #[derive(Clone, Copy, Debug)]
 pub enum Signal {
-    /// Pause execution: no new tasks start, in-flight tasks continue.
-    /// Status changes to `Paused`.
-    Pause,
-
-    /// Resume from paused state.
-    /// Status changes back to `Running`.
-    Resume,
-
-    /// Graceful stop: finish current tasks, don't start new ones.
-    /// Status changes to `Stopped` when complete.
-    Stop,
-
     /// Immediate cancellation: cancel all in-flight tasks via CancellationToken.
     /// Status changes to `Cancelled`.
     Kill,
 }
 ```
-
-**Signal Propagation**:
-
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│                      Signal Propagation                              │
-├─────────────────────────────────────────────────────────────────────┤
-│                                                                     │
-│  JobHandle.pause()                                                  │
-│       │                                                             │
-│       ▼                                                             │
-│  Parent Job receives Signal::Pause                                  │
-│       │                                                             │
-│       ├── Sets status = Paused                                      │
-│       ├── Stops dispatching new tasks from its queue                │
-│       └── Propagates pause to all child jobs                        │
-│              │                                                      │
-│              ▼                                                      │
-│       Child jobs pause recursively                                  │
-│                                                                     │
-│  In-flight tasks: Continue until completion (graceful)              │
-│                                                                     │
-└─────────────────────────────────────────────────────────────────────┘
-```
-
-**Use Cases**:
-
-| Signal | Use Case |
-|--------|----------|
-| `Pause` | TileBasedPrefetcher detects X-Plane burst, pauses prefetch jobs |
-| `Resume` | Quiet period detected, resume prefetching |
-| `Stop` | Clean application shutdown |
-| `Kill` | Timeout exceeded, abort immediately |
 
 ### Cancellation versus shutdown
 
@@ -812,8 +749,7 @@ A job's token is made at submission and shared with its `JobHandle`, so
 whatever the executor is doing, and a job killed before admission never runs
 (#407). The `Kill` signal it also sends sets the job's status to `Cancelled`
 when the executor next runs `process_signals`, which the cancelled tasks'
-completions bring about. `Pause`, `Resume` and `Stop` still act only when the
-executor reads them.
+completions bring about.
 
 ### Telemetry
 
@@ -1443,7 +1379,7 @@ The executor/jobs/tasks modules currently depend on traits defined in `pipeline/
 5. Delete remaining `pipeline/` module (stages, runner, control_plane)
 
 **Already Decoupled**:
-- `ExecutorCacheAdapter` in `executor/cache_adapter.rs` (replaces `MemoryCacheAdapter` dependency)
+- The executor's caches are the `CacheLayer` bridges (`MemoryCacheBridge`, `DdsDiskCacheBridge`, `DiskCacheBridge`); `ExecutorCacheAdapter` was removed in #442
 
 ## Success Criteria
 
@@ -1453,7 +1389,7 @@ The executor/jobs/tasks modules currently depend on traits defined in `pipeline/
 - [x] Retry policies work with exponential backoff
 - [x] Resource pools (Network, DiskIO, CPU) limit concurrent tasks by type
 - [x] Priority queue orders tasks correctly (ON_DEMAND > PREFETCH > HOUSEKEEPING)
-- [x] Signalling works (pause/resume/stop/kill)
+- [x] Signalling works (kill; pause, resume and stop removed in #442)
 - [x] Telemetry events emitted via TelemetrySink
 - [x] DDS job coalescing prevents duplicate work (via RequestCoalescer)
 - [x] Progress can be tracked via JobHandle

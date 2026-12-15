@@ -105,7 +105,6 @@
 
 // Module declarations
 pub mod adapters;
-mod cache_adapter;
 mod chunk_results;
 mod client;
 mod concurrency;
@@ -196,9 +195,6 @@ pub use lane_sizing::{
     clamp_capacity_share, LaneSizing, MAX_PREFETCH_CAPACITY_SHARE, MIN_PREFETCH_CAPACITY_SHARE,
 };
 
-// Cache adapter (decoupled from pipeline module)
-pub use cache_adapter::ExecutorCacheAdapter;
-
 // Core traits (decoupled from pipeline module)
 pub use traits::{
     BlockingExecutor, ChunkDownloadError, ChunkProvider, ConcurrentResults, ConcurrentRunner,
@@ -213,10 +209,7 @@ pub use chunk_results::{ChunkFailure, ChunkResults, ChunkSuccess};
 pub use download_config::{DownloadConfig, DEFAULT_MAX_CONCURRENT_HTTP};
 
 // Adapters (bridge external implementations to executor traits)
-pub use adapters::{
-    AsyncProviderAdapter, DiskCacheAdapter, MemoryCacheAdapter, NullDdsDiskCache, NullDiskCache,
-    ProviderAdapter, TextureEncoderAdapter,
-};
+pub use adapters::{AsyncProviderAdapter, NullDdsDiskCache, NullDiskCache, TextureEncoderAdapter};
 
 // Storage concurrency limiter (semaphore-based I/O limiting)
 pub use storage_limiter::{

@@ -72,15 +72,15 @@ impl JobExecutor {
     }
 
     /// Prepares the task context, checking job state.
-    /// Returns None if the task should be re-queued (job paused/stopped).
+    /// Returns None if the job is cancelled or has failed.
     async fn prepare_task_context(&self, task: &DispatchableTask) -> Option<TaskContext> {
         let jobs = self.active_jobs.lock().await;
         let job = jobs.get(&task.job_id)?;
 
-        if job.is_paused() || job.should_stop() {
+        if job.should_stop() {
             // We can't re-queue here because we don't own the task anymore
             // The caller will handle this by continuing the loop
-            debug!(job_id = %task.job_id, "Job paused or stopped, skipping dispatch");
+            debug!(job_id = %task.job_id, "Job cancelled or failed, skipping dispatch");
             return None;
         }
 

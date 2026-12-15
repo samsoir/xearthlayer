@@ -434,25 +434,6 @@ async fn test_killed_job_releases_its_concurrency_permit() {
 }
 
 #[tokio::test]
-async fn test_stopped_job_releases_its_concurrency_permit() {
-    let (submitter, shutdown, executor_handle) = start_executor_with_single_permit_group();
-
-    let handle = submitter.submit(InGroup(TestJobWithCounter {
-        id: "stopped".to_string(),
-        counter: Arc::new(AtomicUsize::new(0)),
-        task_count: 5,
-        delay_ms: 200,
-    }));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    handle.stop();
-
-    assert_group_admits_another_job(&submitter).await;
-
-    shutdown.cancel();
-    let _ = executor_handle.await;
-}
-
-#[tokio::test]
 async fn test_fail_fast_job_releases_its_concurrency_permit() {
     let (submitter, shutdown, executor_handle) = start_executor_with_single_permit_group();
 

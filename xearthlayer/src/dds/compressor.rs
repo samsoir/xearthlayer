@@ -106,6 +106,11 @@ pub fn compress_level_into(
 
 /// [`compress_level_into`] a buffer of the level's exact size, returned.
 ///
+/// No production path calls it: the encoder and night lighting compress
+/// into slices of the file they write (#393). It is the reference that unit
+/// and integration tests compare a level's blocks against, which is why it
+/// stays public (#442).
+///
 /// # Errors
 ///
 /// Those of [`compress_level_into`]: an unsupported format or an empty level

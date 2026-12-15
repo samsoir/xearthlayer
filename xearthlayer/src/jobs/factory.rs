@@ -15,8 +15,9 @@
 //! use xearthlayer::jobs::{DdsJobFactory, DefaultDdsJobFactory};
 //!
 //! // Create factory once at startup with all dependencies
-//! let factory = DefaultDdsJobFactory::new(
-//!     provider, encoder, memory_cache, disk_cache, executor
+//! let factory = DefaultDdsJobFactory::with_config(
+//!     provider, encoder, memory_cache, dds_disk_cache, disk_cache, executor,
+//!     download_config,
 //! );
 //!
 //! // Use factory to create jobs without knowing dependency details
@@ -131,42 +132,8 @@ where
     D: DiskCache,
     X: BlockingExecutor,
 {
-    /// Creates a new factory with the given dependencies.
-    ///
-    /// Uses default `DownloadConfig` which creates a shared HTTP semaphore
-    /// with 256 permits for global HTTP concurrency limiting.
-    ///
-    /// # Arguments
-    ///
-    /// * `provider` - Chunk provider for downloading satellite imagery
-    /// * `encoder` - Texture encoder for DDS compression
-    /// * `memory_cache` - Memory cache for storing completed tiles
-    /// * `dds_disk_cache` - DDS disk cache for persistent tiles
-    /// * `disk_cache` - Disk cache for storing chunks
-    /// * `executor` - Executor for blocking operations
-    pub fn new(
-        provider: Arc<P>,
-        encoder: Arc<E>,
-        memory_cache: Arc<M>,
-        dds_disk_cache: Arc<DD>,
-        disk_cache: Arc<D>,
-        executor: Arc<X>,
-    ) -> Self {
-        Self {
-            provider,
-            encoder,
-            memory_cache,
-            dds_disk_cache,
-            disk_cache,
-            executor,
-            download_config: DownloadConfig::default(),
-            probe_cache: false,
-        }
-    }
-
-    /// Creates a new factory with custom download configuration.
-    ///
-    /// Use this to configure custom timeout, retries, or HTTP concurrency.
+    /// Creates a factory whose jobs download with `download_config`: its
+    /// timeout, retries and HTTP semaphore, shared by every job.
     #[allow(clippy::too_many_arguments)]
     pub fn with_config(
         provider: Arc<P>,

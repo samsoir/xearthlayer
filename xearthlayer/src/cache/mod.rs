@@ -30,11 +30,6 @@
 //! The `DiskCacheProvider` owns its GC daemon internally - no external wiring needed.
 //! This fixes a critical bug where the GC daemon was never started in TUI mode.
 //!
-//! # Legacy API
-//!
-//! The following types are still available for backward compatibility:
-//! - [`MemoryCache`] - Original moka wrapper (domain-specific CacheKey)
-//!
 //! The async pipeline uses:
 //! - `MemoryCacheProvider` (through `MemoryCacheBridge`) for DDS tiles (TinyLFU eviction, thread-safe)
 //! - `DiskCacheProvider` for chunks with `GcSchedulerDaemon` for periodic eviction
@@ -56,7 +51,6 @@ pub mod adapters;
 pub mod clients;
 
 // Legacy cache implementation
-mod memory;
 mod path;
 mod stats;
 mod types;
@@ -80,9 +74,8 @@ pub use adapters::{DdsDiskCacheBridge, DiskCacheBridge, MemoryCacheBridge};
 pub use clients::{ChunkCacheClient, TileCacheClient};
 
 // Legacy exports (backward compatibility)
-pub use memory::MemoryCache;
 pub use stats::{CacheStatistics, CacheStats};
-pub use types::{CacheError, CacheKey, DiskCacheConfig, DiskTier, MemoryCacheConfig};
+pub use types::{CacheError, DiskTier};
 
 // Re-export path utilities for convenience
 pub use path::{cache_path, provider_directory, row_directory};

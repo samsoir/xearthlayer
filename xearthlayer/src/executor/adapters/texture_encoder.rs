@@ -70,10 +70,6 @@ impl<E: TextureEncoder + 'static> TextureEncoderAsync for TextureEncoderAdapter<
             })
             .await
     }
-
-    fn expected_size(&self, width: u32, height: u32) -> usize {
-        self.encoder.expected_size(width, height)
-    }
 }
 
 /// Maps texture errors to executor encode errors.
@@ -150,32 +146,6 @@ mod tests {
 
         assert!(result.is_err());
         assert!(result.unwrap_err().message.contains("mock failure"));
-    }
-
-    #[test]
-    fn test_texture_encoder_adapter_expected_size() {
-        let encoder = MockTextureEncoder::new(1024);
-        let adapter = TextureEncoderAdapter::new(encoder);
-
-        assert_eq!(
-            TextureEncoderAsync::expected_size(&adapter, 4096, 4096),
-            1024
-        );
-    }
-
-    #[test]
-    fn test_texture_encoder_adapter_expected_size_varies() {
-        let adapter = TextureEncoderAdapter::new(MockTextureEncoder::new(2048));
-        assert_eq!(
-            TextureEncoderAsync::expected_size(&adapter, 4096, 4096),
-            2048
-        );
-
-        let adapter = TextureEncoderAdapter::new(MockTextureEncoder::new(512));
-        assert_eq!(
-            TextureEncoderAsync::expected_size(&adapter, 4096, 4096),
-            512
-        );
     }
 
     // ------------------------------------------------------------------
