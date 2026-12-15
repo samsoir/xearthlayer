@@ -13,7 +13,7 @@
 //!
 //! // Create service configuration
 //! let config = ServiceConfig::builder()
-//!     .texture(TextureConfig::new(DdsFormat::BC1).with_mipmap_count(5))
+//!     .texture(TextureConfig::new(DdsFormat::BC1))
 //!     .build();
 //!
 //! // Create service

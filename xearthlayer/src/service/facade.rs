@@ -643,7 +643,6 @@ mod tests {
         let config = ServiceConfig::default();
         assert!(config.disk_cache_enabled());
         assert_eq!(config.texture().format(), DdsFormat::BC1);
-        assert_eq!(config.texture().mipmap_count(), None);
     }
 
     #[test]

@@ -451,8 +451,7 @@ mod tests {
             SharedGpuHealth::new(),
             tokio_util::sync::CancellationToken::new(),
         );
-        let encoders =
-            crate::service::builder::gpu_lane_encoders(channels, DdsFormat::BC1, Some(1));
+        let encoders = crate::service::builder::gpu_lane_encoders(channels, DdsFormat::BC1);
         let temp_dir = tempfile::tempdir().unwrap();
         let config = crate::service::ServiceConfig::builder()
             .cache_directory(temp_dir.path().join("cache"))
@@ -501,7 +500,12 @@ mod tests {
                 timing: GpuTileTiming::default(),
             });
             let dds = caller.await.unwrap().expect("the reply is the tile");
-            assert_eq!(dds.len(), crate::dds::layout::HEADER_LEN + 8, "{lane}");
+            let levels = crate::dds::layout::full_chain_levels(4, 4);
+            assert_eq!(
+                dds.len(),
+                crate::dds::layout::file_len(4, 4, levels, DdsFormat::BC1),
+                "{lane}"
+            );
         }
         cache_layer.shutdown().await;
     }

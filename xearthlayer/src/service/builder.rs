@@ -91,17 +91,6 @@ pub struct EncoderComponents {
     pub gpu_warning: Option<String>,
 }
 
-/// Apply an explicit mipmap level override, if the config carries one.
-///
-/// `None` leaves the encoder on its default: the full chain derived from the
-/// texture dimensions at encode time.
-fn apply_mipmap_count(encoder: DdsEncoder, count: Option<usize>) -> DdsEncoder {
-    match count {
-        Some(count) => encoder.with_mipmap_count(count),
-        None => encoder,
-    }
-}
-
 /// The prefetch lane's GPU channel capacity (#421): its CPU pool, as no
 /// more of its encode tasks can run at once.
 fn prefetch_gpu_capacity(config: &ServiceConfig) -> usize {
@@ -117,11 +106,10 @@ fn prefetch_gpu_capacity(config: &ServiceConfig) -> usize {
 pub(crate) fn gpu_lane_encoders(
     channels: crate::dds::gpu_channel::GpuEncoderChannels,
     format: crate::dds::DdsFormat,
-    mipmap_count: Option<usize>,
 ) -> (Arc<DdsEncoder>, Arc<DdsEncoder>) {
     let on = |channel: crate::dds::gpu_channel::GpuEncoderChannel| {
         Arc::new(
-            apply_mipmap_count(DdsEncoder::new(format), mipmap_count)
+            DdsEncoder::new(format)
                 .with_mipmap_compressor(Arc::new(channel), Arc::new(crate::dds::IspcCompressor)),
         )
     };
@@ -160,13 +148,8 @@ pub fn create_encoder(config: &ServiceConfig) -> Result<EncoderComponents, Servi
     })?;
 
     let cpu_components = |compressor: Arc<dyn crate::dds::ImageCompressor>| {
-        let encoder = Arc::new(
-            apply_mipmap_count(
-                DdsEncoder::new(config.texture().format()),
-                config.texture().mipmap_count(),
-            )
-            .with_compressor(compressor),
-        );
+        let encoder =
+            Arc::new(DdsEncoder::new(config.texture().format()).with_compressor(compressor));
         EncoderComponents {
             // Both lanes encode on their own CPU pools: one encoder.
             prefetch_encoder: Arc::clone(&encoder),
@@ -214,11 +197,8 @@ pub fn create_encoder(config: &ServiceConfig) -> Result<EncoderComponents, Servi
 
             tracing::info!("GPU pipeline encoder created with dedicated worker");
 
-            let (encoder, prefetch_encoder) = gpu_lane_encoders(
-                channels,
-                config.texture().format(),
-                config.texture().mipmap_count(),
-            );
+            let (encoder, prefetch_encoder) =
+                gpu_lane_encoders(channels, config.texture().format());
             Ok(EncoderComponents {
                 encoder,
                 prefetch_encoder,
