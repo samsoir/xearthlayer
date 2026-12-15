@@ -1,4 +1,5 @@
-# Manual probe of the homelab runners: identity, version, and LAN isolation.
+# Manual probe of the homelab runners: identity, version, LAN isolation, and
+# the Homebrew cask check as a macOS job account, on both Mac slots at once.
 name: Homelab probe
 
 on: workflow_dispatch
@@ -19,13 +20,20 @@ jobs:
         run: |
           echo "RUNNER_NAME=$RUNNER_NAME RUNNER_OS=$RUNNER_OS RUNNER_ARCH=$RUNNER_ARCH"
           cat "$RUNNER_TEMP/../../bin/Runner.Listener.version" 2>/dev/null || find "$RUNNER_TEMP/../.." -maxdepth 1 -name "bin*"
-      - name: LAN curl to 10.0.10.11 must FAIL (status inverted; step passes only if curl fails)
+      # Passes only when the connection itself is refused (7: the host's
+      # REJECT) or times out (28), never on any other failure (a TLS or
+      # certificate error means the LAN host was reached).
+      - name: LAN connection to 10.0.10.11 must be refused or time out
         run: |
-          if curl -m 5 https://10.0.10.11/; then
-            echo "curl succeeded: the LAN is reachable from the runner" >&2
-            exit 1
-          fi
-          echo "curl failed as expected"
+          set +e
+          curl -sk -m 5 -o /dev/null https://10.0.10.11/
+          rc=$?
+          set -e
+          echo "curl exit status: $rc"
+          case "$rc" in
+            7 | 28) echo "blocked as expected" ;;
+            *) echo "curl exit $rc: not blocked by the egress rules (0: reached; others: reached or failed for another reason)" >&2; exit 1 ;;
+          esac
 
   macos:
     name: Probe (macOS)
@@ -39,10 +47,39 @@ jobs:
         run: |
           echo "RUNNER_NAME=$RUNNER_NAME RUNNER_OS=$RUNNER_OS RUNNER_ARCH=$RUNNER_ARCH"
           cat "$RUNNER_TEMP/../../bin/Runner.Listener.version" 2>/dev/null || find "$RUNNER_TEMP/../.." -maxdepth 1 -name "bin*"
-      - name: LAN curl to 10.0.10.11 must FAIL (status inverted; step passes only if curl fails)
+      # As on Linux; on the Mac pf drops the packet, so 28 (timeout) is
+      # expected.
+      - name: LAN connection to 10.0.10.11 must be refused or time out
         run: |
-          if curl -m 5 https://10.0.10.11/; then
-            echo "curl succeeded: the LAN is reachable from the runner" >&2
-            exit 1
-          fi
-          echo "curl failed as expected"
+          set +e
+          curl -sk -m 5 -o /dev/null https://10.0.10.11/
+          rc=$?
+          set -e
+          echo "curl exit status: $rc"
+          case "$rc" in
+            7 | 28) echo "blocked as expected" ;;
+            *) echo "curl exit $rc: not blocked by the egress rules (0: reached; others: reached or failed for another reason)" >&2; exit 1 ;;
+          esac
+
+  # The cask check as a job account, twice at once (one job per Mac slot):
+  # Homebrew from a job account passes (spec D16 of the homelab's runner
+  # design), and two runs on one Mac do not collide over the tap. After the
+  # probe job, so both slots are free and the two start together.
+  casks:
+    name: Homebrew casks (macOS, slot run ${{ matrix.run }})
+    needs: macos
+    if: ${{ !cancelled() }}
+    runs-on: [self-hosted, homelab, macos, arm64]
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2]
+    steps:
+      - uses: actions/checkout@v6
+      - name: Runner and start time
+        run: echo "RUNNER_NAME=$RUNNER_NAME start $(date -u +%FT%TZ)"
+      - name: Check Homebrew casks
+        run: scripts/homebrew/check-casks.sh
+      - name: End time
+        if: always()
+        run: echo "RUNNER_NAME=$RUNNER_NAME end $(date -u +%FT%TZ)"

@@ -1,0 +1,5 @@
+# actionlint: the homelab's self-hosted runners carry the custom label
+# "homelab" (with self-hosted and the platform's labels).
+self-hosted-runner:
+  labels:
+    - homelab
