@@ -2808,7 +2808,7 @@ mod tests {
     use super::*;
     use crate::dds::compressor::tests::varied;
     use crate::dds::compressor::{ChainOutcome, MipmapCompressor};
-    use crate::dds::gpu_bc1::Bc1Kernel;
+    use crate::dds::gpu_bc1::{Bc1Encoder, Bc1Kernel};
     use crate::dds::gpu_health::{device_lost, GpuHealth, SharedGpuHealth};
     use crate::dds::gpu_stats::GpuEncodeStats;
     use crate::dds::{
@@ -6877,11 +6877,12 @@ mod tests {
     /// The payload the GPU path wrote before #424, for comparison: the
     /// CPU's chain (`MipmapGenerator`, padded as the CPU pads a level),
     /// each level uploaded as its own texture and compressed by the same
-    /// BC1 kernel into its place. The reference is the native kernel
-    /// ([`Bc1Kernel::FitRefine`]), so the tests that compare with it run that kernel.
+    /// BC1 kernel into its place. `kernel` names which one, so a worker
+    /// running a kernel is compared with that kernel's own reference.
     fn cpu_chain_on_the_gpu_kernel(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        kernel: Bc1Kernel,
         image: &RgbaImage,
         levels: usize,
     ) -> Vec<u8> {
@@ -6909,10 +6910,10 @@ mod tests {
         });
         let plan =
             crate::dds::gpu_mips::chain_plan(image.width(), image.height(), levels, DdsFormat::BC1);
-        let pipeline = crate::dds::gpu_bc1::Bc1Pipeline::new(device);
-        let mut binds = Vec::new();
+        let mut encoder_kernel = Bc1Encoder::new(kernel, device, queue);
+        let mut views = Vec::new();
         let mut textures = Vec::new();
-        for (level, planned) in chain.iter().zip(&plan) {
+        for level in &chain {
             let size = wgpu::Extent3d {
                 width: level.width(),
                 height: level.height(),
@@ -6938,14 +6939,38 @@ mod tests {
                 },
                 size,
             );
-            let view = texture.create_view(&Default::default());
-            binds.push(pipeline.bind_level(device, queue, &view, &output, planned));
+            views.push(texture.create_view(&Default::default()));
             textures.push(texture);
         }
         let mut encoder = device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
-            pipeline.record(&mut pass, &binds, &plan);
+            match &mut encoder_kernel {
+                Bc1Encoder::FitRefine(pipeline) => {
+                    let binds: Vec<_> = views
+                        .iter()
+                        .zip(&plan)
+                        .map(|(view, planned)| {
+                            pipeline.bind_level(device, queue, view, &output, planned)
+                        })
+                        .collect();
+                    pipeline.record(&mut pass, &binds, &plan);
+                }
+                Bc1Encoder::BlockCompression(compressor) => {
+                    for (view, planned) in views.iter().zip(&plan) {
+                        compressor.add_compression_task(
+                            block_compression::CompressionVariant::BC1,
+                            view,
+                            planned.padded_width,
+                            planned.padded_height,
+                            &output,
+                            None,
+                            Some(planned.offset as u32),
+                        );
+                    }
+                    compressor.compress(&mut pass);
+                }
+            }
         }
         encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, bytes as u64);
         queue.submit(std::iter::once(encoder.finish()));
@@ -7020,42 +7045,46 @@ mod tests {
             eprintln!("Skipping: no usable GPU");
             return;
         };
-        let mut processor =
-            WgpuTileProcessor::new(device.clone(), queue.clone(), Bc1Kernel::FitRefine);
-        let full = |w, h| crate::dds::layout::full_chain_levels(w, h) as usize;
-        for (w, h, levels) in [
-            (4096, 4096, full(4096, 4096)),
-            (4096, 4096, 5),
-            (4096, 4096, full(4096, 4096)),
-            (64, 64, full(64, 64)),
-            (1001, 777, full(1001, 777)),
-            (37, 23, full(37, 23)),
-            (256, 64, full(256, 64)),
-            (6, 6, 2),
-            // One level: no mip pass, level 0 straight to the kernel.
-            (4096, 4096, 1),
-            (37, 23, 1),
-            (4, 4, 1),
-        ] {
-            let image = varied(w, h);
-            let expected = cpu_chain_on_the_gpu_kernel(&device, &queue, &image, levels);
-            let mut payload = vec![0; expected.len()];
-            processor
-                .process(
-                    image,
-                    DdsFormat::BC1,
-                    levels,
-                    Instant::now() + Duration::from_secs(60),
-                    &mut GpuTileTiming::default(),
-                    &mut payload,
-                )
-                .unwrap_or_else(|e| panic!("{w}x{h}, {levels} levels: {e}"));
-            let differ = payload
-                .iter()
-                .zip(&expected)
-                .filter(|(a, b)| a != b)
-                .count();
-            assert_eq!(differ, 0, "{w}x{h}, {levels} levels: bytes differ");
+        for kernel in [Bc1Kernel::BlockCompression, Bc1Kernel::FitRefine] {
+            let mut processor = WgpuTileProcessor::new(device.clone(), queue.clone(), kernel);
+            let full = |w, h| crate::dds::layout::full_chain_levels(w, h) as usize;
+            for (w, h, levels) in [
+                (4096, 4096, full(4096, 4096)),
+                (4096, 4096, 5),
+                (4096, 4096, full(4096, 4096)),
+                (64, 64, full(64, 64)),
+                (1001, 777, full(1001, 777)),
+                (37, 23, full(37, 23)),
+                (256, 64, full(256, 64)),
+                (6, 6, 2),
+                // One level: no mip pass, level 0 straight to the kernel.
+                (4096, 4096, 1),
+                (37, 23, 1),
+                (4, 4, 1),
+            ] {
+                let image = varied(w, h);
+                let expected = cpu_chain_on_the_gpu_kernel(&device, &queue, kernel, &image, levels);
+                let mut payload = vec![0; expected.len()];
+                processor
+                    .process(
+                        image,
+                        DdsFormat::BC1,
+                        levels,
+                        Instant::now() + Duration::from_secs(60),
+                        &mut GpuTileTiming::default(),
+                        &mut payload,
+                    )
+                    .unwrap_or_else(|e| panic!("{kernel:?}, {w}x{h}, {levels} levels: {e}"));
+                let differ = payload
+                    .iter()
+                    .zip(&expected)
+                    .filter(|(a, b)| a != b)
+                    .count();
+                assert_eq!(
+                    differ, 0,
+                    "{kernel:?}, {w}x{h}, {levels} levels: bytes differ"
+                );
+            }
         }
     }
 
@@ -7071,114 +7100,119 @@ mod tests {
             eprintln!("Skipping: no usable GPU");
             return;
         };
-        let mut processor =
-            WgpuTileProcessor::new(device.clone(), queue.clone(), Bc1Kernel::FitRefine);
-        let levels = |w: u32| crate::dds::layout::full_chain_levels(w, w) as usize;
-        let tile = |size: u32, seed: u32| {
-            RgbaImage::from_fn(size, size, |x, y| {
-                let h =
-                    (u64::from(y) << 32 | u64::from(x ^ seed)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                image::Rgba([(h >> 40) as u8, (h >> 48) as u8, (h >> 56) as u8, 255])
-            })
-        };
-        let (a, b, c) = (tile(4096, 1), tile(4096, 2), tile(1024, 3));
-        let expected = |image: &RgbaImage| {
-            cpu_chain_on_the_gpu_kernel(&device, &queue, image, levels(image.width()))
-        };
-        let (want_a, want_b, want_c) = (expected(&a), expected(&b), expected(&c));
-        let later = || Instant::now() + Duration::from_secs(60);
-        let begin = |p: &mut WgpuTileProcessor, image: &RgbaImage, deadline: Instant| {
-            let len = crate::dds::layout::chain_len(
-                image.width(),
-                image.height(),
-                levels(image.width()) as u32,
-                DdsFormat::BC1,
+        for kernel in [Bc1Kernel::BlockCompression, Bc1Kernel::FitRefine] {
+            let mut processor = WgpuTileProcessor::new(device.clone(), queue.clone(), kernel);
+            let levels = |w: u32| crate::dds::layout::full_chain_levels(w, w) as usize;
+            let tile = |size: u32, seed: u32| {
+                RgbaImage::from_fn(size, size, |x, y| {
+                    let h = (u64::from(y) << 32 | u64::from(x ^ seed))
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    image::Rgba([(h >> 40) as u8, (h >> 48) as u8, (h >> 56) as u8, 255])
+                })
+            };
+            let (a, b, c) = (tile(4096, 1), tile(4096, 2), tile(1024, 3));
+            let expected = |image: &RgbaImage| {
+                cpu_chain_on_the_gpu_kernel(&device, &queue, kernel, image, levels(image.width()))
+            };
+            let (want_a, want_b, want_c) = (expected(&a), expected(&b), expected(&c));
+            let later = || Instant::now() + Duration::from_secs(60);
+            let begin = |p: &mut WgpuTileProcessor, image: &RgbaImage, deadline: Instant| {
+                let len = crate::dds::layout::chain_len(
+                    image.width(),
+                    image.height(),
+                    levels(image.width()) as u32,
+                    DdsFormat::BC1,
+                );
+                let tile = PipelinedProcessor::begin(
+                    p,
+                    image,
+                    DdsFormat::BC1,
+                    levels(image.width()),
+                    len,
+                    deadline,
+                    &mut GpuTileTiming::default(),
+                )
+                .expect("the tile begins");
+                (tile, len)
+            };
+            let finish = |p: &mut WgpuTileProcessor,
+                          (tile, len): (WgpuTile, usize),
+                          _image: &RgbaImage,
+                          deadline: Instant| {
+                let mut payload = vec![0; len];
+                // The processor drops the image it is given: no clone, which
+                // would delay a late tile's poll past its work.
+                PipelinedProcessor::finish(
+                    p,
+                    tile,
+                    RgbaImage::new(1, 1),
+                    deadline,
+                    &mut GpuTileTiming::default(),
+                    &mut payload,
+                )
+                .map(|()| payload)
+            };
+
+            // Two in flight, finished in order.
+            let first = begin(&mut processor, &a, later());
+            let second = begin(&mut processor, &b, later());
+            assert_eq!(
+                (first.0.set, second.0.set),
+                (0, 1),
+                "{kernel:?}: a set each"
             );
-            let tile = PipelinedProcessor::begin(
-                p,
-                image,
-                DdsFormat::BC1,
-                levels(image.width()),
-                len,
-                deadline,
-                &mut GpuTileTiming::default(),
-            )
-            .expect("the tile begins");
-            (tile, len)
-        };
-        let finish = |p: &mut WgpuTileProcessor,
-                      (tile, len): (WgpuTile, usize),
-                      _image: &RgbaImage,
-                      deadline: Instant| {
-            let mut payload = vec![0; len];
-            // The processor drops the image it is given: no clone, which
-            // would delay a late tile's poll past its work.
-            PipelinedProcessor::finish(
-                p,
-                tile,
-                RgbaImage::new(1, 1),
-                deadline,
-                &mut GpuTileTiming::default(),
-                &mut payload,
-            )
-            .map(|()| payload)
-        };
-
-        // Two in flight, finished in order.
-        let first = begin(&mut processor, &a, later());
-        let second = begin(&mut processor, &b, later());
-        assert_eq!((first.0.set, second.0.set), (0, 1), "a set each");
-        assert!(
-            finish(&mut processor, first, &a, later()).unwrap() == want_a,
-            "a"
-        );
-        assert!(
-            finish(&mut processor, second, &b, later()).unwrap() == want_b,
-            "b"
-        );
-
-        // A smaller tile on the first set, the second abandoned.
-        let small = begin(&mut processor, &c, later());
-        let dropped = begin(&mut processor, &a, later());
-        PipelinedProcessor::abandon(&mut processor, dropped.0);
-        assert!(
-            finish(&mut processor, small, &c, later()).unwrap() == want_c,
-            "c"
-        );
-        let again = begin(&mut processor, &b, later());
-        let behind = begin(&mut processor, &a, later());
-        assert!(
-            finish(&mut processor, again, &b, later()).unwrap() == want_b,
-            "b again"
-        );
-        assert!(
-            finish(&mut processor, behind, &a, later()).unwrap() == want_a,
-            "a on fresh resources"
-        );
-
-        // Late, with another in flight: the late one fails alone. (Finished
-        // at once after its begin, so its poll times out before its work is
-        // done; the loop finishes in order, the processor need not.)
-        let other = begin(&mut processor, &b, later());
-        let late = begin(&mut processor, &a, Instant::now());
-        let failed = finish(&mut processor, late, &a, Instant::now());
-        assert!(
-            failed
-                .as_ref()
-                .is_err_and(|e| e.to_string().contains("timed out")),
-            "the late tile times out: {:?}",
-            failed.map(|p| p.len())
-        );
-        assert!(
-            finish(&mut processor, other, &b, later()).unwrap() == want_b,
-            "the other tile"
-        );
-        for (image, want) in [(&a, &want_a), (&c, &want_c), (&b, &want_b)] {
-            let tile = begin(&mut processor, image, later());
             assert!(
-                finish(&mut processor, tile, image, later()).unwrap() == *want,
-                "after"
+                finish(&mut processor, first, &a, later()).unwrap() == want_a,
+                "{kernel:?}: a"
             );
+            assert!(
+                finish(&mut processor, second, &b, later()).unwrap() == want_b,
+                "{kernel:?}: b"
+            );
+
+            // A smaller tile on the first set, the second abandoned.
+            let small = begin(&mut processor, &c, later());
+            let dropped = begin(&mut processor, &a, later());
+            PipelinedProcessor::abandon(&mut processor, dropped.0);
+            assert!(
+                finish(&mut processor, small, &c, later()).unwrap() == want_c,
+                "{kernel:?}: c"
+            );
+            let again = begin(&mut processor, &b, later());
+            let behind = begin(&mut processor, &a, later());
+            assert!(
+                finish(&mut processor, again, &b, later()).unwrap() == want_b,
+                "{kernel:?}: b again"
+            );
+            assert!(
+                finish(&mut processor, behind, &a, later()).unwrap() == want_a,
+                "{kernel:?}: a on fresh resources"
+            );
+
+            // Late, with another in flight: the late one fails alone. (Finished
+            // at once after its begin, so its poll times out before its work is
+            // done; the loop finishes in order, the processor need not.)
+            let other = begin(&mut processor, &b, later());
+            let late = begin(&mut processor, &a, Instant::now());
+            let failed = finish(&mut processor, late, &a, Instant::now());
+            assert!(
+                failed
+                    .as_ref()
+                    .is_err_and(|e| e.to_string().contains("timed out")),
+                "{kernel:?}: the late tile times out: {:?}",
+                failed.map(|p| p.len())
+            );
+            assert!(
+                finish(&mut processor, other, &b, later()).unwrap() == want_b,
+                "{kernel:?}: the other tile"
+            );
+            for (image, want) in [(&a, &want_a), (&c, &want_c), (&b, &want_b)] {
+                let tile = begin(&mut processor, image, later());
+                assert!(
+                    finish(&mut processor, tile, image, later()).unwrap() == *want,
+                    "{kernel:?}: after"
+                );
+            }
         }
     }
 }

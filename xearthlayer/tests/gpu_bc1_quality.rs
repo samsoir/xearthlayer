@@ -23,8 +23,9 @@ use std::sync::Arc;
 use gpu_bench::*;
 use image::RgbaImage;
 use xearthlayer::dds::gpu_channel::{create_gpu_encoder_channels, CHANNEL_CAPACITY};
-use xearthlayer::dds::Bc1Kernel;
-use xearthlayer::dds::{DdsEncoder, DdsFormat, IspcCompressor, MipmapCompressor, MipmapGenerator};
+use xearthlayer::dds::{
+    Bc1Kernel, DdsEncoder, DdsFormat, IspcCompressor, MipmapCompressor, MipmapGenerator,
+};
 
 /// How far below ISPC's chain PSNR the worker's may fall. Measured on 14
 /// real tiles, the kernel on RADV was never below ISPC (the worst +0.02
