@@ -15,7 +15,7 @@
 
 use image::RgbaImage;
 use std::sync::Arc;
-use xearthlayer::dds::{Bc1Kernel, ChainOutcome, DdsFormat, MipmapCompressor, MipmapGenerator};
+use xearthlayer::dds::{layout, Bc1Kernel, ChainOutcome, DdsFormat, MipmapCompressor};
 
 /// The adapter these tests run on; read by the test, never the library.
 fn gpu_device() -> String {
@@ -25,7 +25,7 @@ fn gpu_device() -> String {
 /// The DDS file of a `width` x `height` BC1 encode of `levels` levels, its
 /// header written: what the encoder hands the GPU to fill (#423).
 fn file(width: u32, height: u32, levels: usize) -> Vec<u8> {
-    use xearthlayer::dds::{layout, DdsHeader};
+    use xearthlayer::dds::DdsHeader;
     let levels = levels as u32;
     let mut file = vec![0; layout::file_len(width, height, levels, DdsFormat::BC1)];
     file[..layout::HEADER_LEN]
@@ -86,7 +86,7 @@ async fn full_chain_for_4096_tile(kernel: Bc1Kernel) {
         };
     let channel = channels.demand;
 
-    let levels = MipmapGenerator::full_chain_count(4096, 4096);
+    let levels = layout::full_chain_levels(4096, 4096) as usize;
     assert_eq!(levels, 13, "4096x4096 must yield 13 levels");
 
     // spawn_blocking: compress_mipmap_chain blocks on the worker round trip.
@@ -165,7 +165,7 @@ async fn gpu_worker_survives_sub_block_levels() {
     let channel = Arc::new(channels.demand);
 
     // 64x64 -> 7 levels, reaching 4x4, 2x2 and 1x1.
-    let levels = MipmapGenerator::full_chain_count(64, 64);
+    let levels = layout::full_chain_levels(64, 64) as usize;
     let ch = Arc::clone(&channel);
     let first = gpu_bytes(
         tokio::task::spawn_blocking(move || {
@@ -236,7 +236,7 @@ async fn on_one_worker(images: Vec<RgbaImage>) -> Option<Vec<Vec<u8>>> {
             }
         };
     let channel = Arc::new(channels.demand);
-    let levels = MipmapGenerator::full_chain_count(4096, 4096);
+    let levels = layout::full_chain_levels(4096, 4096) as usize;
     let mut out = Vec::new();
     for image in images {
         let ch = Arc::clone(&channel);
@@ -320,7 +320,7 @@ async fn sent_at_once(images: &[RgbaImage]) -> Option<(Vec<Vec<u8>>, u64)> {
         .cloned()
         .map(|image| {
             let (w, h) = image.dimensions();
-            let levels = MipmapGenerator::full_chain_count(w, h);
+            let levels = layout::full_chain_levels(w, h) as usize;
             (image, file(w, h, levels), levels)
         })
         .collect();
@@ -513,7 +513,7 @@ async fn every_tile_carries_its_kernel_time_on_a_device_with_timestamps() {
         assert_eq!(sample.kernel_timing(), "timestamps", "{case}");
     };
 
-    let full = |size: u32| MipmapGenerator::full_chain_count(size, size);
+    let full = |size: u32| layout::full_chain_levels(size, size) as usize;
     // A full chain; the same size truncated, on the kept resources; a
     // smaller tile, on resources made for it.
     for (case, size, levels) in [

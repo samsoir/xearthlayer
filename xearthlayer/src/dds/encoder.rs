@@ -1115,7 +1115,7 @@ mod tests {
             let levels = walk_payload(&dds, w, h, 8);
             assert_eq!(
                 levels.len(),
-                MipmapGenerator::full_chain_count(w, h),
+                layout::full_chain_levels(w, h) as usize,
                 "{}x{} chain length",
                 w,
                 h
@@ -1135,7 +1135,7 @@ mod tests {
 
         assert_eq!(
             u32::from_le_bytes(dds[28..32].try_into().unwrap()),
-            MipmapGenerator::full_chain_count(64, 64) as u32
+            layout::full_chain_levels(64, 64)
         );
         walk_payload(&dds, 64, 64, 8);
     }

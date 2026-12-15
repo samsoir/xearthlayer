@@ -940,18 +940,6 @@ mod inner {
             &self.stats
         }
 
-        /// Returns `true` if the receiver end is still alive.
-        ///
-        /// Dropping every handle of both lanes ends the worker once it has
-        /// served the requests already buffered. To stop it without serving
-        /// its queue, stop it through its [`GpuWorkerHandle`] (the service
-        /// does): between tiles it closes both channels, fails every request
-        /// in them and every one whose sender already holds a slot (#464),
-        /// then ends.
-        pub fn is_connected(&self) -> bool {
-            !self.sender.is_closed()
-        }
-
         /// Sends one tile to the worker and awaits its answer (#422): the
         /// one implementation behind both forms of [`MipmapCompressor`].
         async fn encode_chain(
@@ -5320,21 +5308,6 @@ mod tests {
     }
 
     #[test]
-    fn test_gpu_encoder_channel_connected() {
-        let (tx, _rx) = mpsc::channel::<GpuEncodeRequest>(CHANNEL_CAPACITY);
-        let channel = handle(tx);
-        assert!(channel.is_connected());
-    }
-
-    #[test]
-    fn test_gpu_encoder_channel_disconnected_when_rx_dropped() {
-        let (tx, rx) = mpsc::channel::<GpuEncodeRequest>(CHANNEL_CAPACITY);
-        let channel = handle(tx);
-        drop(rx);
-        assert!(!channel.is_connected());
-    }
-
-    #[test]
     fn test_gpu_encoder_channel_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<GpuEncoderChannel>();
@@ -6335,9 +6308,8 @@ mod tests {
             Err(_) => return,
         };
 
-        // Verify both channels are connected
-        assert!(channels.demand.is_connected());
-        assert!(channels.prefetch.is_connected());
+        // The worker is running
+        assert!(!worker_handle.is_finished());
         assert!(!channels.demand.health().is_failed());
 
         // Drop both channels, verify worker stops: 10 s only guards a

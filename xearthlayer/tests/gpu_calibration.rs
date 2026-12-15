@@ -55,7 +55,7 @@ use image::RgbaImage;
 use xearthlayer::dds::gpu_channel::{create_gpu_encoder_channels, CHANNEL_CAPACITY};
 use xearthlayer::dds::gpu_stats::{GpuEncodeStats, GpuSample};
 use xearthlayer::dds::{
-    DdsEncoder, DdsFormat, IspcCompressor, MipmapCompressor, MipmapGenerator, MipmapStream,
+    layout, DdsEncoder, DdsFormat, IspcCompressor, MipmapCompressor, MipmapGenerator, MipmapStream,
 };
 use xearthlayer::metrics::LatencySummary;
 
@@ -174,7 +174,7 @@ fn ispc_encoder() -> DdsEncoder {
 /// waits when full, so the tile is never handed to ISPC and no caller
 /// polls. Panics unless the GPU encoded it.
 fn gpu_only(channel: &impl MipmapCompressor, image: RgbaImage) {
-    use xearthlayer::dds::{layout, ChainOutcome, DdsHeader};
+    use xearthlayer::dds::{ChainOutcome, DdsHeader};
     let (w, h) = image.dimensions();
     let mut file = vec![0; layout::file_len(w, h, LEVELS as u32, DdsFormat::BC1)];
     file[..layout::HEADER_LEN]
@@ -210,7 +210,7 @@ fn calibrate_the_encode_pipelines() {
     );
     let source = synthetic_ortho(4096);
     assert_eq!(
-        MipmapGenerator::full_chain_count(4096, 4096),
+        layout::full_chain_levels(4096, 4096) as usize,
         LEVELS,
         "the production chain"
     );

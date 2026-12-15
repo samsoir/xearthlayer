@@ -29,7 +29,7 @@ mod gpu_stress {
     use xearthlayer::dds::gpu_channel::*;
     use xearthlayer::dds::gpu_stats::GpuSample;
     use xearthlayer::dds::{
-        ChainOutcome, DdsEncoder, DdsFormat, IspcCompressor, MipmapCompressor, MipmapGenerator,
+        layout, ChainOutcome, DdsEncoder, DdsFormat, IspcCompressor, MipmapCompressor,
     };
     use xearthlayer::metrics::LatencySummary;
 
@@ -65,7 +65,7 @@ mod gpu_stress {
     fn levels(size: u32) -> usize {
         env_or(
             "GPU_STRESS_LEVELS",
-            MipmapGenerator::full_chain_count(size, size),
+            layout::full_chain_levels(size, size) as usize,
         )
     }
 
@@ -350,7 +350,7 @@ mod gpu_stress {
             }
 
             // Check worker is still alive
-            if !channel.is_connected() {
+            if worker.is_finished() {
                 eprintln!("FATAL: GPU worker died after burst {burst_count}");
                 break;
             }
@@ -371,7 +371,7 @@ mod gpu_stress {
         eprintln!("Successes:    {total_successes}");
         eprintln!("Failures:     {total_failures}");
         eprintln!("Handed back:  {total_handed_back}");
-        eprintln!("Worker alive: {}", channel.is_connected());
+        eprintln!("Worker alive: {}", !worker.is_finished());
         eprintln!(
             "RSS:          {initial_rss:.1}MB → {final_rss:.1}MB (delta: {:.1}MB)",
             final_rss - initial_rss
@@ -400,7 +400,7 @@ mod gpu_stress {
             "Expected zero failures, got {total_failures} out of {total_requests}"
         );
         assert!(
-            channel.is_connected(),
+            !worker.is_finished(),
             "GPU worker should still be alive after stress test (health: {:?}; it fails \
              only on a panic, a lost device, or {MISSES_BEFORE_FAILED} tiles in a row past \
              the {TILE_DEADLINE:?} deadline)",
