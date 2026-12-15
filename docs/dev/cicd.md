@@ -391,8 +391,9 @@ newer Homebrew had started applying RuboCop's `Layout/LineLength` (118 character
 cask comments, and the stable templates' header comment carried the rendered
 SHA-256. So `scripts/homebrew/check-casks.sh` (`make check-casks`) renders all four
 templates, the stable ones at the version's base and the pre-release ones at the
-version, into a scratch tap of its own name (`xel-check/casks`, so a maintainer's
-installed `xearthlayer/tap` is never touched), and runs the tap's `brew style` and
+version, into a scratch tap of its own name, one per run (`xel-check/casks-<id>`, so
+a maintainer's installed `xearthlayer/tap` is never touched and two runs on one Mac
+never share a tap), and runs the tap's `brew style` and
 `brew audit --cask --strict` on them, without `--online`. It is a step of the
 `Verify (macOS)` job in `ci.yml`, `release-test.yml` and `release.yml`, so a template
 change or a new Homebrew rule fails a pull request, and on a tag it fails

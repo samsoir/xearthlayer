@@ -15,7 +15,9 @@ env:
 jobs:
   verify:
     name: Verify
-    runs-on: ubuntu-latest
+    # Homelab runners for pushes and same-repository PRs when HOMELAB_RUNNERS is 'on';
+    # fork PRs and the variable off go to GitHub's runners (the homelab runners also refuse fork PRs themselves).
+    runs-on: ${{ (vars.HOMELAB_RUNNERS == 'on' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","homelab","linux","x64"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v6
 
@@ -45,7 +47,9 @@ jobs:
   # in System Settings).
   verify-macos:
     name: Verify (macOS)
-    runs-on: macos-15
+    # Homelab runners for pushes and same-repository PRs when HOMELAB_RUNNERS is 'on';
+    # fork PRs and the variable off go to GitHub's runners (the homelab runners also refuse fork PRs themselves).
+    runs-on: ${{ (vars.HOMELAB_RUNNERS == 'on' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","homelab","macos","arm64"]') || 'macos-15' }}
     steps:
       - uses: actions/checkout@v6
 
