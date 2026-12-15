@@ -38,6 +38,14 @@ pub fn unmount_fuse(mountpoint: &Path, force: bool) -> bool {
 
     #[cfg(not(target_os = "macos"))]
     {
+        // Nothing mounted there: already the outcome we want. Asked of the
+        // kernel's table, not of fusermount, whose answer for a plain
+        // directory depends on who runs it (as root it skips its mtab check
+        // and the kernel refuses), and which may not be installed at all.
+        let mounts = std::fs::read_to_string("/proc/mounts").ok();
+        if !needs_unmount(mounts.as_deref(), &mountpoint.to_string_lossy()) {
+            return true;
+        }
         let flag = if force { "-uz" } else { "-u" };
         // Prefer fusermount3 (libfuse3), fall back to fusermount (libfuse2).
         let mut cmd = Command::new("fusermount3");
@@ -80,17 +88,54 @@ pub fn is_path_mounted(path: &Path) -> bool {
     }
 }
 
+/// Whether Linux must run an unmount for `path`, given the content of
+/// `/proc/mounts` (`None`: it could not be read). A path the table does not
+/// list is already unmounted; an unreadable table means trying anyway.
+#[cfg(not(target_os = "macos"))]
+fn needs_unmount(mounts: Option<&str>, path: &str) -> bool {
+    mounts.is_none_or(|m| proc_mounts_contains(m, path))
+}
+
 /// Whether `/proc/mounts` content lists `path` as a mountpoint.
 ///
 /// Pure function (no I/O) so the parsing is unit-testable. Each line is
-/// `device mountpoint fstype opts ...`; we match field 2.
+/// `device mountpoint fstype opts ...`; we match field 2, after decoding the
+/// kernel's octal escapes (a space is written `\040`).
 #[cfg(not(target_os = "macos"))]
 fn proc_mounts_contains(mounts: &str, path: &str) -> bool {
     mounts.lines().any(|line| {
         let mut fields = line.split_whitespace();
         fields.next(); // device
-        fields.next() == Some(path)
+        fields
+            .next()
+            .is_some_and(|field| unescape_mount_field(field) == path.as_bytes())
     })
+}
+
+/// A `/proc/mounts` field with each `\ooo` (three octal digits) decoded to
+/// its byte; anything else is kept as written.
+#[cfg(not(target_os = "macos"))]
+fn unescape_mount_field(field: &str) -> Vec<u8> {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let octal = bytes
+            .get(i + 1..i + 4)
+            .filter(|d| bytes[i] == b'\\' && d.iter().all(|c| (b'0'..=b'7').contains(c)));
+        match octal {
+            Some(d) => {
+                let value = d.iter().fold(0u32, |v, c| v * 8 + u32::from(c - b'0'));
+                out.push(value as u8);
+                i += 4;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Whether BSD `mount(8)` output lists `path` as a mountpoint.
@@ -285,9 +330,11 @@ mod tests {
     use super::*;
 
     /// Unmounting a path that isn't a mountpoint must be treated as success
-    /// (the desired end state — nothing mounted there — already holds). This
-    /// also exercises the real platform unmount binary and its stderr parsing
-    /// without needing a live FUSE mount, so it is safe in CI.
+    /// (the desired end state — nothing mounted there — already holds), as
+    /// root or not, with or without fusermount installed. On macOS this also
+    /// exercises the real `umount(8)` and its stderr parsing; on Linux the
+    /// `/proc/mounts` check answers first. Needs no live FUSE mount, so it is
+    /// safe in CI.
     #[test]
     fn unmount_of_non_mountpoint_reports_success() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -295,6 +342,41 @@ mod tests {
             unmount_fuse(dir.path(), false),
             "non-mountpoint should be reported as already unmounted"
         );
+    }
+
+    /// Linux asks `/proc/mounts` before running `fusermount`: a path it does
+    /// not list is already unmounted, whoever asks (as root, fusermount3
+    /// skips its mtab check and the kernel answers EPERM or EINVAL instead of
+    /// "not found"). A listed path, including a dead mount, is still
+    /// unmounted; an unreadable table falls back to trying.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn linux_unmounts_only_what_proc_mounts_lists() {
+        let mounts = "/dev/nvme0n1p2 / ext4 rw 0 0\n";
+        assert!(!needs_unmount(Some(mounts), "/tmp/not-a-mount"));
+        assert!(needs_unmount(
+            Some("xel /mnt/ortho fuse rw 0 0\n"),
+            "/mnt/ortho"
+        ));
+        assert!(!needs_unmount(Some(""), "/mnt/ortho"));
+        assert!(needs_unmount(None, "/mnt/ortho"));
+    }
+
+    /// `/proc/mounts` writes a space in a mountpoint as `\040` (and a tab,
+    /// newline and backslash as `\011`, `\012`, `\134`); X-Plane's own
+    /// folder is `X-Plane 12`, so a mount under it must still be found.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn proc_mounts_octal_escapes_are_decoded() {
+        let mounts = "xearthlayer /home/u/X-Plane\\04012/Custom\\040Scenery/zOrtho fuse.xearthlayer rw 0 0\n";
+        let path = "/home/u/X-Plane 12/Custom Scenery/zOrtho";
+        assert!(proc_mounts_contains(mounts, path));
+        assert!(needs_unmount(Some(mounts), path));
+        assert!(proc_mounts_contains(
+            "d /a\\134b\\011c fuse rw 0 0\n",
+            "/a\\b\tc"
+        ));
+        assert!(!proc_mounts_contains(mounts, "/home/u/X-Plane"));
     }
 
     /// The stale-mount errno classification: ENXIO (macFUSE) and ENOTCONN
