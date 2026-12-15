@@ -511,12 +511,37 @@ mod tests {
         let started = tokio::time::timeout(wait, rx.recv()).await.unwrap();
         assert_eq!(started, Some((false, false)));
 
+        // Nothing else happens on this executor: the kill alone must reach
+        // the running task (#407), with no submission to wake the loop.
         job.kill();
-        // Signals are read on the executor's next loop turn, and a kill does
-        // not wake the loop: a submission does.
-        let _wake = submitter.submit(HeldJob);
         let cancelled = tokio::time::timeout(wait, rx.recv()).await.unwrap();
         assert_eq!(cancelled, Some((true, false)), "killed, not shut down");
+
+        shutdown.cancel();
+        let _ = run.await;
+    }
+
+    /// A job killed while it waits for admission is cancelled without its
+    /// task ever running (#407 keeps this): its handle's kill lands before
+    /// the job's first dispatch.
+    #[tokio::test]
+    async fn a_job_killed_while_waiting_never_runs() {
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);
+        let config = ExecutorConfig::default().with_admission_gate(gate_rx);
+        let (executor, submitter) = JobExecutor::new(config);
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(executor.run(shutdown.clone()));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut job = submitter.submit(ShutdownWitnessJob(tx));
+        job.kill();
+        gate_tx.send_replace(false);
+        let wait = std::time::Duration::from_secs(2);
+
+        let started = tokio::time::timeout(wait, rx.recv()).await.unwrap();
+        assert_eq!(started, None, "its task never ran");
+        tokio::time::timeout(wait, job.wait()).await.unwrap();
+        assert_eq!(job.status(), crate::executor::JobStatus::Cancelled);
 
         shutdown.cancel();
         let _ = run.await;

@@ -807,9 +807,13 @@ starts the memory and DDS disk writes unless the executor is shutting down,
 then returns `Cancelled` if the job was cancelled. An incomplete tile is never
 written (#180).
 
-A `Kill` is applied when the executor next runs `process_signals`, at the end
-of a turn of its loop; on an otherwise idle executor that waits for the running
-task to finish (#407).
+A job's token is made at submission and shared with its `JobHandle`, so
+`JobHandle::kill` cancels it directly: running tasks see the kill at once,
+whatever the executor is doing, and a job killed before admission never runs
+(#407). The `Kill` signal it also sends sets the job's status to `Cancelled`
+when the executor next runs `process_signals`, which the cancelled tasks'
+completions bring about. `Pause`, `Resume` and `Stop` still act only when the
+executor reads them.
 
 ### Telemetry
 

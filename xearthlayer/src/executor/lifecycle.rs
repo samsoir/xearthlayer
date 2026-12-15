@@ -17,6 +17,7 @@ use super::task::TaskResult;
 use super::telemetry::TelemetryEvent;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
 impl JobExecutor {
@@ -524,6 +525,7 @@ impl JobExecutor {
             status_tx,
             signal_rx,
             result_holder,
+            cancellation: CancellationToken::new(),
         };
 
         let mut active = ActiveJob::with_parent(submitted, parent_id);

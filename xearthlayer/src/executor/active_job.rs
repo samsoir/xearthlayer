@@ -103,7 +103,7 @@ impl ActiveJob {
     /// Creates a new active job from a submitted job.
     pub fn new(submitted: SubmittedJob) -> Self {
         let (child_job_tx, child_job_rx) = mpsc::unbounded_channel();
-        let cancellation = CancellationToken::new();
+        let cancellation = submitted.cancellation;
         let result_holder = submitted.result_holder;
 
         Self {
@@ -310,6 +310,7 @@ mod tests {
             status_tx,
             signal_rx,
             result_holder,
+            cancellation: CancellationToken::new(),
         }
     }
 

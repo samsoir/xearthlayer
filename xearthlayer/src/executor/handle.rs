@@ -26,6 +26,7 @@
 use super::job::{JobId, JobResult};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch, Mutex};
+use tokio_util::sync::CancellationToken;
 
 /// Handle to a submitted job for status queries and signalling.
 ///
@@ -38,6 +39,8 @@ pub struct JobHandle {
     signal_tx: mpsc::Sender<Signal>,
     /// Result receiver - set by executor when job completes.
     result: Arc<Mutex<Option<JobResult>>>,
+    /// The job's own cancellation, cancelled by [`JobHandle::kill`].
+    cancellation: CancellationToken,
 }
 
 impl JobHandle {
@@ -48,12 +51,14 @@ impl JobHandle {
         job_id: JobId,
         status_rx: watch::Receiver<JobStatus>,
         signal_tx: mpsc::Sender<Signal>,
+        cancellation: CancellationToken,
     ) -> Self {
         Self {
             job_id,
             status_rx,
             signal_tx,
             result: Arc::new(Mutex::new(None)),
+            cancellation,
         }
     }
 
@@ -123,9 +128,12 @@ impl JobHandle {
 
     /// Immediately cancels the job and all in-flight tasks.
     ///
-    /// This is a non-blocking operation. The job status will change to
-    /// `Cancelled` once the signal is processed.
+    /// The job's cancellation token is cancelled here, so running tasks see
+    /// it at once, whatever the executor is doing (#407); a job not yet
+    /// admitted never runs. The job status changes to `Cancelled` when the
+    /// executor processes the signal, on its next turn.
     pub fn kill(&self) {
+        self.cancellation.cancel();
         let _ = self.signal_tx.try_send(Signal::Kill);
     }
 }
@@ -310,7 +318,12 @@ mod tests {
     async fn test_job_handle_status() {
         let (status_tx, status_rx) = watch::channel(JobStatus::Running);
         let (signal_tx, _signal_rx) = mpsc::channel(16);
-        let handle = JobHandle::new(JobId::new("test"), status_rx, signal_tx);
+        let handle = JobHandle::new(
+            JobId::new("test"),
+            status_rx,
+            signal_tx,
+            CancellationToken::new(),
+        );
 
         assert_eq!(handle.status(), JobStatus::Running);
 
@@ -322,7 +335,12 @@ mod tests {
     async fn test_job_handle_signalling() {
         let (_status_tx, status_rx) = watch::channel(JobStatus::Running);
         let (signal_tx, mut signal_rx) = mpsc::channel(16);
-        let handle = JobHandle::new(JobId::new("test"), status_rx, signal_tx);
+        let handle = JobHandle::new(
+            JobId::new("test"),
+            status_rx,
+            signal_tx,
+            CancellationToken::new(),
+        );
 
         handle.pause();
         assert_eq!(signal_rx.recv().await, Some(Signal::Pause));
@@ -337,11 +355,32 @@ mod tests {
         assert_eq!(signal_rx.recv().await, Some(Signal::Kill));
     }
 
+    /// #407: a kill cancels the job's token itself, not only by a signal
+    /// the executor reads on its next turn.
+    #[test]
+    fn kill_cancels_the_job_token_at_once() {
+        let (_status_tx, status_rx) = watch::channel(JobStatus::Running);
+        let (signal_tx, _signal_rx) = mpsc::channel(16);
+        let token = CancellationToken::new();
+        let handle = JobHandle::new(JobId::new("test"), status_rx, signal_tx, token.clone());
+
+        handle.pause();
+        handle.stop();
+        assert!(!token.is_cancelled(), "only a kill cancels");
+        handle.kill();
+        assert!(token.is_cancelled());
+    }
+
     #[test]
     fn test_job_handle_clone() {
         let (_status_tx, status_rx) = watch::channel(JobStatus::Running);
         let (signal_tx, _signal_rx) = mpsc::channel(16);
-        let handle1 = JobHandle::new(JobId::new("test"), status_rx, signal_tx);
+        let handle1 = JobHandle::new(
+            JobId::new("test"),
+            status_rx,
+            signal_tx,
+            CancellationToken::new(),
+        );
         let handle2 = handle1.clone();
 
         assert_eq!(handle1.id(), handle2.id());
