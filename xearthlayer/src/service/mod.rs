@@ -13,7 +13,7 @@
 //!
 //! // Create service configuration
 //! let config = ServiceConfig::builder()
-//!     .texture(TextureConfig::new(DdsFormat::BC1).with_mipmap_count(5))
+//!     .texture(TextureConfig::new(DdsFormat::BC1))
 //!     .build();
 //!
 //! // Create service
@@ -33,6 +33,7 @@ mod orchestrator_config;
 mod prewarm;
 mod runtime_builder;
 
+pub use builder::EncoderBackend;
 pub use cache_layer::{CacheLayer, ExecutorDiskCaches};
 pub use config::{ServiceConfig, ServiceConfigBuilder};
 pub use error::ServiceError;

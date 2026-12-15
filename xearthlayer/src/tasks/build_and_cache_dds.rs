@@ -277,14 +277,16 @@ where
                 let job_id = ctx.job_id();
                 let metrics = ctx.metrics_clone();
 
-                // Step 1: Get chunks from previous task (returns owned clone)
-                let chunks: ChunkResults = match ctx.get_output("DownloadChunks", OUTPUT_KEY_CHUNKS)
-                {
-                    Some(c) => c,
-                    None => {
-                        return TaskResult::Failed(TaskError::missing_input("chunks"));
-                    }
-                };
+                // Step 1: Take the chunks out of the previous task's output, so
+                // their bytes are freed when assembly returns, not when the
+                // job ends (#444). This task is never retried.
+                let chunks: ChunkResults =
+                    match ctx.take_output("DownloadChunks", OUTPUT_KEY_CHUNKS) {
+                        Some(c) => c,
+                        None => {
+                            return TaskResult::Failed(TaskError::missing_input("chunks"));
+                        }
+                    };
 
                 let success_count = chunks.success_count();
                 let failure_count = chunks.failure_count();
@@ -974,6 +976,19 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn the_build_takes_the_chunks_out_of_the_jobs_outputs() {
+        let (task, _mem_rx, _disk_rx, mut ctx) = make_task_with_chunks(complete_chunks());
+        assert!(matches!(
+            task.execute(&mut ctx).await,
+            TaskResult::SuccessWithOutput(_)
+        ));
+        // Freed when assembly returns, not held until the job ends (#444).
+        assert!(ctx
+            .get_output::<ChunkResults>("DownloadChunks", OUTPUT_KEY_CHUNKS)
+            .is_none());
+    }
+
     type TestTask<E, X> =
         BuildAndCacheDdsTask<E, CountingMemoryCache, CountingDdsDiskCache, RecordingChunkCache, X>;
 
@@ -1421,7 +1436,14 @@ mod tests {
 
         let (result, events) = execute_with_metrics(&task, ctx).await;
 
-        assert!(matches!(result, TaskResult::Failed(_)), "got {result:?}");
+        let TaskResult::Failed(error) = &result else {
+            panic!("got {result:?}");
+        };
+        // One prefix, not "Encoding failed: Encoding failed: ..." (#446).
+        assert_eq!(
+            error.to_string(),
+            "Encoding failed: encoder refused the image"
+        );
         assert_eq!(encodes_active(&events), 0, "events: {events:?}");
         assert!(encodes_completed(&events).is_empty(), "events: {events:?}");
     }
@@ -1547,11 +1569,9 @@ mod tests {
         GpuTileTiming, HangRule, TileProcessor, CHANNEL_CAPACITY,
     };
     use crate::dds::gpu_health::SharedGpuHealth;
-    use crate::dds::{DdsError, DdsFormat};
-    use crate::executor::TextureEncoderAdapter;
-    use crate::texture::DdsTextureEncoder;
+    use crate::dds::{DdsEncoder, DdsError, DdsFormat};
 
-    type GpuEncoder = TextureEncoderAdapter<Arc<DdsTextureEncoder>>;
+    type GpuEncoder = DdsEncoder;
 
     /// A fake GPU: reports each tile's width as it starts, then waits for
     /// one release per tile.
@@ -1617,11 +1637,8 @@ mod tests {
         );
         let channel =
             GpuEncoderChannel::new(tx.clone(), health, CancellationToken::new()).with_clock(clock);
-        let encoder = TextureEncoderAdapter::new(Arc::new(
-            DdsTextureEncoder::new(DdsFormat::BC1)
-                .with_compressor(Arc::new(crate::dds::IspcCompressor))
-                .with_mipmap_compressor(Arc::new(channel)),
-        ));
+        let encoder = DdsEncoder::new(DdsFormat::BC1)
+            .with_mipmap_compressor(Arc::new(channel), Arc::new(crate::dds::IspcCompressor));
         GpuRig {
             encoder,
             raw: tx,

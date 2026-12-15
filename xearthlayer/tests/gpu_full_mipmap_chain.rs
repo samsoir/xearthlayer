@@ -1,10 +1,11 @@
 //! GPU full mipmap chain integration test (issue #212).
 //!
 //! The GPU backend is the one path whose sub-block behaviour cannot be
-//! covered by unit tests: the upstream `block_compression` kernel asserts
-//! both dimensions are multiples of 4, and its panic handler shuts the
-//! encoder worker down for the rest of the process lifetime. The 2x2 and 1x1
-//! tail of a full chain therefore has to be exercised against real hardware.
+//! covered by unit tests: the BC1 kernel needs whole 4 x 4 blocks, so
+//! every level is padded to them (the first kernel used here asserted it,
+//! and its panic handler shut the encoder worker down for the rest of the
+//! process lifetime). The 2x2 and 1x1 tail of a full chain therefore has to
+//! be exercised against real hardware.
 //!
 //! Requires a GPU. Run with:
 //!   cargo test -p xearthlayer --test gpu_full_mipmap_chain -- --ignored --nocapture
@@ -14,7 +15,7 @@
 
 use image::RgbaImage;
 use std::sync::Arc;
-use xearthlayer::dds::{ChainOutcome, DdsFormat, MipmapCompressor, MipmapGenerator};
+use xearthlayer::dds::{Bc1Kernel, ChainOutcome, DdsFormat, MipmapCompressor, MipmapGenerator};
 
 /// The adapter these tests run on; read by the test, never the library.
 fn gpu_device() -> String {
@@ -58,12 +59,24 @@ fn expected_bc1_payload(width: u32, height: u32, levels: usize) -> usize {
 #[tokio::test]
 #[ignore]
 async fn gpu_emits_full_mipmap_chain_for_4096_tile() {
+    full_chain_for_4096_tile(Bc1Kernel::default()).await;
+}
+
+/// The native fit and refine kernel (#484) fills the same chain.
+#[tokio::test]
+#[ignore]
+async fn the_fit_refine_kernel_fills_the_full_chain() {
+    full_chain_for_4096_tile(Bc1Kernel::FitRefine).await;
+}
+
+async fn full_chain_for_4096_tile(kernel: Bc1Kernel) {
     let shutdown = tokio_util::sync::CancellationToken::new();
     let (channels, mut worker, _adapter) =
         match xearthlayer::dds::gpu_channel::create_gpu_encoder_channels(
             &gpu_device(),
             xearthlayer::dds::gpu_channel::CHANNEL_CAPACITY,
             shutdown,
+            kernel,
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -140,6 +153,7 @@ async fn gpu_worker_survives_sub_block_levels() {
             &gpu_device(),
             xearthlayer::dds::gpu_channel::CHANNEL_CAPACITY,
             shutdown,
+            xearthlayer::dds::Bc1Kernel::default(),
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -213,6 +227,7 @@ async fn on_one_worker(images: Vec<RgbaImage>) -> Option<Vec<Vec<u8>>> {
             &gpu_device(),
             xearthlayer::dds::gpu_channel::CHANNEL_CAPACITY,
             shutdown.clone(),
+            xearthlayer::dds::Bc1Kernel::default(),
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -278,6 +293,7 @@ async fn sent_at_once(images: &[RgbaImage]) -> Option<(Vec<Vec<u8>>, u64)> {
             &gpu_device(),
             xearthlayer::dds::gpu_channel::CHANNEL_CAPACITY,
             shutdown.clone(),
+            xearthlayer::dds::Bc1Kernel::default(),
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -355,9 +371,9 @@ async fn tiles_in_flight_together_do_not_change_a_tile() {
 }
 
 /// Two tiles of different sizes in flight together (#425): each begin
-/// records its own kernel work through the one `GpuBlockCompressor`, whose
-/// per-task uniforms the second begin writes while the first tile's work
-/// may still be on the GPU. Each must still be the tile encoded alone,
+/// records its own kernel work on its own resource set's bind groups and
+/// uniforms, which the second begin must not touch while the first tile's
+/// work may still be on the GPU. Each must still be the tile encoded alone,
 /// byte for byte. The pair is sent again (up to five times) until the
 /// worker had both in flight at once, which the stats show.
 #[tokio::test]
@@ -438,6 +454,7 @@ async fn every_tile_carries_its_kernel_time_on_a_device_with_timestamps() {
             &gpu_device(),
             xearthlayer::dds::gpu_channel::CHANNEL_CAPACITY,
             shutdown,
+            xearthlayer::dds::Bc1Kernel::default(),
         )
         .expect("the GPU that was just opened");
     eprintln!("Adapter: {}", selection.adapter);

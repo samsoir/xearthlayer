@@ -437,28 +437,30 @@ pub struct SoftwareCompressor;
 impl ImageCompressor for SoftwareCompressor {
     fn compress(&self, image: &RgbaImage, format: DdsFormat) -> Result<Vec<u8>, DdsError> {
         format.ensure_supported()?;
-        let width = image.width();
-        let height = image.height();
-
+        let (width, height) = image.dimensions();
         if width == 0 || height == 0 {
             return Err(DdsError::InvalidDimensions(width, height));
         }
-
-        let blocks_wide = width.div_ceil(BLOCK_DIM);
-        let blocks_high = height.div_ceil(BLOCK_DIM);
-
-        // BC1 is the only supported format (checked above).
-        let mut output = Vec::with_capacity(layout::level_len(width, height, format));
-
-        for block_y in 0..blocks_high {
-            for block_x in 0..blocks_wide {
-                let block = extract_block(image, block_x, block_y);
-                let compressed = super::bc1::Bc1Encoder::compress_block(&block).to_vec();
-                output.extend_from_slice(&compressed);
-            }
-        }
-
+        let mut output = vec![0; layout::level_len(width, height, format)];
+        self.compress_into(image, format, &mut output)?;
         Ok(output)
+    }
+
+    fn compress_into(
+        &self,
+        image: &RgbaImage,
+        format: DdsFormat,
+        out: &mut [u8],
+    ) -> Result<(), DdsError> {
+        check_level_into(image, format, out)?;
+        let blocks_wide = image.width().div_ceil(BLOCK_DIM);
+        for (i, slot) in out.chunks_exact_mut(format.block_bytes()).enumerate() {
+            let (block_x, block_y) = (i as u32 % blocks_wide, i as u32 / blocks_wide);
+            slot.copy_from_slice(&super::bc1::Bc1Encoder::compress_block(&extract_block(
+                image, block_x, block_y,
+            )));
+        }
+        Ok(())
     }
 
     fn name(&self) -> &str {
@@ -491,9 +493,12 @@ fn extract_block(image: &RgbaImage, block_x: u32, block_y: u32) -> [[u8; 4]; 16]
 
 /// Create the default block compressor for this platform.
 ///
-/// Returns the ISPC compressor, which uses SIMD-optimized encoding.
-/// In the future, this may auto-detect GPU availability and return
-/// a wgpu-based compressor when a suitable GPU is present.
+/// Returns the ISPC compressor, which uses SIMD-optimized encoding. The GPU
+/// is never a default: only `texture.compressor = gpu` selects it
+/// (`DefaultEncoderPolicy`, #203), and it is a [`MipmapCompressor`], not an
+/// [`ImageCompressor`] (#384). Night lighting names [`IspcCompressor`]
+/// rather than taking this default, so its bytes cannot change with it
+/// (#392).
 pub fn default_compressor() -> Arc<dyn ImageCompressor> {
     Arc::new(IspcCompressor)
 }
@@ -504,12 +509,10 @@ pub fn default_compressor() -> Arc<dyn ImageCompressor> {
 
 mod gpu {
     use super::*;
-    use block_compression::GpuBlockCompressor;
 
     /// Create GPU resources for block compression.
     ///
-    /// Initializes a wgpu device, queue, and `GpuBlockCompressor` for the
-    /// selected GPU adapter, for the GPU pipeline worker
+    /// Initializes a wgpu device and queue for the selected GPU adapter, for the GPU pipeline worker
     /// ([`crate::dds::gpu_channel`]).
     ///
     /// # Arguments
@@ -521,21 +524,13 @@ mod gpu {
     ///
     /// # Returns
     ///
-    /// A tuple of `(Device, Queue, GpuBlockCompressor, selection)`, where
+    /// A tuple of `(Device, Queue, selection)`, where
     /// `selection` names the GPU that was selected and carries every GPU
     /// the host offered, for the encoder policy (#203).
     pub fn create_gpu_resources(
         gpu_device: &str,
         health: &crate::dds::gpu_health::SharedGpuHealth,
-    ) -> Result<
-        (
-            wgpu::Device,
-            wgpu::Queue,
-            GpuBlockCompressor,
-            crate::system::GpuSelection,
-        ),
-        DdsError,
-    > {
+    ) -> Result<(wgpu::Device, wgpu::Queue, crate::system::GpuSelection), DdsError> {
         // Enumeration + selection live in `system::gpu` so the wizard's
         // adapter→config-string mapping (`GpuAdapter::config_value`) stays
         // in lockstep with this module's config-string→adapter mapping.
@@ -574,8 +569,6 @@ mod gpu {
             crate::dds::gpu_health::device_lost(&lost, reason, &message);
         });
 
-        let compressor = GpuBlockCompressor::new(device.clone(), queue.clone());
-
         tracing::info!(
             adapter = %selected.adapter,
             // Whether the worker can build its kernel timer: timestamp
@@ -584,7 +577,7 @@ mod gpu {
             "GPU resources initialized"
         );
 
-        Ok((device, queue, compressor, selected))
+        Ok((device, queue, selected))
     }
 }
 
@@ -597,6 +590,26 @@ pub use gpu::create_gpu_resources;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn software_compress_into_is_the_per_block_encode_on_partial_blocks() {
+        let image = varied(13, 7);
+        let reference: Vec<u8> = (0..image.height().div_ceil(4))
+            .flat_map(|by| (0..image.width().div_ceil(4)).map(move |bx| (bx, by)))
+            .flat_map(|(bx, by)| {
+                crate::dds::bc1::Bc1Encoder::compress_block(&extract_block(&image, bx, by))
+            })
+            .collect();
+        let mut out = vec![0u8; layout::level_len(13, 7, DdsFormat::BC1)];
+        SoftwareCompressor
+            .compress_into(&image, DdsFormat::BC1, &mut out)
+            .unwrap();
+        assert_eq!(out, reference);
+        assert_eq!(
+            SoftwareCompressor.compress(&image, DdsFormat::BC1).unwrap(),
+            reference
+        );
+    }
 
     #[test]
     fn test_ispc_compress_4x4_bc1() {
@@ -1077,7 +1090,7 @@ mod gpu_tests {
     fn test_create_gpu_resources_returns_adapter_name() {
         // Skip if no GPU available
         let result = create_gpu_resources("integrated", &SharedGpuHealth::new());
-        if let Ok((_, _, _, selection)) = result {
+        if let Ok((_, _, selection)) = result {
             assert!(!selection.adapter.name.is_empty());
             assert!(
                 selection.host.adapters.contains(&selection.adapter),
@@ -1096,14 +1109,13 @@ mod gpu_tests {
         let gpu_device =
             std::env::var("XEL_TEST_GPU_DEVICE").unwrap_or_else(|_| "integrated".to_string());
         let health = SharedGpuHealth::new();
-        let (device, _queue, _compressor, selection) =
-            match create_gpu_resources(&gpu_device, &health) {
-                Ok(resources) => resources,
-                Err(e) => {
-                    eprintln!("Skipping: no usable GPU ({e})");
-                    return;
-                }
-            };
+        let (device, _queue, selection) = match create_gpu_resources(&gpu_device, &health) {
+            Ok(resources) => resources,
+            Err(e) => {
+                eprintln!("Skipping: no usable GPU ({e})");
+                return;
+            }
+        };
         eprintln!("Destroying the device of {}", selection.adapter);
         let (_, events) = crate::dds::gpu_health::tests::capture(|| {
             device.destroy();

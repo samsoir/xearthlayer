@@ -584,18 +584,11 @@ impl ServiceOrchestrator {
         self.mount_manager.get_service()
     }
 
-    /// The GPU encoding textures, or `None` when a CPU encoder is in use or
-    /// services are not initialized yet.
-    pub fn gpu_adapter(&self) -> Option<&crate::system::GpuAdapter> {
-        self.service().and_then(|s| s.gpu_adapter())
-    }
-
-    /// The GPU encoder's health beside [`gpu_adapter`](Self::gpu_adapter),
-    /// or `None` when a CPU encoder is in use or services are not
-    /// initialized yet. A clone shares the state: the dashboard keeps one
-    /// and reads it every tick (#420).
-    pub fn gpu_health(&self) -> Option<crate::dds::gpu_health::SharedGpuHealth> {
-        self.service().and_then(|s| s.gpu_health()).cloned()
+    /// What the texture encoder is, or `None` when services are not
+    /// initialized yet. The GPU's health inside is shared: a clone is read
+    /// every tick by the dashboard (#420).
+    pub fn encoder_backend(&self) -> Option<crate::service::EncoderBackend> {
+        self.service().map(|s| s.encoder_backend().clone())
     }
 
     /// Which protocol the imagery hosts speak, or `None` when services are
@@ -603,12 +596,6 @@ impl ServiceOrchestrator {
     /// one and reads it every tick.
     pub fn imagery_protocol(&self) -> Option<crate::provider::ProtocolReader> {
         self.service().map(|s| s.imagery_protocol().clone())
-    }
-
-    /// The encoder policy's warning that GPU encoding shares the GPU X-Plane
-    /// renders with, or `None` (#203).
-    pub fn gpu_warning(&self) -> Option<&str> {
-        self.service().and_then(|s| s.gpu_warning())
     }
 
     /// What night lighting is doing this session, decided when the ortho

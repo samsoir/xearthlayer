@@ -26,8 +26,8 @@ use xearthlayer::config::ConfigFile;
 use xearthlayer::executor::LaneSizing;
 use xearthlayer::manager::{InstalledPackage, LocalPackageStore};
 use xearthlayer::prefetch::{PrewarmHandle, SharedPrefetchStatus};
+use xearthlayer::service::EncoderBackend;
 use xearthlayer::service::{PrewarmOrchestrator, ServiceOrchestrator, StartupProgress};
-use xearthlayer::system::CompressorKind;
 use xearthlayer::update::{RemoteUpdateChecker, UpdateChecker, UpdateInfo};
 use xearthlayer::xplane::XPlaneEnvironment;
 
@@ -191,8 +191,9 @@ pub fn run_tui(config: TuiAppConfig) -> Result<CancellationToken, CliError> {
 
     // The GPU encoder's health, read every tick: a GPU that fails during
     // the session turns the encoder line amber (#420).
-    if let Some(gpu_health) = orchestrator.gpu_health() {
-        dashboard = dashboard.with_gpu_health(gpu_health);
+    let encoder_backend = orchestrator.encoder_backend();
+    if let Some(EncoderBackend::Gpu { health, .. }) = &encoder_backend {
+        dashboard = dashboard.with_gpu_health(health.clone());
     }
 
     // The imagery hosts' protocol, read every tick: the Provider line shows
@@ -209,16 +210,7 @@ pub fn run_tui(config: TuiAppConfig) -> Result<CancellationToken, CliError> {
     // Key features' state for the Status pane: what the service actually
     // selected and resolved, not what the configuration asked for.
     dashboard.set_feature_status(FeatureStatus {
-        encoder: match (orchestrator.gpu_adapter(), orchestrator.gpu_warning()) {
-            (Some(adapter), Some(_)) => EncoderStatus::GpuSharedWithSim(adapter.clone()),
-            (Some(adapter), None) => EncoderStatus::Gpu(adapter.clone()),
-            // No adapter means a CPU encoder: a GPU that fails to start
-            // stops the service rather than falling back.
-            (None, _) => match CompressorKind::parse(&cfg.texture.compressor) {
-                Some(CompressorKind::Software) => EncoderStatus::Software,
-                _ => EncoderStatus::Ispc,
-            },
-        },
+        encoder: encoder_backend.as_ref().map(EncoderStatus::from),
         night: orchestrator.night_lighting(),
         xworld_pro,
         startup_warnings,

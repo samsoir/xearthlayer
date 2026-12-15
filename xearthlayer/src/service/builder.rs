@@ -5,10 +5,10 @@
 
 use super::config::ServiceConfig;
 use super::error::ServiceError;
+use crate::dds::DdsEncoder;
 use crate::provider::{
     AsyncProviderFactory, AsyncProviderType, MultiplexedClient, ProtocolReader, ProviderConfig,
 };
-use crate::texture::DdsTextureEncoder;
 use std::sync::Arc;
 
 /// Result of async-only provider initialization.
@@ -64,42 +64,42 @@ pub async fn create_async_provider(
     })
 }
 
-/// Result of [`create_encoder`], including optional GPU worker handle.
+/// The texture encoder the service built: what it selected, for display.
+#[derive(Debug, Clone)]
+pub enum EncoderBackend {
+    /// The pure-Rust encoder on the CPU.
+    Software,
+    /// The ISPC SIMD encoder on the CPU.
+    Ispc,
+    /// The GPU pipeline worker, with ISPC as its fallback (#420).
+    Gpu {
+        /// The GPU the encoder selected.
+        adapter: crate::system::GpuAdapter,
+        /// The encoder policy's warning when the GPU is the one X-Plane
+        /// renders with (#203).
+        warning: Option<String>,
+        /// Read every tick by the dashboard (#420).
+        health: crate::dds::gpu_health::SharedGpuHealth,
+    },
+}
+
+/// Result of [`create_encoder`], including the optional GPU worker handle.
 pub struct EncoderComponents {
     /// The demand lane's texture encoder (and the service's, for sizes).
-    pub encoder: Arc<DdsTextureEncoder>,
+    pub encoder: Arc<DdsEncoder>,
     /// The prefetch lane's texture encoder (#421). With a CPU backend it is
     /// [`encoder`](Self::encoder) itself; with the GPU it sends on the
     /// prefetch channel, which the worker reads only while the demand
     /// channel is empty.
-    pub prefetch_encoder: Arc<DdsTextureEncoder>,
-    /// The GPU worker (present when `texture.compressor = gpu`): its
-    /// thread and shutdown token. Stop it at shutdown
+    pub prefetch_encoder: Arc<DdsEncoder>,
+    /// What was built, for display.
+    pub backend: EncoderBackend,
+    /// The GPU worker to stop at shutdown; `Some` exactly when `backend` is
+    /// `Gpu`. Stop it
     /// ([`GpuWorkerHandle::stop`](crate::dds::gpu_channel::GpuWorkerHandle::stop))
     /// so the GPU's resources are released: the channels stay open while
     /// anything holds an encoder, so the worker does not end by itself.
-    pub gpu_worker_handle: Option<crate::dds::gpu_channel::GpuWorkerHandle>,
-    /// The GPU the encoder selected (present when `texture.compressor = gpu`).
-    pub gpu_adapter: Option<crate::system::GpuAdapter>,
-    /// The GPU encoder's health (present when `texture.compressor = gpu`):
-    /// Failed once the GPU worker has stopped and tiles are encoded on the
-    /// CPU (#420). The dashboard reads it every tick.
-    pub gpu_health: Option<crate::dds::gpu_health::SharedGpuHealth>,
-    /// The encoder policy's warning when `gpu` was honoured on a host whose
-    /// only GPU is the one X-Plane renders with (#203). Logged at creation
-    /// and shown on the dashboard's Status pane.
-    pub gpu_warning: Option<String>,
-}
-
-/// Apply an explicit mipmap level override, if the config carries one.
-///
-/// `None` leaves the encoder on its default: the full chain derived from the
-/// texture dimensions at encode time.
-fn apply_mipmap_count(encoder: DdsTextureEncoder, count: Option<usize>) -> DdsTextureEncoder {
-    match count {
-        Some(count) => encoder.with_mipmap_count(count),
-        None => encoder,
-    }
+    pub gpu_worker: Option<crate::dds::gpu_channel::GpuWorkerHandle>,
 }
 
 /// The prefetch lane's GPU channel capacity (#421): its CPU pool, as no
@@ -117,13 +117,11 @@ fn prefetch_gpu_capacity(config: &ServiceConfig) -> usize {
 pub(crate) fn gpu_lane_encoders(
     channels: crate::dds::gpu_channel::GpuEncoderChannels,
     format: crate::dds::DdsFormat,
-    mipmap_count: Option<usize>,
-) -> (Arc<DdsTextureEncoder>, Arc<DdsTextureEncoder>) {
+) -> (Arc<DdsEncoder>, Arc<DdsEncoder>) {
     let on = |channel: crate::dds::gpu_channel::GpuEncoderChannel| {
         Arc::new(
-            apply_mipmap_count(DdsTextureEncoder::new(format), mipmap_count)
-                .with_compressor(Arc::new(crate::dds::IspcCompressor))
-                .with_mipmap_compressor(Arc::new(channel)),
+            DdsEncoder::new(format)
+                .with_mipmap_compressor(Arc::new(channel), Arc::new(crate::dds::IspcCompressor)),
         )
     };
     (on(channels.demand), on(channels.prefetch))
@@ -153,33 +151,27 @@ pub fn create_encoder(config: &ServiceConfig) -> Result<EncoderComponents, Servi
         .ensure_supported()
         .map_err(|e| ServiceError::ConfigError(format!("Texture format: {e}")))?;
 
-    let backend = CompressorKind::parse(config.texture().compressor()).ok_or_else(|| {
+    let kind = CompressorKind::parse(config.texture().compressor()).ok_or_else(|| {
         ServiceError::ConfigError(format!(
             "Unknown texture compressor '{}'. Valid options: software, ispc, gpu",
             config.texture().compressor()
         ))
     })?;
 
-    let cpu_components = |compressor: Arc<dyn crate::dds::ImageCompressor>| {
-        let encoder = Arc::new(
-            apply_mipmap_count(
-                DdsTextureEncoder::new(config.texture().format()),
-                config.texture().mipmap_count(),
-            )
-            .with_compressor(compressor),
-        );
+    let cpu_components = |compressor: Arc<dyn crate::dds::ImageCompressor>,
+                          backend: EncoderBackend| {
+        let encoder =
+            Arc::new(DdsEncoder::new(config.texture().format()).with_compressor(compressor));
         EncoderComponents {
             // Both lanes encode on their own CPU pools: one encoder.
             prefetch_encoder: Arc::clone(&encoder),
             encoder,
-            gpu_worker_handle: None,
-            gpu_adapter: None,
-            gpu_health: None,
-            gpu_warning: None,
+            backend,
+            gpu_worker: None,
         }
     };
 
-    match backend {
+    match kind {
         CompressorKind::Gpu => {
             use crate::dds::gpu_channel::create_gpu_encoder_channels;
 
@@ -188,6 +180,7 @@ pub fn create_encoder(config: &ServiceConfig) -> Result<EncoderComponents, Servi
                 config.texture().gpu_device(),
                 prefetch_gpu_capacity(config),
                 shutdown_token.clone(),
+                crate::dds::Bc1Kernel::default(),
             )
             .map_err(|e| ServiceError::ConfigError(format!("GPU compressor: {e}")))?;
 
@@ -214,22 +207,27 @@ pub fn create_encoder(config: &ServiceConfig) -> Result<EncoderComponents, Servi
 
             tracing::info!("GPU pipeline encoder created with dedicated worker");
 
-            let (encoder, prefetch_encoder) = gpu_lane_encoders(
-                channels,
-                config.texture().format(),
-                config.texture().mipmap_count(),
-            );
+            let (encoder, prefetch_encoder) =
+                gpu_lane_encoders(channels, config.texture().format());
             Ok(EncoderComponents {
                 encoder,
                 prefetch_encoder,
-                gpu_worker_handle: Some(worker_handle),
-                gpu_adapter: Some(selection.adapter),
-                gpu_health: Some(gpu_health),
-                gpu_warning: decision.warning,
+                backend: EncoderBackend::Gpu {
+                    adapter: selection.adapter,
+                    warning: decision.warning,
+                    health: gpu_health,
+                },
+                gpu_worker: Some(worker_handle),
             })
         }
-        CompressorKind::Software => Ok(cpu_components(Arc::new(SoftwareCompressor))),
-        CompressorKind::Ispc => Ok(cpu_components(Arc::new(IspcCompressor))),
+        CompressorKind::Software => Ok(cpu_components(
+            Arc::new(SoftwareCompressor),
+            EncoderBackend::Software,
+        )),
+        CompressorKind::Ispc => Ok(cpu_components(
+            Arc::new(IspcCompressor),
+            EncoderBackend::Ispc,
+        )),
     }
 }
 
@@ -244,6 +242,9 @@ mod tests {
         let config = ServiceConfig::default();
         let components = create_encoder(&config).unwrap();
         assert_eq!(components.encoder.format(), DdsFormat::BC1);
+        assert!(
+            matches!(components.backend, EncoderBackend::Ispc) && components.gpu_worker.is_none()
+        );
     }
 
     #[test]
@@ -253,6 +254,7 @@ mod tests {
             .build();
         let components = create_encoder(&config).unwrap();
         assert_eq!(components.encoder.format(), DdsFormat::BC1);
+        assert!(matches!(components.backend, EncoderBackend::Software));
     }
 
     /// An unsupported format fails when the encoder is built, for every
@@ -285,8 +287,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_encoder_gpu_compiles() {
-        use crate::texture::TextureEncoder;
-
         // Verify the GPU code path compiles and handles missing GPU gracefully.
         // On CI without GPU, this returns an error — that's fine.
         // Needs a Tokio runtime because GpuEncoderChannel spawns a worker task.
@@ -296,28 +296,30 @@ mod tests {
         let result = create_encoder(&config);
         match result {
             Ok(components) => {
-                assert_eq!(components.encoder.extension(), "dds");
+                assert!(components.encoder.has_gpu());
+                assert!(components.gpu_worker.is_some());
+                let EncoderBackend::Gpu {
+                    adapter,
+                    warning,
+                    health,
+                } = &components.backend
+                else {
+                    panic!("a GPU encoder reports the Gpu backend");
+                };
                 // The dashboard names the adapter the worker actually chose.
-                let adapter = components
-                    .gpu_adapter
-                    .expect("a GPU encoder reports its adapter");
                 assert!(!adapter.name.is_empty());
-                let health = components
-                    .gpu_health
-                    .expect("a GPU encoder reports its health");
                 assert!(!health.is_failed(), "a new GPU is healthy");
                 // The WARN and the Status pane say a failed GPU falls back
                 // to ISPC: the encoder must name it.
                 let debug = format!("{:?}", components.encoder);
-                assert!(debug.contains(r#"fallback: "ispc""#), "{debug}");
+                assert!(debug.contains(r#"cpu: "ispc""#), "{debug}");
                 // The policy's verdict must match the host: a lone GPU is the
                 // one X-Plane renders with and warns, two or more do not (#203).
                 let host = crate::system::HardwareProfile::new(crate::system::enumerate_gpus());
                 assert_eq!(
-                    components.gpu_warning.is_some(),
+                    warning.is_some(),
                     host.shares_render_gpu(),
-                    "warning {:?} on host {host:?}",
-                    components.gpu_warning
+                    "warning {warning:?} on host {host:?}"
                 );
             }
             Err(e) => assert!(
@@ -343,7 +345,7 @@ mod tests {
         };
 
         let mut worker_handle = components
-            .gpu_worker_handle
+            .gpu_worker
             .expect("GPU compressor should return a worker handle");
 
         // Drop both lanes' encoders: this drops both GpuEncoderChannels
@@ -398,14 +400,9 @@ mod tests {
         let config = ServiceConfig::default(); // defaults to ispc
         let components = create_encoder(&config).unwrap();
         assert!(
-            components.gpu_worker_handle.is_none(),
+            components.gpu_worker.is_none(),
             "ISPC compressor should not have a GPU worker handle"
         );
-        assert!(components.gpu_adapter.is_none());
-        assert!(components.gpu_health.is_none());
-        assert!(
-            components.gpu_warning.is_none(),
-            "a CPU encoder never contends with the sim's GPU"
-        );
+        assert!(matches!(components.backend, EncoderBackend::Ispc));
     }
 }

@@ -20,6 +20,7 @@ use tracing::debug;
 
 use super::field::{FieldSampler, RecipeField, TexelAxes};
 use super::led::{self, LedRegion, TonePath};
+use super::srgb;
 use super::tiling::{sample_cached, CornerCache};
 use super::{gain, LitGenerator, LitRequest};
 use crate::night::footprint::{Footprint, TexelCentres};
@@ -236,7 +237,7 @@ fn opaque([r, g, b]: [u8; 3]) -> Rgba<u8> {
 struct RoadLight<'r> {
     request: &'r LitRequest<'r>,
     linear: &'static [f32; 256],
-    encoder: &'static led::ByteEncoder,
+    encoder: &'static srgb::ByteEncoder,
     /// The road sodium, toned and at luminance 1: fixed per request.
     sodium: [f32; 3],
     /// The last 1 degree tile looked up and its region.
@@ -263,14 +264,14 @@ struct RoadTexel {
 
 impl<'r> RoadLight<'r> {
     fn new(request: &'r LitRequest<'r>) -> Self {
-        let sodium = led::decode(led::desaturate(
+        let sodium = srgb::decode(led::desaturate(
             request.road_model.sodium,
             &request.led.sodium,
         ));
         Self {
             request,
-            linear: led::linear_table(),
-            encoder: led::ByteEncoder::get(),
+            linear: srgb::linear_table(),
+            encoder: srgb::ByteEncoder::get(),
             sodium: unit_luminance(sodium),
             region: None,
             patches: led::PatchCache::default(),
@@ -988,14 +989,14 @@ mod tests {
         let mut colour = if is_led {
             led::white(led::patch_kelvin(tone.kelvin, &patch))
         } else {
-            led::decode(led::desaturate(m.sodium, &r.led.sodium))
+            srgb::decode(led::desaturate(m.sodium, &r.led.sodium))
         };
         let l = led::luminance(colour);
         if l > 0.0 {
             colour = colour.map(|c| c / l);
         }
-        let base = led::decode(below.map(f32::from));
-        let out = led::encode([0, 1, 2].map(|k| base[k] + colour[k] * level));
+        let base = srgb::decode(below.map(f32::from));
+        let out = srgb::encode([0, 1, 2].map(|k| base[k] + colour[k] * level));
         (out.map(|v| v.round().clamp(0.0, 255.0) as u8), is_led)
     }
 
@@ -1292,7 +1293,7 @@ mod tests {
     }
 
     fn lum(p: &image::Rgba<u8>) -> f32 {
-        let l = |v: u8| (f32::from(v) / 255.0).powf(crate::night::generator::SRGB_GAMMA);
+        let l = |v: u8| (f32::from(v) / 255.0).powf(srgb::SRGB_GAMMA);
         0.2126 * l(p[0]) + 0.7152 * l(p[1]) + 0.0722 * l(p[2])
     }
 

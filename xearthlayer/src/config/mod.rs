@@ -23,8 +23,7 @@
 //! let config = ConfigFile::load().unwrap_or_default();
 //!
 //! // Create texture configuration
-//! let texture_config = TextureConfig::new(DdsFormat::BC1)
-//!     .with_mipmap_count(5);
+//! let texture_config = TextureConfig::new(DdsFormat::BC1);
 //! ```
 
 pub(crate) mod defaults;

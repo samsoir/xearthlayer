@@ -12,6 +12,74 @@
 //! - 11: (color0 + 2*color1) / 3
 
 use crate::dds::conversion::*;
+use crate::dds::DdsFormat;
+
+/// A 565 endpoint as its three channels: red 0..32, green 0..64, blue 0..32.
+pub(crate) type Endpoint = [i32; 3];
+
+/// Bytes of one BC1 block.
+pub(crate) const BLOCK_BYTES: usize = DdsFormat::BC1.block_bytes();
+
+/// The two endpoints of a block.
+pub(crate) fn endpoints(block: &[u8; BLOCK_BYTES]) -> (u16, u16) {
+    (
+        u16::from_le_bytes([block[0], block[1]]),
+        u16::from_le_bytes([block[2], block[3]]),
+    )
+}
+
+/// The palette index of texel `i`.
+pub(crate) fn index(block: &[u8; BLOCK_BYTES], i: usize) -> usize {
+    let indices = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+    ((indices >> (2 * i)) & 3) as usize
+}
+
+/// A 565 endpoint's three channels.
+pub(crate) fn unpack(c: u16) -> Endpoint {
+    let c = i32::from(c);
+    [(c >> 11) & 31, (c >> 5) & 63, c & 31]
+}
+
+/// The 565 value of three channels (the inverse of [`unpack`]).
+pub(crate) fn pack([r, g, b]: Endpoint) -> u16 {
+    ((r << 11) | (g << 5) | b) as u16
+}
+
+/// The four colours a block with endpoints `c0` and `c1` decodes to, with
+/// a D3D-exact decoder's arithmetic (bcdec's): interpolated in 565 units.
+/// In three-colour mode the fourth is transparent black.
+pub(crate) fn palette(c0: u16, c1: u16) -> [[u8; 3]; 4] {
+    let (a, b) = (unpack(c0), unpack(c1));
+    let expand = |e: Endpoint| [expand5(e[0]), expand6(e[1]), expand5(e[2])];
+    if c0 > c1 {
+        // Two thirds of `p` and one of `q`.
+        let third = |p: Endpoint, q: Endpoint| {
+            [
+                (((2 * p[0] + q[0]) * 351 + 61) >> 7) as u8,
+                (((2 * p[1] + q[1]) * 2763 + 1039) >> 11) as u8,
+                (((2 * p[2] + q[2]) * 351 + 61) >> 7) as u8,
+            ]
+        };
+        [expand(a), expand(b), third(a, b), third(b, a)]
+    } else {
+        let half = [
+            (((a[0] + b[0]) * 1053 + 125) >> 8) as u8,
+            (((a[1] + b[1]) * 4145 + 1019) >> 11) as u8,
+            (((a[2] + b[2]) * 1053 + 125) >> 8) as u8,
+        ];
+        [expand(a), expand(b), half, [0; 3]]
+    }
+}
+
+/// A 5-bit channel as 8 bits, as a D3D-exact decoder does.
+pub(crate) fn expand5(v: i32) -> u8 {
+    ((v * 527 + 23) >> 6) as u8
+}
+
+/// A 6-bit channel as 8 bits, as a D3D-exact decoder does.
+pub(crate) fn expand6(v: i32) -> u8 {
+    ((v * 259 + 33) >> 6) as u8
+}
 
 /// BC1 block encoder.
 pub struct Bc1Encoder;
@@ -72,35 +140,22 @@ impl Bc1Encoder {
 
     /// Generate 2-bit indices for each pixel.
     ///
-    /// Finds the closest color in the 4-color palette for each pixel.
+    /// Each texel takes the colour a decoder shows nearest it, chosen
+    /// against [`palette`], the decoded colours and not an approximation of
+    /// them (#448). Equal endpoints are three-colour mode, whose other
+    /// entries are that one colour: every index is 0.
     fn generate_indices(pixels: &[[u8; 4]; 16], c0: u16, c1: u16) -> u32 {
-        // Build 4-color palette
-        let palette = [
-            rgb565_to_rgb888(c0),
-            rgb565_to_rgb888(c1),
-            interpolate_rgb565(c0, c1, 1), // 2/3 c0, 1/3 c1
-            interpolate_rgb565(c0, c1, 2), // 1/3 c0, 2/3 c1
-        ];
-
-        let mut indices: u32 = 0;
-
-        for (i, pixel) in pixels.iter().enumerate() {
-            // Find closest palette color
-            let mut best_dist = u32::MAX;
-            let mut best_index = 0u8;
-
-            for (idx, pal_color) in palette.iter().enumerate() {
-                let dist = color_distance_squared(pixel, pal_color);
-                if dist < best_dist {
-                    best_dist = dist;
-                    best_index = idx as u8;
-                }
-            }
-
-            // Pack 2-bit index
-            indices |= (best_index as u32) << (i * 2);
+        if c0 == c1 {
+            return 0;
         }
-
+        let colours = palette(c0, c1); // c0 > c1: four-colour mode
+        let mut indices = 0u32;
+        for (i, pixel) in pixels.iter().enumerate() {
+            let best = (0..4)
+                .min_by_key(|&k| color_distance_squared(pixel, &colours[k]))
+                .unwrap_or(0) as u32;
+            indices |= best << (i * 2);
+        }
         indices
     }
 }
@@ -202,17 +257,11 @@ mod tests {
         assert!(c0 > c1, "c0 ({:04X}) should be > c1 ({:04X})", c0, c1);
 
         // One endpoint should be near white, other near black
-        let rgb0 = rgb565_to_rgb888(c0);
-        let rgb1 = rgb565_to_rgb888(c1);
+        let rgb0 = expand5(unpack(c0)[0]);
+        let rgb1 = expand5(unpack(c1)[0]);
 
-        assert!(
-            rgb0[0] > 200 || rgb1[0] > 200,
-            "Expected one endpoint near white"
-        );
-        assert!(
-            rgb0[0] < 50 || rgb1[0] < 50,
-            "Expected one endpoint near black"
-        );
+        assert!(rgb0 > 200 || rgb1 > 200, "Expected one endpoint near white");
+        assert!(rgb0 < 50 || rgb1 < 50, "Expected one endpoint near black");
     }
 
     #[test]
@@ -236,13 +285,10 @@ mod tests {
 
         let (c0, c1) = Bc1Encoder::find_endpoints(&pixels);
 
-        let rgb0 = rgb565_to_rgb888(c0);
-        let rgb1 = rgb565_to_rgb888(c1);
-
         // Max should have all channels at max
-        assert_eq!(rgb0, [255, 255, 255]);
+        assert_eq!(c0, 0xFFFF);
         // Min should have all channels at min
-        assert_eq!(rgb1, [0, 0, 0]);
+        assert_eq!(c1, 0x0000);
     }
 
     #[test]
@@ -310,5 +356,109 @@ mod tests {
             c0,
             c1
         );
+    }
+
+    /// What a D3D-exact decoder shows for `block`, texel by texel.
+    fn decode(block: &[u8]) -> [[u8; 3]; 16] {
+        let mut rgba = [0u8; 64];
+        bcdec_rs::bc1(block, &mut rgba, 16);
+        std::array::from_fn(|i| [rgba[4 * i], rgba[4 * i + 1], rgba[4 * i + 2]])
+    }
+
+    /// The four colours of `block`'s endpoints, from [`palette`] (pinned to
+    /// the decoder by the palette tests).
+    fn decoded_palette(block: &[u8; BLOCK_BYTES]) -> Vec<[u8; 3]> {
+        let (c0, c1) = endpoints(block);
+        palette(c0, c1).to_vec()
+    }
+
+    #[test]
+    fn the_palette_is_the_decoders() {
+        for step in 0..4096u64 {
+            let mut h = (step + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            h ^= h >> 30;
+            h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            h ^= h >> 27;
+            let (c0, c1) = (h as u16, (h >> 16) as u16);
+            let mut block = [0u8; BLOCK_BYTES];
+            block[..2].copy_from_slice(&c0.to_le_bytes());
+            block[2..4].copy_from_slice(&c1.to_le_bytes());
+            block[4..].copy_from_slice(&0b11_10_01_00u32.to_le_bytes());
+            let got = palette(c0, c1);
+            let want = decode(&block);
+            assert_eq!(
+                got,
+                [want[0], want[1], want[2], want[3]],
+                "{c0:04x} {c1:04x}"
+            );
+        }
+    }
+
+    /// Every pair of values of each channel, in each mode a decoder meets it
+    /// in, decodes per channel as bcdec does. Red decides the mode wherever it
+    /// differs; for green and blue, red is set to force each mode.
+    #[test]
+    fn the_palette_is_the_decoders_for_every_channel_pair() {
+        for (channel, shift, max) in [(0usize, 11u16, 31u16), (1, 5, 63), (2, 0, 31)] {
+            let forcings: &[(u16, u16)] = if channel == 0 {
+                &[(0, 0)]
+            } else {
+                &[(0, 0), (1 << 11, 0), (0, 1 << 11)]
+            };
+            for &(f0, f1) in forcings {
+                for v0 in 0..=max {
+                    for v1 in 0..=max {
+                        let (c0, c1) = (f0 | v0 << shift, f1 | v1 << shift);
+                        let mut block = [0u8; BLOCK_BYTES];
+                        block[..2].copy_from_slice(&c0.to_le_bytes());
+                        block[2..4].copy_from_slice(&c1.to_le_bytes());
+                        block[4..].copy_from_slice(&0b11_10_01_00u32.to_le_bytes());
+                        let (got, want) = (palette(c0, c1), decode(&block));
+                        for i in 0..4 {
+                            assert_eq!(
+                                got[i][channel], want[i][channel],
+                                "{c0:04x} {c1:04x} entry {i}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The software encoder gives each texel the palette entry a decoder shows
+    /// nearest it (#448: it chose against bit-replicated, 8-bit interpolated
+    /// colours no decoder produces).
+    #[test]
+    fn software_indices_are_the_nearest_decoded_colour() {
+        for seed in 0..2000u64 {
+            let mut h = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let pixels: [[u8; 4]; 16] = std::array::from_fn(|_| {
+                h ^= h << 13;
+                h ^= h >> 7;
+                h ^= h << 17;
+                [h as u8, (h >> 8) as u8, (h >> 16) as u8, 255]
+            });
+            let block = Bc1Encoder::compress_block(&pixels);
+            let decoded = decode(&block);
+            let (c0, c1) = endpoints(&block);
+            let colours: Vec<[u8; 3]> = if c0 > c1 {
+                decoded_palette(&block)
+            } else {
+                continue;
+            };
+            for (t, p) in pixels.iter().enumerate() {
+                let best = colours
+                    .iter()
+                    .map(|c| color_distance_squared(p, c))
+                    .min()
+                    .unwrap();
+                assert_eq!(
+                    color_distance_squared(p, &decoded[t]),
+                    best,
+                    "seed {seed} texel {t}"
+                );
+            }
+        }
     }
 }

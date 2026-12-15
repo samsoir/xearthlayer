@@ -9,7 +9,7 @@
 //! Service Components          Adapters                  Job Framework
 //! ─────────────────          ────────                  ─────────────
 //! AsyncProviderType    →  AsyncProviderAdapter    →  ChunkProvider
-//! DdsTextureEncoder    →  TextureEncoderAdapter   →  TextureEncoderAsync
+//! DdsEncoder           →  TextureEncoderAsync
 //! CacheLayer           →  MemoryCacheBridge       →  MemoryCache
 //!                      →  DdsDiskCacheBridge      →  DdsDiskCache
 //!                      →  DiskCacheBridge         →  DiskCache
@@ -24,25 +24,24 @@
 
 use crate::cache::adapters::MemoryCacheBridge;
 use crate::config::DEFAULT_PREFETCH_CAPACITY_SHARE;
+use crate::dds::DdsEncoder;
 use crate::executor::{
     AsyncProviderAdapter, DdsDiskCache, DiskCache, DownloadConfig, LaneSizing, NullDdsDiskCache,
-    NullDiskCache, TextureEncoderAdapter, TokioExecutor,
+    NullDiskCache, TokioExecutor,
 };
 use crate::jobs::DefaultDdsJobFactory;
 use crate::metrics::MetricsClient;
 use crate::provider::AsyncProviderType;
 use crate::runtime::{RuntimeConfig, XEarthLayerRuntime};
 use crate::service::cache_layer::ExecutorDiskCaches;
-use crate::texture::DdsTextureEncoder;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 // Type aliases for the concrete adapter types
 type ProviderAdapter = AsyncProviderAdapter<AsyncProviderType>;
-type EncoderAdapter = TextureEncoderAdapter<Arc<DdsTextureEncoder>>;
 /// A lane's job factory on the cache service's bridges.
 type BridgeFactory<DD, D> =
-    DefaultDdsJobFactory<ProviderAdapter, EncoderAdapter, MemoryCacheBridge, DD, D, TokioExecutor>;
+    DefaultDdsJobFactory<ProviderAdapter, DdsEncoder, MemoryCacheBridge, DD, D, TokioExecutor>;
 
 /// Builder for creating an XEarthLayerRuntime with the service's dependencies.
 ///
@@ -54,10 +53,10 @@ pub struct RuntimeBuilder {
     /// Texture encoder for DDS compression: the demand lane's, and the
     /// prefetch lane's unless [`with_prefetch_encoder`](Self::with_prefetch_encoder)
     /// gives that lane its own.
-    encoder: Arc<DdsTextureEncoder>,
+    encoder: Arc<DdsEncoder>,
     /// The prefetch lane's encoder, when it is not `encoder` (#421: with
     /// the GPU it sends on the prefetch channel).
-    prefetch_encoder: Option<Arc<DdsTextureEncoder>>,
+    prefetch_encoder: Option<Arc<DdsEncoder>>,
     /// Runtime configuration
     config: RuntimeConfig,
     /// Tokio runtime handle for spawning tasks
@@ -79,7 +78,7 @@ pub struct RuntimeBuilder {
 
 impl RuntimeBuilder {
     /// Creates a runtime builder whose lanes encode with `encoder`.
-    pub fn new(encoder: Arc<DdsTextureEncoder>) -> Self {
+    pub fn new(encoder: Arc<DdsEncoder>) -> Self {
         Self {
             async_provider: None,
             encoder,
@@ -98,7 +97,7 @@ impl RuntimeBuilder {
     /// only while the demand channel is empty; nothing the demand lane holds
     /// can reach it. Without this both lanes share the builder's encoder, as
     /// the CPU encoders do.
-    pub fn with_prefetch_encoder(mut self, encoder: Arc<DdsTextureEncoder>) -> Self {
+    pub fn with_prefetch_encoder(mut self, encoder: Arc<DdsEncoder>) -> Self {
         self.prefetch_encoder = Some(encoder);
         self
     }
@@ -106,9 +105,9 @@ impl RuntimeBuilder {
     /// The demand and prefetch lanes' encoders: `encoder`, and `prefetch`
     /// when the prefetch lane has its own.
     fn lane_encoders(
-        encoder: &Arc<DdsTextureEncoder>,
-        prefetch: Option<&Arc<DdsTextureEncoder>>,
-    ) -> (Arc<DdsTextureEncoder>, Arc<DdsTextureEncoder>) {
+        encoder: &Arc<DdsEncoder>,
+        prefetch: Option<&Arc<DdsEncoder>>,
+    ) -> (Arc<DdsEncoder>, Arc<DdsEncoder>) {
         (Arc::clone(encoder), Arc::clone(prefetch.unwrap_or(encoder)))
     }
 
@@ -269,7 +268,7 @@ impl RuntimeBuilder {
     /// ([`lane_encoders`](Self::lane_encoders)), and the prefetch lane's own
     /// HTTP semaphore and cache probe.
     fn lane_factories_with_bridges<DD, D>(
-        (demand_encoder, prefetch_encoder): (Arc<DdsTextureEncoder>, Arc<DdsTextureEncoder>),
+        (demand_encoder, prefetch_encoder): (Arc<DdsEncoder>, Arc<DdsEncoder>),
         async_provider: Arc<AsyncProviderType>,
         memory_bridge: Arc<MemoryCacheBridge>,
         dds_disk_bridge: Arc<DD>,
@@ -304,30 +303,22 @@ impl RuntimeBuilder {
     /// Creates a factory with bridge adapters from the cache service.
     fn create_factory_with_bridges<DD, D>(
         async_provider: Arc<AsyncProviderType>,
-        encoder: Arc<DdsTextureEncoder>,
+        encoder: Arc<DdsEncoder>,
         memory_bridge: Arc<MemoryCacheBridge>,
         dds_disk_bridge: Arc<DD>,
         disk_bridge: Arc<D>,
         download_config: DownloadConfig,
-    ) -> DefaultDdsJobFactory<
-        ProviderAdapter,
-        EncoderAdapter,
-        MemoryCacheBridge,
-        DD,
-        D,
-        TokioExecutor,
-    >
+    ) -> DefaultDdsJobFactory<ProviderAdapter, DdsEncoder, MemoryCacheBridge, DD, D, TokioExecutor>
     where
         DD: DdsDiskCache,
         D: DiskCache,
     {
         let provider_adapter = Arc::new(AsyncProviderAdapter::from_arc(async_provider));
-        let encoder_adapter = Arc::new(TextureEncoderAdapter::new(encoder));
         let executor = Arc::new(TokioExecutor::new());
 
         DefaultDdsJobFactory::with_config(
             provider_adapter,
-            encoder_adapter,
+            encoder,
             memory_bridge,
             dds_disk_bridge,
             disk_bridge,
@@ -344,11 +335,10 @@ mod tests {
     use crate::config::NetworkLevel;
     use crate::dds::DdsFormat;
     use crate::provider::{AsyncBingMapsProvider, AsyncProviderType, MultiplexedClient};
-    use crate::texture::DdsTextureEncoder;
     use std::time::Duration;
 
-    fn create_test_encoder() -> Arc<DdsTextureEncoder> {
-        Arc::new(DdsTextureEncoder::new(DdsFormat::BC1).with_mipmap_count(1))
+    fn create_test_encoder() -> Arc<DdsEncoder> {
+        Arc::new(DdsEncoder::new(DdsFormat::BC1).with_mipmap_count(1))
     }
 
     /// A memory bridge on a cache service of its own, which must outlive
@@ -460,8 +450,7 @@ mod tests {
             SharedGpuHealth::new(),
             tokio_util::sync::CancellationToken::new(),
         );
-        let encoders =
-            crate::service::builder::gpu_lane_encoders(channels, DdsFormat::BC1, Some(1));
+        let encoders = crate::service::builder::gpu_lane_encoders(channels, DdsFormat::BC1);
         let temp_dir = tempfile::tempdir().unwrap();
         let config = crate::service::ServiceConfig::builder()
             .cache_directory(temp_dir.path().join("cache"))
@@ -510,7 +499,12 @@ mod tests {
                 timing: GpuTileTiming::default(),
             });
             let dds = caller.await.unwrap().expect("the reply is the tile");
-            assert_eq!(dds.len(), crate::dds::layout::HEADER_LEN + 8, "{lane}");
+            let levels = crate::dds::layout::full_chain_levels(4, 4);
+            assert_eq!(
+                dds.len(),
+                crate::dds::layout::file_len(4, 4, levels, DdsFormat::BC1),
+                "{lane}"
+            );
         }
         cache_layer.shutdown().await;
     }

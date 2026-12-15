@@ -3,8 +3,8 @@
 //! luminance by `powf`, and the floor of each `no_dimmer` step recomputed.
 //! The production path ([`super::Toner`]) must give the same bytes.
 
-use super::super::SRGB_GAMMA;
-use super::{decode, encode, keep_light, luminance, white, LedModel, SodiumTone, TonePath};
+use super::super::srgb::{decode, encode, SRGB_GAMMA};
+use super::{keep_light, luminance, white, LedModel, SodiumTone, TonePath};
 
 /// The luminance of written bytes: sRGB decoded, Rec.709 weights.
 pub(crate) fn byte_luminance(c: [u8; 3]) -> f32 {

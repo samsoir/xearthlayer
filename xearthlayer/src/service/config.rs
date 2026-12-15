@@ -18,7 +18,7 @@ pub const DEFAULT_GC_INTERVAL_SECS: u64 = 60;
 /// use xearthlayer::dds::DdsFormat;
 ///
 /// let config = ServiceConfig::builder()
-///     .texture(TextureConfig::new(DdsFormat::BC1).with_mipmap_count(5))
+///     .texture(TextureConfig::new(DdsFormat::BC1))
 ///     .chunk_request_timeout_secs(10)
 ///     .disk_cache_enabled(true)
 ///     .build();
@@ -478,11 +478,10 @@ mod tests {
 
     #[test]
     fn test_builder_with_texture() {
-        let texture = TextureConfig::new(DdsFormat::BC3).with_mipmap_count(3);
+        let texture = TextureConfig::new(DdsFormat::BC3);
         let config = ServiceConfig::builder().texture(texture).build();
 
         assert_eq!(config.texture().format(), DdsFormat::BC3);
-        assert_eq!(config.texture().mipmap_count(), Some(3));
     }
 
     #[test]
@@ -512,14 +511,13 @@ mod tests {
     #[test]
     fn test_builder_full_chain() {
         let config = ServiceConfig::builder()
-            .texture(TextureConfig::new(DdsFormat::BC1).with_mipmap_count(5))
+            .texture(TextureConfig::new(DdsFormat::BC1))
             .chunk_request_timeout_secs(45)
             .disk_cache_enabled(true)
             .mountpoint("/mnt/test")
             .build();
 
         assert_eq!(config.texture().format(), DdsFormat::BC1);
-        assert_eq!(config.texture().mipmap_count(), Some(5));
         assert_eq!(config.chunk_request_timeout_secs(), 45);
         assert!(config.disk_cache_enabled());
         assert_eq!(config.mountpoint(), Some("/mnt/test"));

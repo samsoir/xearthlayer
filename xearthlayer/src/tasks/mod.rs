@@ -1,29 +1,36 @@
 //! Task implementations for the executor framework.
 //!
-//! This module provides task implementations for the DDS generation pipeline
-//! and tile prefetching, containing the core business logic for tile processing.
+//! This module provides the tasks of a tile's job (`DdsGenerateJob`) and of
+//! the cache GC job, containing the core business logic for tile processing.
 //!
 //! # DDS Pipeline Tasks
 //!
-//! The DDS pipeline uses two sequential tasks:
+//! A tile's job runs these tasks in order:
 //!
-//! - [`DownloadChunksTask`] - Downloads 256 satellite imagery chunks (Network)
-//! - [`BuildAndCacheDdsTask`] - Assembles, encodes, and caches the DDS tile (CPU)
+//! - [`CachedTileProbeTask`] - Prefetch lane only: finds the tile already
+//!   cached when the job is admitted, so the tasks after it return at once
+//! - [`DownloadChunksTask`] - Downloads 256 satellite imagery chunks
+//! - [`BuildAndCacheDdsTask`] - Assembles, encodes, and caches the DDS tile
 //!
 //! # Data Flow
 //!
-//! ## DDS Pipeline (optimized 2-task flow)
-//!
 //! ```text
-//! DownloadChunks     → "chunks": ChunkResults
-//! BuildAndCacheDds   → (reads "chunks", writes to memory cache)
+//! CachedTileProbe    → "tile_cached": bool, on a hit (prefetch lane only)
+//! DownloadChunks     → "chunks": ChunkResults; each chunk downloaded with a
+//!                      usable header is written to the chunk disk tier
+//! BuildAndCacheDds   → takes "chunks", assembles them, discards the chunks
+//!                      that do not decode from the chunk disk tier (#388),
+//!                      encodes, and writes a complete tile to the memory and
+//!                      DDS disk tiers
 //! ```
 //!
 //! # Resource Types
 //!
 //! Each task declares its resource type for the executor's resource pools:
+//! - `CachedTileProbeTask`: `ResourceType::DiskIO`
 //! - `DownloadChunksTask`: `ResourceType::Network`
 //! - `BuildAndCacheDdsTask`: `ResourceType::CPU`
+//! - `CacheGcBatchTask`: `ResourceType::DiskIO`
 
 mod build_and_cache_dds;
 mod cache_gc_batch;

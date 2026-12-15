@@ -494,7 +494,7 @@ xearthlayer/src/
 ├── config/                 # Configuration system
 ├── cache/                  # Three-tier caching
 ├── provider/               # Imagery providers
-└── texture/                # DDS encoding
+└── dds/                    # DDS encoding (DdsEncoder, the compressors, the GPU worker)
 ```
 
 ### Key Types

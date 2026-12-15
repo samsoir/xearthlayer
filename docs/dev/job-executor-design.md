@@ -354,8 +354,8 @@ pub struct TaskContext {
     /// Handles to child jobs spawned by this task.
     child_handles: Vec<JobHandle>,
 
-    /// Output from previous tasks in this job.
-    previous_outputs: HashMap<String, TaskOutput>,
+    /// Output from previous tasks in this job, keyed by task name.
+    task_outputs: Arc<RwLock<HashMap<String, TaskOutput>>>,
 
     /// Shared resources (caches, indices, etc.).
     resources: Arc<Resources>,
@@ -377,11 +377,18 @@ impl TaskContext {
         handle
     }
 
-    /// Get output from a previous task in this job.
-    pub fn get_output<T: Any + Send + Sync>(&self, task_name: &str, key: &str) -> Option<&T> {
-        self.previous_outputs
-            .get(task_name)
-            .and_then(|o| o.get(key))
+    /// Get a clone of an output from a previous task in this job.
+    pub fn get_output<T: Any + Send + Sync + Clone>(&self, task_name: &str, key: &str) -> Option<T> {
+        let outputs = self.task_outputs.read().ok()?;
+        outputs.get(task_name)?.get::<T>(key).cloned()
+    }
+
+    /// Take an output of a previous task out of the job, so it is freed when
+    /// the caller drops it rather than when the job ends (#444). Only a task
+    /// that is never retried may take its input: a retry would find it gone.
+    pub fn take_output<T: Any + Send + Sync>(&self, task_name: &str, key: &str) -> Option<T> {
+        let mut outputs = self.task_outputs.write().ok()?;
+        outputs.get_mut(task_name)?.take::<T>(key)
     }
 
     /// Access shared resources.
@@ -1228,17 +1235,21 @@ impl Task for BuildAndCacheDdsTask<..> {
     }
 
     async fn execute(&self, ctx: &mut TaskContext) -> TaskResult {
+        // Taken, not cloned: the chunk bytes are freed when assembly
+        // returns (#444). This task is never retried.
         let chunks: ChunkResults = ctx
-            .get_output("DownloadChunks", OUTPUT_KEY_CHUNKS)
+            .take_output("DownloadChunks", OUTPUT_KEY_CHUNKS)
             .ok_or_else(|| TaskError::missing_input("chunks"))?;
         let all_downloaded = chunks.is_complete();
 
-        // Both CPU-bound steps run on the blocking pool
+        // Assembly runs on the blocking pool
         let assembled = executor.execute_blocking(move || assemble_chunks(chunks)).await?;
         // Complete: every chunk downloaded and decoded to 256x256 (#180, #388)
         let tile_complete = all_downloaded && assembled.rejected.is_empty();
         spawn_chunk_discards(assembled.rejected); // off the chunk disk tier
-        let dds = executor.execute_blocking(move || encoder.encode(assembled.image)).await?;
+        // The encode port (TextureEncoderAsync on DdsEncoder, #446): a GPU
+        // encode is awaited, CPU work runs on `executor` (#422)
+        let dds = encoder.encode(assembled.image, ctx.cancellation_token(), executor).await??;
 
         // Memory and DDS disk cache writes only for complete tiles
         if tile_complete {
@@ -1252,6 +1263,15 @@ impl Task for BuildAndCacheDdsTask<..> {
 Assembly, encoding and caching were once three tasks (`AssembleImageTask`,
 `EncodeDdsTask`, `CacheWriteTask`). They were fused into `BuildAndCacheDdsTask`
 and the three were deleted in #383.
+
+The task encodes through the executor's encode port, `TextureEncoderAsync`
+(`executor/traits.rs`), which `DdsEncoder` implements in
+`executor/adapters/dds_encoder.rs` (#446): `encode` awaits
+`DdsEncoder::encode_awaiting`, so a GPU encode parks no thread, and runs what is
+left for the CPU (`encode_on_cpu`: the whole encode on ISPC or software, or an
+image the GPU handed back) on the task's blocking executor, under its CPU
+permit. Nothing sits between the task and the encoder: the `texture/` module and
+its adapter were deleted in #446. See `dds-implementation.md`, "Encoder layers".
 
 `assemble_chunks` decodes each chunk through `chunk_image::decode_into` into one
 reusable 256 KiB `ChunkPixels` per tile and copies it onto the 4096×4096 canvas
@@ -1287,7 +1307,9 @@ xearthlayer/src/
 │   ├── mod.rs                  # Module exports
 │   ├── job.rs                  # Job trait, JobId, JobResult
 │   ├── task.rs                 # Task trait, TaskResult, TaskOutput
-│   ├── context.rs              # TaskContext for task execution
+│   ├── context.rs              # TaskContext for task execution (get_output, take_output)
+│   ├── traits.rs               # The ports: ChunkProvider, TextureEncoderAsync, caches, BlockingExecutor
+│   ├── adapters/               # The ports' implementations (dds_encoder.rs: TextureEncoderAsync on DdsEncoder)
 │   ├── executor.rs             # JobExecutor and ExecutorSubmitter
 │   ├── handle.rs               # JobHandle and JobStatus
 │   ├── policy.rs               # ErrorPolicy, RetryPolicy, Priority
@@ -1469,6 +1491,8 @@ executor.execute_blocking(move || assemble_chunks(chunks)).await
 ```
 
 While cloning ~16MB of chunk data isn't free, it's a one-time cost per tile and maintains clean API boundaries.
+
+**Since #444** the build task takes the chunks instead (`TaskContext::take_output`): the job's copy is moved out, so the chunk bytes are freed when assembly returns rather than when the job ends, and nothing is cloned. The rule that comes with it: only a task that is never retried may take its input, as a retry would find it gone. No production task returns `TaskResult::Retry`. `get_output` still clones, for tasks that only read.
 
 ### Phase 4: Daemon Architecture (January 2026)
 

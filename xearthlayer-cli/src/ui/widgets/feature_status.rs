@@ -17,6 +17,7 @@ use ratatui::{
 use std::borrow::Cow;
 use xearthlayer::dds::gpu_health::GpuHealth;
 use xearthlayer::night::NightLighting;
+use xearthlayer::service::EncoderBackend;
 use xearthlayer::system::{GpuAdapter, GpuKind};
 use xearthlayer::xworld_pro::Detection;
 
@@ -82,10 +83,31 @@ impl XworldProStatus {
     }
 }
 
+impl From<&EncoderBackend> for EncoderStatus {
+    fn from(backend: &EncoderBackend) -> Self {
+        match backend {
+            EncoderBackend::Software => Self::Software,
+            EncoderBackend::Ispc => Self::Ispc,
+            EncoderBackend::Gpu {
+                adapter,
+                warning: Some(_),
+                ..
+            } => Self::GpuSharedWithSim(adapter.clone()),
+            EncoderBackend::Gpu {
+                adapter,
+                warning: None,
+                ..
+            } => Self::Gpu(adapter.clone()),
+        }
+    }
+}
+
 /// Everything the status pane shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeatureStatus {
-    pub encoder: EncoderStatus,
+    /// `None` until the service exists: the dashboard is up before the
+    /// encoder is built.
+    pub encoder: Option<EncoderStatus>,
     pub night: NightLighting,
     pub xworld_pro: XworldProStatus,
     /// How many warnings the startup checks printed before the dashboard
@@ -106,16 +128,16 @@ impl FeatureStatus {
     pub fn with_gpu_health(&self, health: Option<&GpuHealth>) -> Cow<'_, FeatureStatus> {
         let (
             Some(GpuHealth::Failed { reason }),
-            EncoderStatus::Gpu(adapter) | EncoderStatus::GpuSharedWithSim(adapter),
+            Some(EncoderStatus::Gpu(adapter) | EncoderStatus::GpuSharedWithSim(adapter)),
         ) = (health, &self.encoder)
         else {
             return Cow::Borrowed(self);
         };
         Cow::Owned(FeatureStatus {
-            encoder: EncoderStatus::GpuFailed {
+            encoder: Some(EncoderStatus::GpuFailed {
                 adapter: adapter.clone(),
                 reason: reason.clone(),
-            },
+            }),
             ..self.clone()
         })
     }
@@ -189,29 +211,33 @@ impl<'a> FeatureStatusWidget<'a> {
     fn encoder_line(&self) -> Line<'static> {
         let mut spans = vec![styled("Tile Processing Engine, ", TEXT)];
         let (mark, adapter) = match &self.status.encoder {
+            None => {
+                spans.push(styled("not started", OFF));
+                (Mark::CROSS, None)
+            }
             // What is being done before why: a narrow pane cuts the
             // reason, never the fallback.
-            EncoderStatus::GpuFailed { reason, .. } => {
+            Some(EncoderStatus::GpuFailed { reason, .. }) => {
                 spans.push(styled(
                     format!("GPU failed, encoding on CPU (ISPC): {}", shortened(reason)),
                     WARN,
                 ));
                 (Mark::WARNING, None)
             }
-            EncoderStatus::Software => {
+            Some(EncoderStatus::Software) => {
                 spans.push(styled("Software", Color::Red));
                 (self.feature_mark(symbols::ENGINE, Mark::CHECK), None)
             }
-            EncoderStatus::Ispc => {
+            Some(EncoderStatus::Ispc) => {
                 spans.push(styled("ISPC", Color::LightBlue));
                 (self.feature_mark(symbols::ENGINE, Mark::CHECK), None)
             }
-            EncoderStatus::Gpu(adapter) => (
+            Some(EncoderStatus::Gpu(adapter)) => (
                 self.feature_mark(symbols::ENGINE, Mark::CHECK),
                 Some(adapter),
             ),
             // The warning outranks the emoji: it is the one thing to see.
-            EncoderStatus::GpuSharedWithSim(adapter) => (Mark::WARNING, Some(adapter)),
+            Some(EncoderStatus::GpuSharedWithSim(adapter)) => (Mark::WARNING, Some(adapter)),
         };
         if let Some(adapter) = adapter {
             spans.push(styled(
@@ -220,7 +246,10 @@ impl<'a> FeatureStatusWidget<'a> {
             ));
             spans.push(styled(format!(" ({})", adapter.short_name()), TEXT));
         }
-        if matches!(self.status.encoder, EncoderStatus::GpuSharedWithSim(_)) {
+        if matches!(
+            self.status.encoder,
+            Some(EncoderStatus::GpuSharedWithSim(_))
+        ) {
             spans.push(styled(", ", TEXT));
             spans.push(styled("shared with X-Plane", WARN));
         }
@@ -397,11 +426,51 @@ mod tests {
 
     fn all_on() -> FeatureStatus {
         FeatureStatus {
-            encoder: EncoderStatus::Gpu(radeon()),
+            encoder: Some(EncoderStatus::Gpu(radeon())),
             night: NightLighting::Lit,
             xworld_pro: XworldProStatus::Active(vec!["America", "Europe"]),
             startup_warnings: 0,
         }
+    }
+
+    #[test]
+    fn every_backend_maps_to_its_encoder_line() {
+        use xearthlayer::dds::gpu_health::SharedGpuHealth;
+        use xearthlayer::service::EncoderBackend;
+        assert_eq!(
+            EncoderStatus::from(&EncoderBackend::Software),
+            EncoderStatus::Software
+        );
+        assert_eq!(
+            EncoderStatus::from(&EncoderBackend::Ispc),
+            EncoderStatus::Ispc
+        );
+        let gpu = |warning: Option<&str>| EncoderBackend::Gpu {
+            adapter: radeon(),
+            warning: warning.map(str::to_string),
+            health: SharedGpuHealth::new(),
+        };
+        assert_eq!(
+            EncoderStatus::from(&gpu(None)),
+            EncoderStatus::Gpu(radeon())
+        );
+        assert_eq!(
+            EncoderStatus::from(&gpu(Some("shared"))),
+            EncoderStatus::GpuSharedWithSim(radeon())
+        );
+    }
+
+    #[test]
+    fn no_service_yet_reads_as_not_started() {
+        let status = FeatureStatus {
+            encoder: None,
+            ..all_on()
+        };
+        let (_, lines) = render(&status, SymbolSet::default());
+        assert!(
+            lines.iter().any(|l| l.contains("not started")),
+            "{lines:#?}"
+        );
     }
 
     #[test]
@@ -665,7 +734,7 @@ mod tests {
             ),
         ] {
             let status = FeatureStatus {
-                encoder,
+                encoder: Some(encoder),
                 ..all_on()
             };
             let (buf, rows) = render(&status, SymbolSet::Emoji);
@@ -678,10 +747,10 @@ mod tests {
     #[test]
     fn the_adapter_is_named_without_the_drivers_additions() {
         let status = FeatureStatus {
-            encoder: EncoderStatus::Gpu(adapter(
+            encoder: Some(EncoderStatus::Gpu(adapter(
                 "AMD Ryzen 9 9950X3D 16-Core Processor (RADV RAPHAEL_MENDOCINO)",
                 GpuKind::Integrated,
-            )),
+            ))),
             ..all_on()
         };
         let (_, rows) = render(&status, SymbolSet::Plain);
@@ -694,11 +763,11 @@ mod tests {
     #[test]
     fn gpu_encoding_on_the_sims_own_gpu_is_a_warning_with_either_symbol_set() {
         let status = FeatureStatus {
-            encoder: EncoderStatus::GpuSharedWithSim(GpuAdapter {
+            encoder: Some(EncoderStatus::GpuSharedWithSim(GpuAdapter {
                 name: "Apple M2 Max".to_string(),
                 kind: GpuKind::Integrated,
                 backend: "metal".to_string(),
-            }),
+            })),
             ..all_on()
         };
         for symbols in [SymbolSet::Emoji, SymbolSet::Plain] {
@@ -726,10 +795,10 @@ mod tests {
     #[test]
     fn a_failed_gpu_encoder_reads_as_encoding_on_the_cpu() {
         let status = FeatureStatus {
-            encoder: EncoderStatus::GpuFailed {
+            encoder: Some(EncoderStatus::GpuFailed {
                 adapter: radeon(),
                 reason: "GPU device lost: driver reset".to_string(),
-            },
+            }),
             ..all_on()
         };
         for symbols in [SymbolSet::Emoji, SymbolSet::Plain] {
@@ -752,10 +821,10 @@ mod tests {
     fn a_long_failure_reason_is_cut_after_the_fallback() {
         let reason = "GPU worker panicked: assertion failed: width % 4 == 0 && height % 4 == 0";
         let status = FeatureStatus {
-            encoder: EncoderStatus::GpuFailed {
+            encoder: Some(EncoderStatus::GpuFailed {
                 adapter: radeon(),
                 reason: reason.to_string(),
-            },
+            }),
             ..all_on()
         };
         let (_, rows) = render(&status, SymbolSet::Plain);
@@ -784,16 +853,16 @@ mod tests {
             EncoderStatus::GpuSharedWithSim(radeon()),
         ] {
             let status = FeatureStatus {
-                encoder,
+                encoder: Some(encoder),
                 ..all_on()
             };
             let shown = status.with_gpu_health(Some(&health));
             assert_eq!(
                 shown.encoder,
-                EncoderStatus::GpuFailed {
+                Some(EncoderStatus::GpuFailed {
                     adapter: radeon(),
                     reason: "GPU worker panicked: boom".to_string(),
-                }
+                })
             );
             assert_eq!(
                 FeatureStatus {
@@ -814,7 +883,7 @@ mod tests {
         }
         for encoder in [EncoderStatus::Ispc, EncoderStatus::Software] {
             let cpu = FeatureStatus {
-                encoder,
+                encoder: Some(encoder),
                 ..all_on()
             };
             let shown = cpu.with_gpu_health(Some(&failed("x")));

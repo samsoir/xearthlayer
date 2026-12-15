@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Lower connection levels, and a new `medium` level** ([#353](https://github.com/samsoir/xearthlayer/issues/353)): `network.connections` has four levels now. `high` (still the default) opens 75% of `max`, the new `medium` 50% and `low` 25%, where 0.5.1 opened 80% at `high` and 65% at `low`. For the imagery X-Plane is waiting on that is 768, 512 and 256 requests in flight, and as many again for prefetch. @Fshrink's internet provider box dropped the whole network at `high` within a minute of a scene load, while `low` in 0.5.1 still opened 666 connections; with a test build limited to 256 the same scene loaded in about six minutes with no failed downloads and the network stayed up, so `low` now opens 256. **After upgrading, `high` opens a quarter fewer connections than `max` rather than a fifth fewer, and `low` opens far fewer than before**; to keep the old limits, choose `max`. `xearthlayer setup` now says, before it asks, that a network dropping out while XEarthLayer downloads is what this setting fixes, and how to change it later. See [Configuration](docs/configuration.md#if-your-network-drops-out). Thanks to @Fshrink for the test runs.
 
+#### Textures
+
+- **The software encoder chooses colours as GPUs show them** ([#448](https://github.com/samsoir/xearthlayer/issues/448)): With `texture.compressor = software`, each texel's colour is now chosen against the colours a GPU actually decodes from the compressed block, rather than an approximation of them. The software encoder's textures change slightly and are a little closer to the imagery. The default encoder (ISPC) and the GPU encoder are not affected.
+- **A second GPU compression kernel** ([#484](https://github.com/samsoir/xearthlayer/issues/484)): With `texture.compressor = gpu`, XEarthLayer now carries its own GPU code for the step that compresses a tile, next to the general-purpose library it used until now. Which of the two is faster depends on the GPU and its driver: on one small integrated GPU XEarthLayer's own code took half the time of the library's with one Mesa version and twice the time with a newer one. Both make textures as close to the original imagery as the CPU encoder's. The library's code stays in use until XEarthLayer measures both on each GPU. Thanks to @mmaechtel, who wrote the kernel and measured it.
+
 ### Removed
 
 - **The `generation.threads` setting** ([#442](https://github.com/samsoir/xearthlayer/issues/442)): it was documented as the number of threads generating tiles, but nothing read it. How many tiles XEarthLayer generates at once is derived from the number of CPU cores, and is deliberately not a setting. `xearthlayer config upgrade` removes `threads` from the `[generation]` section of `config.ini`, and a file that still sets it loads as before.
@@ -35,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Prewarm
 
 - **Prewarm covers everything X-Plane loads at startup** ([#508](https://github.com/samsoir/xearthlayer/issues/508)): `run --airport` prepared a fixed grid of 3 by 4 one-degree areas centred on the airport's own area, always taking the extra column to the west. At KSFO, which sits in the eastern part of its area, X-Plane then loaded a column to the east that prewarm never prepared, and about 520 tiles were downloaded while the simulator waited, with Apple, Bing and GO2 alike. Prewarm now takes X-Plane's scenery window centred on the airport itself (about 3 degrees of latitude by 3.8 of longitude at KSFO) and adds half a degree on every side, so what X-Plane loads at startup is already cached, including what it loads a little beyond its usual window. At KSFO that is 5 by 6 areas instead of 3 by 4; ocean costs nothing. **The `prewarm.grid_rows` and `prewarm.grid_cols` settings are removed**: the area is computed, and `xearthlayer config upgrade` removes the settings from `config.ini`. A file that still sets them loads as before.
+
+#### Textures
+
+- **One "Encoding failed" in the log** ([#446](https://github.com/samsoir/xearthlayer/issues/446)): A tile whose encode failed was logged as "Encoding failed: Encoding failed: ..."; it now reads once.
 
 #### Packages
 
