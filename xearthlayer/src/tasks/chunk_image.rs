@@ -1,8 +1,8 @@
 //! What counts as a usable imagery chunk (#388).
 //!
-//! A chunk is usable when its bytes are an image that `image` can read and
-//! that is exactly [`CHUNK_PIXELS`] by [`CHUNK_PIXELS`]. The rule is applied
-//! at the two places a chunk can turn out to be unusable:
+//! A chunk is usable when its bytes are a JPEG or PNG image that `image` can
+//! read and that is exactly [`CHUNK_PIXELS`] by [`CHUNK_PIXELS`]. The rule is
+//! applied at the two places a chunk can turn out to be unusable:
 //!
 //! - [`check_header`], before a downloaded body is written to the chunk disk
 //!   cache. It reads the format and dimensions only, no pixels, so it costs
@@ -15,9 +15,12 @@
 //!   (#180), and is discarded from the chunk cache. Assembly calls it through
 //!   [`decode_into`], which gives exactly its result, faster for JPEG (#390).
 //!
-//! The format is whatever `image` recognises from the bytes, not JPEG
-//! specifically: the providers have not been audited for returning JPEG only
-//! (see [`crate::cache::integrity::raw_chunk_validator`]).
+//! The format is whichever of the two `image` recognises from the bytes:
+//! ArcGIS and USGS serve PNG for some tiles, and Google's Map Tiles API may
+//! choose either (see [`crate::cache::integrity::raw_chunk_validator`]).
+//! `image` is built with those two decoders only (#443), so a body in any
+//! other format, WebP, GIF or TIFF among them, is not an image here and is
+//! never handed to a decoder.
 
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
 use std::fmt;
@@ -43,7 +46,7 @@ const OPAQUE: u8 = u8::MAX;
 /// Why a chunk's bytes are not a usable chunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ChunkImageError {
-    /// The bytes are not an image `image` can read: an unrecognised format,
+    /// The bytes are not an image `image` can read: neither JPEG nor PNG,
     /// or a header or pixel data it cannot parse.
     NotAnImage(String),
     /// An image, but not [`CHUNK_PIXELS`] square.
@@ -62,8 +65,8 @@ impl fmt::Display for ChunkImageError {
     }
 }
 
-/// Checks that `bytes` start like a usable chunk: a format `image`
-/// recognises, with a header it can parse that says [`CHUNK_PIXELS`] square.
+/// Checks that `bytes` start like a usable chunk: JPEG or PNG, with a
+/// header `image` can parse that says [`CHUNK_PIXELS`] square.
 ///
 /// Reads the header only, never the pixels, so a body that passes may still
 /// fail [`decode`] (corrupt or truncated pixel data).
@@ -624,9 +627,28 @@ mod tests {
     }
 
     #[test]
-    fn the_header_check_takes_any_format_image_reads_not_only_jpeg() {
+    fn the_header_check_takes_png_as_well_as_jpeg() {
         let png = encoded(CHUNK_PIXELS, CHUNK_PIXELS, ImageFormat::Png);
         assert_eq!(check_header(&png), Ok(()));
+    }
+
+    /// Valid 256x256 images in formats no provider serves (#443): `image`
+    /// is built with the JPEG and PNG decoders only, so each is not an
+    /// image, a retried download like an error page. Made with Pillow.
+    #[test]
+    fn the_header_check_refuses_formats_no_provider_serves() {
+        let bodies: [(&str, &[u8]); 3] = [
+            ("webp", include_bytes!("testdata/chunk_256.webp")),
+            ("gif", include_bytes!("testdata/chunk_256.gif")),
+            ("tiff", include_bytes!("testdata/chunk_256.tiff")),
+        ];
+        for (format, body) in bodies {
+            assert!(
+                matches!(check_header(body), Err(ChunkImageError::NotAnImage(_))),
+                "{format}: {:?}",
+                check_header(body)
+            );
+        }
     }
 
     #[test]

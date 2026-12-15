@@ -71,14 +71,12 @@ pub fn lit_payload_validator() -> MagicAndSize {
 
 /// Raw chunks: non-empty only.
 ///
-/// Asserting a JPEG magic would require proving every provider (Bing, Go2,
-/// Google, and any future addition) returns JPEG for every tile, which has
-/// not been audited. Claiming an unverified magic would turn a correctness
-/// fix into an outage by rejecting valid chunks, so this checks only that the
-/// entry holds bytes at all.
+/// Asserting a JPEG magic would reject valid chunks: ArcGIS and USGS serve
+/// PNG for some tiles, and Google's Map Tiles API may choose either. So this
+/// checks only that the entry holds bytes at all.
 ///
-/// Whether a chunk is a usable image is decided elsewhere, by format-neutral
-/// decoding (#388): a downloaded body whose image header does not say
+/// Whether a chunk is a usable image is decided elsewhere, by decoding it as
+/// JPEG or PNG (#388, #443): a downloaded body whose image header does not say
 /// 256x256 is never written here, and an entry that fails to decode when its
 /// tile is assembled is removed through the executor's `DiskCache::discard`.
 pub fn raw_chunk_validator() -> MagicAndSize {
@@ -169,8 +167,8 @@ mod tests {
 
     #[test]
     fn chunk_validator_accepts_any_non_empty_bytes() {
-        // Deliberately not a JPEG: we have not audited every provider's
-        // response format, so chunk validation asserts only non-emptiness.
+        // Deliberately not a JPEG: some providers serve PNG, so chunk
+        // validation asserts only non-emptiness.
         assert_eq!(raw_chunk_validator().validate(&[0x00, 0x01]), Ok(()));
     }
 }
