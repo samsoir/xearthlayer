@@ -210,8 +210,7 @@ pub use download_config::{DownloadConfig, DEFAULT_MAX_CONCURRENT_HTTP};
 
 // Adapters (bridge external implementations to executor traits)
 pub use adapters::{
-    AsyncProviderAdapter, MemoryCacheAdapter, NullDdsDiskCache, NullDiskCache, ProviderAdapter,
-    TextureEncoderAdapter,
+    AsyncProviderAdapter, NullDdsDiskCache, NullDiskCache, ProviderAdapter, TextureEncoderAdapter,
 };
 
 // Storage concurrency limiter (semaphore-based I/O limiting)

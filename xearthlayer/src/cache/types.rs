@@ -1,35 +1,8 @@
 //! Core types and traits for the cache system.
 
-use crate::coord::TileCoord;
-use crate::dds::DdsFormat;
 use std::fmt;
 use std::path::PathBuf;
 use thiserror::Error;
-
-/// Cache key uniquely identifying a cached tile.
-///
-/// Includes all parameters needed to reconstruct the tile:
-/// provider, format, and tile coordinates.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct CacheKey {
-    /// Provider name (e.g., "bing", "google")
-    pub provider: String,
-    /// DDS compression format (only BC1 is supported, #395)
-    pub format: DdsFormat,
-    /// Tile coordinates
-    pub tile: TileCoord,
-}
-
-impl CacheKey {
-    /// Create a new cache key.
-    pub fn new(provider: impl Into<String>, format: DdsFormat, tile: TileCoord) -> Self {
-        Self {
-            provider: provider.into(),
-            format,
-            tile,
-        }
-    }
-}
 
 /// Cache-related errors.
 #[derive(Debug, Error)]
@@ -135,76 +108,6 @@ impl fmt::Display for DiskTier {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_cache_key_creation() {
-        let tile = TileCoord {
-            row: 12754,
-            col: 5279,
-            zoom: 15,
-        };
-        let key = CacheKey::new("bing", DdsFormat::BC1, tile);
-
-        assert_eq!(key.provider, "bing");
-        assert_eq!(key.format, DdsFormat::BC1);
-        assert_eq!(key.tile.row, 12754);
-        assert_eq!(key.tile.col, 5279);
-        assert_eq!(key.tile.zoom, 15);
-    }
-
-    #[test]
-    fn test_cache_key_equality() {
-        let tile1 = TileCoord {
-            row: 100,
-            col: 200,
-            zoom: 15,
-        };
-        let tile2 = TileCoord {
-            row: 100,
-            col: 200,
-            zoom: 15,
-        };
-        let tile3 = TileCoord {
-            row: 100,
-            col: 201,
-            zoom: 15,
-        };
-
-        let key1 = CacheKey::new("bing", DdsFormat::BC1, tile1);
-        let key2 = CacheKey::new("bing", DdsFormat::BC1, tile2);
-        let key3 = CacheKey::new("bing", DdsFormat::BC1, tile3);
-
-        assert_eq!(key1, key2);
-        assert_ne!(key1, key3);
-    }
-
-    #[test]
-    fn test_cache_key_different_providers() {
-        let tile = TileCoord {
-            row: 100,
-            col: 200,
-            zoom: 15,
-        };
-
-        let key1 = CacheKey::new("bing", DdsFormat::BC1, tile);
-        let key2 = CacheKey::new("google", DdsFormat::BC1, tile);
-
-        assert_ne!(key1, key2);
-    }
-
-    #[test]
-    fn test_cache_key_different_formats() {
-        let tile = TileCoord {
-            row: 100,
-            col: 200,
-            zoom: 15,
-        };
-
-        let key1 = CacheKey::new("bing", DdsFormat::BC1, tile);
-        let key2 = CacheKey::new("bing", DdsFormat::BC3, tile);
-
-        assert_ne!(key1, key2);
-    }
 
     #[test]
     fn test_memory_cache_config_default() {
