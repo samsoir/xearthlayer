@@ -123,7 +123,7 @@ xcrun stapler validate "$out"
 # assessments are enabled this is the assessment the Installer makes when a
 # user opens the download. Some CI hosts disable assessments; there the
 # stapler validation above is the gate.
-if spctl --status 2>&1 | grep -q 'assessments enabled'; then
+if grep -q 'assessments enabled' <<<"$(spctl --status 2>&1)"; then
     assessment=$(spctl --assess --type install -vv "$out" 2>&1) || {
         printf '%s\n' "$assessment" >&2
         echo "error: Gatekeeper rejected $out" >&2
