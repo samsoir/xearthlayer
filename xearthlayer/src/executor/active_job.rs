@@ -145,17 +145,9 @@ impl ActiveJob {
         let _ = self.status_tx.send(status);
     }
 
-    /// Returns true if the job is currently paused.
-    pub fn is_paused(&self) -> bool {
-        matches!(self.status, JobStatus::Paused)
-    }
-
     /// Returns true if the job should stop processing new tasks.
     pub fn should_stop(&self) -> bool {
-        matches!(
-            self.status,
-            JobStatus::Stopped | JobStatus::Cancelled | JobStatus::Failed
-        )
+        matches!(self.status, JobStatus::Cancelled | JobStatus::Failed)
     }
 
     /// Returns true if the job has pending work (tasks or children).
@@ -339,15 +331,15 @@ mod tests {
         let submitted = create_test_submitted_job();
         let mut active = ActiveJob::new(submitted);
 
-        assert!(!active.is_paused());
         assert!(!active.should_stop());
 
-        active.update_status(JobStatus::Paused);
-        assert!(active.is_paused());
+        active.update_status(JobStatus::Running);
         assert!(!active.should_stop());
 
-        active.update_status(JobStatus::Stopped);
-        assert!(!active.is_paused());
+        active.update_status(JobStatus::Cancelled);
+        assert!(active.should_stop());
+
+        active.update_status(JobStatus::Failed);
         assert!(active.should_stop());
     }
 

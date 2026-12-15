@@ -98,9 +98,6 @@ pub struct TextureSettings {
 /// Generation configuration.
 #[derive(Debug, Clone)]
 pub struct GenerationSettings {
-    /// Number of threads for parallel tile generation.
-    /// Default: number of CPU cores.
-    pub threads: usize,
     /// Timeout in seconds for generating a single tile.
     /// If exceeded, returns a magenta placeholder.
     /// Default: 10 seconds.

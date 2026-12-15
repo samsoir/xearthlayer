@@ -25,8 +25,9 @@
 //! │  Concrete types that implement these traits:                │
 //! │  • AsyncProviderAdapter → ChunkProvider                     │
 //! │  • TextureEncoderAdapter → TextureEncoderAsync              │
-//! │  • ExecutorCacheAdapter → MemoryCache                       │
-//! │  • ParallelDiskCache → DiskCache                            │
+//! │  • MemoryCacheBridge → MemoryCache                          │
+//! │  • DdsDiskCacheBridge → DdsDiskCache                        │
+//! │  • DiskCacheBridge → DiskCache                              │
 //! │  • TokioExecutor → BlockingExecutor                         │
 //! └─────────────────────────────────────────────────────────────┘
 //! ```
@@ -154,11 +155,6 @@ pub trait TextureEncoderAsync: Send + Sync + 'static {
         let encoder = Arc::clone(self);
         blocking.execute_blocking(move || encoder.encode_blocking(image))
     }
-
-    /// Returns the expected DDS file size for given dimensions.
-    ///
-    /// Used for pre-allocating buffers and reporting file sizes to FUSE.
-    fn expected_size(&self, width: u32, height: u32) -> usize;
 }
 
 /// Errors from texture encoding.

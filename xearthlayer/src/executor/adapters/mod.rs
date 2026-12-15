@@ -10,15 +10,14 @@
 //! - [`AsyncProviderAdapter`] - Adapts `AsyncProvider` to `ChunkProvider` (preferred)
 //! - [`TextureEncoderAdapter`] - Adapts `TextureEncoder` to `TextureEncoderAsync`
 //! - [`MemoryCacheAdapter`] - Adapts `cache::MemoryCache` to executor `MemoryCache`
-//! - [`DiskCacheAdapter`] - Adapts disk chunk caching to executor `DiskCache`
-//! - [`NullDiskCache`] - No-op disk cache for testing
+//! - [`NullDiskCache`], [`NullDdsDiskCache`] - No-op disk caches (`run --no-cache`, tests)
 
 mod disk_cache;
 mod memory_cache;
 mod provider;
 mod texture_encoder;
 
-pub use disk_cache::{DiskCacheAdapter, NullDdsDiskCache, NullDiskCache};
+pub use disk_cache::{NullDdsDiskCache, NullDiskCache};
 pub use memory_cache::MemoryCacheAdapter;
 pub use provider::{AsyncProviderAdapter, ProviderAdapter};
 pub use texture_encoder::TextureEncoderAdapter;

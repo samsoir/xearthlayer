@@ -43,8 +43,6 @@ pub struct ServiceConfig {
     cache_dds_disk_ratio: Option<f64>,
     /// Disk GC interval in seconds
     disk_gc_interval_secs: u64,
-    /// Number of threads for parallel tile generation
-    generation_threads: Option<usize>,
     /// Timeout in seconds for generating a single tile
     generation_timeout: Option<u64>,
     /// Quiet mode - disables periodic stats logging (for TUI mode)
@@ -178,11 +176,6 @@ impl ServiceConfig {
         self.disk_gc_interval_secs
     }
 
-    /// Get the number of threads for parallel tile generation, if configured.
-    pub fn generation_threads(&self) -> Option<usize> {
-        self.generation_threads
-    }
-
     /// Get the timeout in seconds for generating a single tile, if configured.
     pub fn generation_timeout(&self) -> Option<u64> {
         self.generation_timeout
@@ -216,7 +209,6 @@ impl Default for ServiceConfig {
             cache_disk_size: None,
             cache_dds_disk_ratio: None,
             disk_gc_interval_secs: DEFAULT_GC_INTERVAL_SECS,
-            generation_threads: None,
             generation_timeout: None,
             quiet_mode: false,
             night_enabled: false,
@@ -246,7 +238,6 @@ pub struct ServiceConfigBuilder {
     cache_disk_size: Option<usize>,
     cache_dds_disk_ratio: Option<f64>,
     disk_gc_interval_secs: Option<u64>,
-    generation_threads: Option<usize>,
     generation_timeout: Option<u64>,
     quiet_mode: Option<bool>,
     night_enabled: Option<bool>,
@@ -337,12 +328,6 @@ impl ServiceConfigBuilder {
         self
     }
 
-    /// Set the number of threads for parallel tile generation.
-    pub fn generation_threads(mut self, threads: usize) -> Self {
-        self.generation_threads = Some(threads);
-        self
-    }
-
     /// Set the timeout in seconds for generating a single tile.
     pub fn generation_timeout(mut self, timeout: u64) -> Self {
         self.generation_timeout = Some(timeout);
@@ -380,7 +365,6 @@ impl ServiceConfigBuilder {
             disk_gc_interval_secs: self
                 .disk_gc_interval_secs
                 .unwrap_or(DEFAULT_GC_INTERVAL_SECS),
-            generation_threads: self.generation_threads,
             generation_timeout: self.generation_timeout,
             quiet_mode: self.quiet_mode.unwrap_or(false),
             night_enabled: self.night_enabled.unwrap_or(false),

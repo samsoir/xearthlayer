@@ -194,22 +194,18 @@ impl XEarthLayerService {
         // Clone metrics_client before passing to RuntimeBuilder (we need it for GC daemon)
         let gc_metrics_client = metrics_client.clone();
 
-        let xel_runtime = RuntimeBuilder::new(
-            &provider_name,
-            config.texture().format(),
-            Arc::clone(&dds_encoder),
-        )
-        .with_prefetch_encoder(prefetch_encoder)
-        .with_async_provider(Arc::clone(&async_provider))
-        .with_runtime_handle(runtime_handle.clone())
-        .with_metrics_client(metrics_client)
-        .with_download_config(config.chunk_download_config())
-        .with_capacity_share(config.prefetch_capacity_share())
-        .with_network_level(config.network_level())
-        .build_with_cache_service(
-            cache_layer.memory_bridge(),
-            cache_layer.executor_disk_caches(),
-        );
+        let xel_runtime = RuntimeBuilder::new(Arc::clone(&dds_encoder))
+            .with_prefetch_encoder(prefetch_encoder)
+            .with_async_provider(Arc::clone(&async_provider))
+            .with_runtime_handle(runtime_handle.clone())
+            .with_metrics_client(metrics_client)
+            .with_download_config(config.chunk_download_config())
+            .with_capacity_share(config.prefetch_capacity_share())
+            .with_network_level(config.network_level())
+            .build_with_cache_service(
+                cache_layer.memory_bridge(),
+                cache_layer.executor_disk_caches(),
+            );
 
         let dds_client = xel_runtime.dds_client();
 

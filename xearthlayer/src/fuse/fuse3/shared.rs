@@ -76,13 +76,6 @@ impl VirtualDdsConfig {
     }
 }
 
-impl Default for VirtualDdsConfig {
-    fn default() -> Self {
-        // A 4096x4096 BC1 tile with its full mip chain.
-        Self::new(crate::fuse::EXPECTED_DDS_SIZE as u64)
-    }
-}
-
 // =============================================================================
 // FileAttrBuilder - Trait for building FUSE file attributes
 // =============================================================================
@@ -549,12 +542,6 @@ mod tests {
         // Large file
         let config = VirtualDdsConfig::new(11_184_952);
         assert_eq!(config.blocks(), 2731);
-    }
-
-    #[test]
-    fn test_virtual_dds_config_default() {
-        let config = VirtualDdsConfig::default();
-        assert_eq!(config.size(), 11_184_952);
     }
 
     #[test]

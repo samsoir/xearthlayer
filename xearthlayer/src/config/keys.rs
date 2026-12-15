@@ -57,7 +57,6 @@ pub enum ConfigKey {
     TextureGpuDevice,
 
     // Generation settings
-    GenerationThreads,
     GenerationTimeout,
 
     // X-Plane settings
@@ -138,7 +137,6 @@ impl FromStr for ConfigKey {
             "texture.compressor" => Ok(ConfigKey::TextureCompressor),
             "texture.gpu_device" => Ok(ConfigKey::TextureGpuDevice),
 
-            "generation.threads" => Ok(ConfigKey::GenerationThreads),
             "generation.timeout" => Ok(ConfigKey::GenerationTimeout),
 
             "xplane.scenery_dir" => Ok(ConfigKey::XplaneSceneryDir),
@@ -206,7 +204,6 @@ impl ConfigKey {
             ConfigKey::CacheDdsDiskRatio => "cache.dds_disk_ratio",
             ConfigKey::TextureCompressor => "texture.compressor",
             ConfigKey::TextureGpuDevice => "texture.gpu_device",
-            ConfigKey::GenerationThreads => "generation.threads",
             ConfigKey::GenerationTimeout => "generation.timeout",
             ConfigKey::XplaneSceneryDir => "xplane.scenery_dir",
             ConfigKey::PackagesLibraryUrl => "packages.library_url",
@@ -297,7 +294,6 @@ impl ConfigKey {
             ConfigKey::CacheDdsDiskRatio => config.cache.dds_disk_ratio.to_string(),
             ConfigKey::TextureCompressor => config.texture.compressor.clone(),
             ConfigKey::TextureGpuDevice => config.texture.gpu_device.clone(),
-            ConfigKey::GenerationThreads => config.generation.threads.to_string(),
             ConfigKey::GenerationTimeout => config.generation.timeout.to_string(),
             ConfigKey::XplaneSceneryDir => config
                 .xplane
@@ -429,9 +425,6 @@ impl ConfigKey {
             }
             ConfigKey::TextureGpuDevice => {
                 config.texture.gpu_device = value.to_string();
-            }
-            ConfigKey::GenerationThreads => {
-                config.generation.threads = value.parse().unwrap();
             }
             ConfigKey::GenerationTimeout => {
                 config.generation.timeout = value.parse().unwrap();
@@ -592,7 +585,6 @@ impl ConfigKey {
             ConfigKey::CacheDdsDiskRatio => Box::new(FloatRangeSpec::new(0.0, 1.0)),
             ConfigKey::TextureCompressor => Box::new(OneOfSpec::new(&["software", "ispc", "gpu"])),
             ConfigKey::TextureGpuDevice => Box::new(NonEmptyStringSpec),
-            ConfigKey::GenerationThreads => Box::new(PositiveIntegerSpec),
             ConfigKey::GenerationTimeout => Box::new(PositiveIntegerSpec),
             ConfigKey::XplaneSceneryDir => Box::new(OptionalPathSpec),
             ConfigKey::PackagesLibraryUrl => Box::new(OptionalUrlSpec),
@@ -660,7 +652,6 @@ impl ConfigKey {
             ConfigKey::CacheDdsDiskRatio,
             ConfigKey::TextureCompressor,
             ConfigKey::TextureGpuDevice,
-            ConfigKey::GenerationThreads,
             ConfigKey::GenerationTimeout,
             ConfigKey::XplaneSceneryDir,
             ConfigKey::PackagesLibraryUrl,

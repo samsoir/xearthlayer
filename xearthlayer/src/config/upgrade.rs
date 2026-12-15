@@ -109,6 +109,9 @@ pub const DEPRECATED_KEYS: &[&str] = &[
     // airport plus a fixed buffer, not a grid of DSF tiles around its tile.
     "prewarm.grid_rows",
     "prewarm.grid_cols",
+    // Removed in #442 - nothing read it: tile concurrency comes from
+    // ResourcePoolConfig, which is deliberately not configurable (#249).
+    "generation.threads",
     // Removed in v0.4.7 - never affected I/O concurrency. The executor's disk
     // pool took a flat DEFAULT_DISK_IO_CAPACITY, the profile-aware constructor
     // had no production callers, and the profile-sized StorageConcurrencyLimiter
@@ -844,6 +847,26 @@ type = bing
             assert!(analysis.deprecated_keys.contains(&key.to_string()), "{key}");
             assert!(!analysis.missing_keys.contains(&key.to_string()), "{key}");
         }
+        assert!(crate::config::ConfigFile::load_from(&config_path).is_ok());
+    }
+
+    /// #442: nothing read `generation.threads`, so it is gone, and a file
+    /// that still sets it loads.
+    #[test]
+    fn test_generation_threads_is_deprecated_and_still_loads() {
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("config.ini");
+        std::fs::write(&config_path, "[generation]\nthreads = 6\ntimeout = 10\n").unwrap();
+
+        let analysis = analyze_config(&config_path).unwrap();
+
+        assert!(DEPRECATED_KEYS.contains(&"generation.threads"));
+        assert!(analysis
+            .deprecated_keys
+            .contains(&"generation.threads".to_string()));
+        assert!(!analysis
+            .missing_keys
+            .contains(&"generation.threads".to_string()));
         assert!(crate::config::ConfigFile::load_from(&config_path).is_ok());
     }
 

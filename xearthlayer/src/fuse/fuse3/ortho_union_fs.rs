@@ -1671,7 +1671,7 @@ mod tests {
         // The critical assertion: file size should match actual file content size,
         // NOT the virtual DDS size (~11MB)
         let actual_size = dsf_content.len() as u64;
-        let virtual_dds_size = 11_174_016u64; // VirtualDdsConfig::default().size()
+        let virtual_dds_size = crate::fuse::EXPECTED_DDS_SIZE as u64;
 
         assert_eq!(
             dsf_entry.attr.size, actual_size,

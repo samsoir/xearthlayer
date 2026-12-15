@@ -287,9 +287,6 @@ mod tests {
         ) -> Result<Vec<u8>, crate::executor::TextureEncodeError> {
             unreachable!("tasks are only listed, never run")
         }
-        fn expected_size(&self, _w: u32, _h: u32) -> usize {
-            0
-        }
     }
 
     struct StubMemory;

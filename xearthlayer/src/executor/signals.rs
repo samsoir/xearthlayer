@@ -1,6 +1,6 @@
 //! Signal processing for job control.
 //!
-//! This module handles signals sent to jobs (pause, resume, stop, kill).
+//! This module handles signals sent to jobs: kill is the only one (#442).
 
 use super::core::JobExecutor;
 use super::handle::{JobStatus, Signal};
@@ -9,11 +9,9 @@ use super::telemetry::TelemetryEvent;
 impl JobExecutor {
     /// Processes pending signals for all active jobs.
     ///
-    /// Signals allow external control of job execution:
-    /// - **Pause**: Stop dispatching new tasks (in-flight continue)
-    /// - **Resume**: Resume from paused state
-    /// - **Stop**: Finish current tasks, don't start new ones
-    /// - **Kill**: Cancel all tasks immediately
+    /// **Kill** marks the job `Cancelled` and cancels its token, which
+    /// [`JobHandle::kill`](super::JobHandle::kill) has already cancelled
+    /// (#407): the signal only records the status.
     pub(crate) async fn process_signals(&mut self) {
         let mut jobs = self.active_jobs.lock().await;
 
@@ -25,21 +23,6 @@ impl JobExecutor {
                 });
 
                 match signal {
-                    Signal::Pause => {
-                        if job.status == JobStatus::Running {
-                            job.update_status(JobStatus::Paused);
-                        }
-                    }
-                    Signal::Resume => {
-                        if job.status == JobStatus::Paused {
-                            job.update_status(JobStatus::Running);
-                            self.work_notify.notify_one();
-                        }
-                    }
-                    Signal::Stop => {
-                        job.update_status(JobStatus::Stopped);
-                        // Don't cancel - let in-flight tasks complete
-                    }
                     Signal::Kill => {
                         job.update_status(JobStatus::Cancelled);
                         job.cancellation.cancel();

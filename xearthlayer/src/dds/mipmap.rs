@@ -94,30 +94,13 @@ impl MipmapGenerator {
     /// the same bytes on either path. Linear light since #467.
     pub const FILTER: MipFilter = MipFilter::LinearLight;
 
-    /// Generate full mipmap chain from source image.
-    ///
-    /// Continues downsampling by 2× until reaching 1×1 or a minimum size.
-    ///
-    /// # Arguments
-    ///
-    /// * `source` - Source image (must have power-of-2 dimensions)
-    ///
-    /// # Returns
-    ///
-    /// Vector of images: [original, half-size, quarter-size, ...]
-    pub fn generate_chain(source: &RgbaImage) -> Vec<RgbaImage> {
-        let mut mipmaps = vec![source.clone()];
-
-        let mut current = source.clone();
-        while current.width() > 1 && current.height() > 1 {
-            current = Self::downsample_box_2x(&current);
-            mipmaps.push(current.clone());
-        }
-
-        mipmaps
-    }
-
     /// Generate mipmap chain up to a specific count.
+    ///
+    /// The reference chain the tests compare against, the CPU and GPU
+    /// production chains alike, and public for the integration tests
+    /// (#442). It clones the source and every level, about 85 MiB of copies
+    /// for a 4096 source: production builds levels in place with
+    /// [`MipmapStream`], and nothing in production may call this.
     ///
     /// # Arguments
     ///
@@ -146,8 +129,8 @@ impl MipmapGenerator {
     ///
     /// `floor(log2(min(width, height))) + 1`, from
     /// [`layout::full_chain_levels`](crate::dds::layout::full_chain_levels).
-    /// Matches the behavior of `generate_chain()` which stops when
-    /// `width <= 1 || height <= 1`.
+    /// Matches [`generate_chain_with_count`](Self::generate_chain_with_count),
+    /// which stops when `width <= 1 || height <= 1`.
     pub fn full_chain_count(width: u32, height: u32) -> usize {
         crate::dds::layout::full_chain_levels(width, height) as usize
     }
@@ -987,40 +970,6 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_chain_256() {
-        let source = RgbaImage::new(256, 256);
-        let chain = MipmapGenerator::generate_chain(&source);
-
-        // 256 → 128 → 64 → 32 → 16 → 8 → 4 → 2 → 1
-        assert_eq!(chain.len(), 9);
-
-        assert_eq!(chain[0].dimensions(), (256, 256));
-        assert_eq!(chain[1].dimensions(), (128, 128));
-        assert_eq!(chain[2].dimensions(), (64, 64));
-        assert_eq!(chain[3].dimensions(), (32, 32));
-        assert_eq!(chain[4].dimensions(), (16, 16));
-        assert_eq!(chain[5].dimensions(), (8, 8));
-        assert_eq!(chain[6].dimensions(), (4, 4));
-        assert_eq!(chain[7].dimensions(), (2, 2));
-        assert_eq!(chain[8].dimensions(), (1, 1));
-    }
-
-    #[test]
-    fn test_generate_chain_4096() {
-        let source = RgbaImage::new(4096, 4096);
-        let chain = MipmapGenerator::generate_chain(&source);
-
-        // 4096 → 2048 → 1024 → 512 → 256 → 128 → 64 → 32 → 16 → 8 → 4 → 2 → 1
-        assert_eq!(chain.len(), 13);
-
-        assert_eq!(chain[0].dimensions(), (4096, 4096));
-        assert_eq!(chain[1].dimensions(), (2048, 2048));
-        assert_eq!(chain[2].dimensions(), (1024, 1024));
-        assert_eq!(chain[3].dimensions(), (512, 512));
-        assert_eq!(chain[4].dimensions(), (256, 256));
-    }
-
-    #[test]
     fn test_generate_chain_with_count() {
         let source = RgbaImage::new(4096, 4096);
         let chain = MipmapGenerator::generate_chain_with_count(&source, 5);
@@ -1058,22 +1007,10 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_chain_4x4() {
-        let source = RgbaImage::new(4, 4);
-        let chain = MipmapGenerator::generate_chain(&source);
-
-        // 4 → 2 → 1
-        assert_eq!(chain.len(), 3);
-        assert_eq!(chain[0].dimensions(), (4, 4));
-        assert_eq!(chain[1].dimensions(), (2, 2));
-        assert_eq!(chain[2].dimensions(), (1, 1));
-    }
-
-    #[test]
     fn test_mipmap_preserves_average_color() {
         let source = gradient_4x4();
 
-        let chain = MipmapGenerator::generate_chain(&source);
+        let chain = MipmapGenerator::generate_chain_with_count(&source, 3);
 
         // The 1×1 mipmap should approximate the average color
         let final_pixel = chain.last().unwrap().get_pixel(0, 0);
@@ -1243,9 +1180,10 @@ mod tests {
     }
 
     #[test]
-    fn test_full_chain_count_matches_generate_chain() {
+    fn test_full_chain_count_matches_the_reference_chain() {
         let source = RgbaImage::new(256, 256);
-        let chain = MipmapGenerator::generate_chain(&source);
+        // Asked for more levels than exist, the chain stops at 1x1.
+        let chain = MipmapGenerator::generate_chain_with_count(&source, usize::MAX);
         assert_eq!(MipmapGenerator::full_chain_count(256, 256), chain.len(),);
     }
 

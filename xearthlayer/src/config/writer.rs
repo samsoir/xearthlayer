@@ -114,9 +114,6 @@ compressor = {}
 gpu_device = {}
 
 [generation]
-; Number of threads for parallel tile generation (default: num_cpus / 2)
-; WARNING: Do not set this higher than your CPU core count
-threads = {}
 ; Timeout in seconds for generating a single tile (default: 10)
 ; If exceeded, returns a magenta placeholder texture
 timeout = {}
@@ -259,7 +256,6 @@ connections = {}
         config.cache.dds_disk_ratio,
         config.texture.compressor,
         config.texture.gpu_device,
-        config.generation.threads,
         config.generation.timeout,
         // Executor settings
         config.executor.request_timeout_secs,
