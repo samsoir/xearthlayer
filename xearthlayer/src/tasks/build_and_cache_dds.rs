@@ -277,14 +277,16 @@ where
                 let job_id = ctx.job_id();
                 let metrics = ctx.metrics_clone();
 
-                // Step 1: Get chunks from previous task (returns owned clone)
-                let chunks: ChunkResults = match ctx.get_output("DownloadChunks", OUTPUT_KEY_CHUNKS)
-                {
-                    Some(c) => c,
-                    None => {
-                        return TaskResult::Failed(TaskError::missing_input("chunks"));
-                    }
-                };
+                // Step 1: Take the chunks out of the previous task's output, so
+                // their bytes are freed when assembly returns, not when the
+                // job ends (#444). This task is never retried.
+                let chunks: ChunkResults =
+                    match ctx.take_output("DownloadChunks", OUTPUT_KEY_CHUNKS) {
+                        Some(c) => c,
+                        None => {
+                            return TaskResult::Failed(TaskError::missing_input("chunks"));
+                        }
+                    };
 
                 let success_count = chunks.success_count();
                 let failure_count = chunks.failure_count();
@@ -972,6 +974,19 @@ mod tests {
             let _ = self.discards.send((chunk_row, chunk_col));
             async {}
         }
+    }
+
+    #[tokio::test]
+    async fn the_build_takes_the_chunks_out_of_the_jobs_outputs() {
+        let (task, _mem_rx, _disk_rx, mut ctx) = make_task_with_chunks(complete_chunks());
+        assert!(matches!(
+            task.execute(&mut ctx).await,
+            TaskResult::SuccessWithOutput(_)
+        ));
+        // Freed when assembly returns, not held until the job ends (#444).
+        assert!(ctx
+            .get_output::<ChunkResults>("DownloadChunks", OUTPUT_KEY_CHUNKS)
+            .is_none());
     }
 
     type TestTask<E, X> =

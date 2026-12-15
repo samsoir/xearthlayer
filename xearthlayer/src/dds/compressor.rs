@@ -437,28 +437,30 @@ pub struct SoftwareCompressor;
 impl ImageCompressor for SoftwareCompressor {
     fn compress(&self, image: &RgbaImage, format: DdsFormat) -> Result<Vec<u8>, DdsError> {
         format.ensure_supported()?;
-        let width = image.width();
-        let height = image.height();
-
+        let (width, height) = image.dimensions();
         if width == 0 || height == 0 {
             return Err(DdsError::InvalidDimensions(width, height));
         }
-
-        let blocks_wide = width.div_ceil(BLOCK_DIM);
-        let blocks_high = height.div_ceil(BLOCK_DIM);
-
-        // BC1 is the only supported format (checked above).
-        let mut output = Vec::with_capacity(layout::level_len(width, height, format));
-
-        for block_y in 0..blocks_high {
-            for block_x in 0..blocks_wide {
-                let block = extract_block(image, block_x, block_y);
-                let compressed = super::bc1::Bc1Encoder::compress_block(&block).to_vec();
-                output.extend_from_slice(&compressed);
-            }
-        }
-
+        let mut output = vec![0; layout::level_len(width, height, format)];
+        self.compress_into(image, format, &mut output)?;
         Ok(output)
+    }
+
+    fn compress_into(
+        &self,
+        image: &RgbaImage,
+        format: DdsFormat,
+        out: &mut [u8],
+    ) -> Result<(), DdsError> {
+        check_level_into(image, format, out)?;
+        let blocks_wide = image.width().div_ceil(BLOCK_DIM);
+        for (i, slot) in out.chunks_exact_mut(format.block_bytes()).enumerate() {
+            let (block_x, block_y) = (i as u32 % blocks_wide, i as u32 / blocks_wide);
+            slot.copy_from_slice(&super::bc1::Bc1Encoder::compress_block(&extract_block(
+                image, block_x, block_y,
+            )));
+        }
+        Ok(())
     }
 
     fn name(&self) -> &str {
@@ -585,6 +587,26 @@ pub use gpu::create_gpu_resources;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn software_compress_into_is_the_per_block_encode_on_partial_blocks() {
+        let image = varied(13, 7);
+        let reference: Vec<u8> = (0..image.height().div_ceil(4))
+            .flat_map(|by| (0..image.width().div_ceil(4)).map(move |bx| (bx, by)))
+            .flat_map(|(bx, by)| {
+                crate::dds::bc1::Bc1Encoder::compress_block(&extract_block(&image, bx, by))
+            })
+            .collect();
+        let mut out = vec![0u8; layout::level_len(13, 7, DdsFormat::BC1)];
+        SoftwareCompressor
+            .compress_into(&image, DdsFormat::BC1, &mut out)
+            .unwrap();
+        assert_eq!(out, reference);
+        assert_eq!(
+            SoftwareCompressor.compress(&image, DdsFormat::BC1).unwrap(),
+            reference
+        );
+    }
 
     #[test]
     fn test_ispc_compress_4x4_bc1() {

@@ -287,6 +287,19 @@ impl TaskOutput {
         self.data.get(key).and_then(|v| v.downcast_ref())
     }
 
+    /// Removes a value and returns it. A value of another type is left in
+    /// place and `None` returned.
+    pub fn take<T: Any + Send + Sync>(&mut self, key: &str) -> Option<T> {
+        let boxed = self.data.remove(key)?;
+        match boxed.downcast::<T>() {
+            Ok(value) => Some(*value),
+            Err(boxed) => {
+                self.data.insert(key.to_string(), boxed);
+                None
+            }
+        }
+    }
+
     /// Returns true if the output contains a value for the given key.
     pub fn contains(&self, key: &str) -> bool {
         self.data.contains_key(key)

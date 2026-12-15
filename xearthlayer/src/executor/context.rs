@@ -252,6 +252,20 @@ impl TaskContext {
         output.get::<T>(key).cloned()
     }
 
+    /// Takes a value out of a previous task's output, so it is freed when the
+    /// caller drops it rather than when the job ends (#444).
+    ///
+    /// Only a task that is never retried may take its input: a retry would
+    /// find it gone. No production task returns `TaskResult::Retry`.
+    pub fn take_output<T: std::any::Any + Send + Sync>(
+        &self,
+        task_name: &str,
+        key: &str,
+    ) -> Option<T> {
+        let mut outputs = self.task_outputs.write().ok()?;
+        outputs.get_mut(task_name)?.take::<T>(key)
+    }
+
     /// Returns true if output from a task exists.
     pub fn has_output(&self, task_name: &str) -> bool {
         self.task_outputs
@@ -356,6 +370,22 @@ mod tests {
     use crate::executor::handle::JobStatus;
     use crate::executor::policy::{ErrorPolicy, Priority};
     use crate::executor::task::Task;
+
+    #[test]
+    fn take_output_removes_the_value() {
+        let ctx = TaskContext::new(JobId::new("test"), CancellationToken::new());
+        let mut output = TaskOutput::new();
+        output.set("value", 42i32);
+        ctx.add_task_output("task1".to_string(), output);
+
+        // The wrong type takes nothing and leaves the value.
+        assert_eq!(ctx.take_output::<String>("task1", "value"), None);
+        assert_eq!(ctx.get_output::<i32>("task1", "value"), Some(42));
+
+        assert_eq!(ctx.take_output::<i32>("task1", "value"), Some(42));
+        assert_eq!(ctx.get_output::<i32>("task1", "value"), None);
+        assert_eq!(ctx.take_output::<i32>("task1", "value"), None);
+    }
 
     /// A minimal test job for spawning.
     struct TestChildJob {
