@@ -291,10 +291,6 @@ impl Default for ConfigFile {
                 health_check_interval_secs: DEFAULT_CONTROL_PLANE_HEALTH_CHECK_INTERVAL_SECS,
                 semaphore_timeout_secs: DEFAULT_CONTROL_PLANE_SEMAPHORE_TIMEOUT_SECS,
             },
-            prewarm: PrewarmSettings {
-                grid_rows: 3,
-                grid_cols: 4,
-            },
             patches: PatchesSettings {
                 enabled: true,
                 directory: Some(crate::paths::patches_dir()),

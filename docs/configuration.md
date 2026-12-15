@@ -348,30 +348,18 @@ XEarthLayer connects to X-Plane automatically via its built-in Web API (port 808
 
 ### [prewarm]
 
-Controls cold-start cache pre-warming. Use with `xearthlayer run --airport ICAO` to pre-load tiles around an airport before X-Plane starts, reducing initial scenery load times.
+Cold-start cache pre-warming has no settings. Use `xearthlayer run --airport ICAO` to pre-load tiles around an airport before X-Plane starts, reducing initial scenery load times.
 
-| Setting | Type | Default | Description |
-|---------|------|---------|-------------|
-| `grid_rows` | integer | `3` | Latitude extent in DSF tiles around the airport to prewarm |
-| `grid_cols` | integer | `4` | Longitude extent in DSF tiles around the airport to prewarm |
+**The area prewarm prepares:** X-Plane loads a scenery window of about 3° of latitude by 3/cos(latitude)° of longitude around the aircraft (about 3° by 3.8° at 38° N). Prewarm takes that window centred on the airport itself and grows it by half a degree on every side, then prepares every 1° × 1° DSF tile the result touches. Whatever X-Plane loads at startup beyond its usual window is then already cached ([#508](https://github.com/samsoir/xearthlayer/issues/508)). Textures that straddle the area's edge are prepared too, because the DSF tiles along the edge use them. Ocean tiles cost nothing, because they have no terrain to prepare.
 
-**DSF Grid-Based Pre-warming:**
+| Airport | Area (rows × columns) |
+|---------|-----------------------|
+| WSSS, 1° N | 5 × 5 |
+| KSFO, 38° N | 5 × 6 |
+| EDDF, 50° N | 5 × 7 |
+| BIKF, 64° N | 5 × 9 |
 
-Prewarm uses X-Plane's native DSF tile grid (1° × 1° tiles) to determine which tiles to prepare. The `grid_rows` and `grid_cols` settings define the rectangular grid centered on the departure airport. The default 3×4 grid (12 tiles) matches X-Plane's empirically measured ~3° lat × ~4° lon scenery window at mid-latitudes. Textures that straddle the grid's edge are prepared too, because the DSF tiles along the edge use them.
-
-| Rows × Cols | Tiles | Approximate Coverage (mid-latitudes) |
-|-------------|-------|--------------------------------------|
-| 3 × 4 (default) | 12 tiles | ~180nm × 240nm |
-| 4 × 6 | 24 tiles | ~240nm × 360nm |
-| 6 × 8 | 48 tiles | ~360nm × 480nm |
-
-**Example:**
-```ini
-[prewarm]
-; Pre-warm a 3×4 DSF grid around departure airport
-grid_rows = 3
-grid_cols = 4
-```
+**Settings removed in [#508](https://github.com/samsoir/xearthlayer/issues/508):** `grid_rows` and `grid_cols` set a fixed grid of DSF tiles centred on the airport's tile, which at the defaults (3 × 4) could stop one column short of what X-Plane loads. `xearthlayer config upgrade` removes them; a configuration file that still sets them loads as before, and they are ignored.
 
 ### [xplane]
 
@@ -633,11 +621,6 @@ capacity_share = 0.35                        ; 0.05-0.50
 ; window_buffer = 1                          ; regions retained beyond the box
 ; stale_region_timeout = 120                 ; seconds before InProgress region is stale
 
-[prewarm]
-; Cold-start cache pre-warming (use with --airport ICAO)
-; grid_rows = 3               ; latitude extent in DSF tiles (default: 3)
-; grid_cols = 4               ; longitude extent in DSF tiles (default: 4)
-
 [xplane]
 ; scenery_dir = /path/to/X-Plane 12/Custom Scenery
 
@@ -777,8 +760,6 @@ Run 'xearthlayer config upgrade' to update your configuration.
 | `prefetch.box_extent` | 7.0-15.0 | Prefetch box degrees per axis (ground box, cruise maximum) |
 | `prefetch.box_max_bias` | 0.5-0.9 | Forward bias fraction on the primary axis |
 | `prefetch.capacity_share` | 0.05-0.50 | Prefetch capacity as a fraction of demand capacity |
-| `prewarm.grid_rows` | positive integer | Latitude extent in DSF tiles for prewarm |
-| `prewarm.grid_cols` | positive integer | Longitude extent in DSF tiles for prewarm |
 | `xplane.scenery_dir` | path | X-Plane Custom Scenery directory |
 | `packages.library_url` | URL | Package library index URL |
 | `packages.install_location` | path | Package installation directory |

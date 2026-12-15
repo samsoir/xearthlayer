@@ -64,9 +64,6 @@ pub struct OrchestratorConfig {
     /// Prefetch configuration.
     pub prefetch: PrefetchConfig,
 
-    /// Prewarm configuration.
-    pub prewarm: PrewarmConfig,
-
     /// FUSE kernel configuration.
     pub fuse: FuseConfig,
 
@@ -115,19 +112,6 @@ pub struct PrefetchConfig {
 
     /// Maximum forward bias fraction (0.5 = symmetric, 0.8 = 80/20).
     pub box_max_bias: f64,
-}
-
-/// Prewarm-specific configuration extracted from ConfigFile.
-#[derive(Clone, Debug)]
-pub struct PrewarmConfig {
-    /// Grid rows (latitude extent in DSF tiles centered on airport).
-    pub grid_rows: u32,
-
-    /// Grid columns (longitude extent in DSF tiles centered on airport).
-    pub grid_cols: u32,
-
-    /// Batch size for concurrent tile generation.
-    pub batch_size: usize,
 }
 
 /// FUSE kernel configuration extracted from ConfigFile.
@@ -190,13 +174,6 @@ impl OrchestratorConfig {
             box_max_bias: config.prefetch.box_max_bias,
         };
 
-        // Extract prewarm configuration
-        let prewarm = PrewarmConfig {
-            grid_rows: config.prewarm.grid_rows,
-            grid_cols: config.prewarm.grid_cols,
-            batch_size: 50, // Fixed batch size for now
-        };
-
         // Extract FUSE configuration
         let fuse = FuseConfig {
             max_background: config.fuse.max_background,
@@ -213,7 +190,6 @@ impl OrchestratorConfig {
             disable_overlays: config.packages.disable_overlays,
             xworld_pro: None,
             prefetch,
-            prewarm,
             fuse,
             night_brightness: config.night.brightness,
             tui_mode,

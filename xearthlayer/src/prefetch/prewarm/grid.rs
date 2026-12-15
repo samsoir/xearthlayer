@@ -67,47 +67,45 @@ impl DsfGridBounds {
     }
 }
 
-/// Generate a grid of DSF tiles centered on the given coordinates.
-///
-/// The grid is centered on the DSF tile containing (lat, lon), with
-/// tiles extending `grid_rows / 2` in latitude and `grid_cols / 2` in longitude.
-///
-/// # Arguments
-///
-/// * `lat` - Latitude of center point
-/// * `lon` - Longitude of center point
-/// * `grid_rows` - Number of tiles in latitude (e.g., 3 for 3 rows)
-/// * `grid_cols` - Number of tiles in longitude (e.g., 4 for 4 columns)
-///
-/// # Returns
-///
-/// Vector of DSF tile coordinates covering the grid area.
-///
-/// # Example
-///
-/// ```ignore
-/// // 3×4 grid around Toulouse (LFBO)
-/// let tiles = generate_dsf_grid(43.6294, 1.3678, 3, 4);
-/// assert_eq!(tiles.len(), 12); // 3 × 4 = 12 tiles
-/// ```
-pub fn generate_dsf_grid(lat: f64, lon: f64, grid_rows: u32, grid_cols: u32) -> Vec<DsfTileCoord> {
-    let center = DsfTileCoord::from_lat_lon(lat, lon);
-    let half_rows = (grid_rows / 2) as i32;
-    let half_cols = (grid_cols / 2) as i32;
+/// Extent of X-Plane's scenery window in degrees: of latitude everywhere,
+/// and of longitude at the equator, widening as 1/cos(lat) (about 330 km
+/// square; measured, see `docs/dev/xplane-scenery-loading-whitepaper.md`).
+pub const XPLANE_WINDOW_DEG: f64 = 3.0;
 
-    let mut tiles = Vec::with_capacity((grid_rows * grid_cols) as usize);
+/// How far prewarm reaches past X-Plane's window on every side (#508), so
+/// what X-Plane loads at startup beyond its usual window is already cached.
+pub const PREWARM_BUFFER_DEG: f64 = 0.5;
 
-    // Generate grid centered on center tile
-    // Even sizes: grid_rows=4, half=2 → range -2..=1 (4 tiles)
-    // Odd sizes:  grid_rows=3, half=1 → range -1..=1 (3 tiles)
-    let max_lat_offset = grid_rows as i32 - 1 - half_rows;
-    let max_lon_offset = grid_cols as i32 - 1 - half_cols;
-    for lat_offset in -half_rows..=max_lat_offset {
-        for lon_offset in -half_cols..=max_lon_offset {
-            tiles.push(center.offset(lat_offset, lon_offset));
+/// The DSF tiles prewarm prepares around an airport at (`lat`, `lon`).
+///
+/// X-Plane's window centred on the airport itself, not on its tile
+/// ([`XPLANE_WINDOW_DEG`] of latitude by that over cos(lat) of longitude),
+/// grown by [`PREWARM_BUFFER_DEG`] on every side: every 1 degree tile the
+/// result touches. At KSFO that is 5 rows by 6 columns. Latitudes clamp at
+/// the poles and longitudes wrap at the antimeridian, as
+/// [`DsfTileCoord::offset`] does; each tile appears once.
+pub fn prewarm_area(lat: f64, lon: f64) -> Vec<DsfTileCoord> {
+    let cos_lat = lat.to_radians().cos().abs().max(0.1); // as lon_tiles_for_latitude
+    let half_lat = XPLANE_WINDOW_DEG / 2.0 + PREWARM_BUFFER_DEG;
+    let half_lon = XPLANE_WINDOW_DEG / cos_lat / 2.0 + PREWARM_BUFFER_DEG;
+
+    let airport = DsfTileCoord::from_lat_lon(lat, lon);
+    // Offsets from the airport's tile of the first and last tile touched:
+    // an edge on a tile boundary touches only the tile inside it.
+    let south = (lat - half_lat).floor() as i32 - airport.lat;
+    let north = (lat + half_lat).ceil() as i32 - 1 - airport.lat;
+    let west = (lon - half_lon).floor() as i32 - airport.lon;
+    let east = (lon + half_lon).ceil() as i32 - 1 - airport.lon;
+
+    let mut tiles = Vec::new();
+    for lat_offset in south..=north {
+        for lon_offset in west..=east {
+            let tile = airport.offset(lat_offset, lon_offset);
+            if !tiles.contains(&tile) {
+                tiles.push(tile);
+            }
         }
     }
-
     tiles
 }
 
@@ -116,92 +114,107 @@ mod tests {
     use super::*;
     use crate::coord::to_tile_coords;
 
-    #[test]
-    fn test_generate_dsf_grid_8x8() {
-        // LFBO airport: 43.6294, 1.3678
-        let tiles = generate_dsf_grid(43.6294, 1.3678, 8, 8);
-
-        // Should be 8×8 = 64 tiles
-        assert_eq!(tiles.len(), 64);
-
-        // Center should be DSF tile (43, 1)
-        let center = DsfTileCoord::from_lat_lon(43.6294, 1.3678);
-        assert_eq!(center.lat, 43);
-        assert_eq!(center.lon, 1);
-
-        // Grid should include tiles from -4 to +3 offset from center
-        // So for lat: 43-4=39 to 43+3=46
-        // For lon: 1-4=-3 to 1+3=4
-        let min_lat = tiles.iter().map(|t| t.lat).min().unwrap();
-        let max_lat = tiles.iter().map(|t| t.lat).max().unwrap();
-        let min_lon = tiles.iter().map(|t| t.lon).min().unwrap();
-        let max_lon = tiles.iter().map(|t| t.lon).max().unwrap();
-
-        assert_eq!(min_lat, 39); // 43 - 4
-        assert_eq!(max_lat, 46); // 43 + 3
-        assert_eq!(min_lon, -3); // 1 - 4
-        assert_eq!(max_lon, 4); // 1 + 3
+    /// Inclusive span of an area: (south row, north row, west col, east col).
+    fn span(tiles: &[DsfTileCoord]) -> (i32, i32, i32, i32) {
+        (
+            tiles.iter().map(|t| t.lat).min().unwrap(),
+            tiles.iter().map(|t| t.lat).max().unwrap(),
+            tiles.iter().map(|t| t.lon).min().unwrap(),
+            tiles.iter().map(|t| t.lon).max().unwrap(),
+        )
     }
 
-    #[test]
-    fn test_generate_dsf_grid_4x4() {
-        let tiles = generate_dsf_grid(0.0, 0.0, 4, 4);
-
-        // Should be 4×4 = 16 tiles
-        assert_eq!(tiles.len(), 16);
-
-        // Grid should be -2 to +1 offset from center (0, 0)
-        let min_lat = tiles.iter().map(|t| t.lat).min().unwrap();
-        let max_lat = tiles.iter().map(|t| t.lat).max().unwrap();
-
-        assert_eq!(min_lat, -2);
-        assert_eq!(max_lat, 1);
+    fn has_no_duplicates(tiles: &[DsfTileCoord]) -> bool {
+        let unique: std::collections::HashSet<_> = tiles.iter().map(|t| (t.lat, t.lon)).collect();
+        unique.len() == tiles.len()
     }
 
+    /// #508: KSFO's area is X-Plane's window around the airport grown by half
+    /// a degree: rows 35 to 39, columns -125 to -120.
     #[test]
-    fn test_generate_dsf_grid_3x4_asymmetric() {
-        // Matches the empirically measured X-Plane window: 3 rows × 4 cols
-        let tiles = generate_dsf_grid(50.0, 8.0, 3, 4);
+    fn ksfo_area_is_the_window_plus_half_a_degree() {
+        let tiles = prewarm_area(37.619, -122.375);
 
-        // Should be 3×4 = 12 tiles (not 16!)
-        assert_eq!(tiles.len(), 12);
+        assert_eq!(span(&tiles), (35, 39, -125, -120));
+        assert_eq!(tiles.len(), 5 * 6);
+        assert!(has_no_duplicates(&tiles));
     }
 
+    /// #508: the flight loaded rows 36 to 38 and columns -124 to -121, the
+    /// last column of which the old grid never fetched.
     #[test]
-    fn test_generate_dsf_grid_near_pole() {
-        // Test near north pole - should clamp to valid range
-        let tiles = generate_dsf_grid(88.5, 0.0, 4, 4);
+    fn ksfo_area_holds_every_tile_x_plane_loaded() {
+        let tiles = prewarm_area(37.619, -122.375);
+        for lat in 36..=38 {
+            for lon in -124..=-121 {
+                assert!(
+                    tiles.contains(&DsfTileCoord::new(lat, lon)),
+                    "({lat}, {lon}) missing"
+                );
+            }
+        }
+    }
 
-        // All tiles should have valid lat (clamped to 89 max)
-        for tile in &tiles {
-            assert!(tile.lat <= 89, "Latitude should be clamped to 89");
-            assert!(tile.lat >= -90);
+    /// Wherever the airport sits in its tile, every side gets X-Plane's
+    /// half window plus the buffer, and no more than one tile beyond it.
+    #[test]
+    fn every_side_has_the_half_window_and_the_buffer() {
+        for (lat, lon) in [
+            (37.62_f64, -122.8_f64), // west half of its tile
+            (37.62, -122.2),         // east half
+            (37.5, -122.5),          // the tile's centre
+            (37.0, -122.0),          // a tile corner
+            (63.985, -22.605),
+            (1.364, 103.991),
+            (-33.946, 151.177),
+        ] {
+            let bounds = DsfGridBounds::from_tiles(&prewarm_area(lat, lon));
+            let half_lat = XPLANE_WINDOW_DEG / 2.0 + PREWARM_BUFFER_DEG;
+            let half_lon = XPLANE_WINDOW_DEG / lat.to_radians().cos() / 2.0 + PREWARM_BUFFER_DEG;
+            let at = format!("at ({lat}, {lon}): {bounds:?}");
+
+            assert!(bounds.min_lat <= lat - half_lat, "south {at}");
+            assert!(bounds.max_lat >= lat + half_lat, "north {at}");
+            assert!(bounds.min_lon <= lon - half_lon, "west {at}");
+            assert!(bounds.max_lon >= lon + half_lon, "east {at}");
+            assert!(bounds.min_lat > lat - half_lat - 1.0, "south {at}");
+            assert!(bounds.max_lat < lat + half_lat + 1.0, "north {at}");
+            assert!(bounds.min_lon > lon - half_lon - 1.0, "west {at}");
+            assert!(bounds.max_lon < lon + half_lon + 1.0, "east {at}");
         }
     }
 
     #[test]
-    fn test_generate_dsf_grid_near_antimeridian() {
-        // Test near antimeridian - should wrap correctly
-        let tiles = generate_dsf_grid(0.0, 178.0, 8, 8);
+    fn the_area_widens_with_latitude() {
+        let (s, n, w, e) = span(&prewarm_area(63.985, -22.605)); // BIKF
+        assert_eq!((n - s + 1, e - w + 1), (5, 9));
+        let (s, n, w, e) = span(&prewarm_area(1.364, 103.991)); // WSSS
+        assert_eq!((n - s + 1, e - w + 1), (5, 5));
+    }
 
-        // Should have tiles that wrap from positive to negative longitude
-        let has_positive = tiles.iter().any(|t| t.lon > 0);
-        let has_negative = tiles.iter().any(|t| t.lon < 0);
+    #[test]
+    fn the_area_near_a_pole_stays_valid_and_unique() {
+        let tiles = prewarm_area(88.5, 0.0);
+        assert!(tiles.iter().all(|t| (-90..=89).contains(&t.lat)));
+        assert!(has_no_duplicates(&tiles));
+    }
 
-        assert!(has_positive);
-        assert!(has_negative);
+    #[test]
+    fn the_area_wraps_at_the_antimeridian() {
+        let tiles = prewarm_area(0.0, 179.5);
+        assert!(tiles.iter().any(|t| t.lon > 0));
+        assert!(tiles.iter().any(|t| t.lon < 0));
+        assert!(tiles.iter().all(|t| (-180..=179).contains(&t.lon)));
+        assert!(has_no_duplicates(&tiles));
     }
 
     #[test]
     fn test_dsf_grid_bounds() {
-        let tiles = generate_dsf_grid(43.6294, 1.3678, 8, 8);
-        let bounds = DsfGridBounds::from_tiles(&tiles);
-
-        // Bounds should cover lat 39-47 (8 tiles starting at 39) and lon -3 to 5
-        assert_eq!(bounds.min_lat, 39.0);
-        assert_eq!(bounds.max_lat, 47.0); // 46 + 1
-        assert_eq!(bounds.min_lon, -3.0);
-        assert_eq!(bounds.max_lon, 5.0); // 4 + 1
+        let bounds = DsfGridBounds::from_tiles(&prewarm_area(37.619, -122.375));
+        assert_eq!(bounds.min_lat, 35.0);
+        assert_eq!(bounds.max_lat, 40.0); // 39 + 1
+        assert_eq!(bounds.min_lon, -125.0);
+        assert_eq!(bounds.max_lon, -119.0); // -120 + 1
     }
 
     #[test]
@@ -213,9 +226,15 @@ mod tests {
         assert!(!bounds.intersects_tile(&tile_at(0.01, 0.01, 12)));
     }
 
-    /// The grid of the flight in #494: KPSP, 3 rows by 4 columns.
+    /// The grid of the flight in #494: KPSP, 3 rows by 4 columns, the area
+    /// prewarm took before #508.
     fn kpsp_bounds() -> DsfGridBounds {
-        DsfGridBounds::from_tiles(&generate_dsf_grid(33.83, -116.51, 3, 4))
+        DsfGridBounds {
+            min_lat: 32.0,
+            max_lat: 35.0,
+            min_lon: -119.0,
+            max_lon: -115.0,
+        }
     }
 
     fn tile(row: u32, col: u32, zoom: u8) -> TileCoord {

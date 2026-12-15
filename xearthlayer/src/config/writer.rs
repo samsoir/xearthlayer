@@ -204,15 +204,6 @@ box_max_bias = {}
 ; Download connections are not limited by it. Lower it if prefetch costs frame rate.
 capacity_share = {}
 
-[prewarm]
-; Settings for cold-start cache pre-warming.
-; Use with --airport ICAO to pre-load tiles around an airport before flight.
-
-; Grid rows (latitude extent) in DSF tiles around the airport to prewarm (default: 3)
-grid_rows = {}
-; Grid columns (longitude extent) in DSF tiles around the airport to prewarm (default: 4)
-grid_cols = {}
-
 [patches]
 ; Settings for custom Ortho4XP tile patches (airport addon mesh/elevation support).
 ; Patches provide custom elevation/mesh data while XEL generates textures dynamically.
@@ -296,8 +287,6 @@ connections = {}
         config.prefetch.box_extent,
         config.prefetch.box_max_bias,
         config.prefetch.capacity_share,
-        config.prewarm.grid_rows,
-        config.prewarm.grid_cols,
         config.patches.enabled,
         config
             .patches

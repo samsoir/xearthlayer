@@ -28,8 +28,6 @@ pub struct ConfigFile {
     pub prefetch: PrefetchSettings,
     /// Control plane settings for job management and health monitoring
     pub control_plane: ControlPlaneSettings,
-    /// Prewarm settings for cold-start cache warming
-    pub prewarm: PrewarmSettings,
     /// Patches settings for custom Ortho4XP tile patches
     pub patches: PatchesSettings,
     /// Executor daemon settings for job/task framework
@@ -221,17 +219,6 @@ pub struct ControlPlaneSettings {
     /// On-demand requests wait up to this long before failing.
     /// Default: 30 seconds
     pub semaphore_timeout_secs: u64,
-}
-
-/// Prewarm configuration for cold-start cache warming.
-#[derive(Debug, Clone)]
-pub struct PrewarmSettings {
-    /// Grid rows in DSF tiles (latitude extent).
-    /// Default: 3 (matches ~3° latitude window)
-    pub grid_rows: u32,
-    /// Grid columns in DSF tiles (longitude extent).
-    /// Default: 4 (matches ~3°/cos(lat) longitude window at mid-latitudes)
-    pub grid_cols: u32,
 }
 
 /// Patches configuration for custom Ortho4XP tile patches.

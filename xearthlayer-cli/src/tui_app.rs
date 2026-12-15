@@ -262,13 +262,11 @@ pub fn run_tui(config: TuiAppConfig) -> Result<CancellationToken, CliError> {
 
     // Start prewarm if airport specified
     if let Some(ref icao) = airport_icao {
-        let prewarm_config = orchestrator.config().prewarm.clone();
         match PrewarmOrchestrator::start(
             orchestrator,
             icao,
             xplane_env.as_ref(),
             &aircraft_position,
-            &prewarm_config,
             &runtime_handle,
         ) {
             Ok(result) => {

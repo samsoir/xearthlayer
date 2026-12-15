@@ -105,6 +105,10 @@ pub const DEPRECATED_KEYS: &[&str] = &[
     "prefetch.ground_ring_radius",
     // Removed in #58 - prewarm uses separate grid_rows/grid_cols
     "prewarm.grid_size",
+    // Removed in #508 - prewarm's area is X-Plane's window around the
+    // airport plus a fixed buffer, not a grid of DSF tiles around its tile.
+    "prewarm.grid_rows",
+    "prewarm.grid_cols",
     // Removed in v0.4.7 - never affected I/O concurrency. The executor's disk
     // pool took a flat DEFAULT_DISK_IO_CAPACITY, the profile-aware constructor
     // had no production callers, and the profile-sized StorageConcurrencyLimiter
@@ -824,6 +828,23 @@ type = bing
         assert!(DEPRECATED_KEYS.contains(&"executor.network_concurrent"));
         assert!(DEPRECATED_KEYS.contains(&"executor.cpu_concurrent"));
         assert!(DEPRECATED_KEYS.contains(&"executor.disk_io_concurrent"));
+    }
+
+    /// #508: prewarm's area is computed, so its grid settings are retired,
+    /// and a file that still sets them loads.
+    #[test]
+    fn test_prewarm_grid_keys_are_deprecated_and_still_load() {
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("config.ini");
+        std::fs::write(&config_path, "[prewarm]\ngrid_rows = 6\ngrid_cols = 8\n").unwrap();
+
+        let analysis = analyze_config(&config_path).unwrap();
+        for key in ["prewarm.grid_rows", "prewarm.grid_cols"] {
+            assert!(DEPRECATED_KEYS.contains(&key));
+            assert!(analysis.deprecated_keys.contains(&key.to_string()), "{key}");
+            assert!(!analysis.missing_keys.contains(&key.to_string()), "{key}");
+        }
+        assert!(crate::config::ConfigFile::load_from(&config_path).is_ok());
     }
 
     /// #395: BC1 is the only format, so the setting that chose it is gone.

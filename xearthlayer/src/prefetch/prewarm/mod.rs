@@ -10,23 +10,21 @@
 //! ```text
 //! start_prewarm() (entry point)
 //!     │
-//!     ├─► grid.rs: DSF grid generation
-//!     │     └─ generate_dsf_grid(), DsfGridBounds
+//!     ├─► grid.rs: the area around the airport
+//!     │     └─ prewarm_area(), DsfGridBounds
 //!     │
 //!     ├─► scanner.rs: Terrain file discovery
 //!     │     └─ TerrainScanner trait, FileTerrainScanner
 //!     │
-//!     ├─► context.rs: Job execution with authoritative tracking
-//!     │     └─ PrewarmContext, PrewarmStatus, PrewarmHandle
-//!     │
-//!     └─► config.rs: Configuration types
-//!           └─ PrewarmConfig
+//!     └─► context.rs: Job execution with authoritative tracking
+//!           └─ PrewarmContext, PrewarmStatus, PrewarmHandle
 //! ```
 //!
 //! # Workflow
 //!
-//! 1. Compute an N×N grid of DSF (1°×1°) tiles centered on the target airport
-//! 2. Scan `terrain/` folders to find tiles within the grid bounds
+//! 1. Take the DSF (1°×1°) tiles of X-Plane's window around the airport,
+//!    grown by a buffer (`prewarm_area`, #508)
+//! 2. Scan `terrain/` folders to find tiles within the area's bounds
 //! 3. Start prewarm context (filters memory cache + disk tiles, submits jobs, tracks completion)
 //! 4. Query status via PrewarmHandle
 //!
@@ -35,7 +33,7 @@
 //! ```ignore
 //! // Find tiles to prewarm
 //! let scanner = FileTerrainScanner::new(ortho_index);
-//! let dsf_tiles = generate_dsf_grid(lat, lon, 3, 4);
+//! let dsf_tiles = prewarm_area(lat, lon);
 //! let bounds = DsfGridBounds::from_tiles(&dsf_tiles);
 //! let tiles = scanner.scan(&bounds);
 //!
@@ -56,15 +54,13 @@
 //! }
 //! ```
 
-mod config;
 mod context;
 mod grid;
 mod scanner;
 
 // Public API
-pub use config::PrewarmConfig;
 pub use context::{start_prewarm, PrewarmHandle, PrewarmStatus};
-pub use grid::{generate_dsf_grid, DsfGridBounds};
+pub use grid::{prewarm_area, DsfGridBounds};
 pub use scanner::{FileTerrainScanner, TerrainScanner};
 
 #[cfg(test)]
@@ -72,14 +68,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_module_exports() {
-        // Verify core types are exported
-        let _config = PrewarmConfig::default();
-    }
-
-    #[test]
-    fn test_generate_dsf_grid_exported() {
-        let tiles = generate_dsf_grid(43.0, 1.0, 4, 4);
-        assert_eq!(tiles.len(), 16);
+    fn test_prewarm_area_exported() {
+        assert_eq!(prewarm_area(37.619, -122.375).len(), 30);
     }
 }

@@ -36,13 +36,11 @@ use crate::airport::AirportIndex;
 use crate::executor::MemoryCache;
 use crate::geo_index::GeoIndex;
 use crate::prefetch::{
-    generate_dsf_grid, start_prewarm, DsfGridBounds, FileTerrainScanner, PrewarmHandle,
-    TerrainScanner,
+    prewarm_area, start_prewarm, DsfGridBounds, FileTerrainScanner, PrewarmHandle, TerrainScanner,
 };
 use crate::runtime::PrefetchLane;
 use crate::xplane::XPlaneEnvironment;
 
-use super::orchestrator_config::PrewarmConfig as OrchestratorPrewarmConfig;
 use super::ServiceOrchestrator;
 
 /// Error returned when prewarm fails to start.
@@ -113,7 +111,6 @@ impl PrewarmOrchestrator {
         icao: &str,
         xplane_env: Option<&XPlaneEnvironment>,
         aircraft_position: &SharedAircraftPosition,
-        config: &OrchestratorPrewarmConfig,
         runtime_handle: &Handle,
     ) -> Result<PrewarmStartResult, PrewarmStartError> {
         // Get X-Plane environment for apt.dat lookup
@@ -154,24 +151,20 @@ impl PrewarmOrchestrator {
             );
         }
 
-        // Generate DSF grid and scan for tiles
-        let dsf_tiles = generate_dsf_grid(
-            airport.latitude,
-            airport.longitude,
-            config.grid_rows,
-            config.grid_cols,
-        );
+        // X-Plane's window around the airport plus a buffer (#508), then
+        // the tiles in it
+        let dsf_tiles = prewarm_area(airport.latitude, airport.longitude);
         let bounds = DsfGridBounds::from_tiles(&dsf_tiles);
 
-        tracing::debug!(
+        tracing::info!(
             airport_lat = airport.latitude,
             airport_lon = airport.longitude,
             airport_name = %airport.name,
-            grid_rows = config.grid_rows,
-            grid_cols = config.grid_cols,
             dsf_tiles = dsf_tiles.len(),
+            rows = bounds.max_lat - bounds.min_lat,
+            cols = bounds.max_lon - bounds.min_lon,
             bounds = ?bounds,
-            "Starting tile-based prewarm"
+            "Prewarm area"
         );
 
         // Scan terrain files to find DDS tiles
