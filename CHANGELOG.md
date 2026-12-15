@@ -40,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Prewarm covers everything X-Plane loads at startup** ([#508](https://github.com/samsoir/xearthlayer/issues/508)): `run --airport` prepared a fixed grid of 3 by 4 one-degree areas centred on the airport's own area, always taking the extra column to the west. At KSFO, which sits in the eastern part of its area, X-Plane then loaded a column to the east that prewarm never prepared, and about 520 tiles were downloaded while the simulator waited, with Apple, Bing and GO2 alike. Prewarm now takes X-Plane's scenery window centred on the airport itself (about 3 degrees of latitude by 3.8 of longitude at KSFO) and adds half a degree on every side, so what X-Plane loads at startup is already cached, including what it loads a little beyond its usual window. At KSFO that is 5 by 6 areas instead of 3 by 4; ocean costs nothing. **The `prewarm.grid_rows` and `prewarm.grid_cols` settings are removed**: the area is computed, and `xearthlayer config upgrade` removes the settings from `config.ini`. A file that still sets them loads as before.
 
+#### Textures
+
+- **One "Encoding failed" in the log** ([#446](https://github.com/samsoir/xearthlayer/issues/446)): A tile whose encode failed was logged as "Encoding failed: Encoding failed: ..."; it now reads once.
+
 #### Packages
 
 - **A package cancelled as its download finishes is no longer queued for install** ([#500](https://github.com/samsoir/xearthlayer/issues/500)): if a cancel landed just as a package's last part arrived, the package went to the install queue anyway and reported Cancelled only when the installer reached it, after every install ahead of it. Nothing was installed, but the cancel was late. It now ends as Cancelled at once, its downloaded parts deleted first. This also fixes a test that failed now and then in CI.

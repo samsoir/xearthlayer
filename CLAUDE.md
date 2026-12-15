@@ -35,12 +35,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
    - The panic hook (`panic.rs`) reports and never unmounts (#418): it runs before anyone knows whether a panic will be caught, and nearly all are. A main-thread panic unmounts through `MountManager`'s drop as `run` unwinds; the dashboard's startup thread hands its panic to the main thread (`tui_app.rs` `wait_for_init`). See `docs/dev/fuse-filesystem.md` "Panics and the Mount"
    - Virtual DDS files open with `FOPEN_DIRECT_IO` on Linux so every read reaches the handler. macOS serves them through the kernel page cache (direct I/O crashes X-Plane's `mmap` texture loader under macFUSE), so the FUSE read counters under-report there; nothing functional depends on per-read visibility (#204). See `docs/dev/fuse-filesystem.md`
 
-2. **Tile Generation** (`xearthlayer/src/tile/`)
-   - `TileGenerator` trait with dependency injection
-   - `DefaultTileGenerator` - Download + encode pipeline
-   - `ParallelTileGenerator` - Thread pool with request coalescing
+2. **Tile Generation** (`xearthlayer/src/jobs/`, `xearthlayer/src/tasks/`)
+   - A tile is one `DdsGenerateJob` on an executor lane (item 8): `DownloadChunksTask` downloads its 256 chunks, then `BuildAndCacheDdsTask` assembles them, encodes the tile through the executor's encode port (`TextureEncoderAsync`, implemented on `DdsEncoder`, item 4) and writes it to the cache tiers. Prefetch-lane jobs start with `CachedTileProbeTask`
 
-3. **Download Orchestrator** (`xearthlayer/src/orchestrator/`)
+3. **Download Orchestrator** (`xearthlayer/src/tasks/download_chunks.rs`, `xearthlayer/src/provider/`)
    - Parallel download of 256 chunks (16×16) per tile
    - Configurable concurrency, timeout, and retry logic
    - Failed chunks are not cached (retry on next request); see Cache System for tile-level rules
@@ -61,21 +59,22 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
    - `ImageCompressor` trait for single-level backends:
      - `SoftwareCompressor` — Pure-Rust fallback
      - `IspcCompressor` — SIMD-optimized via Intel ISPC (default)
-   - `dds::compress_level_into(kernel, level, format, out)` (#392, #393): pad one level to whole blocks and compress it into a slice of exactly `level_len` bytes, the one definition of a single-level encode (`compress_level` is the same into its own buffer). Kernels write in place through `ImageCompressor::compress_into` (ISPC via `compress_blocks_into`; the default compresses and copies). `DdsEncoder` allocates the file once at `file_len` and compresses each level into its slice, so an encoded 4096 tile is one 11,184,952-byte allocation with no spare capacity; night lighting's `bc1_levels` does the same with `IspcCompressor`. `DdsEncoder::encode_with_mipmaps` (it panicked with a GPU encoder) is gone. The GPU path still grows its output
+   - `dds::compress_level_into(kernel, level, format, out)` (#392, #393): pad one level to whole blocks and compress it into a slice of exactly `level_len` bytes, the one definition of a single-level encode (`compress_level` is the same into its own buffer). Kernels write in place through `ImageCompressor::compress_into` (ISPC via `compress_blocks_into`; the default compresses and copies). `DdsEncoder` allocates the file once at `file_len` and compresses each level into its slice, so an encoded 4096 tile is one 11,184,952-byte allocation with no spare capacity; night lighting's `bc1_levels` does the same with `IspcCompressor`. `DdsEncoder::encode_with_mipmaps` (it panicked with a GPU encoder) is gone. The GPU worker writes into the same exactly sized file, moved through its request (#423)
    - `MipmapCompressor` trait for full-pipeline backends (GPU):
-     - `GpuEncoderChannel` — Worker-side mipmap streaming, zero-clone channel transfer
+     - `GpuEncoderChannel`: the whole tile goes to the GPU worker in one request, the image moved and never cloned, and the GPU builds and compresses its chain (#424)
+   - `DdsEncoder` (`dds/encoder.rs`, #445) holds `cpu: Arc<dyn ImageCompressor>`, always set (ISPC by default, `SoftwareCompressor` with `texture.compressor = software`, and the GPU backend's fallback), and `gpu: Option<Arc<dyn MipmapCompressor>>` (the GPU channel with `texture.compressor = gpu`); `format()`, `has_gpu()` and `expected_size` (FUSE `st_size`) answer what it was built with. It is the executor's encode port (#446): `TextureEncoderAsync` is implemented on it in `executor/adapters/dds_encoder.rs` (`encode_awaiting` awaited, then `encode_on_cpu` on the task's blocking executor under its CPU permit), and `From<DdsError> for TextureEncodeError` builds the error once. The `texture/` module, `DdsTextureEncoder` and `TextureEncoderAdapter` were deleted in #446
    - `MipmapStream` — Lends one mipmap level at a time through `next_level` (not an `Iterator`), each built in place over the previous one in level 0's buffer (`downsample_box_2x_in_place`, the same bytes as `downsample_box_2x`; truncated, not shrunk, so one buffer is held to the end of the chain). In place because `M_MMAP_THRESHOLD` at 1 MiB made the buffers of levels 1 to 3 (16, 4 and 1 MiB) fresh mappings (`time_the_4096_mip_chain`, noise, with the threshold: 12.90 to 12.93 ms instead of 16.78 to 16.81; real tiles in a benchmark outside the repository: 12.05 to 12.44 ms instead of 14.90 to 15.42 allocating; under glibc's default malloc the noise tile gains at most 0.4 ms, 12.91 to 13.08 against 13.30 to 13.32); `docs/dev/dds-implementation.md` lists the candidates measured and not built
    - `system::encoder_policy` (#203): `EncoderPolicy` chooses the backend from a `HardwareProfile` (the adapters wgpu enumerated). `DefaultEncoderPolicy` honours an explicit `texture.compressor`, warns (log and an amber Status-pane line) when `gpu` is honoured on a host whose only GPU is the one X-Plane renders with (every Apple Silicon Mac, any single-GPU PC), and picks ISPC with no preference; GPU is never auto-selected. The runtime encoder and the wizard's GPU step both go through it, and the profile comes from the one enumeration the GPU path already does (`GpuSelection.host`), never a second one
-   - GPU encoding architecture: `mpsc` channel → dedicated pipeline worker → `Bc1Pipeline`
-   - The worker's BC1 kernel is its own compute shader (#484, `dds/gpu_bc1.rs`, `gpu_bc1.wgsl`): principal-axis fit, one least-squares refit kept only when the block's error falls, the block's 16 texels held in registers; one bind group per level with the tile's resources, one pass per tile. Judged against ISPC by chain PSNR, never by bytes (`tests/gpu_bc1_quality.rs`, at most 0.1 dB below). The worker runs a `Bc1Kernel`: `BlockCompression` (default, `block_compression`'s BC1, what 0.5.1 shipped) or `FitRefine` (that shader), because neither wins on every driver (a 2-CU iGPU: 22.6 vs 11.6 ms with Mesa 25.0.7, 5.1 vs 10.1 ms with 26.2.4); the scheduler's start trial chooses per device (0.5.2), until then nothing but tests selects `FitRefine`. There is no single-level GPU `ImageCompressor` (`WgpuCompressor` was deleted in #384)
+   - GPU encoding architecture: two `mpsc` channels (demand, prefetch) → one dedicated worker thread (`xel-gpu-encoder`) → the mip pass and the BC1 kernel (`Bc1Kernel`)
+   - The worker runs the `Bc1Kernel` it is started with (#484, `dds/gpu_bc1.rs`; `create_encoder` passes `Bc1Kernel::default()`): `BlockCompression` (default, `block_compression`'s BC1, what 0.5.1 shipped) or `FitRefine`, XEarthLayer's own compute shader (`gpu_bc1.wgsl`): principal-axis fit, one least-squares refit kept only when the block's error falls, the block's 16 texels held in registers; one bind group per level with the tile's resources, one pass per tile. Judged against ISPC by chain PSNR, never by bytes (`tests/gpu_bc1_quality.rs`, at most 0.1 dB below). Both are kept because neither wins on every driver (a 2-CU iGPU: 22.6 vs 11.6 ms with Mesa 25.0.7, 5.1 vs 10.1 ms with 26.2.4); the scheduler's start trial chooses per device (0.5.2), until then nothing but tests selects `FitRefine`. There is no single-level GPU `ImageCompressor` (`WgpuCompressor` was deleted in #384)
    - Worker-side tile processing: one channel round-trip per tile, GPU buffer reuse across mipmap levels
-   - `create_gpu_resources()` — the factory for the worker's device and queue (the worker builds its mip and BC1 pipelines from them); returns the selected `GpuAdapter`, which reaches the dashboard's Status pane via `EncoderComponents::gpu_adapter` and `ServiceOrchestrator::gpu_adapter()` (never re-enumerate adapters for display: enumeration can take ~30s)
+   - `create_gpu_resources()`: the factory for the worker's device and queue (the worker builds its mip pipeline and BC1 kernel from them); returns the selected `GpuAdapter`, which `create_encoder` puts in `EncoderBackend::Gpu { adapter, warning, health }` (#447), the `backend` of `EncoderComponents { encoder, prefetch_encoder, backend, gpu_worker }`. The dashboard's Status pane reads that `EncoderBackend` through `ServiceOrchestrator::encoder_backend()` (never re-enumerate adapters for display: enumeration can take ~30s)
    - The process never talks to a display server: `main` calls `system::disown_display()` (removes `DISPLAY` and `WAYLAND_DISPLAY`) before any thread exists (#358). The probe excludes GL (#255), but Mesa's `VK_LAYER_MESA_device_select` and the NVIDIA ICD open the display inside `vkCreateInstance` whatever wgpu asks for, and libxcb writes the server's refusal straight to fd 2, onto the dashboard. XEL selects its own adapter, so the display's answer was never used
    - Nor does it load the Vulkan loader's implicit layers (#397): `main` then calls `system::exclude_implicit_vulkan_layers()`, which sets `VK_LOADER_LAYERS_DISABLE=~implicit~` unless the user already set it. Implicit layers are game overlays and capture tools (MangoHud, enabled system-wide with `MANGOHUD=1`, aborted the process with a double free in its own thread) and the vendors' device-ordering layers, none of which a headless compute process that picks its own adapter needs. Test binaries never run `main`, so `.cargo/config.toml` `[env]` sets the same for every process Cargo runs. Tests of functions that change the process environment live in `tests/process_environment.rs`, a process of their own: C libraries read the environment without a lock, so no unit test may change it
    - GPU worker seam and timing (#419): `spawn_tile_worker` runs the loop (receive, shutdown, `catch_unwind`, drain, reply) around any `TileProcessor`; `WgpuTileProcessor` is the production one, and tests drive the real loop with fake processors, no GPU. Each tile's `GpuTileTiming` (queue wait, upload, submit to poll, mip and BC1 pass times from GPU timestamp queries where the adapter offers them (`gpu_mips`, `gpu_kernel`, `dds/gpu_timestamps.rs`, #476), readback, process) comes back in its `GpuEncodeReply` and goes to `profiling` spans, a debug line per tile and the channel's `GpuEncodeStats` (`dds/gpu_stats.rs`: stage windows, failures, cancels, queue depth raised before the send and lowered after the reply), one per lane, logged as `GPU encode sample` (with `lane`) every 60 s by a task the service builder starts. Log and trace only. Caught panics read through `crate::panic::panic_message`
    - GPU pipeline hardening:
      - `map_async` errors propagated via `std::sync::mpsc` (not silently ignored)
-     - Worker panic recovery via `catch_unwind`
+     - Worker panics caught by the loop's `catch_unwind`: the tile in progress fails, the GPU is failed for the session and every later tile is encoded on ISPC (see GPU failure and fallback below); the worker is not restarted
      - Device loss through `set_device_lost_callback` (wgpu never sends it to `on_uncaptured_error`)
      - Structured tracing on buffer lifecycle and error paths
    - GPU worker lanes, waits and resources (#421, #422, #423): one GPU worker, two channels, one per executor lane (`GpuEncoderChannels`; the prefetch lane's encoder through `RuntimeBuilder::with_prefetch_encoder`, the prefetch channel sized by the prefetch CPU pool); the worker takes demand first and prefetch only when the demand channel is empty (`next_take`), never preempts the tile in progress (a demand tile waits behind at most one prefetch tile), and applies the queue-age valve and the late-tile hand-back to demand only. Encodes await the GPU (`submit_mipmap_chain`) holding the CPU permit but no blocking thread; each request carries its job's cancellation, and a claim (`RequestClaim`, `admit`) decides worker or caller: a tile not started when cancelled is skipped, a started one is finished and cached (#385). The worker keeps its GPU resources across tiles and drops them after a failed tile (`AfterTile`), writes the levels into the exactly sized DDS file moved through the request, blocks when idle (no poll), and runs on thread `xel-gpu-encoder` behind a `GpuWorkerHandle` the service stops at shutdown
@@ -101,7 +100,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
    - Bridge adapters for executor integration (MemoryCacheBridge, DdsDiskCacheBridge, DiskCacheBridge)
    - `run --no-cache` (#400) turns off the disk tiers for the session: `ServiceConfig::disk_cache_enabled` false, `CacheLayer` starts only the memory tier, `executor_disk_caches()` returns `ExecutorDiskCaches::Off` (the executor gets `NullDdsDiskCache`/`NullDiskCache`), no GC daemon, no legacy cleanup, no lit tier, no prefetch (`run.rs` `prefetch_off_reason` decides the session's prefetch from `prefetch.enabled`, `--no-prefetch` and `--no-cache`, and sets `OrchestratorConfig::prefetch.enabled`; `--no-prefetch` used to reach only the banner), and clap refuses `--airport` with it. The memory tier stays: FUSE serving depends on it. The scenery and ortho union index caches are not tiers and still load and save
    - `cache clear` and `cache stats` (`cache::maintenance`: `find_tiers`, `clear_disk_cache`, `disk_cache_stats`, #399) act on the tier directories only, found through `cache::layout`; `tmp/`, the index caches and anything else in `cache.directory` are kept. `clear` refuses while `run` is active or a package operation holds the queue lock (`manager::queue_in_use`)
-   - `cache/integrity`: canonical corruption-handling model shared by every on-disk cache (index cache, scenery index cache, DDS/chunk/lit disk tiers): bounded reads (`length_ceiling`), atomic durable writes (`write_atomic`, which also creates the parent directory), and invariant-3 satisfied per cache: explicit `discard()` on the disk tiers, unconditional overwrite-on-rebuild for the index caches; see `docs/dev/cache-integrity-design.md`
+   - `cache/integrity`: canonical corruption-handling model shared by every on-disk cache (index cache, scenery index cache, DDS/chunk/lit disk tiers): bounded reads (`length_ceiling`), atomic durable writes (`write_atomic`, which also creates the parent directory; the index caches use it, while the disk tiers' writes are atomic but not durable, no `fsync` before the rename, as the design doc records), and invariant-3 satisfied per cache: explicit `discard()` on the disk tiers, unconditional overwrite-on-rebuild for the index caches; see `docs/dev/cache-integrity-design.md`
    - `XEarthLayerService::start()` creates `CacheLayer` with proper metrics ordering
 
 6. **Configuration** (`xearthlayer/src/config/`)
@@ -299,7 +298,7 @@ xearthlayer-cli
             │
             ├─→ geo_index (geospatial reference database)
             ├─→ provider (Bing, Go2, Google - async variants)
-            └─→ texture (DDS encoding)
+            └─→ dds (DDS encoding: DdsEncoder, built by service/builder, used by the executor's encode port)
 ```
 
 ### Coordinate System
@@ -405,8 +404,8 @@ xearthlayer run                     # Mount all packages and start streaming (pr
 xearthlayer run --debug             # Enable debug-level logging for xearthlayer crate
 xearthlayer run --profile           # Enable Chrome Trace profiling (requires --features profiling)
 xearthlayer run --no-prefetch       # Disable prefetch system
+xearthlayer run --no-cache          # Memory cache only: no disk tiers, no prefetch, this session
 xearthlayer run --airport ICAO      # Pre-warm tiles around airport before starting
-xearthlayer download --lat --lon    # Download single tile
 xearthlayer diagnostics             # Show system info, config, and health status
 xearthlayer cache clear|stats       # Cache management
 xearthlayer migrate [layout|status]  # Move between directory layouts (--dry-run supported)
@@ -424,6 +423,11 @@ xearthlayer packages update [reg]   # Update packages
 xearthlayer packages remove <reg>...  # Remove packages (or --all; whole set validated, one prompt)
 xearthlayer packages info <reg>     # Show installed package details
 xearthlayer packages check          # Check for updates
+
+# Tile patches (custom mesh/elevation tiles from airport addons)
+xearthlayer patches list            # List installed patches, in priority order
+xearthlayer patches validate [--name <patch>]  # Validate patch structure
+xearthlayer patches path            # Show the patches directory
 
 # Configuration management
 xearthlayer config path             # Show config file path
@@ -479,6 +483,9 @@ xearthlayer-publish --library <gen> <command>              # Any command in anot
 | `xearthlayer/src/tasks/` | Task implementations (CachedTileProbe, DownloadChunks, BuildAndCacheDds, CacheGcBatch) |
 | `xearthlayer/src/provider/factory.rs` | Provider factories (sync + async) |
 | `xearthlayer/src/dds/layout.rs` | DDS file geometry: every size in a DDS file (#391) |
+| `xearthlayer/src/dds/encoder.rs` | DdsEncoder: the CPU compressor, the optional GPU backend, `expected_size` (#445) |
+| `xearthlayer/src/executor/adapters/dds_encoder.rs` | The executor's encode port, `TextureEncoderAsync`, implemented on DdsEncoder (#446) |
+| `xearthlayer/src/service/builder.rs` | `create_encoder`: `EncoderComponents` and `EncoderBackend` (#447) |
 | `xearthlayer/src/fuse/placeholder.rs` | Magenta placeholder (one BC1 block repeated) and the DDS read gate |
 | `xearthlayer/src/fuse/fuse3/` | Fuse3 async multi-threaded filesystem |
 | `xearthlayer/src/fuse/fuse3/shared.rs` | Shared FUSE traits (FileAttrBuilder, DdsRequestor) |

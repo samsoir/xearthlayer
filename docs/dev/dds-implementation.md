@@ -2,31 +2,80 @@
 
 ## Overview
 
-Successfully implemented complete DDS (DirectX Surface) texture encoding with BC1 compression and mipmap generation, integrated into the CLI for X-Plane compatibility testing. BC1 is the only format XEarthLayer encodes; see [Supported formats](#supported-formats).
+XEarthLayer serves every ortho tile as a DDS (DirectDraw Surface) file: BC1 (DXT1)
+with the full mipmap chain, 11,184,952 bytes for a 4096×4096 tile with its 13
+levels. BC1 is the only format XEarthLayer encodes; see
+[Supported formats](#supported-formats). The default encoder is ISPC
+(`IspcCompressor`); `texture.compressor` selects `software` or `gpu` instead (see
+`docs/configuration.md`, and `gpu-encoding-design.md` for the GPU).
 
-## Implementation Statistics
+## Encoder layers
 
-- **Total Tests**: 161 passing (93 new DDS tests)
-- **Test Coverage**: ~90% for DDS module
-- **Encoding Performance**: 0.21s for 4096×4096 BC1 (well under 1s target)
-- **File Size**: 11,184,952 bytes for a 4096×4096 BC1 tile with the full 13-level mipmap chain
+A tile goes from the build task to a kernel through three layers (#445, #446):
+
+1. **The encode port.** `BuildAndCacheDdsTask` encodes through
+   `TextureEncoderAsync` (`executor/traits.rs`), which `DdsEncoder` implements in
+   `executor/adapters/dds_encoder.rs`. Its `encode` awaits
+   `DdsEncoder::encode_awaiting`, so a GPU encode parks no thread (#422), then runs
+   the CPU work left, `DdsEncoder::encode_on_cpu`, on the task's blocking executor
+   under its CPU permit. A `DdsError` becomes a `TextureEncodeError` once
+   (`From<DdsError>`), so the build task reports a failed encode as
+   `Encoding failed: <the DdsError>`, the prefix once.
+2. **`DdsEncoder`** (`dds/encoder.rs`) holds the format and two backends:
+   `cpu: Arc<dyn ImageCompressor>`, always set (ISPC by default,
+   `SoftwareCompressor` with `texture.compressor = software`), and
+   `gpu: Option<Arc<dyn MipmapCompressor>>`, the GPU channel with
+   `texture.compressor = gpu`, for which `cpu` is the fallback (ISPC, named by the
+   service, #420). It sizes and allocates the file, writes the header, and either
+   compresses each level into its slice with `cpu` or hands the image and the file
+   to `gpu`. `format()`, `has_gpu()` and `expected_size` (FUSE `st_size`) answer
+   what it was built with.
+3. **The kernels.** An `ImageCompressor` compresses one level (`IspcCompressor`,
+   `SoftwareCompressor`); a `MipmapCompressor` takes the whole tile
+   (`GpuEncoderChannel`, see `gpu-encoding-design.md`).
+
+The service builds the encoders in `service/builder.rs` `create_encoder`. Its
+`EncoderComponents` holds the demand lane's encoder, the prefetch lane's (the same
+`Arc` on a CPU backend, the prefetch GPU channel on the GPU, #421), the
+`EncoderBackend` built (`Software`, `Ispc` or `Gpu { adapter, warning, health }`,
+which the dashboard's Status pane reads through
+`ServiceOrchestrator::encoder_backend()`, #447) and the GPU worker's handle, which
+the service stops at shutdown.
+
+`dds::bc1` (#448) holds the BC1 primitives the crate shares: `endpoints` and
+`index` read a block, `unpack` and `pack` take a 565 endpoint to and from its three
+channels, `expand5` and `expand6` widen a channel to 8 bits, and `palette` gives the
+four colours a block's endpoints decode to, with a D3D-exact decoder's arithmetic.
+Tests pin `palette` to `bcdec_rs` for 4,096 endpoint pairs and for every pair of
+values of each channel in each mode. The software encoder chooses its indices
+against `palette`, and night lighting's BC1 repair (`night/generator/bc1_repair.rs`)
+decodes blocks and moves their endpoints with the same functions.
 
 ## Module Structure
 
 ```
 xearthlayer/src/dds/
-├── types.rs        - Core types, errors, DDS header structures
-├── conversion.rs   - RGB565 conversion, color distance, interpolation
-├── layout.rs       - DDS file geometry: header length, block bytes, level, chain and file sizes
-├── header.rs       - DDS header construction and serialization
-├── bc1.rs          - BC1/DXT1 compression (8 bytes per block)
-├── compressor.rs   - ImageCompressor, MipmapCompressor, IspcCompressor, SoftwareCompressor,
-│                     compress_level / compress_level_into (pad one level to whole
-│                     blocks, compress it into a new buffer or a given slice)
-├── gpu_channel.rs  - GpuEncoderChannel (GPU worker)
-├── mipmap.rs       - Mipmap chain generation, box filter in linear light
-├── encoder.rs      - Main DDS encoder API
-└── mod.rs          - Public API exports
+├── types.rs            - DdsFormat, DdsError, DdsHeader
+├── conversion.rs       - RGB565 conversion and the software encoder's colour distance
+├── layout.rs           - DDS file geometry: header length, block bytes, level, chain and file sizes
+├── header.rs           - DDS header construction and serialization
+├── bc1.rs              - BC1 primitives (block fields, 565 endpoints, the D3D-exact palette)
+│                         and the software encoder's block encoder, Bc1Encoder
+├── compressor.rs       - ImageCompressor, MipmapCompressor, ChainOutcome, IspcCompressor,
+│                         SoftwareCompressor, compress_level / compress_level_into (pad one
+│                         level to whole blocks, compress it into a new buffer or a given
+│                         slice), default_compressor, create_gpu_resources
+├── encoder.rs          - DdsEncoder: the CPU compressor, the optional GPU backend, expected_size
+├── mipmap.rs           - MipmapGenerator (box filter in linear light), MipmapStream
+├── gpu_channel.rs      - GpuEncoderChannel, the GPU worker loop, WgpuTileProcessor
+├── gpu_mips.rs/.wgsl   - The GPU mip pass
+├── gpu_bc1.rs/.wgsl    - The GPU BC1 kernels (Bc1Kernel)
+├── gpu_health.rs       - SharedGpuHealth, the GPU's health for the session (#420)
+├── gpu_stats.rs        - GpuEncodeStats, the `GPU encode sample` line
+├── gpu_timestamps.rs   - GPU timestamp queries for the mip and BC1 pass times (#476)
+└── mod.rs              - Public API exports
+
+xearthlayer/src/executor/adapters/dds_encoder.rs - TextureEncoderAsync on DdsEncoder
 ```
 
 ## DDS geometry
@@ -67,9 +116,11 @@ allocated once:
 - Night lighting's `bc1_levels` allocates the lit payload at its exact size and
   compresses each lit level into its slice with `IspcCompressor` named, then
   repairs that slice in place.
-
-The GPU path (`GpuEncoderChannel`, `encode_with_mipmap_compressor`) still grows
-its output from the header and copies it once more; it is not covered by this.
+- The GPU path gets the same file: `DdsEncoder` allocates it at `file_len` with
+  the header written and moves it through the request
+  (`GpuEncodeRequest::output`), and the worker copies the levels' blocks into it
+  (#423). A file of any other length coming back is an error, never a file
+  (`DdsEncoder::backend_file`).
 
 ## Supported formats
 
@@ -87,7 +138,8 @@ point for future formats:
 - `ImageCompressor::compress(image, format)`
 - `ImageCompressor::compress_into(image, format, out)`
 - `compress_level(kernel, level, format)` and `compress_level_into(kernel, level, format, out)`
-- `MipmapCompressor::compress_mipmap_chain(image, format, count)`
+- `MipmapCompressor::compress_mipmap_chain(image, format, count, output)` and
+  `MipmapCompressor::submit_mipmap_chain(image, format, count, output, cancel)`
 - `DdsEncoder::new(format)`
 - `TextureConfig::new(format)`
 
@@ -135,7 +187,8 @@ Adding a format requires:
 - **Color**: Two RGB565 endpoints + 2-bit indices
 - **Alpha**: 1-bit or none
 - **Best For**: Opaque satellite imagery
-- **Performance**: ~10.5 MB for 4096×4096 with 5 mipmaps
+- **Size**: 11,184,952 bytes for a 4096×4096 tile with its 13 levels (see
+  [Mipmap Chain Structure](#mipmap-chain-structure))
 
 ## CLI Integration
 
@@ -143,21 +196,19 @@ The encoder has no command-line options. XEarthLayer always encodes BC1 with the
 mipmap chain; `texture.compressor` chooses the backend (`software`, `ispc` or `gpu`).
 See `docs/configuration.md`.
 
-## Test Results
+## Figures
 
-### Format Validation
-- ✅ BC1/DXT1 format confirmed by `file` command
-- ✅ ImageMagick can read and identify format
-- ✅ Mipmap chain correctly embedded
+Each figure was measured on one machine, as the section it comes from says; they
+are a reference, not a promise.
 
-### Performance Benchmarks
-- **Download**: 2-3 seconds for 256 chunks
-- **BC1 Encoding**: 0.21s for 4096×4096
-- **Total Pipeline**: <3.5 seconds end-to-end
-
-### Size Comparison (4096×4096 with 5 mipmaps)
-- BC1 DDS: ~11 MB
-- JPEG: ~8.8 MB (90% quality)
+- **ISPC encode** of a 4096 tile through `DdsEncoder`, mip chain included, on one
+  thread: about 32 ms on a Ryzen AI 9 HX 370 laptop (2026-11-24 and 2026-11-26),
+  37.5 to 38.2 ms on a Ryzen 7 9800X3D desktop (2026-11-30); see
+  `gpu-encoding-design.md`, "Performance". The mip chain alone takes 11 to 13 ms
+  on the desktop (see [Mipmap Downsample](#mipmap-downsample)).
+- **GPU encode**: `gpu-encoding-design.md`, "Performance".
+- **Assembly** of the 256 chunks into the 4096×4096 image: about 31 ms on a tile
+  of 4:2:0 JPEG chunks (`job-executor-design.md`, `BuildAndCacheDdsTask`).
 
 ## Technical Details
 
@@ -281,65 +332,51 @@ longer holds (the chunk tier has its own budget); `cache
 clear` deletes the chunk tier too.
 
 ### Compression Algorithm
-- **Endpoint Selection**: Bounding box method (min/max per channel)
-- **Color Quantization**: RGB565 format (5-6-5 bits)
-- **Index Generation**: Perceptual color distance with green weighting
-- **Mipmap Filtering**: Box filter (2×2 average in linear light, see [Mipmap Downsample](#mipmap-downsample))
+
+Each backend has its own BC1 kernel; the file around the blocks is the same.
+
+- **ISPC** (`IspcCompressor`, the default): Intel's ISPC Texture Compressor
+  kernel, through `intel_tex_2::bc1::compress_blocks_into`, writing straight into
+  the level's slice.
+- **GPU** (`texture.compressor = gpu`): the worker's `Bc1Kernel`,
+  `block_compression`'s port of the ISPC kernel by default (see
+  `gpu-encoding-design.md`, "The BC1 kernel").
+- **Software** (`SoftwareCompressor`, only with `texture.compressor = software`):
+  `dds::bc1::Bc1Encoder`, one block at a time.
+  - **Endpoint selection**: the bounding box of the block's colours (min and max
+    per channel), each corner truncated to RGB565 (5-6-5 bits), the larger value
+    first so the block is in four-colour mode. Equal endpoints are three-colour
+    mode with every index 0.
+  - **Index generation**: each texel takes the palette entry nearest it, the
+    channel differences weighted 3, 6 and 1 before squaring
+    (`color_distance_squared`), chosen against the colours a D3D-exact decoder
+    shows (`dds::bc1::palette`, #448), not an approximation of them.
+- **Mipmap filtering**, for every backend: a 2×2 box in linear light (see
+  [Mipmap Downsample](#mipmap-downsample)); the GPU builds the same levels byte
+  for byte.
 
 ### File Format Compliance
 - Microsoft DirectDraw Surface specification
 - Compatible with X-Plane texture system
 - Readable by standard DDS tools (GIMP, Paint.NET, ImageMagick)
 
-## Verification Steps
+## Verifying a tile
 
-1. **File Type Check**
-   ```bash
-   file output.dds
-   # Output: Microsoft DirectDraw Surface (DDS): 4096 x 4096, compressed using DXT1
-   ```
+No command writes a DDS file. To look at one, read a tile through the mount
+while `xearthlayer run` is running. Its name is in the package's terrain
+files: `grep BASE_TEX "<Custom Scenery>/zzXEL_ortho/terrain/<name>.ter"` gives
+`../textures/<row>_<col>_<map><zoom>.dds`, such as `94800_47888_BI18.dds`, so the
+tile is `<Custom Scenery>/zzXEL_ortho/textures/94800_47888_BI18.dds`. Reading it
+generates it, as X-Plane's read does; listing it does not.
 
-2. **ImageMagick Inspection**
-   ```bash
-   identify -verbose output.dds
-   # Shows: Format: DDS, Geometry: 4096x4096, Compression: DXT1
-   ```
-
-3. **Hex Dump Verification**
-   ```bash
-   hexdump -C output.dds | head -5
-   # Shows: Magic "DDS ", FourCC "DXT1"
-   ```
-
-## Next Steps
-
-1. **X-Plane Testing**: Copy DDS files to X-Plane Custom Scenery and verify rendering
-2. **Quality Optimization**: Consider implementing PCA-based endpoint selection
-3. **Performance Optimization**: Add SIMD acceleration for block compression
-4. **Advanced Features**: Implement Lanczos filtering for higher quality mipmaps
-5. **FUSE Integration**: Connect DDS encoder to virtual filesystem
-
-## Files Generated
-
-Test script available at `/tmp/test_dds_output.sh` which:
-- Tests the BC1 format
-- Verifies file format with `file` command
-- Compares sizes against expected values
-- Generates sample files for manual inspection
-
-Sample files:
-- `/tmp/sf_bc1.dds` - San Francisco, BC1 format
-- `/tmp/london.jpg` - London, JPEG format (comparison)
-
-## Conclusion
-
-The DDS implementation is **production-ready** with:
-- ✅ Complete BC1 compression
-- ✅ Mipmap generation
-- ✅ CLI integration
-- ✅ 93 comprehensive tests passing
-- ✅ Performance under target (0.21s vs 1s target)
-- ✅ X-Plane compatible format
-- ✅ Verified with multiple tools
-
-Ready to integrate with FUSE filesystem for on-demand texture generation!
+1. **Size**: `ls -l <tile>` shows 11184952 bytes (`EXPECTED_DDS_SIZE`), the size
+   FUSE reports (`DdsEncoder::expected_size`).
+2. **Header**: `head -c 128 <tile> | xxd` shows the magic `DDS ` at byte 0, the
+   height and width (4096, the bytes `00 10 00 00`) at bytes 12 and 16, the level
+   count (13, `0d 00 00 00`) at byte 28 and the FourCC `DXT1` at byte 84.
+3. **Pixels**: copy the tile out of the mount and open the copy in a tool that
+   reads DDS (GIMP, ImageMagick). A wholly magenta tile is the placeholder
+   (`fuse/placeholder.rs`): the tile failed, or took longer than
+   `generation.timeout`. It has the same size and header as a tile, so only the
+   pixels tell it apart. Magenta squares in a tile are chunks that failed to
+   download or to decode (#388).

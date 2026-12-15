@@ -493,9 +493,12 @@ fn extract_block(image: &RgbaImage, block_x: u32, block_y: u32) -> [[u8; 4]; 16]
 
 /// Create the default block compressor for this platform.
 ///
-/// Returns the ISPC compressor, which uses SIMD-optimized encoding.
-/// In the future, this may auto-detect GPU availability and return
-/// a wgpu-based compressor when a suitable GPU is present.
+/// Returns the ISPC compressor, which uses SIMD-optimized encoding. The GPU
+/// is never a default: only `texture.compressor = gpu` selects it
+/// (`DefaultEncoderPolicy`, #203), and it is a [`MipmapCompressor`], not an
+/// [`ImageCompressor`] (#384). Night lighting names [`IspcCompressor`]
+/// rather than taking this default, so its bytes cannot change with it
+/// (#392).
 pub fn default_compressor() -> Arc<dyn ImageCompressor> {
     Arc::new(IspcCompressor)
 }
