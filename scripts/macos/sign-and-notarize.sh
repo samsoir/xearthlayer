@@ -114,7 +114,7 @@ notarize "$work/payload.zip" "$work"
 # them disabled (a hardened CI image, a developer who turned them off) gets a
 # note instead of a vacuous pass.
 
-if spctl --status 2>&1 | grep -q 'assessments enabled'; then
+if grep -q 'assessments enabled' <<<"$(spctl --status 2>&1)"; then
     for bin in "$@"; do
         probe="$work/probe-$(basename "$bin")"
         cp "$bin" "$probe"
