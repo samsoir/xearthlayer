@@ -87,6 +87,7 @@
 //! - Most DDS viewing/editing tools
 
 pub(crate) mod bc1;
+pub(crate) mod chunk_row;
 mod compressor;
 mod conversion;
 mod encoder;
@@ -102,6 +103,10 @@ mod mipmap;
 mod types;
 
 // Public API
+pub use chunk_row::{
+    assemble_canvas, BuiltTile, ChunkRowBuild, ChunkRowHelper, ChunkRowOutcome, ChunkRowSource,
+    CHUNK_ROWS, CHUNK_ROW_LEN, CHUNK_ROW_LEVELS, TILE_PIXELS,
+};
 pub use compressor::{
     compress_level, compress_level_into, create_gpu_resources, default_compressor, ChainOutcome,
     ImageCompressor, IspcCompressor, MipmapCompressor, SoftwareCompressor,

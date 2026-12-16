@@ -496,6 +496,76 @@ mod tests {
         let _ = run.await;
     }
 
+    /// Borrows every idle CPU permit it can and reports how many.
+    struct BorrowWitnessTask(mpsc::UnboundedSender<usize>);
+
+    impl crate::executor::Task for BorrowWitnessTask {
+        fn name(&self) -> &str {
+            "BorrowWitnessTask"
+        }
+        fn resource_type(&self) -> crate::executor::ResourceType {
+            crate::executor::ResourceType::CPU
+        }
+        fn execute<'a>(
+            &'a self,
+            ctx: &'a mut crate::executor::TaskContext,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = crate::executor::TaskResult> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                let _ = self.0.send(ctx.try_borrow_cpu(usize::MAX).len());
+                crate::executor::TaskResult::Success
+            })
+        }
+    }
+
+    struct BorrowWitnessJob(mpsc::UnboundedSender<usize>);
+
+    impl crate::executor::Job for BorrowWitnessJob {
+        fn id(&self) -> crate::executor::JobId {
+            crate::executor::JobId::new("borrow-witness")
+        }
+        fn name(&self) -> &str {
+            "BorrowWitnessJob"
+        }
+        fn error_policy(&self) -> crate::executor::ErrorPolicy {
+            crate::executor::ErrorPolicy::FailFast
+        }
+        fn priority(&self) -> crate::executor::Priority {
+            crate::executor::Priority::ON_DEMAND
+        }
+        fn create_tasks(&self) -> Vec<Box<dyn crate::executor::Task>> {
+            vec![Box::new(BorrowWitnessTask(self.0.clone()))]
+        }
+        fn on_complete(&self, _result: &crate::executor::JobResult) -> crate::executor::JobStatus {
+            crate::executor::JobStatus::Succeeded
+        }
+    }
+
+    /// A dispatched task borrows from its lane's CPU pool (#450): every
+    /// idle permit, which is all but its own on an idle executor.
+    #[tokio::test]
+    async fn a_dispatched_task_borrows_from_its_lanes_cpu_pool() {
+        let (executor, submitter) = JobExecutor::new(ExecutorConfig::default());
+        let pools = Arc::clone(&executor.resource_pools);
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(executor.run(shutdown.clone()));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _job = submitter.submit(BorrowWitnessJob(tx));
+        let borrowed = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            borrowed,
+            pools.capacity(crate::executor::ResourceType::CPU) - 1
+        );
+
+        shutdown.cancel();
+        let _ = run.await;
+    }
+
     /// A job killed through its handle (the FUSE timeout's path) is
     /// cancelled while the executor keeps running.
     #[tokio::test]

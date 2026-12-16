@@ -156,28 +156,41 @@ impl MipmapGenerator {
     /// its levels in a shader with the same filter and tables
     /// (`dds::gpu_mips`, [`Self::FILTER`]).
     pub(crate) fn downsample_box_2x(source: &RgbaImage) -> RgbaImage {
-        let new_width = source.width() / 2;
-        let new_height = source.height() / 2;
-        if new_width == 0 || new_height == 0 {
-            return RgbaImage::new(new_width, new_height);
-        }
+        let mut output = RgbaImage::new(source.width() / 2, source.height() / 2);
+        Self::downsample_box_2x_into(source, &mut output);
+        output
+    }
 
+    /// [`downsample_box_2x`](Self::downsample_box_2x) into `out`, which is
+    /// already the halved size: the same bytes, nothing allocated. For a
+    /// buffer reused across images of one size, as the chunk-row build
+    /// reuses one per level for all 16 chunk rows (#449).
+    ///
+    /// # Panics
+    ///
+    /// If `out` is not `source.width() / 2` x `source.height() / 2`.
+    pub(crate) fn downsample_box_2x_into(source: &RgbaImage, out: &mut RgbaImage) {
+        let (new_width, new_height) = (source.width() / 2, source.height() / 2);
+        assert_eq!(
+            out.dimensions(),
+            (new_width, new_height),
+            "the output must be the source's halved size"
+        );
+        if new_width == 0 || new_height == 0 {
+            return;
+        }
         let src_row = source.width() as usize * CHANNELS;
         let out_row = new_width as usize * CHANNELS;
-        let mut output = vec![0u8; out_row * new_height as usize];
-
+        let out_bytes: &mut [u8] = out;
         // `chunks_exact` drops an odd last source row, as the halved
         // dimensions require.
-        for (out, rows) in output
+        for (out, rows) in out_bytes
             .chunks_exact_mut(out_row)
             .zip(source.as_raw().chunks_exact(2 * src_row))
         {
             let (top, bottom) = rows.split_at(src_row);
             downsample_row(out, top, bottom);
         }
-
-        RgbaImage::from_raw(new_width, new_height, output)
-            .expect("output buffer is sized from the halved dimensions")
     }
 
     /// [`downsample_box_2x`](Self::downsample_box_2x), the same bytes,
@@ -1239,5 +1252,28 @@ mod tests {
         assert_eq!(avg[1], 50);
         assert_eq!(avg[2], 50);
         assert_eq!(avg[3], 255);
+    }
+
+    /// Into a reused buffer, the same bytes as the allocating form (#449).
+    #[test]
+    fn downsample_into_writes_what_downsample_returns() {
+        for (width, height, seed) in [(2, 2, 1), (3, 5, 2), (64, 4, 3), (4096, 256, 4), (7, 1, 5)] {
+            let source = noise(width, height, seed);
+            let mut out = RgbaImage::new(width / 2, height / 2);
+            MipmapGenerator::downsample_box_2x_into(&source, &mut out);
+            assert_eq!(
+                out,
+                MipmapGenerator::downsample_box_2x(&source),
+                "{width}x{height}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "halved size")]
+    fn downsample_into_refuses_an_output_of_another_size() {
+        let source = noise(8, 8, 6);
+        let mut out = RgbaImage::new(8, 8);
+        MipmapGenerator::downsample_box_2x_into(&source, &mut out);
     }
 }

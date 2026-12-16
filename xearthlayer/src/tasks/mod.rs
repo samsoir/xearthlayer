@@ -37,9 +37,10 @@ mod cache_gc_batch;
 mod cached_tile_probe;
 pub(crate) mod chunk_image;
 mod download_chunks;
+mod tile_chunks;
 
 // Primary task types
-pub use build_and_cache_dds::BuildAndCacheDdsTask;
+pub use build_and_cache_dds::{BuildAndCacheDdsTask, DEMAND_BUILD_HELPERS};
 pub use cache_gc_batch::{
     get_deleted_count_from_output, get_freed_bytes_from_output, CacheGcBatchTask,
     OUTPUT_KEY_DELETED_COUNT, OUTPUT_KEY_FREED_BYTES,

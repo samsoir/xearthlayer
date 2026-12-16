@@ -186,6 +186,26 @@ impl Default for ResourcePoolConfig {
 - Prevents resource exhaustion: can't spawn 1000 HTTP requests while encoding is starved
 - Aligns with existing `StorageConcurrencyLimiter` and `CPUConcurrencyLimiter` patterns
 
+**Borrowed CPU permits (#450)**: `TaskContext::try_borrow_cpu(n)` takes up to
+`n` idle permits from the lane's CPU pool with `try_acquire`. It never waits and
+never takes more than the pool holds, so a busy lane lends nothing. Only the
+demand lane's build task borrows (`DEMAND_BUILD_HELPERS` = 4, through
+`with_build_helpers`; the prefetch lane's factory lends none), and only when the
+encoder `uses_build_helpers` (the CPU encoders, not the GPU). A lent permit is a
+real permit, so the dashboard counts it as CPU in use, and the tokio blocking
+pool, capped at one thread per CPU and disk permit plus headroom (#227), has a
+thread for it. `join!` also waits for a helper closure that has not started yet,
+so on a saturated blocking pool a finished tile can wait for a thread to run a
+helper that then finds no row; the wait is bounded by the pool's headroom. A
+helper drops its permit when it finds no chunk row left; releasing a lent permit
+does not wake the dispatch loop, the owning task's completion does, milliseconds
+later. Permits are lent only while idle at the moment of borrowing, so a lent
+permit does not delay a task already queued, but a CPU task queued after the
+loan, or one whose permit is borrowed in the moment between a task finishing and
+the dispatcher handling it, may wait for a lent permit, at most until the
+borrowing build ends. The executor's `shutdown_token` stops the build between
+chunk rows.
+
 ### Relationship Model
 
 ```
@@ -1222,8 +1242,8 @@ impl Task for DownloadChunksTask {
 ### BuildAndCacheDdsTask
 
 ```rust
-/// Task to assemble the chunks into an image, encode it as DDS and cache it.
-pub struct BuildAndCacheDdsTask<E, M, D, X> { /* tile, encoder, caches, executor */ }
+/// Task to build the DDS from the chunks and cache it.
+pub struct BuildAndCacheDdsTask<E, M, D, X> { /* tile, encoder, caches, executor, build_helpers */ }
 
 impl Task for BuildAndCacheDdsTask<..> {
     fn name(&self) -> &str {
@@ -1235,21 +1255,30 @@ impl Task for BuildAndCacheDdsTask<..> {
     }
 
     async fn execute(&self, ctx: &mut TaskContext) -> TaskResult {
-        // Taken, not cloned: the chunk bytes are freed when assembly
-        // returns (#444). This task is never retried.
+        // Taken, not cloned (#444); each chunk row's bodies are freed as it
+        // is decoded (#449). This task is never retried.
         let chunks: ChunkResults = ctx
             .take_output("DownloadChunks", OUTPUT_KEY_CHUNKS)
             .ok_or_else(|| TaskError::missing_input("chunks"))?;
         let all_downloaded = chunks.is_complete();
+        let source = Arc::new(TileChunks::new(chunks));
 
-        // Assembly runs on the blocking pool
-        let assembled = executor.execute_blocking(move || assemble_chunks(chunks)).await?;
+        // Idle CPU permits of the lane, never waited for (#450); only for an
+        // encoder that builds by chunk row (`uses_build_helpers`).
+        let helpers = ctx.try_borrow_cpu(self.build_helpers);
+
+        // The encode port (TextureEncoderAsync on DdsEncoder, #446): the CPU
+        // path decodes and compresses a chunk row at a time, the owner and
+        // the helpers on blocking threads; a GPU encoder is awaited (#422).
+        // The executor's shutdown stops the build between rows; a job's
+        // cancel does not (#385).
+        let build = TileBuild { source, helpers, stop: ctx.shutdown_token().clone() };
+        let dds = encoder.encode_tile(build, ctx.cancellation_token(), executor).await??;
+
         // Complete: every chunk downloaded and decoded to 256x256 (#180, #388)
-        let tile_complete = all_downloaded && assembled.rejected.is_empty();
-        spawn_chunk_discards(assembled.rejected); // off the chunk disk tier
-        // The encode port (TextureEncoderAsync on DdsEncoder, #446): a GPU
-        // encode is awaited, CPU work runs on `executor` (#422)
-        let dds = encoder.encode(assembled.image, ctx.cancellation_token(), executor).await??;
+        let rejected = source.rejected();
+        let tile_complete = all_downloaded && rejected.is_empty();
+        spawn_chunk_discards(rejected); // off the chunk disk tier
 
         // Memory and DDS disk cache writes only for complete tiles
         if tile_complete {
@@ -1272,10 +1301,14 @@ left for the CPU (`encode_on_cpu`: the whole encode on ISPC or software, or an
 image the GPU handed back) on the task's blocking executor, under its CPU
 permit. Nothing sits between the task and the encoder: the `texture/` module and
 its adapter were deleted in #446. See `dds-implementation.md`, "Encoder layers".
+The build task itself calls `encode_tile` (#449): without a GPU the tile is built
+a chunk row at a time (`chunk-row-build-design.md`), with one `encode_canvas`
+assembles the image and `encode` runs as above.
 
-`assemble_chunks` decodes each chunk through `chunk_image::decode_into` into one
-reusable 256 KiB `ChunkPixels` per tile and copies it onto the 4096×4096 canvas
-row by row; a rejected chunk is filled magenta by row (#390). A 3-component
+`TileChunks` decodes each chunk through `chunk_image::decode_into` into one
+reusable 256 KiB `ChunkPixels` per fill and copies it into the build's buffer
+row by row, a chunk row at a time (#449); a rejected chunk is filled magenta by
+row (#390). A 3-component
 YCbCr or 1-component grayscale JPEG, the imagery providers' usual answer, is
 decoded by `zune-jpeg` straight to RGBA, the decoder the `image` crate runs
 for JPEG, with `image`'s options. Anything else goes to `chunk_image::decode`,
@@ -1286,7 +1319,7 @@ convert whole. zune writes whole rows and every row it converts ends in an
 opaque pixel, so the last alpha byte of each row is cleared before decoding and
 must read 255 after; a truncated JPEG (zune fills the rest with 128, alpha
 included) or one ended early by a stray marker (rows left unwritten, holding
-the previous chunk) fails that check. The canvas and the rejected list are
+the previous chunk) fails that check. The pixels and the rejected list are
 therefore byte for byte what `decode` gives, which the tests check on a corpus
 of subsampling modes, progressive, restart and arithmetic JPEGs, damaged
 variants, PNGs and wrong sizes (`xearthlayer/tests/fixtures/chunks/`). On a
@@ -1485,7 +1518,8 @@ before using it for work that must respect admission.
 #[derive(Debug, Clone)]
 pub struct ChunkResults { ... }
 
-// In AssembleImageTask (now BuildAndCacheDdsTask)
+// In AssembleImageTask (now BuildAndCacheDdsTask; until #449 through
+// `assemble_chunks`)
 let chunks = ctx.get_output::<ChunkResults>("DownloadChunks", "chunks")?.clone();
 executor.execute_blocking(move || assemble_chunks(chunks)).await
 ```

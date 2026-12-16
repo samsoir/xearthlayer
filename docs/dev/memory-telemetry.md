@@ -69,7 +69,7 @@ mebibyte", not necessarily "nothing".
 | `heap_free_mb` | `mallinfo2.fordblks` | Free bytes held inside arenas. **This is the retention signal.** |
 | `threads` | `/proc/self/status` `Threads:` | OS thread count. `0` means **not readable on this platform**, not "no threads" — see below. |
 | `tiles_done` | `state.encodes_completed` | Cumulative DDS encodes completed. The load counter: divide by `uptime_s` for tiles/second. |
-| `encodes_active` | `state.encodes_active` | Encodes in flight right now. Each one holds a 4096×4096 RGBA source image (64 MiB) plus its output buffer. Every encode leaves the gauge however it ends (`metrics::EncodeGuard`, #385); before 0.5.1 a cancelled, failed or panicked encode stayed counted, so the gauge crept up after FUSE timeouts. |
+| `encodes_active` | `state.encodes_active` | Encodes in flight right now. On the CPU path each one holds about 16 MiB (16.33 MiB measured: its output file, one chunk row at each of levels 0 to 6 and the level 6 image) plus its tile's downloaded chunk bodies, freed a chunk row at a time (#449; the bodies are not in the measurement); with a GPU it holds the whole 4096×4096 RGBA image (64 MiB) plus its output buffer, about 75 MiB, as before (not measured). A demand build lent CPU permits adds about 6 MiB per helper while they are lent (#450). Every encode leaves the gauge however it ends (`metrics::EncodeGuard`, #385); before 0.5.1 a cancelled, failed or panicked encode stayed counted, so the gauge crept up after FUSE timeouts. |
 | `chunks_ok` | `state.chunks_downloaded` | Cumulative successful chunk downloads. |
 | `chunks_failed` | `state.chunks_failed` | Cumulative failed chunk downloads. A rising count means tiles are being served but not persisted (see issue #180). |
 | `mem_cache_mb` | `state.memory_cache_size_bytes` | Current moka memory cache size. Compare against `cache.memory_size`. |
@@ -344,11 +344,18 @@ Supporting reads:
   invisible to either gauge. If the tokio worker threads are themselves
   starved, the real backlog is larger than the numbers printed — for both
   tiers.
-- **`encodes_active` × 64 MiB is the floor of what encoding costs.** Each
-  in-flight encode holds a 4096×4096 RGBA source image (64 MiB) plus its output
-  buffer. The number should track the CPU resource pool capacity; if it runs
-  materially above that, CPU admission control is not bounding the pipeline and
-  the peak is unbounded with it.
+- **`encodes_active` × 16 MiB is the floor of what CPU encoding costs** (about
+  75 MiB each with `texture.compressor = gpu`). A CPU build (#449) holds its
+  output file (10.67 MiB), one chunk row at each of levels 0 to 6 (5.33 MiB)
+  and the level 6 image: 16.33 MiB measured at the peak, against 74.70 MiB
+  measured for the CPU whole-image encode (the 64 MiB canvas plus the file).
+  The GPU path still holds the canvas and the file, about 75 MiB (not
+  measured). A real build also holds its tile's downloaded JPEG bytes, freed a
+  chunk row at a time (not in either measurement). A demand build lent helpers
+  (#450) adds about 6 MiB each while they are lent. The number should track
+  the CPU resource pool capacity; if it runs materially above that, CPU
+  admission control is not bounding the pipeline and the peak is unbounded
+  with it.
 - **`threads`** climbing toward 512 points at the tokio blocking pool filling
   up. It drives memory two ways: each thread carries a 2 MiB stack (2.21
   MB/thread measured, r = 0.939), and each excursion ratchets the glibc arena

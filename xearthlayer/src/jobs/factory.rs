@@ -121,6 +121,9 @@ where
 
     /// Whether jobs re-check the cache when they start (prefetch lane, #296)
     probe_cache: bool,
+
+    /// Idle CPU permits each job's build may borrow for helpers (#450)
+    build_helpers: usize,
 }
 
 impl<P, E, M, DD, D, X> DefaultDdsJobFactory<P, E, M, DD, D, X>
@@ -153,7 +156,21 @@ where
             executor,
             download_config,
             probe_cache: false,
+            build_helpers: 0,
         }
+    }
+
+    /// Lets every job's build borrow up to `helpers` idle CPU permits of
+    /// its lane (#450). Only the demand lane does.
+    pub fn with_build_helpers(mut self, helpers: usize) -> Self {
+        self.build_helpers = helpers;
+        self
+    }
+
+    /// The helpers each job's build may borrow.
+    #[cfg(test)]
+    pub(crate) fn build_helpers(&self) -> usize {
+        self.build_helpers
     }
 
     /// Makes every job re-check the cache when it starts, so a tile cached
@@ -210,6 +227,7 @@ where
         if let Some(deadline) = deadline {
             job = job.with_deadline(deadline);
         }
+        job = job.with_build_helpers(self.build_helpers);
         if self.probe_cache {
             Box::new(job.with_cache_probe())
         } else {
@@ -364,5 +382,106 @@ mod tests {
 
         let housekeeping_job = factory.create_job(tile, Priority::HOUSEKEEPING, None);
         assert_eq!(housekeeping_job.priority(), Priority::HOUSEKEEPING);
+    }
+
+    // ------------------------------------------------------------------
+    // The build helpers reach the build task (#450)
+    // ------------------------------------------------------------------
+
+    use crate::executor::{
+        encode_canvas, EncodedTile, ExecutorError, ResourcePoolConfig, ResourcePools, TaskContext,
+        TaskOutput, TaskResult, TextureEncodeError, TileBuild,
+    };
+    use crate::jobs::dds_generate::tests::{
+        StubDdsDisk, StubDisk, StubExecutor, StubMemory, StubProvider,
+    };
+    use crate::tasks::chunk_image::test_chunks::jpeg;
+    use std::sync::Mutex;
+    use tokio_util::sync::CancellationToken;
+
+    /// Records how many helpers `encode_tile` was lent, then encodes as the
+    /// default does.
+    struct HelperProbe {
+        lent: Mutex<Option<usize>>,
+    }
+    impl TextureEncoderAsync for HelperProbe {
+        fn encode_blocking(&self, _image: image::RgbaImage) -> Result<Vec<u8>, TextureEncodeError> {
+            Ok(vec![0u8; 128])
+        }
+        fn uses_build_helpers(&self) -> bool {
+            true
+        }
+        async fn encode_tile<X: BlockingExecutor>(
+            self: &Arc<Self>,
+            tile: TileBuild,
+            cancel: &CancellationToken,
+            blocking: &X,
+        ) -> Result<Result<EncodedTile, TextureEncodeError>, ExecutorError> {
+            *self.lent.lock().unwrap() = Some(tile.helpers.len());
+            encode_canvas(self, tile, cancel, blocking).await
+        }
+    }
+
+    /// Runs the build task of a job the factory made (`helpers` as given,
+    /// or the factory's default when `None`) on a lane with eight idle CPU
+    /// permits and returns how many helpers the encoder was lent.
+    async fn helpers_lent_to_a_factory_job(helpers: Option<usize>) -> usize {
+        let probe = Arc::new(HelperProbe {
+            lent: Mutex::new(None),
+        });
+        let mut factory = DefaultDdsJobFactory::with_config(
+            Arc::new(StubProvider),
+            Arc::clone(&probe),
+            Arc::new(StubMemory),
+            Arc::new(StubDdsDisk),
+            Arc::new(StubDisk),
+            Arc::new(StubExecutor),
+            DownloadConfig::default(),
+        );
+        if let Some(helpers) = helpers {
+            factory = factory.with_build_helpers(helpers);
+        }
+        let tile = TileCoord {
+            row: 100,
+            col: 200,
+            zoom: 15,
+        };
+        let job = factory.create_job(tile, Priority::ON_DEMAND, None);
+        let build = job.create_tasks().pop().expect("the build task is last");
+        assert_eq!(build.name(), "BuildAndCacheDds");
+
+        let mut chunks = crate::executor::ChunkResults::new();
+        for row in 0..16u8 {
+            for col in 0..16u8 {
+                chunks.add_success(row, col, jpeg());
+            }
+        }
+        let pools = Arc::new(ResourcePools::new(ResourcePoolConfig::new(1, 1, 8)));
+        let mut ctx = TaskContext::new(
+            crate::executor::JobId::new("factory-test"),
+            CancellationToken::new(),
+        )
+        .with_resource_pools(pools);
+        let mut output = TaskOutput::new();
+        output.set("chunks", chunks);
+        ctx.add_task_output("DownloadChunks".to_string(), output);
+
+        let result = build.execute(&mut ctx).await;
+        assert!(
+            matches!(result, TaskResult::SuccessWithOutput(_)),
+            "got {result:?}"
+        );
+        let lent = probe.lent.lock().unwrap().expect("the build encoded");
+        lent
+    }
+
+    #[tokio::test]
+    async fn a_factory_job_lends_its_build_the_configured_helpers() {
+        assert_eq!(helpers_lent_to_a_factory_job(Some(3)).await, 3);
+        assert_eq!(
+            helpers_lent_to_a_factory_job(None).await,
+            0,
+            "a factory not told to lend lends none (the prefetch lane)"
+        );
     }
 }

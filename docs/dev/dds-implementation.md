@@ -51,6 +51,47 @@ values of each channel in each mode. The software encoder chooses its indices
 against `palette`, and night lighting's BC1 repair (`night/generator/bc1_repair.rs`)
 decodes blocks and moves their endpoints with the same functions.
 
+## Chunk-row build
+
+On the CPU encoders a tile is built one chunk row at a time (#449, #450): the
+design is in [chunk-row-build-design.md](chunk-row-build-design.md), and this
+is its essentials. A chunk row is one row of the tile's 16 by 16 chunks, 4096 x
+256 pixels at level 0 (#449 and #450 call it a band). It is a row and not a
+column because a level's blocks are stored row by row, so a chunk row is one
+contiguous slice of every level; a column's blocks would scatter across the
+whole level.
+
+Each chunk row is filled by a `ChunkRowSource`, compressed into its slice of
+level 0, downsampled (`downsample_box_2x_into`) and compressed into its slice
+of level 1, and so on to level 6 (`CHUNK_ROW_LEVELS`, 7 levels); levels 7 to 12
+are built afterwards from the 64 x 64 level 6, gathered from the 16 chunk rows.
+Nothing reads across a chunk row's edge: the 2x2 box filter pairs source rows
+`2y` and `2y + 1`, and a chunk row's height is even down to level 5, and every
+BC1 block is 4 rows, which a chunk row's height is a multiple of down to level 6.
+The file is therefore byte for byte the whole-image encode's, for either
+compressor, any helper count and any order of rows (tests in `dds/chunk_row.rs`
+against `assemble_canvas` + `DdsEncoder::encode`, and in `tasks/tile_chunks.rs`
+against the chunk corpus of #390). A build holds about 16 MiB (measured peak
+16.33 MiB) against 74.70 MiB measured for the CPU whole-image encode (neither
+includes the tile's downloaded JPEG bytes).
+
+A demand tile's build may borrow idle CPU permits for helper threads
+(`ChunkRowHelper`). A helper builds rows into buffers of its own and sends each
+finished row to the owner, which copies it into place and drains them after
+each row of its own. A stop token ends the owner and every helper between chunk
+rows. The GPU path keeps the whole image (`assemble_canvas`).
+
+```text
+  ChunkRowSource           level 0 (4096x4096)     level 1          ...  level 6 (64x64)
+  fill(chunk_row) --+      +------------------+    +--------+            +--+
+                    |      | chunk row 0      |    | row 0  |            |0 |
+                    +----> | chunk row 1      |    | row 1  |            |1 |
+   4096 x 256 RGBA         | ...              |    | ...    |            |..|  --> levels 7..12
+   per chunk row           | chunk row 15     |    | row 15 |            |15|      (32x32 .. 1x1)
+                           +------------------+    +--------+            +--+
+   each chunk row: fill, compress into level 0's slice, downsample, compress into level 1's, ... level 6
+```
+
 ## Module Structure
 
 ```

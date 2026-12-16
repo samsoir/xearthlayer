@@ -266,7 +266,8 @@ impl RuntimeBuilder {
     /// The demand and prefetch lanes' factories on the cache service's
     /// bridges: each lane's encoder of `(demand, prefetch)` encoders
     /// ([`lane_encoders`](Self::lane_encoders)), and the prefetch lane's own
-    /// HTTP semaphore and cache probe.
+    /// HTTP semaphore and cache probe. Only the demand lane's builds borrow
+    /// idle CPU permits for helper threads (#450).
     fn lane_factories_with_bridges<DD, D>(
         (demand_encoder, prefetch_encoder): (Arc<DdsEncoder>, Arc<DdsEncoder>),
         async_provider: Arc<AsyncProviderType>,
@@ -287,7 +288,8 @@ impl RuntimeBuilder {
             Arc::clone(&dds_disk_bridge),
             Arc::clone(&disk_bridge),
             download_config.clone(),
-        );
+        )
+        .with_build_helpers(crate::tasks::DEMAND_BUILD_HELPERS);
         let prefetch = Self::create_factory_with_bridges(
             async_provider,
             prefetch_encoder,
@@ -383,6 +385,24 @@ mod tests {
             );
             assert_eq!(factory.download_config().max_retries, 7);
         }
+    }
+
+    /// #450: only a demand tile's build is lent idle CPU permits.
+    #[tokio::test]
+    async fn only_the_demand_lane_lends_its_builds_helpers() {
+        let (_service, memory_bridge) = create_test_memory_bridge().await;
+        let encoder = create_test_encoder();
+        let (demand, prefetch) = RuntimeBuilder::lane_factories_with_bridges(
+            (Arc::clone(&encoder), encoder),
+            create_test_provider(),
+            memory_bridge,
+            Arc::new(NullDdsDiskCache),
+            Arc::new(NullDiskCache),
+            &DownloadConfig::default(),
+            &LaneSizing::from_configured_share(DEFAULT_PREFETCH_CAPACITY_SHARE),
+        );
+        assert_eq!(demand.build_helpers(), crate::tasks::DEMAND_BUILD_HELPERS);
+        assert_eq!(prefetch.build_helpers(), 0);
     }
 
     #[test]

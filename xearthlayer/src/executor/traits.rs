@@ -32,11 +32,14 @@
 //! └─────────────────────────────────────────────────────────────┘
 //! ```
 
+use super::resource_pool::ResourcePermit;
 use crate::cache::DiskTier;
+use crate::dds::ChunkRowSource;
 use bytes::Bytes;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 // ============================================================================
@@ -155,6 +158,92 @@ pub trait TextureEncoderAsync: Send + Sync + 'static {
         let encoder = Arc::clone(self);
         blocking.execute_blocking(move || encoder.encode_blocking(image))
     }
+
+    /// Whether [`encode_tile`](Self::encode_tile) puts lent CPU permits to
+    /// work (#450). When `false` the build task borrows none.
+    fn uses_build_helpers(&self) -> bool {
+        false
+    }
+
+    /// Builds a tile from its chunk rows and encodes it (#449). The default
+    /// assembles the whole image and encodes it with
+    /// [`encode`](Self::encode); `DdsEncoder` builds one chunk row at a time
+    /// on the CPU.
+    fn encode_tile<X: BlockingExecutor>(
+        self: &Arc<Self>,
+        tile: TileBuild,
+        cancel: &CancellationToken,
+        blocking: &X,
+    ) -> impl Future<Output = Result<Result<EncodedTile, TextureEncodeError>, ExecutorError>> + Send
+    {
+        encode_canvas(self, tile, cancel, blocking)
+    }
+}
+
+/// What the build task hands the encoder for one tile (#449, #450).
+pub struct TileBuild {
+    /// The tile's chunk rows.
+    pub source: Arc<dyn ChunkRowSource>,
+    /// Idle CPU permits lent to this build, one helper thread each, each
+    /// returned when its helper finds no chunk row left (#450).
+    pub helpers: Vec<ResourcePermit>,
+    /// The executor's shutdown token, the one thing that stops a build
+    /// between chunk rows; a job's cancel lets it finish (#385).
+    pub stop: CancellationToken,
+}
+
+/// An encoded tile and where its time went, each summed over every thread
+/// that worked on it: decoding chunks into chunk rows, and downsampling and
+/// compressing.
+pub struct EncodedTile {
+    pub dds: Vec<u8>,
+    pub decode: Duration,
+    pub encode: Duration,
+}
+
+impl std::fmt::Debug for EncodedTile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncodedTile")
+            .field("dds", &format_args!("{} bytes", self.dds.len()))
+            .field("decode", &self.decode)
+            .field("encode", &self.encode)
+            .finish()
+    }
+}
+
+/// [`TextureEncoderAsync::encode_tile`]'s default: the tile assembled as one
+/// image on `blocking`, then [`TextureEncoderAsync::encode`]. The helpers
+/// are returned at once and the stop token is not read.
+pub(crate) async fn encode_canvas<E, X>(
+    encoder: &Arc<E>,
+    tile: TileBuild,
+    cancel: &CancellationToken,
+    blocking: &X,
+) -> Result<Result<EncodedTile, TextureEncodeError>, ExecutorError>
+where
+    E: TextureEncoderAsync + ?Sized,
+    X: BlockingExecutor,
+{
+    let TileBuild {
+        source,
+        helpers,
+        stop: _,
+    } = tile;
+    drop(helpers);
+    let started = Instant::now();
+    let image = blocking
+        .execute_blocking(move || crate::dds::assemble_canvas(source.as_ref()))
+        .await?;
+    let decode = started.elapsed();
+    let started = Instant::now();
+    Ok(encoder
+        .encode(image, cancel, blocking)
+        .await?
+        .map(|dds| EncodedTile {
+            dds,
+            decode,
+            encode: started.elapsed(),
+        }))
 }
 
 /// Errors from texture encoding.
