@@ -355,8 +355,8 @@ mod inner {
     }
 
     /// Two channels for one worker (#421): the demand channel as `demand`
-    /// says (#475), the prefetch channel holding `prefetch_capacity` (at
-    /// least one), the prefetch lane's CPU pool in the service, as no more
+    /// says (#475, holding at least one request), the prefetch channel
+    /// holding `prefetch_capacity` (at least one), the prefetch lane's CPU pool in the service, as no more
     /// of its tasks can be encoding at once. Returns the handles and the
     /// worker's side.
     pub fn gpu_lanes(
