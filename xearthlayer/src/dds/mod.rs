@@ -87,6 +87,7 @@
 //! - Most DDS viewing/editing tools
 
 pub(crate) mod bc1;
+pub mod calibration;
 pub(crate) mod chunk_row;
 mod compressor;
 mod conversion;
