@@ -2571,6 +2571,42 @@ mod inner {
         Ok(report)
     }
 
+    /// A start trial on `adapter` (#475), on the calling thread, on a
+    /// device of its own: what `xearthlayer diagnostics` reports. By
+    /// adapter, not by name, so two GPUs of one model are each measured.
+    ///
+    /// A trial whose tile ran past the deadline leaves its processor, device
+    /// and queue leaked on purpose (#420): `Queue::drop` waits for idle with
+    /// no timeout, and a hung GPU would pin the caller.
+    ///
+    /// # Errors
+    ///
+    /// No device, or a trial tile that failed.
+    pub fn trial_gpu(adapter: &wgpu::Adapter, trial: &StartTrial) -> Result<TrialReport, DdsError> {
+        let health = SharedGpuHealth::new();
+        let (device, queue) = crate::dds::create_gpu_device(adapter, &health)?;
+        let mut processor = WgpuTileProcessor::new(device, queue, Bc1Kernel::default());
+        let result = run_start_trial(
+            &mut processor,
+            trial,
+            HangRule::default(),
+            &SystemClock,
+            &CancellationToken::new(),
+        );
+        match result {
+            Ok(report) => Ok(report),
+            Err(e) => {
+                if matches!(e, TrialError::Failed { hung: true, .. }) {
+                    std::mem::forget(processor);
+                }
+                Err(DdsError::CompressionFailed(match e {
+                    TrialError::ShutDown => "the trial was stopped".to_string(),
+                    TrialError::Failed { reason, .. } => reason,
+                }))
+            }
+        }
+    }
+
     /// Before the first tile (#475): the start trial, if the unit has one,
     /// then the unit is ready. `Err` ends the loop before any tile.
     fn prepare<P: PipelinedProcessor>(
