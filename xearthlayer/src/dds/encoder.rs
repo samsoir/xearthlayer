@@ -21,6 +21,7 @@
 //! (everything, with no GPU backend; an image the backend handed back),
 //! which [`DdsEncoder::encode_on_cpu`] encodes on a blocking thread.
 
+use crate::dds::chunk_row::{ChunkRowBuild, ChunkRowSource, TILE_PIXELS};
 use crate::dds::compressor::{
     compress_level_into, default_compressor, ChainOutcome, ImageCompressor, MipmapCompressor,
 };
@@ -276,6 +277,31 @@ impl DdsEncoder {
         let (width, height) = image.dimensions();
         let count = self.levels_for(width, height)?;
         self.encode_mipmap_stream(self.cpu.as_ref(), image, width, height, count)
+    }
+
+    /// Starts the chunk-row build (#449) of a 4096 x 4096 tile whose chunk
+    /// rows `source` fills, with the CPU compressor, the GPU backend unused.
+    /// `stop` stops it between chunk rows: the executor's shutdown token,
+    /// never a job's. Run it with [`ChunkRowBuild::run`] on a blocking thread.
+    ///
+    /// # Errors
+    ///
+    /// An unsupported format, before any chunk row is filled.
+    pub fn chunk_row_build(
+        &self,
+        source: Arc<dyn ChunkRowSource>,
+        stop: CancellationToken,
+    ) -> Result<ChunkRowBuild, DdsError> {
+        let count = self.levels_for(TILE_PIXELS, TILE_PIXELS)?;
+        let file = self.file_buffer(TILE_PIXELS, TILE_PIXELS, count);
+        Ok(ChunkRowBuild::new(
+            source,
+            Arc::clone(&self.cpu),
+            self.format,
+            count,
+            file,
+            stop,
+        ))
     }
 
     /// The level count of a `width` x `height` encode, after the checks
