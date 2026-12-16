@@ -39,9 +39,24 @@ enum Slot {
     Gone,
     /// Free, its memory ready to write.
     Free(Arc<dyn UploadTarget>),
-    /// Claimed by a caller of this lane, or taken over by the worker with
-    /// its tile.
-    Held(GpuLane),
+    /// Claimed by a caller of this lane, who holds a [`SlotClaim`].
+    Claimed(GpuLane),
+    /// Taken over by the worker with the tile of a caller of this lane, until
+    /// the worker publishes it again.
+    TakenOver(GpuLane),
+}
+
+impl Slot {
+    /// The state's name: `gone`, `free`, `demand` or `prefetch` (the lane
+    /// holding it, claimed or taken over).
+    fn name(&self) -> &'static str {
+        match self {
+            Slot::Gone => "gone",
+            Slot::Free(_) => "free",
+            Slot::Claimed(GpuLane::Demand) | Slot::TakenOver(GpuLane::Demand) => "demand",
+            Slot::Claimed(GpuLane::Prefetch) | Slot::TakenOver(GpuLane::Prefetch) => "prefetch",
+        }
+    }
 }
 
 /// A caller waiting for a slot, and when it asked.
@@ -59,16 +74,18 @@ impl Table {
     /// prefetch only while no slot is held for prefetch.
     fn allows(&self, lane: GpuLane) -> bool {
         lane == GpuLane::Demand
-            || !self
-                .slots
-                .iter()
-                .any(|s| matches!(s, Slot::Held(GpuLane::Prefetch)))
+            || !self.slots.iter().any(|s| {
+                matches!(
+                    s,
+                    Slot::Claimed(GpuLane::Prefetch) | Slot::TakenOver(GpuLane::Prefetch)
+                )
+            })
     }
 
     /// The first free slot, taken for `lane`, and its memory.
     fn take_free(&mut self, lane: GpuLane) -> Option<(usize, Arc<dyn UploadTarget>)> {
         let index = self.slots.iter().position(|s| matches!(s, Slot::Free(_)))?;
-        match std::mem::replace(&mut self.slots[index], Slot::Held(lane)) {
+        match std::mem::replace(&mut self.slots[index], Slot::Claimed(lane)) {
             Slot::Free(target) => Some((index, target)),
             other => {
                 self.slots[index] = other;
@@ -102,6 +119,9 @@ impl UploadSlots {
     /// A slot for a tile of `lane`, whose caller asked at `asked_at` (the
     /// start of its wait for the GPU): at once when one is free and the lane
     /// allows it, else after the callers before it.
+    ///
+    /// Callers are queued at the future's first poll, so "before it" is by
+    /// arrival, not by `asked_at`: pass `Instant::now()` as `asked_at`.
     ///
     /// # Errors
     ///
@@ -137,15 +157,42 @@ impl UploadSlots {
     }
 
     /// The worker: slot `index` is free, `target` its memory, ready to
-    /// write. After [`close`](Self::close) it stays gone.
+    /// write. Valid for a slot never published or one the worker took over;
+    /// anything else is a protocol violation (a debug assertion). After
+    /// [`close`](Self::close) it stays gone.
+    ///
+    /// # Panics
+    ///
+    /// When `index` is `count` or more.
     pub fn publish(self: &Arc<Self>, index: usize, target: Arc<dyn UploadTarget>) {
         let mut table = self.lock();
+        debug_assert!(
+            matches!(table.slots[index], Slot::Gone | Slot::TakenOver(_)),
+            "upload slot {index} published while {}",
+            table.slots[index].name()
+        );
+        self.make_free(&mut table, index, target);
+    }
+
+    /// A claim dropped unused: its slot is free again.
+    fn release(self: &Arc<Self>, index: usize, target: Arc<dyn UploadTarget>) {
+        let mut table = self.lock();
+        debug_assert!(
+            matches!(table.slots[index], Slot::Claimed(_)),
+            "upload slot {index} released while {}",
+            table.slots[index].name()
+        );
+        self.make_free(&mut table, index, target);
+    }
+
+    /// Slot `index` is free with `target`, or gone after the close.
+    fn make_free(self: &Arc<Self>, table: &mut Table, index: usize, target: Arc<dyn UploadTarget>) {
         if table.closed.is_some() {
             table.slots[index] = Slot::Gone;
             return;
         }
         table.slots[index] = Slot::Free(target);
-        self.serve(&mut table);
+        self.serve(table);
     }
 
     /// Hands free slots to the waiters: the oldest demand caller first, then
@@ -209,16 +256,7 @@ impl UploadSlots {
     /// Each slot as `gone`, `free`, `demand` or `prefetch`, for tests.
     #[cfg(test)]
     pub(crate) fn states(&self) -> Vec<&'static str> {
-        self.lock()
-            .slots
-            .iter()
-            .map(|slot| match slot {
-                Slot::Gone => "gone",
-                Slot::Free(_) => "free",
-                Slot::Held(GpuLane::Demand) => "demand",
-                Slot::Held(GpuLane::Prefetch) => "prefetch",
-            })
-            .collect()
+        self.lock().slots.iter().map(Slot::name).collect()
     }
 }
 
@@ -264,6 +302,14 @@ impl SlotClaim {
     /// worker publishes it again, not freed by this claim.
     pub fn take_over(mut self) -> usize {
         self.target = None;
+        let mut table = self.slots.lock();
+        debug_assert!(
+            matches!(table.slots[self.index], Slot::Claimed(_)),
+            "upload slot {} taken over while {}",
+            self.index,
+            table.slots[self.index].name()
+        );
+        table.slots[self.index] = Slot::TakenOver(self.lane);
         self.index
     }
 }
@@ -271,7 +317,7 @@ impl SlotClaim {
 impl Drop for SlotClaim {
     fn drop(&mut self) {
         if let Some(target) = self.target.take() {
-            self.slots.publish(self.index, target);
+            self.slots.release(self.index, target);
         }
     }
 }
@@ -421,7 +467,13 @@ mod tests {
         let waiting = slots.claim(GpuLane::Demand, Instant::now());
         let mut waiting = Box::pin(waiting);
         assert!((&mut waiting).now_or_never().is_none());
+        let mut prefetch_waiting = Box::pin(slots.claim(GpuLane::Prefetch, Instant::now()));
+        assert!((&mut prefetch_waiting).now_or_never().is_none());
         slots.close("GPU device lost: test");
+        assert_eq!(
+            prefetch_waiting.now_or_never().unwrap().unwrap_err(),
+            "GPU device lost: test"
+        );
         assert_eq!(
             waiting.now_or_never().unwrap().unwrap_err(),
             "GPU device lost: test"
@@ -437,5 +489,125 @@ mod tests {
             vec!["gone", "demand"],
             "a slot freed after the close is gone"
         );
+    }
+
+    /// Catches: a waiter served and then dropped (a cancelled caller) losing
+    /// the slot it was sent.
+    #[test]
+    fn a_waiter_served_and_then_dropped_passes_its_slot_on() {
+        let (slots, _) = two_free();
+        let a = now_claim(&slots, GpuLane::Demand).unwrap();
+        let _b = now_claim(&slots, GpuLane::Demand).unwrap();
+        let mut first = Box::pin(slots.claim(GpuLane::Demand, Instant::now()));
+        assert!((&mut first).now_or_never().is_none());
+        let mut second = Box::pin(slots.claim(GpuLane::Demand, Instant::now()));
+        assert!((&mut second).now_or_never().is_none());
+        drop(a); // serves `first`, which never polls again
+        drop(first);
+        assert_eq!(second.now_or_never().unwrap().unwrap().index(), 0);
+    }
+
+    /// Catches: a served claim carrying the time it was served, not the time
+    /// its caller asked, and a served claim that cannot write.
+    #[test]
+    fn a_served_claim_keeps_its_callers_asked_at_and_writes() {
+        let (slots, targets) = two_free();
+        let a = now_claim(&slots, GpuLane::Demand).unwrap();
+        let _b = now_claim(&slots, GpuLane::Demand).unwrap();
+        let asked_at = Instant::now();
+        let mut waiting = Box::pin(slots.claim(GpuLane::Demand, asked_at));
+        assert!((&mut waiting).now_or_never().is_none());
+        drop(a);
+        let served = waiting.now_or_never().unwrap().unwrap();
+        assert_eq!(served.asked_at(), asked_at);
+        served.write(&RgbaImage::new(3, 1)).unwrap();
+        assert_eq!(targets[0].0.lock().unwrap().len(), 12);
+    }
+
+    /// Catches: the youngest waiter served first (`pop_back`).
+    #[test]
+    fn the_oldest_waiter_of_a_lane_is_served_first() {
+        for lane in GpuLane::ALL {
+            let (slots, _) = two_free();
+            let a = now_claim(&slots, GpuLane::Demand).unwrap();
+            let _b = now_claim(&slots, GpuLane::Demand).unwrap();
+            let mut older = Box::pin(slots.claim(lane, Instant::now()));
+            assert!((&mut older).now_or_never().is_none());
+            let mut younger = Box::pin(slots.claim(lane, Instant::now()));
+            assert!((&mut younger).now_or_never().is_none());
+            drop(a);
+            assert!(
+                (&mut younger).now_or_never().is_none(),
+                "{lane:?}: the younger waits"
+            );
+            assert_eq!(older.now_or_never().unwrap().unwrap().index(), 0);
+        }
+    }
+
+    #[test]
+    fn closing_drops_a_free_slot_and_answers_a_later_claim() {
+        let slots = UploadSlots::new(2);
+        let target = Arc::new(VecTarget::default());
+        slots.publish(0, target.clone());
+        slots.close("stopped");
+        assert_eq!(slots.states(), vec!["gone", "gone"]);
+        assert_eq!(Arc::strong_count(&target), 1, "the free target is released");
+        let later = slots
+            .claim(GpuLane::Demand, Instant::now())
+            .now_or_never()
+            .unwrap();
+        assert_eq!(later.unwrap_err(), "stopped");
+    }
+
+    #[test]
+    fn a_slot_published_after_the_close_stays_gone() {
+        let slots = UploadSlots::new(1);
+        slots.close("stopped");
+        slots.publish(0, Arc::new(VecTarget::default()));
+        assert_eq!(slots.states(), vec!["gone"]);
+    }
+
+    #[test]
+    fn a_taken_over_prefetch_slot_counts_as_held_for_prefetch() {
+        let (slots, _) = two_free();
+        let _index = now_claim(&slots, GpuLane::Prefetch).unwrap().take_over();
+        assert_eq!(slots.states(), vec!["prefetch", "free"]);
+        let mut second = Box::pin(slots.claim(GpuLane::Prefetch, Instant::now()));
+        assert!((&mut second).now_or_never().is_none());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "upload slot 0 published while free")]
+    fn publishing_a_free_slot_is_a_violation() {
+        let (slots, targets) = two_free();
+        slots.publish(0, targets[0].clone());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "upload slot 0 published while demand")]
+    fn publishing_a_claimed_slot_is_a_violation() {
+        let (slots, targets) = two_free();
+        let _claim = now_claim(&slots, GpuLane::Demand).unwrap();
+        slots.publish(0, targets[0].clone());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "upload slot 0 released while free")]
+    fn releasing_a_free_slot_is_a_violation() {
+        let (slots, targets) = two_free();
+        slots.release(0, targets[0].clone());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "upload slot 0 taken over while gone")]
+    fn taking_over_an_unclaimed_slot_is_a_violation() {
+        let (slots, _) = two_free();
+        let claim = now_claim(&slots, GpuLane::Demand).unwrap();
+        slots.lock().slots[0] = Slot::Gone;
+        claim.take_over();
     }
 }
