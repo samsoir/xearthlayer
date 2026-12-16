@@ -30,11 +30,11 @@ use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
-/// Width and height of every chunk, in pixels.
-pub(crate) const CHUNK_PIXELS: u32 = 256;
+pub(crate) use crate::coord::CHUNK_PIXELS;
 
-/// Bytes in one row of a decoded chunk: [`CHUNK_PIXELS`] RGBA pixels.
-pub(crate) const CHUNK_ROW_BYTES: usize = CHUNK_PIXELS as usize * 4;
+/// Bytes in one pixel row of a decoded chunk: [`CHUNK_PIXELS`] RGBA pixels.
+/// Not a chunk row, which is a row of the tile's chunks (#449).
+pub(crate) const CHUNK_PIXEL_ROW_BYTES: usize = CHUNK_PIXELS as usize * 4;
 
 /// The bytes `image` recognises a JPEG by: the start-of-image marker and the
 /// first byte of the next marker.
@@ -85,7 +85,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<RgbaImage, ChunkImageError> {
         .map_err(|e| ChunkImageError::NotAnImage(e.to_string()))
 }
 
-/// One decoded chunk: [`CHUNK_PIXELS`] rows of [`CHUNK_ROW_BYTES`] of RGBA,
+/// One decoded chunk: [`CHUNK_PIXELS`] rows of [`CHUNK_PIXEL_ROW_BYTES`] of RGBA,
 /// written by [`decode_into`].
 ///
 /// Assembly reuses one for every chunk of a tile, so a tile allocates it
@@ -97,13 +97,13 @@ pub(crate) struct ChunkPixels {
 impl ChunkPixels {
     pub(crate) fn new() -> Self {
         Self {
-            rgba: vec![0; CHUNK_ROW_BYTES * CHUNK_PIXELS as usize].into_boxed_slice(),
+            rgba: vec![0; CHUNK_PIXEL_ROW_BYTES * CHUNK_PIXELS as usize].into_boxed_slice(),
         }
     }
 
-    /// The chunk's rows, top to bottom, each [`CHUNK_ROW_BYTES`] long.
+    /// The chunk's rows, top to bottom, each [`CHUNK_PIXEL_ROW_BYTES`] long.
     pub(crate) fn rows(&self) -> std::slice::ChunksExact<'_, u8> {
-        self.rgba.chunks_exact(CHUNK_ROW_BYTES)
+        self.rgba.chunks_exact(CHUNK_PIXEL_ROW_BYTES)
     }
 }
 
@@ -179,13 +179,13 @@ fn decode_jpeg_into(bytes: &[u8], rgba: &mut [u8]) -> bool {
         return false;
     }
 
-    let last_alpha = CHUNK_ROW_BYTES - 1;
-    for row in rgba.chunks_exact_mut(CHUNK_ROW_BYTES) {
+    let last_alpha = CHUNK_PIXEL_ROW_BYTES - 1;
+    for row in rgba.chunks_exact_mut(CHUNK_PIXEL_ROW_BYTES) {
         row[last_alpha] = 0;
     }
     decoder.decode_into(rgba).is_ok()
         && rgba
-            .chunks_exact(CHUNK_ROW_BYTES)
+            .chunks_exact(CHUNK_PIXEL_ROW_BYTES)
             .all(|row| row[last_alpha] == OPAQUE)
 }
 
@@ -936,8 +936,8 @@ mod tests {
 
         let rows: Vec<&[u8]> = pixels.rows().collect();
         assert_eq!(rows.len(), CHUNK_PIXELS as usize);
-        assert!(rows.iter().all(|row| row.len() == CHUNK_ROW_BYTES));
-        assert_eq!(CHUNK_ROW_BYTES, CHUNK_PIXELS as usize * 4);
+        assert!(rows.iter().all(|row| row.len() == CHUNK_PIXEL_ROW_BYTES));
+        assert_eq!(CHUNK_PIXEL_ROW_BYTES, CHUNK_PIXELS as usize * 4);
         let pixel = &rows[128][128 * 4..129 * 4];
         assert_eq!(pixel[3], 255);
     }

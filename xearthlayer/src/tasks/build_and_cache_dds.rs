@@ -17,7 +17,7 @@
 //! Returns the DDS data via `TaskOutput` key "dds_data" (`Vec<u8>`).
 //! Cache write is fire-and-forget (spawned async task).
 
-use super::chunk_image::{self, ChunkPixels, CHUNK_PIXELS, CHUNK_ROW_BYTES};
+use super::chunk_image::{self, ChunkPixels, CHUNK_PIXELS, CHUNK_PIXEL_ROW_BYTES};
 use super::download_chunks::OUTPUT_KEY_CHUNKS;
 use crate::coord::TileCoord;
 use crate::executor::{
@@ -541,10 +541,10 @@ fn fill_magenta(canvas: &mut RgbaImage, x_offset: u32, y_offset: u32) {
 }
 
 /// One chunk row of [`MAGENTA`].
-const MAGENTA_ROW: [u8; CHUNK_ROW_BYTES] = {
-    let mut row = [0; CHUNK_ROW_BYTES];
+const MAGENTA_ROW: [u8; CHUNK_PIXEL_ROW_BYTES] = {
+    let mut row = [0; CHUNK_PIXEL_ROW_BYTES];
     let mut i = 0;
-    while i < CHUNK_ROW_BYTES {
+    while i < CHUNK_PIXEL_ROW_BYTES {
         row[i] = MAGENTA.0[i % BYTES_PER_PIXEL];
         i += 1;
     }
@@ -553,7 +553,7 @@ const MAGENTA_ROW: [u8; CHUNK_ROW_BYTES] = {
 
 /// The [`CHUNK_SIZE`] rows of `canvas` that the chunk whose top left pixel
 /// is at `(x_offset, y_offset)` covers, top to bottom, each
-/// [`CHUNK_ROW_BYTES`] of RGBA.
+/// [`CHUNK_PIXEL_ROW_BYTES`] of RGBA.
 fn chunk_rows_mut(
     canvas: &mut RgbaImage,
     x_offset: u32,
@@ -565,7 +565,7 @@ fn chunk_rows_mut(
     let canvas_bytes: &mut [u8] = canvas;
     canvas_bytes[top * stride..(top + CHUNK_SIZE as usize) * stride]
         .chunks_exact_mut(stride)
-        .map(move |row| &mut row[left..left + CHUNK_ROW_BYTES])
+        .map(move |row| &mut row[left..left + CHUNK_PIXEL_ROW_BYTES])
 }
 
 #[cfg(test)]
