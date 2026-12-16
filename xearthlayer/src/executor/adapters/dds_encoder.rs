@@ -5,11 +5,19 @@
 //! whatever CPU work is left ([`AwaitedEncode::Cpu`]: the whole encode with
 //! a CPU encoder, or an image the GPU handed back) runs on the task's
 //! blocking executor, under its CPU permit.
+//!
+//! `encode_tile` (#449, #450) builds a tile from its chunk rows: on the CPU
+//! by `ChunkRowBuild`, its owner and any lent helpers on blocking threads;
+//! with a GPU backend as one assembled image.
 
-use crate::dds::{AwaitedEncode, DdsEncoder};
-use crate::executor::{BlockingExecutor, ExecutorError, TextureEncodeError, TextureEncoderAsync};
+use crate::dds::{AwaitedEncode, ChunkRowOutcome, DdsEncoder};
+use crate::executor::{
+    encode_canvas, BlockingExecutor, EncodedTile, ExecutorError, TextureEncodeError,
+    TextureEncoderAsync, TileBuild,
+};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 impl TextureEncoderAsync for DdsEncoder {
     fn encode_blocking(&self, image: image::RgbaImage) -> Result<Vec<u8>, TextureEncodeError> {
@@ -41,6 +49,64 @@ impl TextureEncoderAsync for DdsEncoder {
             })
             .await
     }
+
+    fn uses_build_helpers(&self) -> bool {
+        !self.has_gpu()
+    }
+
+    /// With no GPU backend, the chunk-row build (#449): its owner on one
+    /// blocking thread under the task's CPU permit, and one helper per lent
+    /// permit on threads of their own (#450), all driven together because
+    /// the blocking executor starts a closure only when its future is
+    /// polled. With a GPU backend, the whole image, encoded as before.
+    async fn encode_tile<X: BlockingExecutor>(
+        self: &Arc<Self>,
+        tile: TileBuild,
+        cancel: &CancellationToken,
+        blocking: &X,
+    ) -> Result<Result<EncodedTile, TextureEncodeError>, ExecutorError> {
+        if self.has_gpu() {
+            return encode_canvas(self, tile, cancel, blocking).await;
+        }
+        let TileBuild {
+            source,
+            helpers,
+            stop,
+        } = tile;
+        let build = match self.chunk_row_build(source, stop) {
+            Ok(build) => build,
+            Err(e) => return Ok(Err(e.into())),
+        };
+        let helper_runs: Vec<_> = helpers
+            .into_iter()
+            .map(|permit| {
+                let helper = build.helper();
+                blocking.execute_blocking(move || {
+                    // Returned when this helper finds no chunk row left.
+                    let _permit = permit;
+                    helper.run();
+                })
+            })
+            .collect();
+        let owner = blocking.execute_blocking(move || build.run());
+        let (owner, helpers) = futures::join!(owner, futures::future::join_all(helper_runs));
+        for result in helpers {
+            if let Err(e) = result {
+                warn!(error = %e, "A chunk-row helper failed");
+            }
+        }
+        Ok(match owner? {
+            Ok(ChunkRowOutcome::Built(tile)) => Ok(EncodedTile {
+                dds: tile.dds,
+                decode: tile.fill,
+                encode: tile.compress,
+            }),
+            Ok(ChunkRowOutcome::Stopped) => Err(TextureEncodeError::new(
+                "build stopped: the executor is shutting down",
+            )),
+            Err(e) => Err(e.into()),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -51,6 +117,140 @@ mod tests {
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::dds::chunk_row::test_sources::{assert_same_bytes, NoiseSource};
+    use crate::dds::{assemble_canvas, ChunkRowSource};
+    use crate::executor::{ResourcePoolConfig, ResourcePools, ResourceType, TokioExecutor};
+    use std::time::Duration;
+
+    fn tile_build(seed: u32, helpers: Vec<crate::executor::ResourcePermit>) -> TileBuild {
+        TileBuild {
+            source: Arc::new(NoiseSource::new(seed)),
+            helpers,
+            stop: CancellationToken::new(),
+        }
+    }
+
+    fn whole_image(encoder: &DdsEncoder, seed: u32) -> Vec<u8> {
+        encoder
+            .encode(assemble_canvas(&NoiseSource::new(seed)))
+            .unwrap()
+    }
+
+    /// The CPU encoder builds by chunk row, with its helpers on threads of
+    /// their own, and returns every permit it was lent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cpu_encoder_builds_the_tile_by_chunk_row_with_its_helpers() {
+        let encoder = Arc::new(DdsEncoder::new(DdsFormat::BC1));
+        assert!(encoder.uses_build_helpers());
+        let want = whole_image(&encoder, 460);
+        let pools = ResourcePools::new(ResourcePoolConfig::new(1, 1, 8));
+        for helpers in [0, 2, 4] {
+            let permits = (0..helpers)
+                .map(|_| pools.try_acquire(ResourceType::CPU).unwrap())
+                .collect();
+            let tile = encoder
+                .encode_tile(
+                    tile_build(460, permits),
+                    &CancellationToken::new(),
+                    &TokioExecutor::new(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_same_bytes(&tile.dds, &want);
+            assert!(tile.decode > Duration::ZERO && tile.encode > Duration::ZERO);
+            assert_eq!(pools.in_flight(ResourceType::CPU), 0, "{helpers} helpers");
+        }
+    }
+
+    /// With a GPU backend the tile is one image for the GPU; here it hands
+    /// the image back and the fallback encodes it: the same bytes.
+    #[tokio::test]
+    async fn with_a_gpu_backend_the_tile_is_encoded_as_one_image() {
+        let encoder = Arc::new(
+            DdsEncoder::new(DdsFormat::BC1)
+                .with_mipmap_compressor(Arc::new(HandsBack), Arc::new(IspcCompressor)),
+        );
+        assert!(!encoder.uses_build_helpers());
+        let pools = ResourcePools::new(ResourcePoolConfig::new(1, 1, 4));
+        let permits = vec![pools.try_acquire(ResourceType::CPU).unwrap()];
+        let tile = encoder
+            .encode_tile(
+                tile_build(461, permits),
+                &CancellationToken::new(),
+                &CountingExecutor::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_same_bytes(
+            &tile.dds,
+            &whole_image(&DdsEncoder::new(DdsFormat::BC1), 461),
+        );
+        assert_eq!(
+            pools.in_flight(ResourceType::CPU),
+            0,
+            "a lent permit is returned at once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_build_is_an_encode_error() {
+        let encoder = Arc::new(DdsEncoder::new(DdsFormat::BC1));
+        let tile = tile_build(462, Vec::new());
+        tile.stop.cancel();
+        let err = encoder
+            .encode_tile(
+                tile,
+                &CancellationToken::new(),
+                &CountingExecutor::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(err.message.contains("shutting down"), "{}", err.message);
+    }
+
+    /// An encoder with only `encode_blocking` gets the whole image, its
+    /// chunk rows in place.
+    #[tokio::test]
+    async fn the_default_hands_the_encoder_the_assembled_image() {
+        struct FirstTexelOfEachChunkRow;
+        impl TextureEncoderAsync for FirstTexelOfEachChunkRow {
+            fn encode_blocking(
+                &self,
+                image: image::RgbaImage,
+            ) -> Result<Vec<u8>, TextureEncodeError> {
+                Ok((0..16)
+                    .map(|row| image.get_pixel(0, row * 256).0[0])
+                    .collect())
+            }
+        }
+        struct RowNumbers;
+        impl ChunkRowSource for RowNumbers {
+            fn fill(&self, chunk_row: u32, pixels: &mut [u8]) {
+                pixels.fill(chunk_row as u8);
+            }
+        }
+        let encoder = Arc::new(FirstTexelOfEachChunkRow);
+        assert!(!encoder.uses_build_helpers());
+        let tile = TileBuild {
+            source: Arc::new(RowNumbers),
+            helpers: Vec::new(),
+            stop: CancellationToken::new(),
+        };
+        let EncodedTile { dds, .. } = encoder
+            .encode_tile(
+                tile,
+                &CancellationToken::new(),
+                &CountingExecutor::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dds, (0..16).collect::<Vec<u8>>());
+    }
 
     /// A failing backend's error reads with one prefix once the build task
     /// formats it (#446: it read "Encoding failed: Encoding failed: ...").

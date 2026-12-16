@@ -196,10 +196,11 @@ pub use lane_sizing::{
 };
 
 // Core traits (decoupled from pipeline module)
+pub(crate) use traits::encode_canvas;
 pub use traits::{
     BlockingExecutor, ChunkDownloadError, ChunkProvider, ConcurrentResults, ConcurrentRunner,
-    DdsDiskCache, DdsDiskCacheChecker, DiskCache, ExecutorError, MemoryCache, TextureEncodeError,
-    TextureEncoderAsync, Timer, TokioExecutor,
+    DdsDiskCache, DdsDiskCacheChecker, DiskCache, EncodedTile, ExecutorError, MemoryCache,
+    TextureEncodeError, TextureEncoderAsync, TileBuild, Timer, TokioExecutor,
 };
 
 // Chunk results (for download/assemble stages)
