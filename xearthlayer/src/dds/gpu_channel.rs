@@ -2029,7 +2029,7 @@ mod inner {
             &health,
             rule,
             &*clock,
-            &unit.load,
+            &unit,
         );
         tracing::info!(?end, "GPU pipeline worker shutting down");
         match end.ending() {
@@ -2052,7 +2052,7 @@ mod inner {
         health: &SharedGpuHealth,
         rule: HangRule,
         clock: &dyn Clock,
-        load: &GpuUnitLoad,
+        unit: &UnitWorker,
     ) -> LoopEnd {
         Serving {
             processor,
@@ -2065,7 +2065,9 @@ mod inner {
             begun: std::collections::VecDeque::new(),
             last_finished: None,
             lanes: Vec::new(),
-            load,
+            load: &unit.load,
+            #[cfg(test)]
+            idles: &unit.idles,
             backlogged: false,
         }
         .run()
@@ -2110,6 +2112,9 @@ mod inner {
         lanes: Vec<GpuLane>,
         /// The unit's load, published as tiles begin and finish (#475).
         load: &'a GpuUnitLoad,
+        /// Tests only: counts the times the worker went idle.
+        #[cfg(test)]
+        idles: &'a std::sync::atomic::AtomicUsize,
         /// Whether, at the last finish, the worker had more work: the next
         /// finish is then a period sample (`P`). Cleared when the worker
         /// goes idle: work that never started (its caller left, its job was
@@ -2145,6 +2150,10 @@ mod inner {
                             // An idle worker has no backlog: the wait
                             // below must not end up in a period (#475).
                             self.backlogged = false;
+                            // Tests only: the signal that the clear above
+                            // has run, for tests that must act after it.
+                            #[cfg(test)]
+                            self.idles.fetch_add(1, Ordering::SeqCst);
                             match wait_for_work(self.queues, self.shutdown, self.health) {
                                 Woken::Request(lane, request) => (lane, request),
                                 // A shutdown, a failure or a lane closed: the
@@ -2521,12 +2530,12 @@ mod inner {
             let msg = crate::panic::panic_message(panic_info);
             let message = format!("GPU worker panicked: {msg}");
             self.health.fail(message.clone());
-            // The image was inside the processor: this tile is lost.
-            let _ = response.send(GpuEncodeReply::failed(message, timing));
             let reason = self.health.failure().unwrap_or_default().to_string();
             // Nothing is in flight before any caller hears (#475).
             let handed = std::mem::take(&mut self.begun);
             self.load.set_in_flight(0, self.clock.now());
+            // The image was inside the processor: this tile is lost.
+            let _ = response.send(GpuEncodeReply::failed(message, timing));
             for begun in handed {
                 let _ = begun.response.send(GpuEncodeReply::Returned {
                     image: begun.image,
@@ -2899,6 +2908,10 @@ mod inner {
         pub load: Arc<GpuUnitLoad>,
         /// The unit's name in the log.
         pub device: String,
+        /// Tests only: how many times the worker has gone idle, counted
+        /// once it has cleared its backlog and before it waits.
+        #[cfg(test)]
+        pub idles: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl UnitWorker {
@@ -2908,6 +2921,8 @@ mod inner {
             Self {
                 load: Arc::new(GpuUnitLoad::new()),
                 device: "GPU".to_string(),
+                #[cfg(test)]
+                idles: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }
         }
     }
@@ -4527,13 +4542,11 @@ mod tests {
 
     /// A request with a reservation on `load`, queued on `tx`.
     fn reserved(
-        tx: &mpsc::Sender<GpuEncodeRequest>,
         clock: &FakeClock,
         load: &Arc<GpuUnitLoad>,
         width: u32,
     ) -> (GpuEncodeRequest, oneshot::Receiver<GpuEncodeReply>) {
         let (req, reply) = request(clock, width);
-        let _ = tx;
         (req.with_reservation(load.reserve(GpuLane::Demand)), reply)
     }
 
@@ -4553,13 +4566,26 @@ mod tests {
         let r2 = r2.with_reservation(load.reserve(GpuLane::Demand));
         tx.try_send(r1).unwrap();
         tx.try_send(r2).unwrap();
-        let worker = spawn_for_unit(processor, rx, SharedGpuHealth::new(), &clock, &load);
+        let idles = Arc::new(AtomicUsize::new(0));
+        let worker = try_spawn_unit_worker(
+            processor,
+            rx,
+            CancellationToken::new(),
+            SharedGpuHealth::new(),
+            RULE,
+            clock.shared(),
+            UnitWorker {
+                load: Arc::clone(&load),
+                idles: Arc::clone(&idles),
+                ..UnitWorker::detached()
+            },
+        )
+        .expect("the OS starts the GPU worker's thread");
         drop(open);
         processed(reply_of(reply1).await).0.unwrap();
-        waits_for("the worker is idle once more", || {
-            load.waiting(GpuLane::Demand) == 0
-        })
-        .await;
+        // The worker counts an idle only after it has run its clear, so
+        // R3 below can never be taken before it.
+        waits_for("the worker goes idle", || idles.load(Ordering::SeqCst) == 1).await;
         clock.advance(Duration::from_secs(1));
         processed(reply_of(one(&tx, &clock, 12)).await).0.unwrap();
         assert_eq!(load.period.get(), None, "an idle second is no period");
@@ -4603,7 +4629,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
         let mut replies = Vec::new();
         for width in [4, 8, 12] {
-            let (req, reply) = reserved(&tx, &clock, &load, width);
+            let (req, reply) = reserved(&clock, &load, width);
             tx.try_send(req).unwrap();
             replies.push(reply);
         }
