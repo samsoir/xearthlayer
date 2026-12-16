@@ -92,6 +92,7 @@ mod inner {
     use tokio_util::sync::CancellationToken;
 
     use crate::dds::compressor::{ChainOutcome, MipmapCompressor};
+    use crate::dds::compute::{GpuUnitLoad, Reservation};
     use crate::dds::gpu_bc1::{Bc1Encoder, Bc1Kernel};
     use crate::dds::gpu_health::SharedGpuHealth;
     use crate::dds::gpu_mips::{
@@ -573,6 +574,11 @@ mod inner {
         pub cancel: CancellationToken,
         /// Whether the worker started the tile or its caller left (#422).
         pub claim: RequestClaim,
+        /// The tile's place in its GPU unit's count of tiles routed and not
+        /// yet taken (#475): dropped once the worker has the tile in flight,
+        /// or before its caller is answered on any other path. `None` outside
+        /// the scheduler.
+        pub reservation: Option<Reservation>,
         /// One-shot channel for returning the compressed data (or error).
         pub response: oneshot::Sender<GpuEncodeReply>,
     }
@@ -598,10 +604,31 @@ mod inner {
                 output,
                 cancel,
                 claim: RequestClaim::default(),
+                reservation: None,
                 response,
             };
             (request, reply)
         }
+
+        /// The same request, counted in its unit's waiting tiles until the
+        /// worker takes it (#475).
+        pub fn with_reservation(mut self, reservation: Reservation) -> Self {
+            self.reservation = Some(reservation);
+            self
+        }
+
+        /// Gives up the request's places (#475): it stops counting as
+        /// waiting before its caller hears of it.
+        fn release_places(&mut self) {
+            self.reservation = None;
+        }
+    }
+
+    /// What a scheduled tile carries to its GPU besides its image (#475).
+    #[derive(Default)]
+    pub struct RequestExtras {
+        /// Its place in the unit's waiting tiles.
+        pub reservation: Option<Reservation>,
     }
 
     /// Who has a queued request (#422): the worker, once it starts the tile,
@@ -951,6 +978,30 @@ mod inner {
             &self.stats
         }
 
+        /// Sends one scheduled tile (#475): what
+        /// [`submit_mipmap_chain`](MipmapCompressor::submit_mipmap_chain)
+        /// does, with `extras` carried to the worker.
+        pub async fn submit_tile(
+            &self,
+            image: RgbaImage,
+            format: DdsFormat,
+            mipmap_count: usize,
+            output: Vec<u8>,
+            cancel: CancellationToken,
+            extras: RequestExtras,
+        ) -> Result<ChainOutcome, DdsError> {
+            let span = tracing::debug_span!(
+                target: "profiling",
+                "gpu_encode",
+                width = image.width(),
+                height = image.height(),
+                levels = mipmap_count,
+            );
+            self.encode_chain(image, format, mipmap_count, output, cancel, extras)
+                .instrument(span)
+                .await
+        }
+
         /// Sends one tile to the worker and awaits its answer (#422): the
         /// one implementation behind both forms of [`MipmapCompressor`].
         async fn encode_chain(
@@ -960,6 +1011,7 @@ mod inner {
             mipmap_count: usize,
             output: Vec<u8>,
             cancel: CancellationToken,
+            extras: RequestExtras,
         ) -> Result<ChainOutcome, DdsError> {
             // Refused on the caller's side: the worker never sees it.
             format.ensure_supported()?;
@@ -975,8 +1027,9 @@ mod inner {
             // until the reply, the failure or the caller's leaving.
             let in_channel = self.stats.enter();
             let sent_at = self.clock.now();
-            let (request, mut resp_rx) =
+            let (mut request, mut resp_rx) =
                 GpuEncodeRequest::new(image, format, mipmap_count, output, sent_at, cancel.clone());
+            request.reservation = extras.reservation;
             let claim = request.claim.clone();
 
             // The reply wait, once the request is in the channel.
@@ -1177,8 +1230,15 @@ mod inner {
                 levels = mipmap_count,
             );
             Box::pin(
-                self.encode_chain(image, format, mipmap_count, output, cancel)
-                    .instrument(span),
+                self.encode_chain(
+                    image,
+                    format,
+                    mipmap_count,
+                    output,
+                    cancel,
+                    RequestExtras::default(),
+                )
+                .instrument(span),
             )
         }
 
@@ -1954,7 +2014,10 @@ mod inner {
         health: SharedGpuHealth,
         rule: HangRule,
         clock: SharedClock,
+        unit: UnitWorker,
     ) {
+        // No start trial yet: a unit is ready as its worker starts.
+        unit.load.mark_ready();
         let end = serve(
             &mut processor,
             &mut queues,
@@ -1962,6 +2025,7 @@ mod inner {
             &health,
             rule,
             &*clock,
+            &unit.load,
         );
         tracing::info!(?end, "GPU pipeline worker shutting down");
         match end.ending() {
@@ -1984,6 +2048,7 @@ mod inner {
         health: &SharedGpuHealth,
         rule: HangRule,
         clock: &dyn Clock,
+        load: &GpuUnitLoad,
     ) -> LoopEnd {
         Serving {
             processor,
@@ -1996,6 +2061,8 @@ mod inner {
             begun: std::collections::VecDeque::new(),
             last_finished: None,
             lanes: Vec::new(),
+            load,
+            backlogged: false,
         }
         .run()
     }
@@ -2037,6 +2104,11 @@ mod inner {
         /// The lanes of `begun`, oldest first, for `next_begin`: kept so
         /// the begin loop does not allocate on every pass.
         lanes: Vec<GpuLane>,
+        /// The unit's load, published as tiles begin and finish (#475).
+        load: &'a GpuUnitLoad,
+        /// Whether, at the last finish, the worker had more work: the next
+        /// finish is then a period sample (`P`).
+        backlogged: bool,
     }
 
     impl<P: PipelinedProcessor> Serving<'_, P> {
@@ -2045,7 +2117,8 @@ mod inner {
                 if self.begun.is_empty() {
                     if self.shutdown.is_cancelled() {
                         tracing::info!("GPU pipeline worker: shutdown signal received");
-                        let failed = self.queues.drain(|request| {
+                        let failed = self.queues.drain(|mut request| {
+                            request.release_places();
                             let _ = request
                                 .response
                                 .send(GpuEncodeReply::failed(SHUT_DOWN, GpuTileTiming::default()));
@@ -2119,7 +2192,9 @@ mod inner {
 
         /// Admits a request the worker took ([`admit`]) and, if it starts,
         /// begins it. `Err` ends the loop: the processor panicked.
-        fn start(&mut self, lane: GpuLane, request: GpuEncodeRequest) -> Result<(), LoopEnd> {
+        fn start(&mut self, lane: GpuLane, mut request: GpuEncodeRequest) -> Result<(), LoopEnd> {
+            // The tile counts as waiting until it is in flight (#475).
+            let reservation = request.reservation.take();
             let taken = self.clock.now();
             let queue_wait = taken.saturating_duration_since(request.sent_at);
             match admit(
@@ -2133,6 +2208,7 @@ mod inner {
                 // A cancelled job's tile is not paid for yet: skipped, not
                 // encoded (#422).
                 Admission::Skip => {
+                    drop(reservation);
                     tracing::debug!(
                         lane = lane.name(),
                         "GPU worker skipped a tile whose job was cancelled"
@@ -2141,6 +2217,7 @@ mod inner {
                     return Ok(());
                 }
                 Admission::CallerLeft => {
+                    drop(reservation);
                     tracing::debug!(
                         lane = lane.name(),
                         "GPU worker skipped a tile whose caller left"
@@ -2151,6 +2228,7 @@ mod inner {
                 // has no deadline and waits for the GPU (#421). Not a miss:
                 // the GPU never saw it.
                 Admission::HandBack => {
+                    drop(reservation);
                     let waited_ms = queue_wait.as_millis() as u64;
                     tracing::debug!(
                         waited_ms,
@@ -2175,6 +2253,7 @@ mod inner {
                 output,
                 cancel: _,
                 claim: _,
+                reservation: _,
                 response,
             } = request;
             let mut timing = GpuTileTiming {
@@ -2230,6 +2309,8 @@ mod inner {
                 Ok(tile) => tile,
                 Err(panic_info) => {
                     timing.process = self.clock.now().saturating_duration_since(taken);
+                    // Counted out before the caller is answered (#475).
+                    drop(reservation);
                     return Err(self.panicked(panic_info.as_ref(), response, timing));
                 }
             };
@@ -2243,6 +2324,9 @@ mod inner {
                 tile,
                 span,
             });
+            self.load.set_in_flight(self.begun.len(), taken);
+            // In flight now, so no longer waiting (#475).
+            drop(reservation);
             Ok(())
         }
 
@@ -2276,7 +2360,7 @@ mod inner {
                 })),
             });
             let finished_at = self.clock.now();
-            self.last_finished = Some(finished_at);
+            let previous_finish = self.last_finished.replace(finished_at);
             timing.process = finished_at.saturating_duration_since(taken);
             // What the tile is judged by: its own time as the oldest tile.
             let took = finished_at.saturating_duration_since(from);
@@ -2296,6 +2380,7 @@ mod inner {
                     return Err(self.panicked(panic_info.as_ref(), response, timing))
                 }
             };
+            self.publish_finish(lane, &timing, result.is_ok(), finished_at, previous_finish);
 
             let error = result.as_ref().err().map(ToString::to_string);
             let verdict = self.misses.judge(self.rule, took, error);
@@ -2347,6 +2432,36 @@ mod inner {
             Ok(())
         }
 
+        /// A finished tile, published to the unit's load (#475): tiles in
+        /// flight; for a tile that succeeded, its time by lane, `L` when it
+        /// was begun with nothing in flight, and `P` when the worker had more
+        /// work at the previous finish.
+        fn publish_finish(
+            &mut self,
+            lane: GpuLane,
+            timing: &GpuTileTiming,
+            ok: bool,
+            finished_at: Instant,
+            previous: Option<Instant>,
+        ) {
+            self.load.set_in_flight(self.begun.len(), finished_at);
+            if ok {
+                self.load.record_tile(lane, timing.process);
+                if !timing.overlapped {
+                    self.load.latency.record(timing.process);
+                }
+                if let (true, Some(previous)) = (self.backlogged, previous) {
+                    self.load
+                        .period
+                        .record(finished_at.saturating_duration_since(previous));
+                }
+            }
+            self.backlogged = ok
+                && (!self.begun.is_empty()
+                    || state(&self.queues.demand) == QueueState::Ready
+                    || state(&self.queues.prefetch) == QueueState::Ready);
+        }
+
         /// Abandons the begun tiles of the lanes `which` selects and hands
         /// their images back, oldest first; the others stay begun.
         fn abandon_begun(&mut self, reason: &str, which: impl Fn(GpuLane) -> bool) {
@@ -2370,6 +2485,7 @@ mod inner {
                 });
             }
             self.begun = kept;
+            self.load.set_in_flight(self.begun.len(), self.clock.now());
         }
 
         /// The processor panicked in a tile's `begin` or `finish`: that tile
@@ -2395,6 +2511,7 @@ mod inner {
                     reason: reason.clone(),
                 });
             }
+            self.load.set_in_flight(0, self.clock.now());
             hand_back_all(self.queues, &reason);
             LoopEnd::Panicked
         }
@@ -2546,8 +2663,10 @@ mod inner {
         }
     }
 
-    /// Answers `request` with its own image, untouched.
-    fn hand_back(request: GpuEncodeRequest, reason: &str) {
+    /// Answers `request` with its own image, untouched; its places go
+    /// before its caller hears (#475).
+    fn hand_back(mut request: GpuEncodeRequest, reason: &str) {
+        request.release_places();
         let _ = request.response.send(GpuEncodeReply::Returned {
             image: request.image,
             reason: reason.to_string(),
@@ -2753,6 +2872,25 @@ mod inner {
         )
     }
 
+    /// What a GPU unit's worker shares with the scheduler (#475).
+    pub struct UnitWorker {
+        /// The unit's load: tiles waiting and in flight, `L`, `P`, busy time.
+        pub load: Arc<GpuUnitLoad>,
+        /// The unit's name in the log.
+        pub device: String,
+    }
+
+    impl UnitWorker {
+        /// A worker no scheduler reads, with a load of its own: what the
+        /// spawn functions without a unit give the loop.
+        pub fn detached() -> Self {
+            Self {
+                load: Arc::new(GpuUnitLoad::new()),
+                device: "GPU".to_string(),
+            }
+        }
+    }
+
     /// [`try_spawn_tile_worker`] on `clock`: the loop measures each
     /// request's queue wait from its `sent_at` and each tile's time on it,
     /// and gives the processor its deadline on it. The requests' senders
@@ -2770,6 +2908,32 @@ mod inner {
         rule: HangRule,
         clock: SharedClock,
     ) -> std::io::Result<GpuWorkerHandle> {
+        try_spawn_unit_worker(
+            processor,
+            queues,
+            shutdown,
+            health,
+            rule,
+            clock,
+            UnitWorker::detached(),
+        )
+    }
+
+    /// [`try_spawn_tile_worker_with_clock`] for a GPU unit (#475): the loop
+    /// publishes its load to `unit` as it begins and finishes tiles.
+    ///
+    /// # Errors
+    ///
+    /// The OS refused a thread.
+    pub fn try_spawn_unit_worker<P: PipelinedProcessor + 'static>(
+        processor: P,
+        queues: impl Into<WorkerQueues>,
+        shutdown: CancellationToken,
+        health: SharedGpuHealth,
+        rule: HangRule,
+        clock: SharedClock,
+        unit: UnitWorker,
+    ) -> std::io::Result<GpuWorkerHandle> {
         let queues = queues.into();
         let ended = Arc::new(Ended::default());
         let guard = EndGuard(Arc::clone(&ended));
@@ -2778,7 +2942,7 @@ mod inner {
             .name(WORKER_THREAD.to_string())
             .spawn(move || {
                 let _ended = guard;
-                run_worker_loop(processor, queues, shutdown, health, rule, clock)
+                run_worker_loop(processor, queues, shutdown, health, rule, clock, unit)
             })?;
         Ok(GpuWorkerHandle {
             thread: Some(thread),
@@ -2896,6 +3060,7 @@ mod tests {
     use super::*;
     use crate::dds::compressor::tests::varied;
     use crate::dds::compressor::{ChainOutcome, MipmapCompressor};
+    use crate::dds::compute::{GpuUnitLoad, Reservation};
     use crate::dds::gpu_bc1::{Bc1Encoder, Bc1Kernel};
     use crate::dds::gpu_health::{device_lost, GpuHealth, SharedGpuHealth};
     use crate::dds::gpu_stats::GpuEncodeStats;
@@ -3579,6 +3744,7 @@ mod tests {
             health,
             RULE,
             clock.shared(),
+            UnitWorker::detached(),
         )
     }
 
@@ -4154,6 +4320,188 @@ mod tests {
     fn the_lanes_are_named_in_the_log() {
         assert_eq!(GpuLane::Demand.name(), "demand");
         assert_eq!(GpuLane::Prefetch.name(), "prefetch");
+    }
+
+    // =========================================================================
+    // A unit's load, as the worker publishes it (#475)
+    // =========================================================================
+
+    /// Tiles that take the given times on `clock`, in order, then 1 ms each.
+    fn timed_tiles(clock: &FakeClock, times: &[u64]) -> impl TileProcessor {
+        let clock = clock.clone();
+        let mut times: std::collections::VecDeque<u64> = times.iter().copied().collect();
+        FnProcessor(move |_: RgbaImage, _: &mut GpuTileTiming| {
+            clock.advance(Duration::from_millis(times.pop_front().unwrap_or(1)));
+            Ok(())
+        })
+    }
+
+    /// The worker loop around `processor` on `clock`, publishing to `load`.
+    fn spawn_for_unit<P: PipelinedProcessor + 'static>(
+        processor: P,
+        queues: impl Into<WorkerQueues>,
+        health: SharedGpuHealth,
+        clock: &FakeClock,
+        load: &Arc<GpuUnitLoad>,
+    ) -> GpuWorkerHandle {
+        try_spawn_unit_worker(
+            processor,
+            queues,
+            CancellationToken::new(),
+            health,
+            RULE,
+            clock.shared(),
+            UnitWorker {
+                load: Arc::clone(load),
+                ..UnitWorker::detached()
+            },
+        )
+        .expect("the OS starts the GPU worker's thread")
+    }
+
+    /// Three tiles queued before the worker starts are a backlog: each
+    /// finish after the first is a period sample. Every tile of a depth-one
+    /// processor begins with nothing in flight, so each is a latency sample.
+    /// A tile after the queue ran dry moves `L` and leaves `P` alone.
+    /// Catches: `L` or `P` not recorded, `P` recorded without a backlog,
+    /// busy time or tile time not kept.
+    #[tokio::test]
+    async fn lone_tiles_give_the_latency_and_a_backlog_gives_the_period() {
+        let ms = Duration::from_millis;
+        let clock = FakeClock::new();
+        let load = Arc::new(GpuUnitLoad::new());
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let replies = queue(&tx, &clock, &[4, 8, 12]);
+        let worker = spawn_for_unit(
+            timed_tiles(&clock, &[10, 10, 10, 30]),
+            rx,
+            SharedGpuHealth::new(),
+            &clock,
+            &load,
+        );
+        for reply in replies {
+            processed(reply_of(reply).await).0.unwrap();
+        }
+        assert_eq!(load.latency.get(), Some(ms(10)));
+        assert_eq!(
+            load.period.get(),
+            Some(ms(10)),
+            "finishes 10 ms apart under a backlog"
+        );
+        assert_eq!(load.busy(clock.now()), ms(30));
+        assert_eq!(load.tile_time(GpuLane::Demand), ms(30));
+        assert_eq!(load.tile_time(GpuLane::Prefetch), Duration::ZERO);
+
+        processed(reply_of(one(&tx, &clock, 16)).await).0.unwrap();
+        assert_eq!(
+            load.latency.get(),
+            Some(ms(14)),
+            "10 moved a fifth of the way to 30"
+        );
+        assert_eq!(
+            load.period.get(),
+            Some(ms(10)),
+            "no backlog, no period sample"
+        );
+        assert_eq!(load.in_flight(), 0);
+        drop(tx);
+        loop_ends(worker).await;
+    }
+
+    /// A routed tile counts as waiting until the worker has it in flight.
+    /// Catches: a reservation dropped before the tile is in flight (the
+    /// unit would look idle between the two), or never dropped.
+    #[tokio::test]
+    async fn a_routed_tile_waits_until_the_worker_has_it_in_flight() {
+        let clock = FakeClock::new();
+        let load = Arc::new(GpuUnitLoad::new());
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let (req, reply) = request(&clock, 4);
+        tx.try_send(req.with_reservation(load.reserve(GpuLane::Demand)))
+            .unwrap();
+        assert_eq!(load.waiting(GpuLane::Demand), 1, "routed, not taken");
+        let (processor, open) = gated(timed_tiles(&clock, &[5]));
+        let worker = spawn_for_unit(processor, rx, SharedGpuHealth::new(), &clock, &load);
+        waits_for("the worker takes the tile", || {
+            load.waiting(GpuLane::Demand) == 0
+        })
+        .await;
+        assert_eq!(load.in_flight(), 1, "in flight before it stopped waiting");
+        drop(open);
+        processed(reply_of(reply).await).0.unwrap();
+        assert_eq!(load.in_flight(), 0);
+        drop(tx);
+        loop_ends(worker).await;
+    }
+
+    /// A tile the worker hands back stops counting before its caller hears.
+    /// Catches: a reservation left in a request the drain hands back.
+    #[tokio::test]
+    async fn a_tile_handed_back_no_longer_waits() {
+        let clock = FakeClock::new();
+        let load = Arc::new(GpuUnitLoad::new());
+        let health = SharedGpuHealth::new();
+        health.fail("test: the device was lost");
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let (req, reply) = request(&clock, 4);
+        tx.try_send(req.with_reservation(load.reserve(GpuLane::Demand)))
+            .unwrap();
+        let worker = spawn_for_unit(timed_tiles(&clock, &[]), rx, health, &clock, &load);
+        let (image, _) = returned(reply_of(reply).await);
+        assert_eq!(image.width(), 4);
+        assert_eq!(
+            load.waiting(GpuLane::Demand),
+            0,
+            "counted out before the reply"
+        );
+        loop_ends(worker).await;
+    }
+
+    /// A panic empties the processor: nothing stays in flight.
+    #[tokio::test]
+    async fn after_a_panic_nothing_is_in_flight() {
+        let clock = FakeClock::new();
+        let load = Arc::new(GpuUnitLoad::new());
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let reply = one(&tx, &clock, 4);
+        let processor = FnProcessor(
+            |_: RgbaImage, _: &mut GpuTileTiming| -> Result<(), DdsError> {
+                panic!("test: the kernel asserted")
+            },
+        );
+        let worker = spawn_for_unit(processor, rx, SharedGpuHealth::new(), &clock, &load);
+        let _ = reply_of(reply).await;
+        loop_ends(worker).await;
+        assert_eq!(load.in_flight(), 0);
+    }
+
+    /// The scheduled send carries the reservation into the channel.
+    #[tokio::test]
+    async fn a_scheduled_send_carries_its_reservation() {
+        let load = Arc::new(GpuUnitLoad::new());
+        let (tx, mut rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let channel = handle(tx);
+        let send = channel.submit_tile(
+            RgbaImage::new(4, 4),
+            DdsFormat::BC1,
+            1,
+            file(4, 4, 1),
+            CancellationToken::new(),
+            RequestExtras {
+                reservation: Some(load.reserve(GpuLane::Demand)),
+                ..RequestExtras::default()
+            },
+        );
+        let mut send = Box::pin(send);
+        assert!(futures::poll!(&mut send).is_pending());
+        let request = rx.try_recv().expect("sent");
+        assert_eq!(
+            request.reservation.as_ref().map(Reservation::lane),
+            Some(GpuLane::Demand)
+        );
+        assert_eq!(load.waiting(GpuLane::Demand), 1);
+        drop(request);
+        assert_eq!(load.waiting(GpuLane::Demand), 0);
     }
 
     // =========================================================================
