@@ -133,10 +133,8 @@ pub struct XEarthLayerRuntime {
     /// Memory pinned by open virtual DDS handles (#246).
     pinned_budget: Arc<PinnedTileBudget>,
 
-    /// Each lane's pools; lets tests check lane isolation.
-    #[cfg(test)]
+    /// Each lane's pools: the Compute pane reads their CPU permits (#475).
     demand_pools: Arc<crate::executor::ResourcePools>,
-    #[cfg(test)]
     prefetch_pools: Arc<crate::executor::ResourcePools>,
 
     /// The demand and prefetch daemon tasks, and the lane-load reporter when
@@ -179,6 +177,15 @@ async fn report_lane_load(
 }
 
 impl XEarthLayerRuntime {
+    /// Both lanes' resource pools, demand first (#475): the Compute pane's
+    /// CPU line reads their CPU permits in use, borrowed ones included.
+    pub fn cpu_pools(&self) -> [Arc<crate::executor::ResourcePools>; 2] {
+        [
+            Arc::clone(&self.demand_pools),
+            Arc::clone(&self.prefetch_pools),
+        ]
+    }
+
     /// Create a new runtime with the given dependencies.
     ///
     /// This starts both executor daemons in background tasks immediately.
@@ -286,13 +293,11 @@ impl XEarthLayerRuntime {
             metrics_client.clone(),
         );
         let prefetch_counts = prefetch_daemon.job_counts();
-        #[cfg(test)]
         let prefetch_pools = prefetch_daemon.resource_pools();
 
         // Created here, before the filesystem exists, because the client is
         // what carries it to the mount (#246).
         let pinned_budget = Arc::new(PinnedTileBudget::new());
-        #[cfg(test)]
         let demand_pools = demand_daemon.resource_pools();
         let dds_client = Arc::new(
             ChannelDdsClient::new(demand_tx).with_pinned_budget(Arc::clone(&pinned_budget)),
@@ -340,9 +345,7 @@ impl XEarthLayerRuntime {
             prefetch_lane,
             demand,
             pinned_budget,
-            #[cfg(test)]
             demand_pools,
-            #[cfg(test)]
             prefetch_pools,
             daemon_handles,
             shutdown_token,
@@ -700,8 +703,7 @@ mod tests {
     async fn prefetch_work_never_occupies_the_demand_pools() {
         let runtime = build_test_runtime();
         let lane = runtime.prefetch_lane();
-        let demand_pools = Arc::clone(&runtime.demand_pools);
-        let prefetch_pools = Arc::clone(&runtime.prefetch_pools);
+        let [demand_pools, prefetch_pools] = runtime.cpu_pools();
         assert!(
             !Arc::ptr_eq(&demand_pools, &prefetch_pools),
             "the lanes must not share resource pools"

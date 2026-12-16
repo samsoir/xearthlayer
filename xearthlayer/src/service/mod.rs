@@ -33,7 +33,7 @@ mod orchestrator_config;
 mod prewarm;
 mod runtime_builder;
 
-pub use builder::{EncoderBackend, EncoderComponents, GpuUnitInfo};
+pub use builder::{EncoderBackend, GpuUnitInfo};
 pub use cache_layer::{CacheLayer, ExecutorDiskCaches};
 pub use config::{ServiceConfig, ServiceConfigBuilder};
 pub use error::ServiceError;

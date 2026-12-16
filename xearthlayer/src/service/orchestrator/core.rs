@@ -591,6 +591,12 @@ impl ServiceOrchestrator {
         self.service().map(|s| s.encoder_backend().clone())
     }
 
+    /// The compute units now (#475), or `None` before the service starts:
+    /// the dashboard's Compute pane reads it every tick.
+    pub fn compute_snapshot(&self) -> Option<crate::dds::compute::ComputeSnapshot> {
+        self.service().map(XEarthLayerService::compute_snapshot)
+    }
+
     /// Which protocol the imagery hosts speak, or `None` when services are
     /// not initialized yet. A clone shares the state: the dashboard keeps
     /// one and reads it every tick.

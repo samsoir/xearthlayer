@@ -23,7 +23,8 @@ impl ComputeSnapshot {
     }
 }
 
-/// The CPU unit.
+/// The CPU unit. It has no queue of its own, so no waiting count: a tile
+/// routed to the CPU is built on the CPU permit its task already holds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CpuUnitSnapshot {
     /// The machine's threads.

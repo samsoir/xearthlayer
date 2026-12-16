@@ -63,6 +63,10 @@ pub struct XEarthLayerService {
     /// Handle to the Tokio runtime
     runtime_handle: Handle,
 
+    /// The compute scheduler both lanes route through (#475), for the
+    /// dashboard's Compute pane.
+    scheduler: Arc<crate::dds::compute::Scheduler>,
+
     /// Texture encoder for DDS generation
     dds_encoder: Arc<DdsEncoder>,
     /// Metrics system for event-based telemetry
@@ -175,6 +179,7 @@ impl XEarthLayerService {
         let prefetch_encoder = encoder_components.prefetch_encoder;
         let encoder_backend = encoder_components.backend;
         let gpu_workers = encoder_components.gpu_workers;
+        let scheduler = Arc::clone(&encoder_components.scheduler);
 
         // 6. Create XEarthLayer runtime with cache bridges
         // Clone metrics_client before passing to RuntimeBuilder (we need it for GC daemon)
@@ -284,6 +289,7 @@ impl XEarthLayerService {
             max_zoom,
             _owned_runtime: None, // Caller owns the runtime
             runtime_handle,
+            scheduler,
             dds_encoder,
             metrics_system: Some(metrics_system),
             xearthlayer_runtime: Some(xel_runtime),
@@ -528,12 +534,76 @@ impl XEarthLayerService {
     pub fn expected_dds_size(&self) -> usize {
         self.dds_encoder.expected_size(4096, 4096)
     }
+
+    /// The compute units now (#475): the scheduler's figures and records,
+    /// with the machine's threads and both lanes' CPU permits in use. The
+    /// CPU has no queue of its own, so its line has no waiting count.
+    pub fn compute_snapshot(&self) -> crate::dds::compute::ComputeSnapshot {
+        let pools = self
+            .xearthlayer_runtime
+            .as_ref()
+            .map(XEarthLayerRuntime::cpu_pools);
+        with_cpu_pools(
+            self.scheduler.snapshot(std::time::Instant::now()),
+            pools.as_ref(),
+            std::thread::available_parallelism().map_or(1, |n| n.get()),
+        )
+    }
+}
+
+/// `snapshot` with the CPU's `threads` and the CPU permits of `pools`
+/// (demand, prefetch): in use, borrowed ones included, and in all.
+fn with_cpu_pools(
+    mut snapshot: crate::dds::compute::ComputeSnapshot,
+    pools: Option<&[Arc<crate::executor::ResourcePools>; 2]>,
+    threads: usize,
+) -> crate::dds::compute::ComputeSnapshot {
+    use crate::executor::ResourceType;
+    snapshot.cpu.threads = threads;
+    if let Some(pools) = pools {
+        snapshot.cpu.in_use = [
+            pools[0].in_flight(ResourceType::CPU),
+            pools[1].in_flight(ResourceType::CPU),
+        ];
+        snapshot.cpu.capacity = pools.iter().map(|p| p.capacity(ResourceType::CPU)).sum();
+    }
+    snapshot
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dds::DdsFormat;
+
+    /// The CPU line's figures (#475): both lanes' CPU permits in use and
+    /// their capacity, the scheduler's figures kept.
+    #[test]
+    fn the_compute_snapshot_carries_both_lanes_cpu_permits() {
+        use crate::executor::{ResourcePoolConfig, ResourcePools, ResourceType};
+        let demand = Arc::new(ResourcePools::new(ResourcePoolConfig::new(1, 1, 8)));
+        let prefetch = Arc::new(ResourcePools::new(ResourcePoolConfig::new(1, 1, 3)));
+        let _held = [
+            demand.try_acquire(ResourceType::CPU).unwrap(),
+            demand.try_acquire(ResourceType::CPU).unwrap(),
+            prefetch.try_acquire(ResourceType::CPU).unwrap(),
+        ];
+        let scheduler = crate::dds::compute::Scheduler::cpu_only();
+        scheduler.record_cpu_compress(std::time::Duration::from_millis(30));
+        let snapshot = with_cpu_pools(
+            scheduler.snapshot(std::time::Instant::now()),
+            Some(&[demand, prefetch]),
+            32,
+        );
+        assert_eq!(snapshot.cpu.threads, 32);
+        assert_eq!(snapshot.cpu.in_use, [2, 1]);
+        assert_eq!(snapshot.cpu.capacity, 11);
+        assert_eq!(
+            snapshot.cpu.compress,
+            Some(std::time::Duration::from_millis(30))
+        );
+        let alone = with_cpu_pools(scheduler.snapshot(std::time::Instant::now()), None, 8);
+        assert_eq!((alone.cpu.in_use, alone.cpu.capacity), ([0, 0], 0));
+    }
 
     // Note: Most XEarthLayerService tests require network access or mocks.
     // Unit tests here focus on configuration and validation logic.
