@@ -58,13 +58,12 @@ with its load split by lane. `texture.compressor = gpu` becomes a forced mode
   the CPU whatever unit encodes it. A demand tile routed to the CPU is built a
   chunk row at a time and may borrow idle CPU permits for helper threads
   ([Chunk-Row Build](chunk-row-build-design.md)).
-- One **GPU unit** per adapter listed in `texture.gpu_device`, which becomes a
-  comma-separated list. Each entry keeps today's matching rules (`integrated`,
-  `discrete`, or part of the adapter's name); two entries that resolve to one
-  adapter are an error when the configuration is read. Each GPU unit has its
-  own worker (`GpuWorkerHandle`), its own demand and prefetch channels (#421)
-  and its own `SharedGpuHealth` (#420). A GPU that fails leaves the schedule;
-  the other units carry on.
+- One **GPU unit** per adapter `gpu.devices` selects (see Configuration). The
+  GPU X-Plane renders with, `gpu.xplane_device`, is never one of them unless
+  `gpu.devices` names it: during a flight it is close to fully busy. Each GPU
+  unit has its own worker (`GpuWorkerHandle`), its own demand and prefetch
+  channels (#421) and its own `SharedGpuHealth` (#420). A GPU that fails
+  leaves the schedule; the other units carry on.
 
 ## Measurement
 
@@ -128,15 +127,57 @@ the tile's resource set (#425's `free_set`), and #421's ordering is kept.
 ## Configuration
 
 - `texture.compressor`: `ispc` (the default, unchanged), `software`, `gpu`
-  and `auto`. `auto` schedules across the CPU and every listed GPU.
+  and `auto`. `auto` schedules across the CPU and every GPU `gpu.devices`
+  selects. It stays in `[texture]`: it chooses how tiles are encoded, not how a
+  GPU is set up, and a user of `ispc` never needs the `[gpu]` section.
+- A **`[gpu]` section** holds the GPU settings:
+
+  ```ini
+  [gpu]
+  # The GPU X-Plane renders with. XEarthLayer never encodes on it unless
+  # `devices` names it.
+  xplane_device = NVIDIA GeForce RTX 5090
+  # The GPUs XEarthLayer encodes on with compressor = gpu or auto: auto
+  # (every GPU except X-Plane's), or a comma-separated list.
+  devices = auto
+  ```
+
+  - `gpu.xplane_device` takes the matching rules of the old
+    `texture.gpu_device` (`integrated`, `discrete`, or part of the adapter's
+    name); the wizard writes the full name. Left empty (the default),
+    XEarthLayer assumes X-Plane renders on the discrete GPU when there is
+    exactly one, and on the integrated GPU when there is no discrete GPU.
+    With several discrete GPUs it cannot tell, so `auto` uses none of them and
+    logs one line saying to set `xplane_device` or run the wizard.
+  - `gpu.devices` is `auto` (the default: every GPU except X-Plane's) or a
+    comma-separated list of entries with the same matching rules. In a list,
+    `integrated` and `discrete` never match X-Plane's GPU; naming it
+    explicitly is allowed, for comparison, with #203's warning. Two entries
+    that resolve to one adapter are refused when XEarthLayer starts (the
+    adapters are known only by enumerating them); the same text twice is
+    refused when the file is read.
+  - At startup one log line names X-Plane's GPU and the GPUs XEarthLayer
+    encodes on.
+- **Migration:** `texture.gpu_device` is retired and its value moves to
+  `gpu.devices` (a 0.5.1 file with `gpu_device = integrated` reads as
+  `devices = integrated` and selects the same GPU). The upgrader's folds move
+  only particular values, so a moved-key rule is added: the parser reads the
+  old key into the new one unless the new one is set, and `config upgrade`
+  writes it so.
+- **On macOS the `[gpu]` section is neither written nor read.** A Mac has one
+  GPU, and X-Plane renders with it: `config init`, the wizard and
+  `config upgrade` do not add the section, a 0.5.1 file's
+  `texture.gpu_device` is dropped there, `auto` encodes on the CPU, and `gpu`
+  (a comparison mode) uses that one GPU with #203's warning.
 - **`gpu` forces the GPU**: every tile to a GPU (the soonest listed one), the
   CPU only after a failure or the valve, and the demand channel back to
   `WhenFull::Wait` and `CHANNEL_CAPACITY`: the behaviour before #502, kept for
   comparison. The CHANGELOG says that the overflow to the CPU lives in `auto`.
 - `run --compressor=<auto|ispc|gpu|software>` for one session.
-- The setup wizard asks which GPU renders X-Plane, then offers the others for
-  XEarthLayer as a multiple choice. On macOS there is no GPU selection, and
-  `auto` means the CPU until testing shows otherwise.
+- The setup wizard asks which GPU renders X-Plane and saves it as
+  `gpu.xplane_device`, then offers the others for XEarthLayer as a multiple
+  choice (`auto` when every other GPU is chosen). On macOS there is no GPU
+  question.
 - `EncoderPolicy`: `auto` with no usable GPU runs on the CPU and says so. The
   warning for a GPU shared with the simulator (#203) is given per selected
   GPU.
