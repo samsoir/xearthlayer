@@ -54,12 +54,17 @@ impl ConfigFile {
     ///
     /// If the file doesn't exist, returns defaults.
     pub fn load_from(path: &Path) -> Result<Self, ConfigFileError> {
+        Self::load_from_on(path, cfg!(target_os = "macos"))
+    }
+
+    /// [`load_from`](Self::load_from) as a Mac (`apple`) or another
+    /// platform reads it: a Mac reads no `[gpu]` section (#487).
+    pub fn load_from_on(path: &Path, apple: bool) -> Result<Self, ConfigFileError> {
         if !path.exists() {
             return Ok(Self::default());
         }
-
         let ini = Ini::load_from_file(path)?;
-        super::parser::parse_ini(&ini)
+        super::parser::parse_ini(&ini, apple)
     }
 
     /// Save configuration to the default path (~/.xearthlayer/config.ini).
@@ -70,12 +75,18 @@ impl ConfigFile {
 
     /// Save configuration to a specific path.
     pub fn save_to(&self, path: &Path) -> Result<(), ConfigFileError> {
+        self.save_to_on(path, cfg!(target_os = "macos"))
+    }
+
+    /// [`save_to`](Self::save_to) as a Mac (`apple`) or another platform
+    /// writes it: a Mac writes no `[gpu]` section (#487).
+    pub fn save_to_on(&self, path: &Path, apple: bool) -> Result<(), ConfigFileError> {
         // Ensure parent directory exists
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(ConfigFileError::DirectoryError)?;
         }
 
-        let content = super::writer::to_config_string(self);
+        let content = super::writer::to_config_string(self, apple);
         // Atomic: an interrupted save leaves the old file, never half of one.
         crate::cache::integrity::write_atomic(path, |w| {
             std::io::Write::write_all(w, content.as_bytes())

@@ -13,9 +13,7 @@ use std::time::Duration;
 use indicatif::{ProgressBar, ProgressStyle};
 use xearthlayer::config::ConfigFile;
 use xearthlayer::preflight::{BootstrapContext, Preflight, PreflightError, Remedy, Status};
-use xearthlayer::system::{
-    plan_gpus, CompressorKind, GpuInventory, HardwareProfile, UnitPlan, GPU_DEVICES_AUTO,
-};
+use xearthlayer::system::{plan_gpus, CompressorKind, GpuInventory, HardwareProfile, UnitPlan};
 
 use super::names;
 
@@ -48,18 +46,14 @@ pub fn detect_with_spinner() -> GpuInventory {
     inventory
 }
 
-/// X-Plane's GPU and the GPUs to encode on, as `plan_gpus` takes them.
-/// Until the `[gpu]` section exists, 0.5.1's `texture.gpu_device` is the
-/// list (one selector is a list of one; empty, every GPU but X-Plane's)
-/// and X-Plane's GPU is assumed.
+/// X-Plane's GPU and the GPUs to encode on, as `plan_gpus` takes them: the
+/// `[gpu]` section (#487). A Mac does not read it, so there these are the
+/// defaults, which `plan_units` does not consult on a Mac.
 fn gpu_settings(config: &ConfigFile) -> (&str, &str) {
-    let devices = config.texture.gpu_device.trim();
-    let devices = if devices.is_empty() {
-        GPU_DEVICES_AUTO
-    } else {
-        devices
-    };
-    ("", devices)
+    (
+        config.gpu.xplane_device.as_str(),
+        config.gpu.devices.as_str(),
+    )
 }
 
 /// The plan for a session encoding with `kind` on `hw`, from the
@@ -266,7 +260,7 @@ mod tests {
     fn ctx(command: &'static str, compressor: &str, devices: &str) -> BootstrapContext {
         let mut config = ConfigFile::default();
         config.texture.compressor = compressor.to_string();
-        config.texture.gpu_device = devices.to_string();
+        config.gpu.devices = devices.to_string();
         let mut ctx = BootstrapContext::new(command, None);
         ctx.set_config(config);
         ctx
@@ -477,6 +471,37 @@ mod tests {
         check.remediate(&mut c).unwrap();
         match check.inspect(&c) {
             Status::Warning(message) => assert!(message.contains("Apple M2 Max"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The selection reads both `[gpu]` settings (#487): X-Plane named on
+    /// the integrated GPU leaves XEarthLayer the discrete one.
+    #[test]
+    fn the_selection_reads_the_gpu_section() {
+        let mut c = detected(ctx("run", "gpu", "auto"));
+        let mut config = c.config().unwrap().clone();
+        config.gpu.xplane_device = "AMD Radeon 780M".to_string();
+        c.set_config(config);
+        GpuSelect::new(false).remediate(&mut c).unwrap();
+        let plan = c.gpu_plan().expect("planned");
+        assert_eq!(
+            plan.gpus.iter().map(|g| g.index).collect::<Vec<_>>(),
+            vec![1]
+        );
+    }
+
+    /// Two entries that select one GPU stop the run, naming both (#487):
+    /// the adapters are known only once they are detected.
+    #[test]
+    fn two_entries_of_one_gpu_stop_the_run() {
+        let c = detected(ctx("run", "gpu", "integrated, Radeon"));
+        match GpuSelect::new(false).inspect(&c) {
+            Status::Unsatisfied {
+                reason,
+                remediable: false,
+                ..
+            } => assert!(reason.contains("'integrated' and 'Radeon'"), "{reason}"),
             other => panic!("{other:?}"),
         }
     }

@@ -13,7 +13,10 @@ use super::size::format_size;
 /// Convert a `ConfigFile` to a commented INI string for saving.
 /// The `[packages]` comments come from [`super::help`], shared with the
 /// package manager's Settings tab (#336).
-pub(super) fn to_config_string(config: &ConfigFile) -> String {
+///
+/// As a Mac (`apple`) or another platform writes it: a Mac writes no `[gpu]`
+/// section (#487).
+pub(super) fn to_config_string(config: &ConfigFile, apple: bool) -> String {
     let google_api_key = config.provider.google_api_key.as_deref().unwrap_or("");
     let mapbox_access_token = config.provider.mapbox_access_token.as_deref().unwrap_or("");
     let scenery_dir = config
@@ -107,13 +110,11 @@ disk_size = {}
 dds_disk_ratio = {}
 
 [texture]
-; Texture compressor backend: software, ispc (SIMD), or gpu (wgpu)
-; ispc is recommended for best CPU performance
+; Texture compressor backend: software, ispc (SIMD, recommended) or gpu
+; (wgpu)
 compressor = {}
-; GPU device selector for gpu compressor: integrated, discrete, or adapter name substring
-gpu_device = {}
 
-[generation]
+{gpu_section}[generation]
 ; Timeout in seconds for generating a single tile (default: 10)
 ; If exceeded, returns a magenta placeholder texture
 timeout = {}
@@ -255,7 +256,6 @@ connections = {}
         format_size(config.cache.disk_size),
         config.cache.dds_disk_ratio,
         config.texture.compressor,
-        config.texture.gpu_device,
         config.generation.timeout,
         // Executor settings
         config.executor.request_timeout_secs,
@@ -300,6 +300,7 @@ connections = {}
         config.tui.symbols,
         // Network settings
         config.network.connections,
+        gpu_section = gpu_section(config, apple),
         help_library_url = ini_comment(ConfigKey::PackagesLibraryUrl),
         help_network_connections = ini_comment(ConfigKey::NetworkConnections),
         help_install_location = ini_comment(ConfigKey::PackagesInstallLocation),
@@ -311,6 +312,25 @@ connections = {}
         help_concurrent_downloads = ini_comment(ConfigKey::PackagesConcurrentDownloads),
         log_default = path_to_string(&crate::paths::log_file()),
         patches_default = path_to_string(&crate::paths::patches_dir()),
+    )
+}
+
+/// The `[gpu]` section (#487), or nothing on a Mac, where it is neither
+/// written nor read.
+fn gpu_section(config: &ConfigFile, apple: bool) -> String {
+    if apple {
+        return String::new();
+    }
+    format!(
+        "[gpu]\n\
+         ; The GPU X-Plane renders with: integrated, discrete, or part of its name.\n\
+         ; Empty: the discrete GPU when there is one, else the integrated GPU.\n\
+         ; XEarthLayer never encodes on it unless devices names it.\n\
+         xplane_device = {}\n\
+         ; The GPUs XEarthLayer encodes on with texture.compressor = gpu: auto\n\
+         ; (every GPU except X-Plane's) or a comma-separated list.\n\
+         devices = {}\n\n",
+        config.gpu.xplane_device, config.gpu.devices
     )
 }
 
@@ -385,5 +405,53 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("xworld_pro = true"), "{text}");
         assert!(ConfigFile::load_from(&path).unwrap().packages.xworld_pro);
+    }
+
+    /// `[gpu]` follows `[texture]`, except on a Mac, where it is neither
+    /// written nor read; `texture.gpu_device` is never written (#487).
+    #[test]
+    fn the_gpu_section_is_written_after_texture_except_on_a_mac() {
+        let mut config = ConfigFile::default();
+        config.gpu.xplane_device = "NVIDIA GeForce RTX 5090".to_string();
+        config.gpu.devices = "integrated, RTX 4090".to_string();
+        let linux = super::to_config_string(&config, false);
+        let texture = linux.find("[texture]").unwrap();
+        let gpu = linux.find("[gpu]").expect("written");
+        let generation = linux.find("[generation]").unwrap();
+        assert!(texture < gpu && gpu < generation, "{linux}");
+        assert!(
+            linux.contains("xplane_device = NVIDIA GeForce RTX 5090\n"),
+            "{linux}"
+        );
+        assert!(
+            linux.contains("devices = integrated, RTX 4090\n"),
+            "{linux}"
+        );
+        let mac = super::to_config_string(&config, true);
+        assert!(
+            !mac.contains("[gpu]") && !mac.contains("xplane_device"),
+            "{mac}"
+        );
+        for text in [&linux, &mac] {
+            assert!(!text.contains("gpu_device"), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_gpu_section_survives_a_save_and_a_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.ini");
+        let mut config = ConfigFile::default();
+        config.gpu.xplane_device = "Radeon".to_string();
+        config.gpu.devices = "RTX 4090".to_string();
+        config.save_to_on(&path, false).unwrap();
+        let loaded = ConfigFile::load_from_on(&path, false).unwrap();
+        assert_eq!(
+            (
+                loaded.gpu.xplane_device.as_str(),
+                loaded.gpu.devices.as_str()
+            ),
+            ("Radeon", "RTX 4090")
+        );
     }
 }

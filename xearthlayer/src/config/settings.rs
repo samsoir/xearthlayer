@@ -16,6 +16,8 @@ pub struct ConfigFile {
     pub cache: CacheSettings,
     /// Texture settings
     pub texture: TextureSettings,
+    /// GPU settings (#487)
+    pub gpu: GpuSettings,
     /// Generation settings
     pub generation: GenerationSettings,
     /// X-Plane settings
@@ -91,8 +93,19 @@ pub struct CacheSettings {
 pub struct TextureSettings {
     /// Compressor backend: "software", "ispc", or "gpu"
     pub compressor: String,
-    /// GPU device selector: "integrated", "discrete", or adapter name substring
-    pub gpu_device: String,
+}
+
+/// GPU settings (#487): `[gpu]`. Neither written nor read on a Mac, whose
+/// one GPU renders X-Plane.
+#[derive(Debug, Clone)]
+pub struct GpuSettings {
+    /// The GPU X-Plane renders with: `integrated`, `discrete` or part of its
+    /// name; empty, assumed (the discrete GPU when there is one, else the
+    /// integrated GPU).
+    pub xplane_device: String,
+    /// The GPUs XEarthLayer encodes on with `gpu` and `auto`: `auto` (every
+    /// GPU except X-Plane's) or a comma-separated list.
+    pub devices: String,
 }
 
 /// Generation configuration.

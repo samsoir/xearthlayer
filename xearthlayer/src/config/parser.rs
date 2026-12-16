@@ -11,12 +11,13 @@ use super::file::ConfigFileError;
 use super::keys::{ConfigKey, ConfigKeyError};
 use super::settings::ConfigFile;
 use super::size::parse_size;
-use super::upgrade::{deprecated_value, folded_value};
+use super::upgrade::{deprecated_value, folded_value, ini_value, MOVED_KEYS};
 
-/// Parse an `Ini` object into a `ConfigFile`.
+/// Parse an `Ini` object into a `ConfigFile`, as a Mac (`apple`) or another
+/// platform reads it: a Mac reads no `[gpu]` section (#487).
 ///
 /// Starts from `ConfigFile::default()` and overlays any values found in the INI.
-pub(super) fn parse_ini(ini: &Ini) -> Result<ConfigFile, ConfigFileError> {
+pub(super) fn parse_ini(ini: &Ini, apple: bool) -> Result<ConfigFile, ConfigFileError> {
     check_ranges(ini)?;
     let mut config = ConfigFile::default();
 
@@ -122,8 +123,15 @@ pub(super) fn parse_ini(ini: &Ini) -> Result<ConfigFile, ConfigFileError> {
                 }
             }
         }
-        if let Some(v) = section.get("gpu_device") {
-            config.texture.gpu_device = v.to_string();
+    }
+
+    // [gpu] section (#487): not read on a Mac, whose one GPU renders X-Plane.
+    if let Some(section) = ini.section(Some("gpu")).filter(|_| !apple) {
+        if let Some(v) = section.get("xplane_device") {
+            config.gpu.xplane_device = checked(ConfigKey::GpuXplaneDevice, v)?;
+        }
+        if let Some(v) = section.get("devices") {
+            config.gpu.devices = checked(ConfigKey::GpuDevices, v)?;
         }
     }
 
@@ -441,9 +449,61 @@ pub(super) fn parse_ini(ini: &Ini) -> Result<ConfigFile, ConfigFileError> {
         }
     }
 
+    apply_moves(ini, &mut config, apple)?;
     apply_folds(ini, &mut config)?;
 
     Ok(config)
+}
+
+/// `value` held to `key`'s rule, trimmed; refused naming the setting.
+fn checked(key: ConfigKey, value: &str) -> Result<String, ConfigFileError> {
+    key.validate(value)
+        .map_err(|e| ConfigFileError::InvalidValue {
+            section: key.section().to_string(),
+            key: key.key_name().to_string(),
+            value: value.to_string(),
+            reason: match e {
+                ConfigKeyError::ValidationFailed { reason, .. } => reason,
+                other => other.to_string(),
+            },
+        })?;
+    Ok(value.trim().to_string())
+}
+
+/// Settings whose value moved whole to another (`MOVED_KEYS`, #487): read
+/// into the new one unless the file sets it. An empty old value moves
+/// nothing (an empty list is no `gpu.devices`; 0.5.1 took it to match the
+/// first adapter, which no file writes on purpose), and on a Mac a move into
+/// the `[gpu]` section is dropped with the section.
+fn apply_moves(ini: &Ini, config: &mut ConfigFile, apple: bool) -> Result<(), ConfigFileError> {
+    for moved in MOVED_KEYS {
+        let Some(value) = ini_value(ini, moved.from) else {
+            continue;
+        };
+        if value.trim().is_empty() || ini_value(ini, moved.to).is_some() {
+            continue;
+        }
+        let (section, key) = moved
+            .from
+            .split_once('.')
+            .expect("a config key is named section.key");
+        let invalid = |reason: String| ConfigFileError::InvalidValue {
+            section: section.to_string(),
+            key: key.to_string(),
+            value: value.to_string(),
+            reason,
+        };
+        let to: ConfigKey = moved
+            .to
+            .parse()
+            .map_err(|e: ConfigKeyError| invalid(e.to_string()))?;
+        if !to.applies_on(apple) {
+            continue;
+        }
+        to.set_on(config, value, apple)
+            .map_err(|e| invalid(e.to_string()))?;
+    }
+    Ok(())
 }
 
 /// Apply each retired setting's value that moved to a current setting
@@ -1181,6 +1241,116 @@ max_retries = 5
                 .as_deref(),
             Some(own),
             "a library of one's own is left alone"
+        );
+    }
+
+    fn load_on(text: &str, apple: bool) -> Result<ConfigFile, ConfigFileError> {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("config.ini");
+        std::fs::write(&path, text).unwrap();
+        ConfigFile::load_from_on(&path, apple)
+    }
+
+    #[test]
+    fn the_gpu_section_is_read() {
+        let config = load_on(
+            "[gpu]\nxplane_device = NVIDIA GeForce RTX 5090\ndevices = integrated, RTX 4090\n",
+            false,
+        )
+        .unwrap();
+        assert_eq!(config.gpu.xplane_device, "NVIDIA GeForce RTX 5090");
+        assert_eq!(config.gpu.devices, "integrated, RTX 4090");
+        let defaults = load_on("", false).unwrap();
+        assert_eq!(
+            (
+                defaults.gpu.xplane_device.as_str(),
+                defaults.gpu.devices.as_str()
+            ),
+            ("", "auto")
+        );
+    }
+
+    #[test]
+    fn a_gpu_setting_that_does_not_parse_is_refused_naming_it() {
+        for (text, name) in [
+            ("[gpu]\ndevices = integrated,,discrete\n", "devices"),
+            ("[gpu]\nxplane_device = a, b\n", "xplane_device"),
+        ] {
+            let error = load_on(text, false).unwrap_err();
+            assert!(
+                matches!(&error, ConfigFileError::InvalidValue { key, .. } if key == name),
+                "{text}: {error}"
+            );
+        }
+    }
+
+    /// Every `[texture]` section 0.5.1 could write loads, its
+    /// `gpu_device` now `gpu.devices` (#487).
+    #[test]
+    fn a_texture_section_written_by_0_5_1_loads_with_its_gpu_moved() {
+        for (compressor, device) in [
+            ("ispc", "integrated"),
+            ("software", "discrete"),
+            ("gpu", "discrete"),
+            ("gpu", "NVIDIA GeForce RTX 4070"),
+        ] {
+            let config = load_on(
+                &format!(
+                    "[texture]\n\
+                     ; Texture compressor backend: software, ispc (SIMD), or gpu (wgpu)\n\
+                     compressor = {compressor}\n\
+                     ; GPU device selector for gpu compressor: integrated, discrete, or adapter name substring\n\
+                     gpu_device = {device}\n"
+                ),
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                (
+                    config.texture.compressor.as_str(),
+                    config.gpu.devices.as_str()
+                ),
+                (compressor, device)
+            );
+        }
+        let without = load_on("[texture]\ncompressor = gpu\n", false).unwrap();
+        assert_eq!(without.gpu.devices, "auto", "nothing to move");
+        let empty = load_on("[texture]\ngpu_device =\n", false).unwrap();
+        assert_eq!(
+            empty.gpu.devices, "auto",
+            "an empty list is no gpu.devices value"
+        );
+    }
+
+    #[test]
+    fn the_new_key_wins_over_the_old_one() {
+        let config = load_on(
+            "[texture]\ngpu_device = discrete\n\n[gpu]\ndevices = RTX 4090\n",
+            false,
+        )
+        .unwrap();
+        assert_eq!(config.gpu.devices, "RTX 4090");
+    }
+
+    /// A Mac reads no `[gpu]` section and drops a 0.5.1 `texture.gpu_device`.
+    #[test]
+    fn a_mac_reads_no_gpu_section_and_drops_the_old_key() {
+        let config = load_on(
+            "[texture]\ncompressor = gpu\ngpu_device = discrete\n\n[gpu]\nxplane_device = x\ndevices = y, z\n",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                config.gpu.xplane_device.as_str(),
+                config.gpu.devices.as_str()
+            ),
+            ("", "auto")
+        );
+        assert_eq!(config.texture.compressor, "gpu");
+        assert!(
+            load_on("[gpu]\ndevices = ,,\n", true).is_ok(),
+            "not read, so not refused"
         );
     }
 

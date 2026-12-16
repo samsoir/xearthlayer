@@ -116,7 +116,7 @@ fn run_list() -> Result<(), CliError> {
 
     let mut current_section = "";
 
-    for key in ConfigKey::all() {
+    for key in ConfigKey::all().iter().filter(|k| k.applies()) {
         let section = key.section();
 
         // Print section header when section changes
@@ -211,6 +211,14 @@ fn run_upgrade(dry_run: bool) -> Result<(), CliError> {
         );
         for fold in &analysis.folded_values {
             println!("  ~ {}", fold.describe());
+        }
+        println!();
+    }
+
+    if !analysis.moved_values.is_empty() {
+        println!("Settings that moved ({}):", analysis.moved_values.len());
+        for moved in &analysis.moved_values {
+            println!("  ~ {}", moved.describe());
         }
         println!();
     }

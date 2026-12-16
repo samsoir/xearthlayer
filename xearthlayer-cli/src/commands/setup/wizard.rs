@@ -27,7 +27,7 @@ use xearthlayer::config::{
 use xearthlayer::provider::catalog::{find as find_provider, PROVIDERS};
 use xearthlayer::system::{
     CompressorKind, DefaultEncoderPolicy, EncoderPolicy, GpuInventory, SystemInfo,
-    MIN_DISK_CACHE_BYTES, MIN_MEMORY_CACHE_BYTES,
+    GPU_DEVICES_AUTO, MIN_DISK_CACHE_BYTES, MIN_MEMORY_CACHE_BYTES,
 };
 
 use crate::error::CliError;
@@ -49,9 +49,9 @@ pub struct SetupConfig {
     pub dds_disk_ratio: f64,
     /// Texture compressor backend: "software", "ispc", or "gpu"
     pub texture_compressor: String,
-    /// GPU device selector when compressor is "gpu". Ignored otherwise but
-    /// always written to keep the config file shape consistent.
-    pub texture_gpu_device: String,
+    /// `gpu.devices`: the GPUs for `gpu` and `auto`, `auto` when none was
+    /// chosen (#487).
+    pub gpu_devices: String,
     /// Imagery provider (`provider.type`).
     pub provider_type: String,
     /// Google Maps API key, when the chosen provider needs one.
@@ -124,7 +124,7 @@ pub fn run_wizard(gpus: Option<&GpuInventory>) -> Result<(), CliError> {
 
     // Step 6: DDS Encoding (GPU selection if multi-GPU)
     print_step_header("Step 6: DDS Encoding");
-    let (texture_compressor, texture_gpu_device) = step_encoding(&theme, gpus)?;
+    let (texture_compressor, gpu_devices) = step_encoding(&theme, gpus)?;
 
     // Step 7: Third-party Scenery. Last: it needs Step 1's Custom Scenery folder.
     print_step_header("Step 7: Third-party Scenery");
@@ -139,7 +139,7 @@ pub fn run_wizard(gpus: Option<&GpuInventory>) -> Result<(), CliError> {
         disk_cache_size: cache_settings.disk_cache_size,
         dds_disk_ratio: cache_settings.dds_disk_ratio,
         texture_compressor,
-        texture_gpu_device,
+        gpu_devices,
         provider_type: provider.provider_type,
         google_api_key: provider.google_api_key,
         mapbox_access_token: provider.mapbox_access_token,
@@ -876,10 +876,9 @@ fn prompt_memory_cache_size(
 
 /// Step 6: DDS encoding backend (and GPU device selection if applicable).
 ///
-/// Returns `(compressor, gpu_device)` ready to write to config. The
-/// `gpu_device` is always populated even when ISPC is selected so that
-/// switching to GPU later in `config set` doesn't require revisiting
-/// this step.
+/// Returns `(compressor, gpu.devices)` ready to write to config: the GPU
+/// chosen, or `auto` (every GPU except X-Plane's) when ISPC is selected
+/// (#487).
 ///
 /// The choice goes through the [`EncoderPolicy`] (#203): with one GPU or
 /// none there is nothing to offer, because that GPU is the one X-Plane
@@ -900,7 +899,7 @@ fn step_encoding(
         );
         return Ok((
             CompressorKind::Ispc.config_value().to_string(),
-            "integrated".to_string(),
+            GPU_DEVICES_AUTO.to_string(),
         ));
     }
     let hw = gpus
@@ -927,7 +926,7 @@ fn step_encoding(
         let decision = policy.select(&hw, None);
         return Ok((
             decision.backend.config_value().to_string(),
-            "integrated".to_string(),
+            GPU_DEVICES_AUTO.to_string(),
         ));
     }
 
@@ -962,7 +961,7 @@ fn step_encoding(
         let decision = policy.select(&hw, Some(CompressorKind::Ispc));
         Ok((
             decision.backend.config_value().to_string(),
-            "integrated".to_string(),
+            GPU_DEVICES_AUTO.to_string(),
         ))
     } else {
         let adapter = &candidates[idx - 1];
@@ -1001,7 +1000,7 @@ fn write_config(setup: &SetupConfig) -> Result<ConfigFile, CliError> {
     config.cache.dds_disk_ratio = setup.dds_disk_ratio;
 
     config.texture.compressor = setup.texture_compressor.clone();
-    config.texture.gpu_device = setup.texture_gpu_device.clone();
+    config.gpu.devices = setup.gpu_devices.clone();
 
     config.provider.provider_type = setup.provider_type.clone();
     // Written only when present, so choosing a credential-free provider does
