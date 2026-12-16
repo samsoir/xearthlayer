@@ -1785,9 +1785,18 @@ mod inner {
                 ..
             } = self;
             let resources = &mut sets[set];
-            let keep = resources
-                .as_mut()
-                .is_some_and(|r| r.fits(size, size, DdsFormat::BC1) && r.upload_ready());
+            let fits = resources
+                .as_ref()
+                .is_some_and(|r| r.fits(size, size, DdsFormat::BC1));
+            let keep = fits && resources.as_mut().is_some_and(|r| r.upload_ready());
+            if fits && !keep {
+                // In steady state `finish`'s poll has answered the map, so
+                // this never shows; if it does, every tile pays a re-make.
+                tracing::debug!(
+                    set,
+                    "GPU upload slot set re-made: its upload buffer's map had not answered Ok"
+                );
+            }
             if !keep {
                 *resources = None;
                 let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -8520,6 +8529,7 @@ mod tests {
     struct SlotRig {
         slotted: WgpuTileProcessor,
         slots: Arc<crate::dds::gpu_upload::UploadSlots>,
+        health: SharedGpuHealth,
         image: RgbaImage,
         want: Vec<u8>,
         levels: usize,
@@ -8546,14 +8556,16 @@ mod tests {
                     &mut want,
                 )
                 .unwrap();
+            let health = SharedGpuHealth::new();
             let mut slotted = WgpuTileProcessor::new(device, queue, Bc1Kernel::default())
-                .with_upload_slots(size, SharedGpuHealth::new());
+                .with_upload_slots(size, health.clone());
             slotted.publish_slots().unwrap();
             let slots = slotted.upload_slots().expect("slotted");
             assert_eq!(slots.states(), vec!["free", "free"]);
             Some(Self {
                 slotted,
                 slots,
+                health,
                 image,
                 want,
                 levels,
@@ -8652,6 +8664,23 @@ mod tests {
         rig.slotted.abandon(tile);
         assert_eq!(rig.slots.states(), vec!["free", "free"]);
         assert!(rig.tile() == rig.want, "the re-made slot's tile differs");
+    }
+
+    /// On a failed GPU an abandoned tile's slot is not made again: it stays
+    /// taken over for the worker's guard to close (#486).
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_failed_gpu_keeps_an_abandoned_slot_taken_over() {
+        let Some(mut rig) = SlotRig::new(256) else {
+            return;
+        };
+        let claim = rig.claim();
+        let tile = rig.begin(claim, rig.payload_len).unwrap();
+        rig.health.fail("test");
+        rig.slotted.abandon(tile);
+        let states = rig.slots.states();
+        assert_eq!(states.len(), 2);
+        assert_eq!(states.iter().filter(|s| **s == "free").count(), 1);
     }
 
     /// A tile that fails to begin publishes its slot again too (#486).
