@@ -186,6 +186,23 @@ impl Default for ResourcePoolConfig {
 - Prevents resource exhaustion: can't spawn 1000 HTTP requests while encoding is starved
 - Aligns with existing `StorageConcurrencyLimiter` and `CPUConcurrencyLimiter` patterns
 
+**Borrowed CPU permits (#450)**: `TaskContext::try_borrow_cpu(n)` takes up to `n`
+idle permits from the lane's CPU pool with `try_acquire`. It never waits and never
+takes more than the pool holds, so a busy lane lends nothing and a borrowing task
+never delays a queued one. Only the demand lane's build task borrows
+(`DEMAND_BUILD_HELPERS` = 4, through `with_build_helpers`; the prefetch lane's
+factory lends none), and only when the encoder `uses_build_helpers` (the CPU
+encoders, not the GPU). A lent permit is a real permit, so the dashboard counts it
+as CPU in use, and the tokio blocking pool, capped at one thread per CPU and disk
+permit plus headroom (#227), has a thread for it. `join!` also waits for a helper
+closure that has not started yet, so on a saturated blocking pool a finished tile
+can wait for a thread to run a helper that then finds no row; the wait is bounded
+by the pool's headroom. A helper drops its permit when it finds no chunk row left;
+releasing a lent permit does not wake the dispatch loop, the owning task's
+completion does, milliseconds later, and permits are lent only from an idle pool,
+so no queued task waits on it. The executor's `shutdown_token` stops the build
+between chunk rows.
+
 ### Relationship Model
 
 ```

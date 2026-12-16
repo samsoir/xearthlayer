@@ -1,6 +1,6 @@
 # Chunk-Row Build Design
 
-**Status**: Approved, being implemented for 0.5.2
+**Status**: Implemented (0.5.2)
 **Created**: 2026-12-15
 **Issues**: #449 (the chunk-row build), #450 (borrowed CPU permits); part of #475
 
@@ -36,6 +36,16 @@ costs follow from the canvas:
   waiting for (#450's benchmark, decode being the largest stage), while in
   cruise most of the CPU pool is idle. The canvas is one buffer written by
   one thread, so the work cannot be shared without splitting it.
+
+Measured (release, `chunk_row_build_timing` on 256 distinct textured JPEG
+chunks, 32 hardware threads, X-Plane not running): a lone tile takes 143.00
+ms as a whole-image encode and 140.44, 71.47, 54.25 and 37.30 ms as a
+chunk-row build with 0, 1, 2 and 4 helpers; with every thread building tiles
+back to back, the whole-image encode makes 114.5 tiles/s and the chunk-row
+build 126.0. The test's textured chunks are slower to decode than the
+real tiles of #450's benchmark, so the absolute times are higher, the ratios
+are what carry over. The build peak is 16.33 MiB against 74.70 MiB
+(`tests/chunk_row_build_memory.rs`, release).
 
 Both go away if the tile is built in pieces that are independent of one
 another and each land in a fixed place in the file.
@@ -150,7 +160,14 @@ pub trait ChunkRowSource: Send + Sync {
   the GPU path's input, and the reference for tests.
 
 Each thread holds one chunk row at each of levels 0 to 6 (5,592,064 bytes),
-allocated once and reused for every chunk row it takes.
+allocated once and reused for every chunk row it takes (`RowScratch`).
+
+The owner drains the finished rows its helpers have sent (`try_recv`) after
+each chunk row it builds itself, and waits for the rest only when no chunk
+row is left to take. A helper therefore holds about one finished row until
+the owner takes it, and the owner sees a helper's error, or a closed
+channel, within one chunk row. The stop token is passed explicitly in
+`TileBuild::stop`; `dds` never reads the task context.
 
 ### `tasks::TileChunks`
 
@@ -193,7 +210,11 @@ each summed over every thread that worked on the tile.
   one blocking thread under the task's CPU permit, one helper per lent
   permit on threads of their own. The blocking executor starts a closure
   only when its future is first polled, so the owner and its helpers are
-  driven together (`futures::join!`). `uses_build_helpers` is true.
+  driven together (`futures::join!`). `join!` also waits for a helper
+  closure that has not started yet, so on a saturated blocking pool a
+  finished tile can wait for a thread to run a helper that then finds no
+  row left; the wait is bounded by the blocking pool's headroom, as one
+  thread per CPU permit is already counted. `uses_build_helpers` is true.
 - `DdsEncoder` with a GPU backend assembles the whole image and encodes it
   as before (#422): the GPU builds its own mip chain from level 0, and an
   image it hands back is encoded on the CPU from the canvas, the same bytes.
@@ -215,8 +236,12 @@ rejected), and caches a complete tile, as before.
   In #450's measurement (Ryzen AI 9 HX 370), ISPC level 0 of a tile split
   into chunk rows took 21.4, 13.6, 8.7 and 6.8 ms on 1, 2, 4 and 8 threads:
   the gain flattens after four, and the copy of the helpers' rows and
-  levels 7 to 12 stay on the owner. The expected lone tile is about 30 ms
-  with four helpers. The prefetch lane's factory lends none: prefetch is
+  levels 7 to 12 stay on the owner. Measured on the textured test corpus: 140.44
+  ms with no helper, 71.47, 54.25 and 37.30 ms with 1, 2 and 4, 3.8 times
+  faster than the owner alone and 3.8 times faster than the whole-image
+  encode's 143.00 ms; every thread building at once, 126.0 tiles/s against
+  114.5, so borrowing costs the throughput nothing (it lends only idle
+  permits). The prefetch lane's factory lends none: prefetch is
   throughput work, and its tiles do not have X-Plane waiting.
 - **How.** At the start of the build the task calls
   `TaskContext::try_borrow_cpu(4)`, which takes idle permits from its lane's
@@ -228,7 +253,11 @@ rejected), and caches a complete tile, as before.
   CPU and disk permit plus headroom (#227), has a thread for it.
 - **Lifetime.** Each helper owns its permit and drops it when it finds no
   chunk row left, so permits return as the build winds down, before the
-  owner's copy and levels 7 to 12. Returning a permit does not wake the
+  owner's copy and levels 7 to 12. The owner drains the rows finished
+  helpers have sent after each chunk row of its own (`try_recv`) and waits
+  for the rest only when it has none left to build, so a helper holds about
+  one finished row until the owner takes it, and a helper's error stops the
+  owner within one row. Returning a permit does not wake the
   executor's dispatch loop; the build task's own completion, milliseconds
   later, does. Permits are lent only from an idle pool, so no queued task
   waits on that.
@@ -281,6 +310,13 @@ build's elapsed time.
 | Chunk rows, levels 0 to 6 | none | 5.33 MiB per thread |
 | 64 x 64 level 6 | none | 16 KiB |
 | Chunk JPEG bytes | until assembly ends | freed a chunk row at a time |
+
+Measured with a counting allocator on the build's thread
+(`tests/chunk_row_build_memory.rs`, 0 helpers): the chunk-row build peaks at
+16.33 MiB (the 10.67 MiB file, 5.33 MiB of chunk rows and the source's
+buffers), the whole-image encode at 74.70 MiB (the 64 MiB canvas and the
+file), in debug and release alike. Each helper adds its 5.33 MiB and a
+finished row while lent.
 
 On the GPU path the canvas is still built, as the GPU's input.
 

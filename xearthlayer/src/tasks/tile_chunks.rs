@@ -259,4 +259,100 @@ mod tests {
         tile.fill(0, &mut vec![0; CHUNK_ROW_LEN]);
         assert!(tile.rejected().is_empty());
     }
+
+    /// Build timings for #449 and #450 on 256 distinct textured JPEG
+    /// chunks: the whole-image encode, the chunk-row build with 0, 1, 2 and
+    /// 4 helper threads, and every thread building tiles back to back. Run
+    /// with `cargo test --release -p xearthlayer --lib chunk_row_build_timing
+    /// -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing; run in release with --ignored --nocapture"]
+    fn chunk_row_build_timing() {
+        use crate::dds::{DdsEncoder, DdsFormat};
+        use crate::tasks::chunk_image::test_chunks;
+        use std::hint::black_box;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        use tokio_util::sync::CancellationToken;
+
+        let mut chunks = ChunkResults::new();
+        for seed in 0..256u32 {
+            let image = image::DynamicImage::ImageRgb8(test_chunks::textured(seed));
+            chunks.add_success(
+                (seed / 16) as u8,
+                (seed % 16) as u8,
+                test_chunks::jpeg_of(&image, 85),
+            );
+        }
+        let encoder = DdsEncoder::new(DdsFormat::BC1);
+        let whole = || {
+            black_box(
+                encoder
+                    .encode(assemble_canvas(&TileChunks::new(chunks.clone())))
+                    .unwrap(),
+            );
+        };
+        let by_chunk_row = |helpers: usize| {
+            let build = encoder
+                .chunk_row_build(
+                    Arc::new(TileChunks::new(chunks.clone())),
+                    CancellationToken::new(),
+                )
+                .unwrap();
+            let handles: Vec<_> = (0..helpers).map(|_| build.helper()).collect();
+            std::thread::scope(|scope| {
+                for helper in handles {
+                    scope.spawn(move || helper.run());
+                }
+                black_box(build.run().unwrap());
+            });
+        };
+        let median = |f: &dyn Fn()| {
+            let mut samples: Vec<f64> = (0..15)
+                .map(|_| {
+                    let start = Instant::now();
+                    f();
+                    start.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            samples.sort_by(f64::total_cmp);
+            samples[7]
+        };
+        println!("lone tile, median of 15:");
+        println!("  whole image          {:>7.2} ms", median(&whole));
+        for helpers in [0, 1, 2, 4] {
+            println!(
+                "  chunk rows, {helpers} helpers {:>7.2} ms",
+                median(&|| by_chunk_row(helpers))
+            );
+        }
+
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let saturated = |f: &(dyn Fn() + Sync)| {
+            let window = Duration::from_secs(3);
+            let start = Instant::now();
+            let tiles: usize = std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..threads)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut n = 0;
+                            while start.elapsed() < window {
+                                f();
+                                n += 1;
+                            }
+                            n
+                        })
+                    })
+                    .collect();
+                workers.into_iter().map(|w| w.join().unwrap()).sum()
+            });
+            tiles as f64 / start.elapsed().as_secs_f64()
+        };
+        println!("{threads} threads building back to back, 3 s:");
+        println!("  whole image          {:>7.1} tiles/s", saturated(&whole));
+        println!(
+            "  chunk rows, 0 helpers {:>6.1} tiles/s",
+            saturated(&|| by_chunk_row(0))
+        );
+    }
 }
