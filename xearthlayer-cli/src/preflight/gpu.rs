@@ -393,6 +393,29 @@ mod tests {
         }
     }
 
+    /// Two entries for one GPU, one by name and one by kind: the plan's
+    /// refusal reaches the check, which stops the run with the hint (#487).
+    #[test]
+    fn selection_refuses_two_entries_for_one_gpu() {
+        let c = detected(ctx("run", "gpu", "Radeon, integrated"));
+        match GpuSelect::new(false).inspect(&c) {
+            Status::Unsatisfied {
+                reason,
+                remediable: false,
+                hint,
+            } => {
+                assert!(
+                    reason.contains("'Radeon'")
+                        && reason.contains("'integrated'")
+                        && reason.contains("AMD Radeon 780M"),
+                    "{reason}"
+                );
+                assert!(hint.is_some_and(|h| h.contains("xearthlayer setup")));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// No GPU at all: `gpu` cannot run.
     #[test]
     fn selection_refuses_gpu_without_a_gpu() {

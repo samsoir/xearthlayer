@@ -109,11 +109,18 @@ pub struct EncoderDecision {
     pub warning: Option<String>,
 }
 
-/// #203's warning for encoding on `gpu`, the GPU X-Plane renders with.
-fn shared_gpu_warning(gpu: &GpuAdapter) -> String {
+/// #203's warning for encoding on `gpu`, the GPU X-Plane renders with
+/// (`known`), or one that may be (#487: several discrete GPUs and no
+/// `gpu.xplane_device`), worded as the guess it is.
+fn shared_gpu_warning(gpu: &GpuAdapter, known: bool) -> String {
+    let whose = if known {
+        "the GPU X-Plane renders with: encoding will compete with the simulator for it"
+    } else {
+        "which may be the GPU X-Plane renders with: if it is, encoding will compete \
+         with the simulator for it"
+    };
     format!(
-        "GPU encoding is on {} ({}), the GPU X-Plane renders with: encoding will \
-         compete with the simulator for it. Set texture.compressor = ispc to \
+        "GPU encoding is on {} ({}), {whose}. Set texture.compressor = ispc to \
          encode on the CPU, or keep gpu only for prewarming while X-Plane is closed.",
         gpu.name,
         gpu.kind.display().to_lowercase()
@@ -203,19 +210,41 @@ fn xplane_of(adapters: &[GpuAdapter], xplane_device: &str) -> (XplaneGpu, Vec<St
 
 /// The warnings of a resolution: several discrete GPUs that `auto` leaves
 /// alone because X-Plane's cannot be told, and `integrated`/`discrete`
-/// entries that found no GPU but X-Plane's.
-fn resolution_warnings(devices: &GpuDevices, xplane: XplaneGpu, skipped: &[String]) -> Vec<String> {
+/// entries that found no GPU but X-Plane's. `fallback` is the GPU `gpu`
+/// fell back on when nothing else was selected, so the line says where it
+/// encodes rather than that it encodes on none of them.
+fn resolution_warnings(
+    devices: &GpuDevices,
+    xplane: XplaneGpu,
+    skipped: &[String],
+    fallback: Option<&GpuAdapter>,
+) -> Vec<String> {
     let undecided =
         (*devices == GpuDevices::Auto && xplane == XplaneGpu::OneOfTheDiscrete).then(|| {
-            "XEarthLayer cannot tell which discrete GPU renders X-Plane, so it encodes on none of \
-         them: set gpu.xplane_device, or run xearthlayer setup"
-                .to_string()
+            match fallback {
+                None => "XEarthLayer cannot tell which discrete GPU renders X-Plane, so it \
+                         encodes on none of them: set gpu.xplane_device, or run xearthlayer setup"
+                    .to_string(),
+                Some(gpu) => format!(
+                    "XEarthLayer cannot tell which discrete GPU renders X-Plane, and no other \
+                     GPU is selected, so gpu encodes on the first one, {}: set \
+                     gpu.xplane_device, or run xearthlayer setup",
+                    gpu.name
+                ),
+            }
         });
+    let found_only = if matches!(xplane, XplaneGpu::OneOfTheDiscrete) {
+        "finds only GPUs that may be the one X-Plane renders with"
+    } else {
+        "finds no GPU but the one X-Plane renders with"
+    };
     undecided
         .into_iter()
-        .chain(skipped.iter().map(|entry| {
-            format!("gpu.devices entry '{entry}' finds no GPU but the one X-Plane renders with")
-        }))
+        .chain(
+            skipped
+                .iter()
+                .map(|entry| format!("gpu.devices entry '{entry}' {found_only}")),
+        )
         .collect()
 }
 
@@ -225,9 +254,9 @@ fn planned(adapters: &[GpuAdapter], xplane: XplaneGpu, found: &[usize]) -> Vec<P
         .iter()
         .map(|&index| PlannedGpu {
             index,
-            warning: xplane
-                .may_be(adapters, index)
-                .then(|| shared_gpu_warning(&adapters[index])),
+            warning: xplane.may_be(adapters, index).then(|| {
+                shared_gpu_warning(&adapters[index], matches!(xplane, XplaneGpu::Known { .. }))
+            }),
         })
         .collect()
 }
@@ -288,7 +317,7 @@ impl EncoderPolicy for DefaultEncoderPolicy {
         match user_pref {
             Some(CompressorKind::Gpu) if hw.shares_render_gpu() => EncoderDecision {
                 backend: CompressorKind::Gpu,
-                warning: Some(shared_gpu_warning(&hw.adapters[0])),
+                warning: Some(shared_gpu_warning(&hw.adapters[0], true)),
             },
             Some(backend) => EncoderDecision {
                 backend,
@@ -336,17 +365,23 @@ impl EncoderPolicy for DefaultEncoderPolicy {
                 if let Some(error) = resolution.missing_error(adapters) {
                     return Err(error);
                 }
-                warnings.extend(resolution_warnings(devices, xplane, &resolution.skipped));
                 let mut found = resolution.found;
+                let mut fallback = None;
                 if found.is_empty() {
                     // `gpu` encodes on a GPU: X-Plane's when no other is
                     // selected, as 0.5.1's `gpu_device` did.
-                    found.push(
-                        xplane
-                            .fallback(adapters)
-                            .ok_or(GpuSelectError::NoneAvailable)?,
-                    );
+                    let index = xplane
+                        .fallback(adapters)
+                        .ok_or(GpuSelectError::NoneAvailable)?;
+                    found.push(index);
+                    fallback = Some(&adapters[index]);
                 }
+                warnings.extend(resolution_warnings(
+                    devices,
+                    xplane,
+                    &resolution.skipped,
+                    fallback,
+                ));
                 Ok(UnitPlan {
                     xplane,
                     gpus: planned(adapters, xplane, &found),
@@ -613,6 +648,104 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("Apple M2 Max"));
+    }
+
+    /// Two discrete GPUs, no integrated one and no `xplane_device`: `gpu`
+    /// falls back on the first discrete GPU, and every line says it is a
+    /// guess, none that it encodes on none of them or on X-Plane's GPU for
+    /// certain (#487).
+    #[test]
+    fn gpu_on_a_guessed_x_plane_gpu_says_it_is_a_guess() {
+        let hw = HardwareProfile::new(vec![
+            adapter("NVIDIA GeForce RTX 5090", GpuKind::Discrete),
+            adapter("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+        ]);
+        let guessed = plan(&hw, "", "auto", false).unwrap();
+        assert_eq!(guessed.xplane, crate::system::XplaneGpu::OneOfTheDiscrete);
+        assert_eq!(indices(&guessed), vec![0]);
+        assert_eq!(
+            guessed.warnings,
+            vec![
+                "XEarthLayer cannot tell which discrete GPU renders X-Plane, and no other GPU \
+                 is selected, so gpu encodes on the first one, NVIDIA GeForce RTX 5090: set \
+                 gpu.xplane_device, or run xearthlayer setup"
+                    .to_string()
+            ]
+        );
+        assert_eq!(
+            guessed.gpus[0].warning.as_deref(),
+            Some(
+                "GPU encoding is on NVIDIA GeForce RTX 5090 (discrete), which may be the GPU \
+                 X-Plane renders with: if it is, encoding will compete with the simulator for \
+                 it. Set texture.compressor = ispc to encode on the CPU, or keep gpu only for \
+                 prewarming while X-Plane is closed."
+            )
+        );
+        for line in guessed.all_warnings() {
+            assert!(!line.contains("none of them"), "{line}");
+        }
+        let listed = plan(&hw, "", "discrete", false).unwrap();
+        assert_eq!(indices(&listed), vec![0]);
+        assert_eq!(
+            listed.warnings,
+            vec![
+                "gpu.devices entry 'discrete' finds only GPUs that may be the one X-Plane \
+                 renders with"
+                    .to_string()
+            ]
+        );
+        assert!(listed.gpus[0]
+            .warning
+            .as_deref()
+            .unwrap()
+            .contains("which may be the GPU X-Plane renders with"));
+    }
+
+    /// A GPU known to be X-Plane's, named or assumed, keeps #203's wording.
+    #[test]
+    fn a_known_x_plane_gpu_keeps_the_certain_wording() {
+        let lone = plan(&lone_discrete(), "", "auto", false).unwrap();
+        assert_eq!(
+            lone.gpus[0].warning.as_deref(),
+            Some(
+                "GPU encoding is on NVIDIA GeForce RTX 4070 (discrete), the GPU X-Plane \
+                 renders with: encoding will compete with the simulator for it. Set \
+                 texture.compressor = ispc to encode on the CPU, or keep gpu only for \
+                 prewarming while X-Plane is closed."
+            )
+        );
+        let discrete = plan(&igpu_and_dgpu(), "", "discrete", false).unwrap();
+        assert_eq!(
+            discrete.warnings,
+            vec![
+                "gpu.devices entry 'discrete' finds no GPU but the one X-Plane renders with"
+                    .to_string()
+            ]
+        );
+        let selected = DefaultEncoderPolicy
+            .select(&lone_discrete(), Some(CompressorKind::Gpu))
+            .warning
+            .unwrap();
+        assert_eq!(Some(selected.as_str()), lone.gpus[0].warning.as_deref());
+    }
+
+    /// An integrated GPU beside several discrete ones is what `gpu` encodes
+    /// on, and the undecided line then truly says none of the discrete.
+    #[test]
+    fn gpu_with_an_integrated_gpu_leaves_every_discrete_gpu_alone() {
+        let hw = HardwareProfile::new(vec![
+            adapter("NVIDIA GeForce RTX 5090", GpuKind::Discrete),
+            adapter("AMD Radeon Graphics", GpuKind::Integrated),
+            adapter("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+        ]);
+        let undecided = plan(&hw, "", "auto", false).unwrap();
+        assert_eq!(indices(&undecided), vec![1]);
+        assert!(undecided.gpus[0].warning.is_none());
+        assert!(
+            undecided.warnings[0].contains("encodes on none of them"),
+            "{:?}",
+            undecided.warnings
+        );
     }
 
     #[test]
