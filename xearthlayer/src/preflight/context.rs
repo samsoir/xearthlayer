@@ -32,6 +32,7 @@ use std::path::PathBuf;
 pub struct BootstrapContext {
     command: Cow<'static, str>,
     airport: Option<String>,
+    requested_compressor: Option<crate::system::CompressorKind>,
     config: Option<ConfigFile>,
     install_location: Option<PathBuf>,
     custom_scenery_path: Option<PathBuf>,
@@ -48,6 +49,7 @@ impl BootstrapContext {
         Self {
             command: command.into(),
             airport,
+            requested_compressor: None,
             config: None,
             install_location: None,
             custom_scenery_path: None,
@@ -57,6 +59,17 @@ impl BootstrapContext {
             gpu_plan: None,
             startup_warnings: Vec::new(),
         }
+    }
+
+    /// With the compressor the command line asked for, if any (`run
+    /// --compressor`, #487): it wins over `texture.compressor` for this
+    /// session.
+    pub fn with_requested_compressor(
+        mut self,
+        compressor: Option<crate::system::CompressorKind>,
+    ) -> Self {
+        self.requested_compressor = compressor;
+        self
     }
 
     /// The command being run. Checks use this to decide whether they apply.
@@ -120,12 +133,16 @@ impl BootstrapContext {
         self.xworld_order_accepted = true;
     }
 
-    /// The session's compressor (#475): `texture.compressor`, once the
-    /// configuration is contributed; `None` before that.
+    /// The session's compressor (#475, #487): the one the command line asked
+    /// for, else `texture.compressor` once the configuration is
+    /// contributed; `None` before that. The GPU checks and `run` read it, so
+    /// the session's compressor is decided here alone.
     pub fn compressor(&self) -> Option<crate::system::CompressorKind> {
-        self.config
-            .as_ref()
-            .and_then(|config| crate::system::CompressorKind::parse(&config.texture.compressor))
+        self.requested_compressor.or_else(|| {
+            self.config
+                .as_ref()
+                .and_then(|config| crate::system::CompressorKind::parse(&config.texture.compressor))
+        })
     }
 
     /// The GPUs the `gpu-detect` check found (#475), once it has run.
@@ -247,5 +264,24 @@ mod tests {
     fn command_accepts_a_borrowed_static_without_allocating() {
         let ctx = BootstrapContext::new("diagnostics", None);
         assert_eq!(ctx.command(), "diagnostics");
+    }
+
+    /// `run --compressor` wins over `texture.compressor` for the session,
+    /// and is known before the configuration is (#487).
+    #[test]
+    fn the_requested_compressor_wins_over_the_configurations() {
+        use crate::system::CompressorKind;
+        let mut ctx = BootstrapContext::new("run", None)
+            .with_requested_compressor(Some(CompressorKind::Auto));
+        assert_eq!(ctx.compressor(), Some(CompressorKind::Auto));
+        ctx.set_config(ConfigFile::default());
+        assert_eq!(ctx.compressor(), Some(CompressorKind::Auto));
+        let mut plain = BootstrapContext::new("run", None).with_requested_compressor(None);
+        plain.set_config(ConfigFile::default());
+        assert_eq!(
+            plain.compressor(),
+            Some(CompressorKind::Ispc),
+            "the configuration's"
+        );
     }
 }

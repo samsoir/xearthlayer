@@ -191,6 +191,10 @@ enum Commands {
         #[arg(long)]
         no_prefetch: bool,
 
+        /// Encoder for this session: auto, ispc, gpu or software (default: texture.compressor)
+        #[arg(long, value_parser = ["auto", "ispc", "gpu", "software"])]
+        compressor: Option<String>,
+
         /// ICAO airport code for cold-start pre-warming (e.g., LFBO, KJFK)
         ///
         /// When specified, pre-loads tiles around the airport before starting.
@@ -251,6 +255,18 @@ fn log_target(command: &Option<Commands>) -> LogTarget {
 fn requested_airport(command: &Option<Commands>) -> Option<String> {
     match command {
         Some(Commands::Run { airport, .. }) => airport.clone(),
+        _ => None,
+    }
+}
+
+/// The compressor `run --compressor` asked for, if any (#487), for the
+/// bootstrap context: the GPU checks and `run` read the session's
+/// compressor there.
+fn requested_compressor(command: &Option<Commands>) -> Option<xearthlayer::system::CompressorKind> {
+    match command {
+        Some(Commands::Run { compressor, .. }) => compressor
+            .as_deref()
+            .and_then(xearthlayer::system::CompressorKind::parse),
         _ => None,
     }
 }
@@ -316,7 +332,8 @@ fn main() -> ExitCode {
     let mut ctx = xearthlayer::preflight::BootstrapContext::new(
         command_name(&cli.command),
         requested_airport(&cli.command),
-    );
+    )
+    .with_requested_compressor(requested_compressor(&cli.command));
 
     let result = preflight::enforce(&mut ctx).and_then(|()| match cli.command {
         // Default to 'run' when no subcommand is provided
@@ -338,6 +355,8 @@ fn main() -> ExitCode {
             timeout,
             no_cache,
             no_prefetch,
+            // `compressor` reaches `run` through the context (#487).
+            compressor: _,
             airport,
         }) => commands::run::run(
             commands::run::RunArgs {
@@ -369,7 +388,32 @@ fn main() -> ExitCode {
 mod tests {
     use clap::{CommandFactory, Parser};
 
-    use super::{log_target, Cli, LogTarget};
+    use super::{log_target, requested_compressor, Cli, Commands, LogTarget};
+
+    /// `--compressor` picks the encoder for one session, from the values
+    /// `texture.compressor` takes (#487).
+    #[test]
+    fn run_takes_a_compressor_for_the_session() {
+        for value in ["auto", "ispc", "gpu", "software"] {
+            let cli = Cli::try_parse_from(["xearthlayer", "run", "--compressor", value]).unwrap();
+            match &cli.command {
+                Some(Commands::Run { compressor, .. }) => {
+                    assert_eq!(compressor.as_deref(), Some(value))
+                }
+                _ => panic!("run parsed as another command"),
+            }
+            assert_eq!(
+                requested_compressor(&cli.command).map(|kind| kind.config_value()),
+                Some(value),
+                "the context gets the flag"
+            );
+        }
+        assert!(Cli::try_parse_from(["xearthlayer", "run", "--compressor", "cuda"]).is_err());
+        for argv in [&["xearthlayer", "run"][..], &["xearthlayer"][..]] {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            assert_eq!(requested_compressor(&cli.command), None, "{argv:?}");
+        }
+    }
 
     fn target_of(argv: &[&str]) -> LogTarget {
         let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
@@ -481,7 +525,6 @@ mod tests {
     }
 
     use super::commands::packages::PackagesCommands;
-    use super::Commands;
 
     fn packages_command(args: &[&str]) -> Result<Option<PackagesCommands>, clap::Error> {
         let argv = ["xearthlayer", "packages"].iter().chain(args);

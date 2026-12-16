@@ -578,4 +578,25 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
+
+    /// The GPU checks follow the session's compressor, flag first (#487):
+    /// `--compressor auto` on an `ispc` configuration needs the GPUs,
+    /// `--compressor ispc` on a `gpu` configuration does not.
+    #[test]
+    fn the_flag_decides_whether_the_gpu_checks_apply() {
+        let mut flagged_auto = BootstrapContext::new("run", None)
+            .with_requested_compressor(Some(CompressorKind::Auto));
+        flagged_auto.set_config(ConfigFile::default());
+        let (detect, _) = counting(igpu_and_dgpu());
+        assert!(GpuDetect::new(detect, false).applies(&flagged_auto));
+        assert!(GpuSelect::new(false).applies(&flagged_auto));
+        let mut config = ConfigFile::default();
+        config.texture.compressor = "gpu".to_string();
+        let mut flagged_ispc = BootstrapContext::new("run", None)
+            .with_requested_compressor(Some(CompressorKind::Ispc));
+        flagged_ispc.set_config(config);
+        let (detect, _) = counting(igpu_and_dgpu());
+        assert!(!GpuDetect::new(detect, false).applies(&flagged_ispc));
+        assert!(!GpuSelect::new(false).applies(&flagged_ispc));
+    }
 }

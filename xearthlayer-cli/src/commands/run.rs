@@ -10,6 +10,7 @@ use xearthlayer::panic as panic_handler;
 use xearthlayer::service::{
     OrchestratorConfig, ServiceConfig, ServiceConfigBuilder, ServiceOrchestrator, StartupProgress,
 };
+use xearthlayer::system::CompressorKind;
 use xearthlayer::xplane::XPlaneEnvironment;
 use xearthlayer_package::PackageType;
 
@@ -103,8 +104,10 @@ pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
     // texture size — a truncated chain makes X-Plane clamp sampling and band
     // sloped terrain at grazing angles.
     // BC1 is the only format XEarthLayer encodes (#395).
-    let texture_config =
-        TextureConfig::new(DdsFormat::BC1).with_compressor(config.texture.compressor.clone());
+    let compressor = ctx.compressor().expect(
+        "preflight check 'load-config' contributes the configuration, which names the compressor",
+    );
+    let texture_config = session_texture(compressor);
     let dds_format = texture_config.format();
 
     // Check if we'll use TUI (need to know before creating services)
@@ -141,6 +144,7 @@ pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
         println!("Packages:       {}", install_location.display());
         println!("Custom Scenery: {}", custom_scenery_path.display());
         println!("DDS Format:     {:?}", dds_format);
+        println!("Encoding:       {}", compressor);
         println!("Provider:       {}", provider_config.name());
         println!("FUSE Backend:   fuse3 (async multi-threaded)");
         println!();
@@ -407,6 +411,14 @@ fn cache_banner(memory_size: usize, disk_size: usize, no_cache: bool) -> String 
 /// `ServiceConfig::download()` that has no production reader, so the effective
 /// per-chunk timeout was a compile-time constant that no configuration could
 /// reach. Extracted so that resolution rule is assertable.
+/// The session's texture configuration (#487): BC1, encoded with the
+/// session's compressor (`run --compressor`, else `texture.compressor`, as
+/// the bootstrap context resolves it). Mipmap levels are left unset so the
+/// encoder emits the full chain for the texture size.
+fn session_texture(compressor: CompressorKind) -> TextureConfig {
+    TextureConfig::new(DdsFormat::BC1).with_compressor(compressor.config_value().to_string())
+}
+
 fn resolve_chunk_timeout_secs(flag: Option<u64>, configured: u64) -> u64 {
     flag.unwrap_or(configured)
 }
@@ -414,6 +426,23 @@ fn resolve_chunk_timeout_secs(flag: Option<u64>, configured: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The session's texture configuration is BC1 on the session's
+    /// compressor, whatever it is (#487).
+    #[test]
+    fn the_sessions_texture_is_bc1_on_the_sessions_compressor() {
+        use xearthlayer::system::CompressorKind;
+        for kind in [
+            CompressorKind::Auto,
+            CompressorKind::Ispc,
+            CompressorKind::Gpu,
+            CompressorKind::Software,
+        ] {
+            let texture = session_texture(kind);
+            assert_eq!(texture.compressor(), kind.config_value());
+            assert_eq!(texture.format(), DdsFormat::BC1);
+        }
+    }
 
     /// The GPUs preflight detected and the plan it chose reach the
     /// service's configuration (#475); with neither contributed, neither
