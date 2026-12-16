@@ -217,7 +217,6 @@ impl GpuEncodeStats {
         self.fallback.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Records one demand tile handed back because the channel was full.
     /// Records one tile the check before the send moved to the CPU (#475).
     pub fn record_rerouted(&self) {
         self.rerouted.fetch_add(1, Ordering::Relaxed);
@@ -228,6 +227,7 @@ impl GpuEncodeStats {
         let _ = self.device.set(device.to_string());
     }
 
+    /// Records one demand tile handed back because the channel was full.
     pub fn record_busy(&self) {
         self.busy.fetch_add(1, Ordering::Relaxed);
     }
