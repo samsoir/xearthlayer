@@ -78,7 +78,8 @@ impl GpuAdapter {
     /// updates and easy for users to read in their config file. When the
     /// kind is ambiguous (e.g., two discrete GPUs) or otherwise unhelpful
     /// (Virtual, Cpu, Other), the adapter name is returned so that
-    /// the case-insensitive substring match in [`select_index`] picks it.
+    /// the case-insensitive match in [`select_index`] (exact name first, then
+    /// substring) picks it.
     ///
     /// The pairing of [`config_value`](Self::config_value) and
     /// [`select_index`] is enforced by `config_value_and_select_index_round_trip`
@@ -342,7 +343,8 @@ impl GpuInventory {
 ///
 /// Selector semantics:
 /// - `"integrated"` or `"discrete"` (case-insensitive): match by [`GpuKind`]
-/// - anything else: case-insensitive substring match against adapter name
+/// - anything else: the adapter whose name equals it (case-insensitive),
+///   else the first whose name contains it
 ///
 /// This is the inverse of [`GpuAdapter::config_value`] — they round-trip
 /// for any adapter present in `adapters` (verified by the round-trip
@@ -402,7 +404,8 @@ fn list_adapters(adapters: &[GpuAdapter]) -> String {
 
 /// The index of the adapter `selector` names by [`find_adapter`]'s rule,
 /// which 0.5.1's `texture.gpu_device` used (#487): the first of a kind for
-/// `integrated` and `discrete`, else the first whose name contains it.
+/// `integrated` and `discrete`, else the adapter named exactly, else the
+/// first whose name contains it.
 pub fn select_adapter(adapters: &[GpuAdapter], selector: &str) -> Option<usize> {
     select_index(adapters, selector)
 }
@@ -586,8 +589,8 @@ fn keyword_kind(selector: &str) -> Option<GpuKind> {
 
 /// The GPUs `devices` selects on `adapters`, X-Plane's being `xplane`
 /// (#487). `auto` is every GPU that is not, and may not be, X-Plane's,
-/// never a software rasteriser. In a list a name selects the first adapter
-/// whose name contains it, X-Plane's included (the policy warns), and
+/// never a software rasteriser. In a list a name selects the adapter named
+/// exactly, else the first whose name contains it, X-Plane's included (the policy warns), and
 /// `integrated` or `discrete` the first GPU of that kind that is not, and
 /// may not be, X-Plane's.
 ///

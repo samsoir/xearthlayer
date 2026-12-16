@@ -991,21 +991,22 @@ fn step_encoding_on(
     let render = real[asked];
 
     let offered = offered_gpus(&hw.adapters, render);
-    if offered.is_empty() {
-        return Ok(ispc_choice(hw.adapters[render].name.clone()));
-    }
-    let labels: Vec<String> = offered
-        .iter()
-        .map(|&i| hw.adapters[i].to_string())
-        .collect();
-    let picked = MultiSelect::with_theme(theme)
-        .with_prompt(
-            "GPUs XEarthLayer may encode on (space to choose, enter to confirm; none keeps ISPC)",
-        )
-        .items(&labels)
-        .interact()
-        .map_err(|e| CliError::Config(format!("Selection error: {}", e)))?;
-    let chosen: Vec<usize> = picked.into_iter().map(|i| offered[i]).collect();
+    let chosen: Vec<usize> = if offered.is_empty() {
+        Vec::new()
+    } else {
+        let labels: Vec<String> = offered
+            .iter()
+            .map(|&i| hw.adapters[i].to_string())
+            .collect();
+        let picked = MultiSelect::with_theme(theme)
+            .with_prompt(
+                "GPUs XEarthLayer may encode on (space to choose, enter to confirm; none keeps ISPC)",
+            )
+            .items(&labels)
+            .interact()
+            .map_err(|e| CliError::Config(format!("Selection error: {}", e)))?;
+        picked.into_iter().map(|i| offered[i]).collect()
+    };
     let (choice, note) = encoding_choice(&hw, render, &offered, &chosen);
     if let Some(note) = note {
         println!("{}", style(note).yellow());
@@ -1064,26 +1065,38 @@ fn encoding_choice(
 ) -> (EncodingChoice, Option<String>) {
     let adapters = &hw.adapters;
     let render_name = adapters[render].name.clone();
-    if chosen.is_empty() {
-        return (ispc_choice(render_name), None);
-    }
-    let mut want = chosen.to_vec();
-    want.sort_unstable();
 
     let named = xplane_gpu(adapters, &render_name);
-    let named_ok = matches!(named, XplaneGpu::Known { index, .. } if index == render);
+    // A name is saved only when it selects X-Plane's GPU and no other real
+    // GPU shares it (the pick between two identical lines carries no
+    // information), and the file can read it back (no comma).
+    let named_ok = matches!(named, XplaneGpu::Known { index, .. } if index == render)
+        && !render_name.contains(',')
+        && !adapters.iter().enumerate().any(|(i, a)| {
+            i != render && a.kind != GpuKind::Cpu && a.name.eq_ignore_ascii_case(&render_name)
+        });
     let (xplane_device, xplane) = if named_ok {
         (render_name.clone(), named)
     } else {
         (String::new(), xplane_gpu(adapters, ""))
     };
+    let mut want = chosen.to_vec();
+    want.sort_unstable();
+    let unnamed_note = format!(
+        "The configuration cannot tell {render_name} from another GPU of the same name, so it cannot say which renders X-Plane."
+    );
+
+    if chosen.is_empty() {
+        return (
+            ispc_choice(xplane_device),
+            (!named_ok).then_some(unnamed_note),
+        );
+    }
 
     if !named_ok {
         // X-Plane's GPU cannot be named; `auto` leaves out whatever may be it.
         let auto = read_back(adapters, xplane, GPU_DEVICES_AUTO).unwrap_or_default();
-        let note = format!(
-            "The configuration cannot tell {render_name} from another GPU of a similar name, so it cannot say which renders X-Plane."
-        );
+        let note = unnamed_note;
         if !auto.is_empty() && auto.iter().all(|i| want.contains(i)) {
             return (
                 EncodingChoice {
@@ -1126,7 +1139,7 @@ fn encoding_choice(
         }
     }
     let note = (entries.len() != chosen.len()).then(|| {
-        "Some of the chosen GPUs share a name with, or are named inside the name of, another GPU, so the configuration cannot select them; XEarthLayer leaves those alone.".to_string()
+        "Some of the chosen GPUs share a name with another GPU, so the configuration cannot select them; XEarthLayer leaves those alone.".to_string()
     });
     if entries.is_empty() {
         return (ispc_choice(xplane_device), note);
@@ -1333,16 +1346,43 @@ mod tests {
                 assert!(!found.is_empty());
                 assert!(found.iter().all(|i| chosen.contains(i)), "{choice:?}");
             }
-            if render == 2 {
-                // Named, it reads back as the first: left empty, with a note.
-                assert_eq!(choice.xplane_device, "", "{choice:?}");
-                assert!(note.is_some());
-            }
+            // The two lines are identical, so the pick says nothing: the name
+            // is never saved, whichever one was picked.
+            assert_eq!(choice.xplane_device, "", "{choice:?}");
+            assert!(note.is_some(), "render {render}");
         }
-        // X-Plane on the second, everything chosen: the iGPU only.
-        let offered = offered_gpus(&hw.adapters, 2);
-        let (choice, _) = encoding_choice(&hw, 2, &offered, &offered);
-        assert_eq!(service_reads(&hw, &choice).1, vec![0]);
+        // Everything chosen, either way: the iGPU only.
+        for render in [1, 2] {
+            let offered = offered_gpus(&hw.adapters, render);
+            let (choice, _) = encoding_choice(&hw, render, &offered, &offered);
+            assert_eq!(service_reads(&hw, &choice).1, vec![0]);
+        }
+    }
+
+    #[test]
+    fn an_ambiguous_name_is_not_saved_even_when_nothing_is_chosen() {
+        let hw = profile(&[
+            ("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+            ("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+        ]);
+        for render in [0, 1] {
+            let offered = offered_gpus(&hw.adapters, render);
+            let (choice, note) = encoding_choice(&hw, render, &offered, &[]);
+            assert_eq!(choice, ispc_choice(String::new()), "render {render}");
+            assert!(note.is_some());
+        }
+    }
+
+    #[test]
+    fn a_name_the_file_cannot_read_back_is_not_saved() {
+        let hw = profile(&[
+            ("AMD Radeon 890M", GpuKind::Integrated),
+            ("Odd GPU, rev 2", GpuKind::Discrete),
+            ("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+        ]);
+        let offered = offered_gpus(&hw.adapters, 1);
+        let (choice, _) = encoding_choice(&hw, 1, &offered, &offered);
+        assert_eq!(choice.xplane_device, "");
     }
 
     #[test]
