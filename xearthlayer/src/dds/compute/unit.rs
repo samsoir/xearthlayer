@@ -35,6 +35,10 @@ pub struct GpuUnitLoad {
     /// The tiles' process times summed, by lane: the dashboard splits the
     /// busy time by lane with them.
     tile_nanos: [AtomicU64; 2],
+    /// Tests only: how many times the worker has gone idle, counted once
+    /// it has cleared its backlog and before it waits.
+    #[cfg(test)]
+    pub idles: AtomicUsize,
 }
 
 impl GpuUnitLoad {
