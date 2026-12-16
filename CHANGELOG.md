@@ -1494,7 +1494,7 @@ Run `xearthlayer config upgrade` to automatically add new settings with defaults
 - Reduced memory usage through request coalescing
 - Faster cache lookups with async I/O
 
-## [0.1.0] - 2025-01-01
+## [0.1.0] - 2025-12-07
 
 ### Added
 
