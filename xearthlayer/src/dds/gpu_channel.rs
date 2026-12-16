@@ -3871,6 +3871,9 @@ mod inner {
             health.clone(),
             shutdown.clone(),
         );
+        let device = spec.adapter.short_name();
+        channels.demand.stats().name_device(&device);
+        channels.prefetch.stats().name_device(&device);
         let on = |channel: GpuEncoderChannel| {
             channel
                 .with_clock(Arc::clone(&spec.clock))
@@ -3889,7 +3892,7 @@ mod inner {
             Arc::clone(&spec.clock),
             UnitWorker {
                 load: Arc::clone(&load),
-                device: spec.adapter.short_name(),
+                device,
                 trial: spec.trial,
             },
         )?;
