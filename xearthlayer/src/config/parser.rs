@@ -11,7 +11,7 @@ use super::file::ConfigFileError;
 use super::keys::{ConfigKey, ConfigKeyError};
 use super::settings::ConfigFile;
 use super::size::parse_size;
-use super::upgrade::{deprecated_value, folded_value, ini_value, MOVED_KEYS};
+use super::upgrade::{deprecated_value, folded_value, moved_values};
 
 /// Parse an `Ini` object into a `ConfigFile`, as a Mac (`apple`) or another
 /// platform reads it: a Mac reads no `[gpu]` section (#487).
@@ -470,19 +470,14 @@ fn checked(key: ConfigKey, value: &str) -> Result<String, ConfigFileError> {
     Ok(value.trim().to_string())
 }
 
-/// Settings whose value moved whole to another (`MOVED_KEYS`, #487): read
-/// into the new one unless the file sets it. An empty old value moves
+/// Settings whose value moved whole to another (`MOVED_KEYS`, #487), as
+/// `moved_values` finds them, the rule `config upgrade` reports: read into
+/// the new one unless the file sets it. An empty old value moves
 /// nothing (an empty list is no `gpu.devices`; 0.5.1 took it to match the
 /// first adapter, which no file writes on purpose), and on a Mac a move into
 /// the `[gpu]` section is dropped with the section.
 fn apply_moves(ini: &Ini, config: &mut ConfigFile, apple: bool) -> Result<(), ConfigFileError> {
-    for moved in MOVED_KEYS {
-        let Some(value) = ini_value(ini, moved.from) else {
-            continue;
-        };
-        if value.trim().is_empty() || ini_value(ini, moved.to).is_some() {
-            continue;
-        }
+    for moved in moved_values(ini, apple) {
         let (section, key) = moved
             .from
             .split_once('.')
@@ -490,17 +485,14 @@ fn apply_moves(ini: &Ini, config: &mut ConfigFile, apple: bool) -> Result<(), Co
         let invalid = |reason: String| ConfigFileError::InvalidValue {
             section: section.to_string(),
             key: key.to_string(),
-            value: value.to_string(),
+            value: moved.value.clone(),
             reason,
         };
         let to: ConfigKey = moved
             .to
             .parse()
             .map_err(|e: ConfigKeyError| invalid(e.to_string()))?;
-        if !to.applies_on(apple) {
-            continue;
-        }
-        to.set_on(config, value, apple)
+        to.set_on(config, &moved.value, apple)
             .map_err(|e| invalid(e.to_string()))?;
     }
     Ok(())

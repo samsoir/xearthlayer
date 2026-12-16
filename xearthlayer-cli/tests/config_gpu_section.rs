@@ -60,6 +60,9 @@ fn config_upgrade_moves_the_gpu_setting_to_the_gpu_section() {
     );
     let written = std::fs::read_to_string(&path).unwrap();
     assert!(!written.contains("gpu_device"), "{written}");
+    // The preview shows what is written: the GPU chosen in 0.5.1, never the
+    // default it replaces.
+    assert!(!stdout.contains("gpu.devices = auto"), "{stdout}");
     if cfg!(target_os = "macos") {
         assert!(
             !written.contains("[gpu]"),
@@ -74,7 +77,40 @@ fn config_upgrade_moves_the_gpu_setting_to_the_gpu_section() {
             written.contains("[gpu]") && written.contains("devices = discrete\n"),
             "{written}"
         );
+        assert!(stdout.contains("+ gpu.devices = discrete"), "{stdout}");
     }
     let compressor = xearthlayer(home.path(), &["config", "get", "texture.compressor"]);
     assert_eq!(String::from_utf8_lossy(&compressor.stdout).trim(), "gpu");
+}
+
+/// `config upgrade` rewrites the whole file, so a setting it does not know
+/// is not kept; it says so, and the backup keeps it.
+#[test]
+fn config_upgrade_says_unknown_settings_are_not_kept() {
+    let home = tempfile::tempdir().unwrap();
+    let path = config_path(home.path());
+    assert!(
+        path.starts_with(home.path()),
+        "{} is outside the scratch home",
+        path.display()
+    );
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        "[general]\nlayout_version = 1\nno_such_setting = 1\n",
+    )
+    .unwrap();
+
+    let out = xearthlayer(home.path(), &["config", "upgrade"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("? general.no_such_setting"), "{stdout}");
+    assert!(!stdout.contains("will be preserved"), "{stdout}");
+    assert!(stdout.contains("not kept"), "{stdout}");
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(!written.contains("no_such_setting"), "{written}");
 }

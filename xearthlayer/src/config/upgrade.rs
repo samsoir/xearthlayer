@@ -333,15 +333,16 @@ impl MovedValue {
 }
 
 /// `key`'s value in `ini`, `key` being `section.key`.
-pub(super) fn ini_value<'a>(ini: &'a Ini, key: &str) -> Option<&'a str> {
+fn ini_value<'a>(ini: &'a Ini, key: &str) -> Option<&'a str> {
     let (section, name) = key.split_once('.')?;
     ini.section(Some(section))?.get(name)
 }
 
 /// The moves `ini` holds on a Mac (`apple`) or another platform: a
 /// non-empty old value whose new key the file does not set and the
-/// platform reads.
-fn moved_values(ini: &Ini, apple: bool) -> Vec<MovedValue> {
+/// platform reads. The one statement of the rule: the parser applies these
+/// and `config upgrade` reports them.
+pub(super) fn moved_values(ini: &Ini, apple: bool) -> Vec<MovedValue> {
     MOVED_KEYS
         .iter()
         .filter_map(|moved| {

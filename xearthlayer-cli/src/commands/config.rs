@@ -6,7 +6,7 @@
 
 use clap::Subcommand;
 use xearthlayer::config::{
-    analyze_config, config_file_path, upgrade_config, ConfigFile, ConfigKey, SENSITIVE_VALUE_MASK,
+    analyze_config, config_file_path, upgrade_config, ConfigKey, MOVED_KEYS, SENSITIVE_VALUE_MASK,
 };
 
 use crate::error::CliError;
@@ -57,14 +57,25 @@ pub fn run(command: ConfigCommands) -> Result<(), CliError> {
     }
 }
 
+/// `key` as a configuration key, or an error that says where a key that
+/// moved (`MOVED_KEYS`, #487) lives now.
+fn parse_key(key: &str) -> Result<ConfigKey, CliError> {
+    key.parse().map_err(|_| {
+        CliError::Config(match MOVED_KEYS.iter().find(|moved| moved.from == key) {
+            Some(moved) => format!(
+                "Unknown configuration key '{key}': it moved to '{}'.",
+                moved.to
+            ),
+            None => format!(
+                "Unknown configuration key '{key}'. Use 'xearthlayer config list' to see available keys."
+            ),
+        })
+    })
+}
+
 /// Get a configuration value.
 fn run_get(key: &str) -> Result<(), CliError> {
-    let config_key: ConfigKey = key.parse().map_err(|_| {
-        CliError::Config(format!(
-            "Unknown configuration key '{}'. Use 'xearthlayer config list' to see available keys.",
-            key
-        ))
-    })?;
+    let config_key = parse_key(key)?;
 
     let config = super::common::load_config()?;
     let value = config_key.get(&config);
@@ -80,12 +91,7 @@ fn run_get(key: &str) -> Result<(), CliError> {
 
 /// Set a configuration value.
 fn run_set(key: &str, value: &str) -> Result<(), CliError> {
-    let config_key: ConfigKey = key.parse().map_err(|_| {
-        CliError::Config(format!(
-            "Unknown configuration key '{}'. Use 'xearthlayer config list' to see available keys.",
-            key
-        ))
-    })?;
+    let config_key = parse_key(key)?;
 
     set_in(&config_file_path(), key, value)?;
     println!("Set {} = {}", config_key.name(), value);
@@ -95,9 +101,7 @@ fn run_set(key: &str, value: &str) -> Result<(), CliError> {
 /// Set `key` to `value` in the configuration file at `path`. A file that does
 /// not parse is left as it is (#401).
 fn set_in(path: &std::path::Path, key: &str, value: &str) -> Result<(), CliError> {
-    let config_key: ConfigKey = key
-        .parse()
-        .map_err(|_| CliError::Config(format!("Unknown configuration key '{key}'")))?;
+    let config_key = parse_key(key)?;
     let mut config = super::common::load_config_from(path)?;
     config_key
         .set(&mut config, value)
@@ -180,12 +184,12 @@ fn run_upgrade(dry_run: bool) -> Result<(), CliError> {
 
     if !analysis.missing_keys.is_empty() {
         println!("Missing settings to add ({}):", analysis.missing_keys.len());
-        let default_config = ConfigFile::default();
+        // The values the upgrade writes: a missing key that a retired one
+        // moved to (#487) or folded into shows that value, not its default.
+        let upgraded = super::common::load_config_from(&path)?;
         for key_name in &analysis.missing_keys {
-            // Get default value for display
             if let Ok(config_key) = key_name.parse::<ConfigKey>() {
-                let default_value = config_key.get(&default_config);
-                println!("  + {} = {}", key_name, default_value);
+                println!("  + {} = {}", key_name, config_key.get(&upgraded));
             } else {
                 println!("  + {}", key_name);
             }
@@ -238,7 +242,7 @@ fn run_upgrade(dry_run: bool) -> Result<(), CliError> {
     }
 
     if !analysis.unknown_keys.is_empty() {
-        println!("Unknown settings (will be preserved):");
+        println!("Unknown settings (not kept; the backup has them):");
         for key in &analysis.unknown_keys {
             println!("  ? {}", key);
         }
@@ -270,6 +274,7 @@ fn run_upgrade(dry_run: bool) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xearthlayer::config::ConfigFile;
 
     /// #401: a file the parser refuses must not be replaced by the defaults
     /// with one setting changed, which is what `config set` did when it
@@ -296,5 +301,25 @@ mod tests {
         let config = ConfigFile::load_from(&path).unwrap();
         assert_eq!(config.provider.provider_type, "go2");
         assert_eq!(config.cache.dds_disk_ratio, 0.5);
+    }
+
+    /// A key that moved (`MOVED_KEYS`) is refused naming its new home, for
+    /// `get` and `set` alike (#487); any other unknown key is not.
+    #[test]
+    fn a_moved_key_names_the_key_it_moved_to() {
+        let error = parse_key("texture.gpu_device").unwrap_err().to_string();
+        assert!(
+            error.contains("texture.gpu_device") && error.contains("gpu.devices"),
+            "{error}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.ini");
+        let error = set_in(&path, "texture.gpu_device", "discrete")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("gpu.devices"), "{error}");
+        let other = parse_key("texture.no_such_key").unwrap_err().to_string();
+        assert!(!other.contains("moved"), "{other}");
+        assert!(parse_key("gpu.devices").is_ok());
     }
 }
