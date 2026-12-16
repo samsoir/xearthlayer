@@ -1622,6 +1622,69 @@ mod inner {
         timer: Option<(MapAnswer, u32)>,
     }
 
+    /// Where a tile's level 0 comes from (#486).
+    #[derive(Clone, Copy)]
+    enum Level0Source<'a> {
+        /// The worker writes the image into the set's upload buffer.
+        Image(&'a RgbaImage),
+        /// The caller already wrote it there, through its slot.
+        Written { width: u32, height: u32 },
+    }
+
+    impl Level0Source<'_> {
+        fn dimensions(&self) -> (u32, u32) {
+            match self {
+                Self::Image(image) => image.dimensions(),
+                Self::Written { width, height } => (*width, *height),
+            }
+        }
+    }
+
+    /// A resource set's upload buffer as a caller's slot (#486): mapped
+    /// when published, written by the caller, unmapped by the worker when
+    /// it begins the tile. It holds the buffer handle, so the mapped range
+    /// it writes is valid for as long as the buffer stays mapped, which is
+    /// until the worker takes the slot over.
+    struct WgpuUploadTarget {
+        buffer: wgpu::Buffer,
+        row_bytes: u32,
+        padded: (u32, u32),
+        size: (u32, u32),
+    }
+
+    impl crate::dds::gpu_upload::UploadTarget for WgpuUploadTarget {
+        fn write(&self, image: &RgbaImage) -> Result<(), DdsError> {
+            if image.dimensions() != self.size {
+                return Err(DdsError::CompressionFailed(format!(
+                    "a {}x{} image for a {}x{} upload slot",
+                    image.width(),
+                    image.height(),
+                    self.size.0,
+                    self.size.1
+                )));
+            }
+            let mut view = self.buffer.slice(..).get_mapped_range_mut().map_err(|e| {
+                DdsError::CompressionFailed(format!("upload slot unavailable: {e}"))
+            })?;
+            write_level0(
+                image,
+                self.padded.0,
+                self.padded.1,
+                self.row_bytes,
+                |at, data| view.slice(at..at + data.len()).copy_from_slice(data),
+            );
+            Ok(())
+        }
+    }
+
+    /// A processor whose callers write level 0 (#486): its slots, their
+    /// tile size, and the health a slot that cannot be made again fails.
+    struct SlotMode {
+        slots: Arc<UploadSlots>,
+        size: u32,
+        health: SharedGpuHealth,
+    }
+
     /// A tile begun on [`WgpuTileProcessor`]: its resource set and its
     /// submission (`None` for a chain of no level).
     pub struct WgpuTile {
@@ -1629,6 +1692,11 @@ mod inner {
         submitted: Option<Submitted>,
     }
 
+    /// With [`with_upload_slots`](Self::with_upload_slots), both sets are
+    /// made before the first tile and their upload buffers are callers'
+    /// slots (#486): the worker records and submits, and makes a set's
+    /// resources again only after a failed tile.
+    ///
     /// The production [`PipelinedProcessor`], of depth two (#425): the GPU
     /// device, its queue, the BC1 kernel's and the mip shader's pipelines, owned by the worker thread, and two resource sets
     /// (#423), each the resources of the tile size it last encoded, one per
@@ -1644,6 +1712,11 @@ mod inner {
         /// Kernel timers dropped after an unmapped readback (#476): the
         /// first is logged at warn, the rest at debug.
         timer_drops: u32,
+        /// Its upload slots, when callers write level 0 (#486).
+        slots: Option<SlotMode>,
+        /// Whether the slots are published: from then on every tile comes
+        /// with one.
+        published: bool,
     }
 
     impl WgpuTileProcessor {
@@ -1661,6 +1734,80 @@ mod inner {
                 sets: Default::default(),
                 busy: [false; RESOURCE_SETS],
                 timer_drops: 0,
+                slots: None,
+                published: false,
+            }
+        }
+
+        /// The same processor with its two resource sets' upload buffers
+        /// as callers' slots, for `size` x `size` tiles (#486). A set that
+        /// cannot be made again after a failed tile fails `health`.
+        pub fn with_upload_slots(mut self, size: u32, health: SharedGpuHealth) -> Self {
+            self.slots = Some(SlotMode {
+                slots: UploadSlots::new(RESOURCE_SETS),
+                size,
+                health,
+            });
+            self
+        }
+
+        /// Makes set `set` at the slot size if it is missing or another
+        /// size, waits for its upload buffer's map, and publishes it.
+        fn republish(&mut self, set: usize) -> Result<(), DdsError> {
+            let Some(mode) = &self.slots else {
+                return Ok(());
+            };
+            let (size, slots) = (mode.size, Arc::clone(&mode.slots));
+            let Self {
+                device,
+                queue,
+                mips,
+                bc1,
+                sets,
+                ..
+            } = self;
+            let resources = &mut sets[set];
+            if !resources
+                .as_ref()
+                .is_some_and(|r| r.fits(size, size, DdsFormat::BC1))
+            {
+                *resources = Some(TileResources::new(
+                    device,
+                    queue,
+                    mips,
+                    bc1,
+                    size,
+                    size,
+                    DdsFormat::BC1,
+                ));
+            }
+            let resources = resources.as_mut().expect("made above");
+            resources.upload_mapped(device, Instant::now() + TILE_DEADLINE)?;
+            let level0 = resources.chain.plan()[0];
+            slots.publish(
+                set,
+                Arc::new(WgpuUploadTarget {
+                    buffer: resources.upload.clone(),
+                    row_bytes: resources.upload_row_bytes,
+                    padded: (level0.padded_width, level0.padded_height),
+                    size: (size, size),
+                }),
+            );
+            Ok(())
+        }
+
+        /// Set `set`'s tile is over: its slot is published again. A set
+        /// that cannot be made again fails the GPU, whose worker then closes
+        /// the slots.
+        fn release(&mut self, set: usize) {
+            if !self.published {
+                return;
+            }
+            if let Err(e) = self.republish(set) {
+                if let Some(mode) = &self.slots {
+                    mode.health
+                        .fail(format!("GPU upload slot could not be made again: {e}"));
+                }
             }
         }
 
@@ -1676,12 +1823,12 @@ mod inner {
         fn begin_on(
             &mut self,
             set: usize,
-            image: &RgbaImage,
+            source: Level0Source<'_>,
             tile: &TilePlan,
             deadline: Instant,
             timing: &mut GpuTileTiming,
         ) -> Result<Option<Submitted>, DdsError> {
-            let (width, height) = image.dimensions();
+            let (width, height) = source.dimensions();
             let TilePlan {
                 format,
                 levels: plan,
@@ -1706,6 +1853,11 @@ mod inner {
                 .as_ref()
                 .is_some_and(|r| r.fits(width, height, format))
             {
+                if matches!(source, Level0Source::Written { .. }) {
+                    return Err(DdsError::CompressionFailed(
+                        "the upload slot's resource set does not fit the tile".to_string(),
+                    ));
+                }
                 timed(
                     &mut timing.upload,
                     tracing::debug_span!(target: "profiling", "gpu_buffers"),
@@ -1722,25 +1874,28 @@ mod inner {
                 &mut timing.upload,
                 tracing::debug_span!(target: "profiling", "gpu_upload"),
                 || -> Result<(), DdsError> {
-                    resources.upload_mapped(device, deadline)?;
-                    let mut view =
-                        resources
-                            .upload
-                            .slice(..)
-                            .get_mapped_range_mut()
-                            .map_err(|e| {
-                                DdsError::CompressionFailed(format!(
-                                    "upload buffer unavailable: {e}"
-                                ))
-                            })?;
-                    write_level0(
-                        image,
-                        level0.padded_width,
-                        level0.padded_height,
-                        resources.upload_row_bytes,
-                        |at, data| view.slice(at..at + data.len()).copy_from_slice(data),
-                    );
-                    drop(view);
+                    if let Level0Source::Image(image) = source {
+                        resources.upload_mapped(device, deadline)?;
+                        let mut view =
+                            resources
+                                .upload
+                                .slice(..)
+                                .get_mapped_range_mut()
+                                .map_err(|e| {
+                                    DdsError::CompressionFailed(format!(
+                                        "upload buffer unavailable: {e}"
+                                    ))
+                                })?;
+                        write_level0(
+                            image,
+                            level0.padded_width,
+                            level0.padded_height,
+                            resources.upload_row_bytes,
+                            |at, data| view.slice(at..at + data.len()).copy_from_slice(data),
+                        );
+                    }
+                    // Written by the caller otherwise (#486): mapped since it
+                    // was published.
                     resources.upload.unmap();
                     Ok(())
                 },
@@ -2069,11 +2224,18 @@ mod inner {
             deadline: Instant,
             timing: &mut GpuTileTiming,
         ) -> Result<WgpuTile, DdsError> {
+            if self.published {
+                return Err(DdsError::CompressionFailed(
+                    "this GPU takes level 0 through its upload slots (#486)".to_string(),
+                ));
+            }
             let set = free_set(self.busy).ok_or_else(|| {
                 DdsError::CompressionFailed("every GPU resource set is in use".to_string())
             })?;
             let planned = plan_tile(image.dimensions(), format, levels, payload_len);
-            match planned.and_then(|tile| self.begin_on(set, image, &tile, deadline, timing)) {
+            match planned.and_then(|tile| {
+                self.begin_on(set, Level0Source::Image(image), &tile, deadline, timing)
+            }) {
                 Ok(submitted) => {
                     self.busy[set] = true;
                     Ok(WgpuTile { set, submitted })
@@ -2105,12 +2267,64 @@ mod inner {
             if AfterTile::of(&outcome) == AfterTile::Discard {
                 self.discard(set);
             }
+            self.release(set);
             outcome
         }
 
         fn abandon(&mut self, tile: WgpuTile) {
             self.busy[tile.set] = false;
             self.discard(tile.set);
+            self.release(tile.set);
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn begin_written(
+            &mut self,
+            slot: SlotClaim,
+            image: &RgbaImage,
+            format: DdsFormat,
+            levels: usize,
+            payload_len: usize,
+            deadline: Instant,
+            timing: &mut GpuTileTiming,
+        ) -> Result<WgpuTile, DdsError> {
+            let set = slot.take_over();
+            let (width, height) = image.dimensions();
+            let planned = plan_tile((width, height), format, levels, payload_len);
+            match planned.and_then(|tile| {
+                self.begin_on(
+                    set,
+                    Level0Source::Written { width, height },
+                    &tile,
+                    deadline,
+                    timing,
+                )
+            }) {
+                Ok(submitted) => {
+                    self.busy[set] = true;
+                    Ok(WgpuTile { set, submitted })
+                }
+                Err(e) => {
+                    self.discard(set);
+                    self.release(set);
+                    Err(e)
+                }
+            }
+        }
+
+        fn upload_slots(&self) -> Option<Arc<UploadSlots>> {
+            self.slots.as_ref().map(|mode| Arc::clone(&mode.slots))
+        }
+
+        fn publish_slots(&mut self) -> Result<(), DdsError> {
+            if self.slots.is_none() {
+                return Ok(());
+            }
+            for set in 0..RESOURCE_SETS {
+                self.republish(set)?;
+            }
+            self.published = true;
+            Ok(())
         }
     }
 
@@ -3540,6 +3754,7 @@ mod tests {
     use crate::dds::gpu_health::{device_lost, GpuHealth, SharedGpuHealth};
     use crate::dds::gpu_stats::GpuEncodeStats;
     use crate::dds::gpu_upload::test_slots::{Level0, SlottedProcessor};
+    use crate::dds::layout;
     use crate::dds::{
         DdsEncoder, DdsError, DdsFormat, IspcCompressor, MipmapStream, SoftwareCompressor,
     };
@@ -8264,6 +8479,75 @@ mod tests {
             Ok((device, queue, _name)) => Some((device, queue)),
             Err(_) => None, // Skip if no GPU
         }
+    }
+
+    /// A tile whose caller writes level 0 into an upload slot is the tile
+    /// the worker makes writing it itself, byte for byte (#486). Run with
+    /// `cargo test -p xearthlayer --lib a_tile_through_an_upload_slot -- --ignored --test-threads=4`.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_tile_through_an_upload_slot_is_the_tile_the_worker_writes() {
+        let Some((device, queue)) = gpu_resources_or_skip() else {
+            return;
+        };
+        let size = 256;
+        let image = varied(size, size);
+        let levels = layout::full_chain_levels(size, size);
+        let payload_len = layout::chain_len(size, size, levels, DdsFormat::BC1);
+        let levels = levels as usize;
+        let deadline = || Instant::now() + TILE_DEADLINE;
+
+        let mut plain = WgpuTileProcessor::new(device.clone(), queue.clone(), Bc1Kernel::default());
+        let mut want = vec![0; payload_len];
+        plain
+            .process(
+                image.clone(),
+                DdsFormat::BC1,
+                levels,
+                deadline(),
+                &mut GpuTileTiming::default(),
+                &mut want,
+            )
+            .unwrap();
+
+        let mut slotted = WgpuTileProcessor::new(device, queue, Bc1Kernel::default())
+            .with_upload_slots(size, SharedGpuHealth::new());
+        slotted.publish_slots().unwrap();
+        let slots = slotted.upload_slots().expect("slotted");
+        assert_eq!(slots.states(), vec!["free", "free"]);
+        let claim = pollster::block_on(slots.claim(GpuLane::Demand, Instant::now())).unwrap();
+        claim.write(&image).unwrap();
+        let mut timing = GpuTileTiming::default();
+        let tile = slotted
+            .begin_written(
+                claim,
+                &image,
+                DdsFormat::BC1,
+                levels,
+                payload_len,
+                deadline(),
+                &mut timing,
+            )
+            .unwrap();
+        let mut got = vec![0; payload_len];
+        slotted
+            .finish(tile, image.clone(), deadline(), &mut timing, &mut got)
+            .unwrap();
+        assert!(got == want, "the bytes differ");
+        assert_eq!(slots.states(), vec!["free", "free"], "published again");
+        assert!(
+            slotted
+                .begin(
+                    &image,
+                    DdsFormat::BC1,
+                    levels,
+                    payload_len,
+                    deadline(),
+                    &mut timing
+                )
+                .is_err(),
+            "with its slots out, the worker does not write level 0"
+        );
     }
 
     /// A channel on a real GPU worker.
