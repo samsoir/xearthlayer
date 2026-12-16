@@ -90,7 +90,8 @@ impl JobExecutor {
             job.child_job_tx.clone(),
             Arc::clone(&job.task_outputs),
         )
-        .with_executor_shutdown(self.shutting_down.clone());
+        .with_executor_shutdown(self.shutting_down.clone())
+        .with_resource_pools(Arc::clone(&self.resource_pools));
 
         if let Some(ref metrics) = self.metrics_client {
             ctx = ctx.with_metrics(metrics.clone());

@@ -30,6 +30,7 @@
 //! ```
 
 use super::job::{Job, JobId};
+use super::resource_pool::{ResourcePermit, ResourcePools, ResourceType};
 use super::task::TaskOutput;
 use crate::metrics::MetricsClient;
 use std::collections::HashMap;
@@ -67,6 +68,11 @@ pub struct TaskContext {
     /// error policy alike; this one tells a shutdown apart (#385). A context
     /// built outside an executor holds a token nobody cancels.
     executor_shutdown: CancellationToken,
+
+    /// The lane's resource pools, from which
+    /// [`try_borrow_cpu`](Self::try_borrow_cpu) borrows. `JobExecutor` sets
+    /// its own at dispatch; a context built outside an executor has none.
+    resource_pools: Option<Arc<ResourcePools>>,
 
     /// Shared reference to outputs from completed tasks, keyed by task name.
     task_outputs: SharedTaskOutputs,
@@ -111,6 +117,7 @@ impl TaskContext {
             job_id,
             cancellation,
             executor_shutdown: CancellationToken::new(),
+            resource_pools: None,
             task_outputs: Arc::new(RwLock::new(HashMap::new())),
             child_job_sender: None,
             spawned_children: 0,
@@ -136,6 +143,7 @@ impl TaskContext {
             job_id,
             cancellation,
             executor_shutdown: CancellationToken::new(),
+            resource_pools: None,
             task_outputs,
             child_job_sender: Some(ChildJobSender {
                 sender: child_sender,
@@ -151,6 +159,34 @@ impl TaskContext {
     pub fn with_metrics(mut self, metrics: MetricsClient) -> Self {
         self.metrics = Some(metrics);
         self
+    }
+
+    /// Sets the lane's resource pools. `JobExecutor` passes its own when it
+    /// dispatches a task.
+    pub(crate) fn with_resource_pools(mut self, pools: Arc<ResourcePools>) -> Self {
+        self.resource_pools = Some(pools);
+        self
+    }
+
+    /// Up to `max` idle CPU permits of this task's lane, for helper threads
+    /// (#450): taken with `try_acquire`, so the call never waits, and only
+    /// what is idle now, so a busy lane lends nothing. Each permit is real
+    /// CPU use until dropped, and the blocking pool's cap already counts a
+    /// thread for every CPU permit. Empty without pools.
+    pub fn try_borrow_cpu(&self, max: usize) -> Vec<ResourcePermit> {
+        let Some(pools) = &self.resource_pools else {
+            return Vec::new();
+        };
+        std::iter::from_fn(|| pools.try_acquire(ResourceType::CPU))
+            .take(max)
+            .collect()
+    }
+
+    /// The token the executor cancels when it shuts down, before any job's:
+    /// for work that stops on a shutdown alone, as the chunk-row build does
+    /// (#449). A context built outside an executor holds one nobody cancels.
+    pub fn shutdown_token(&self) -> &CancellationToken {
+        &self.executor_shutdown
     }
 
     /// Sets the token the executor cancels when it shuts down.
@@ -370,6 +406,59 @@ mod tests {
     use crate::executor::handle::JobStatus;
     use crate::executor::policy::{ErrorPolicy, Priority};
     use crate::executor::task::Task;
+
+    use crate::executor::{ResourcePoolConfig, ResourcePools, ResourceType};
+
+    fn pools_with_cpu(cpu: usize) -> Arc<ResourcePools> {
+        Arc::new(ResourcePools::new(ResourcePoolConfig::new(1, 1, cpu)))
+    }
+
+    #[test]
+    fn a_context_without_pools_borrows_nothing() {
+        let ctx = TaskContext::new(JobId::new("j"), CancellationToken::new());
+        assert!(ctx.try_borrow_cpu(4).is_empty());
+    }
+
+    #[test]
+    fn borrowing_takes_no_more_than_asked() {
+        let pools = pools_with_cpu(10);
+        let ctx = TaskContext::new(JobId::new("j"), CancellationToken::new())
+            .with_resource_pools(Arc::clone(&pools));
+        let borrowed = ctx.try_borrow_cpu(4);
+        assert_eq!(borrowed.len(), 4);
+        assert!(borrowed
+            .iter()
+            .all(|p| p.resource_type() == ResourceType::CPU));
+        assert_eq!(pools.in_flight(ResourceType::CPU), 4);
+        drop(borrowed);
+        assert_eq!(pools.in_flight(ResourceType::CPU), 0);
+    }
+
+    /// Contended: only the idle permits, and at once (the call cannot wait).
+    #[test]
+    fn borrowing_takes_only_idle_permits() {
+        let pools = pools_with_cpu(6);
+        let held: Vec<_> = (0..4)
+            .map(|_| pools.try_acquire(ResourceType::CPU).unwrap())
+            .collect();
+        let ctx = TaskContext::new(JobId::new("j"), CancellationToken::new())
+            .with_resource_pools(Arc::clone(&pools));
+        let borrowed = ctx.try_borrow_cpu(4);
+        assert_eq!(borrowed.len(), 2);
+        assert!(ctx.try_borrow_cpu(4).is_empty(), "the pool is full");
+        assert_eq!(pools.in_flight(ResourceType::CPU), 6);
+        drop((held, borrowed));
+    }
+
+    #[test]
+    fn the_shutdown_token_is_the_executors() {
+        let shutdown = CancellationToken::new();
+        let ctx = TaskContext::new(JobId::new("j"), CancellationToken::new())
+            .with_executor_shutdown(shutdown.clone());
+        assert!(!ctx.shutdown_token().is_cancelled());
+        shutdown.cancel();
+        assert!(ctx.shutdown_token().is_cancelled());
+    }
 
     #[test]
     fn take_output_removes_the_value() {
