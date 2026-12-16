@@ -120,6 +120,8 @@ pub fn unit_lines(
         let demand_share = [in_window, in_session]
             .into_iter()
             .find(|t| t[0] + t[1] > 0.0)
+            // 1.0 only before the GPU's first finished tile: no tile time
+            // to split by, so its busy time reads as demand.
             .map_or(1.0, |t| t[0] / (t[0] + t[1]));
         lines.push(UnitLine {
             label: format!("GPU {}", i + 1),
@@ -501,5 +503,135 @@ mod tests {
         assert_eq!(history.lines()[1].rates, [20.0, 0.0]);
         assert_eq!(history.lines()[1].load, [1.0, 0.0]);
         assert_eq!(history.sparkline(1).trim_start().chars().count(), 1);
+    }
+
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    /// Rates and loads are differences between the two snapshots, not totals.
+    #[test]
+    fn rates_and_loads_are_differences_from_a_non_zero_start() {
+        let start = snapshot(
+            [10, 5],
+            [0, 0],
+            vec![gpu(
+                "Radeon 890M",
+                GpuUnitState::Ready,
+                200,
+                [100, 100],
+                [5, 5],
+                0,
+            )],
+        );
+        let end = snapshot(
+            [22, 8],
+            [0, 0],
+            vec![gpu(
+                "Radeon 890M",
+                GpuUnitState::Ready,
+                900,
+                [400, 200],
+                [33, 69],
+                0,
+            )],
+        );
+        let lines = unit_lines(&start, &end, PERIOD, [0.0, 0.0]);
+        assert_eq!(lines[0].rates, [12.0, 3.0]);
+        assert_eq!(lines[1].rates, [28.0, 64.0]);
+        // Busy 700 ms; tile time in the window 300 and 100 ms.
+        assert!(
+            near(lines[1].load[0], 0.525) && near(lines[1].load[1], 0.175),
+            "{:?}",
+            lines[1].load
+        );
+    }
+
+    /// The second window's rates and load come from the second window alone.
+    #[test]
+    fn the_second_window_is_measured_from_the_first() {
+        let t0 = Instant::now();
+        let ready = |busy, tile: [u64; 2], enc| {
+            vec![gpu("Radeon 890M", GpuUnitState::Ready, busy, tile, enc, 0)]
+        };
+        let mut history = ComputeHistory::new();
+        history.record(snapshot([0, 0], [0, 0], ready(0, [0, 0], [0, 0])), t0);
+        history.record(
+            snapshot([10, 5], [0, 0], ready(800, [800, 0], [10, 0])),
+            t0 + PERIOD,
+        );
+        history.record(
+            snapshot([22, 8], [0, 0], ready(1100, [900, 200], [38, 64])),
+            t0 + PERIOD * 2,
+        );
+        let lines = history.lines();
+        assert_eq!(lines[0].rates, [12.0, 3.0]);
+        assert_eq!(lines[1].rates, [28.0, 64.0]);
+        // Busy 300 ms, tile time 100 and 200 ms in the window.
+        assert!(
+            near(lines[1].load[0], 0.1) && near(lines[1].load[1], 0.2),
+            "{:?}",
+            lines[1].load
+        );
+    }
+
+    /// The CPU's load is the mean of the window's ticks, and a closed window
+    /// leaves nothing behind for the next.
+    #[test]
+    fn the_cpu_load_is_the_mean_of_the_window_and_resets() {
+        let t0 = Instant::now();
+        let mut history = ComputeHistory::new();
+        history.record(snapshot([0, 0], [0, 0], vec![]), t0);
+        history.record(snapshot([0, 0], [32, 0], vec![]), t0 + PERIOD);
+        assert!(
+            near(history.lines()[0].load[0], 0.4),
+            "{:?}",
+            history.lines()[0].load
+        );
+        history.record(snapshot([0, 0], [8, 0], vec![]), t0 + PERIOD * 2);
+        assert!(
+            near(history.lines()[0].load[0], 0.2),
+            "{:?}",
+            history.lines()[0].load
+        );
+    }
+
+    /// With no tile finished in the window the session's tile time splits
+    /// the load; with none ever finished, the load reads as demand.
+    #[test]
+    fn a_gpu_with_no_tile_in_the_window_splits_by_the_session_and_by_default_as_demand() {
+        let start = snapshot(
+            [0, 0],
+            [0, 0],
+            vec![gpu("A", GpuUnitState::Ready, 100, [300, 100], [4, 4], 0)],
+        );
+        let end = snapshot(
+            [0, 0],
+            [0, 0],
+            vec![gpu("A", GpuUnitState::Ready, 600, [300, 100], [4, 4], 0)],
+        );
+        let line = &unit_lines(&start, &end, PERIOD, [0.0; 2])[1];
+        assert!(
+            near(line.load[0], 0.375) && near(line.load[1], 0.125),
+            "{:?}",
+            line.load
+        );
+
+        let start = snapshot(
+            [0, 0],
+            [0, 0],
+            vec![gpu("A", GpuUnitState::Ready, 0, [0, 0], [0, 0], 0)],
+        );
+        let end = snapshot(
+            [0, 0],
+            [0, 0],
+            vec![gpu("A", GpuUnitState::Ready, 500, [0, 0], [0, 0], 0)],
+        );
+        let line = &unit_lines(&start, &end, PERIOD, [0.0; 2])[1];
+        assert!(
+            near(line.load[0], 0.5) && near(line.load[1], 0.0),
+            "{:?}",
+            line.load
+        );
     }
 }
