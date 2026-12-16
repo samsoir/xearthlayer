@@ -1,8 +1,8 @@
 //! Feature status widget.
 //!
 //! One line per key feature, each saying what the feature is actually doing
-//! this session rather than what the configuration asked for: the tile
-//! processing engine the encoder selected, whether night lighting found the
+//! this session rather than what the configuration asked for: how tiles
+//! are encoded this session (#475), whether night lighting found the
 //! X-Plane installation, and which X-World Pro continents XEarthLayer is
 //! yielding overlays to. Feature lines lead with an emoji, or with a plain
 //! mark where the terminal cannot draw one (see [`crate::ui::symbols`]).
@@ -237,22 +237,24 @@ impl<'a> FeatureStatusWidget<'a> {
                     let colour = gpus
                         .first()
                         .map_or(Color::Green, |gpu| gpu_colour(gpu.kind));
-                    (format!("gpu: {}", names.join(" + ")), colour)
+                    let summary = match (names.is_empty(), note) {
+                        (false, _) => format!("gpu: {}", names.join(" + ")),
+                        (true, Some(note)) => format!("gpu: {}", shortened(note)),
+                        (true, None) => "gpu: none".to_string(),
+                    };
+                    (summary, colour)
                 };
                 spans.push(styled(summary, colour));
                 if *shared_with_sim {
                     spans.push(styled(", ", TEXT));
                     spans.push(styled("shared with X-Plane", WARN));
                 }
-                if *failed > 0 {
-                    let text = match failed {
-                        1 => "1 GPU failed, its tiles on CPU".to_string(),
-                        n => format!("{n} GPUs failed, their tiles on CPU"),
-                    };
+                let failed = (*failed).min(gpus.len());
+                if let Some(text) = failure_text(failed, gpus.len()) {
                     spans.push(styled(", ", TEXT));
                     spans.push(styled(text, WARN));
                 }
-                if *shared_with_sim || *failed > 0 {
+                if *shared_with_sim || failed > 0 {
                     Mark::WARNING
                 } else {
                     self.feature_mark(symbols::ENGINE, Mark::CHECK)
@@ -305,6 +307,17 @@ impl<'a> FeatureStatusWidget<'a> {
             self.feature_mark(symbols::XWORLD_PRO, plain),
             vec![styled(text, colour)],
         )
+    }
+}
+
+/// What failed GPUs mean for the line. Tiles go to the units still healthy,
+/// so only when none remain does it say they are on the CPU.
+fn failure_text(failed: usize, total: usize) -> Option<String> {
+    match (failed, total) {
+        (0, _) => None,
+        (_, 1) => Some("GPU failed, tiles on CPU".to_string()),
+        (f, n) if f >= n => Some(format!("all {n} GPUs failed, tiles on CPU")),
+        (f, n) => Some(format!("{f} of {n} GPUs failed")),
     }
 }
 
@@ -911,7 +924,7 @@ mod tests {
     }
 
     /// A GPU that failed this session turns the line into a warning saying
-    /// how many, and where their tiles go; the reason is on the GPU's own
+    /// how many, and says tiles are on the CPU only when none remain; the reason is on the GPU's own
     /// Compute line (#420, #475).
     #[test]
     fn failed_gpus_make_the_line_a_warning_saying_how_many() {
@@ -921,8 +934,8 @@ mod tests {
             ..all_on()
         };
         for (failed, suffix) in [
-            (1, "1 GPU failed, its tiles on CPU"),
-            (2, "2 GPUs failed, their tiles on CPU"),
+            (1, "1 of 2 GPUs failed"),
+            (2, "all 2 GPUs failed, tiles on CPU"),
         ] {
             let shown = status.with_failed_gpus(failed);
             let (buf, rows) = render(&shown, SymbolSet::Emoji);
@@ -940,6 +953,74 @@ mod tests {
                 "only the encoder line changes"
             );
         }
+    }
+
+    /// `gpu` mode, and the clamps: failures never exceed the GPUs started.
+    #[test]
+    fn failure_wording_holds_for_gpu_mode_and_is_clamped() {
+        let two = vec![radeon(), adapter("RTX 5070", GpuKind::Discrete)];
+        let row = |auto: bool, gpus: Vec<GpuAdapter>, shared: bool, failed: usize| {
+            let status = FeatureStatus {
+                encoder: Some(EncoderStatus::Scheduled {
+                    auto,
+                    gpus,
+                    shared_with_sim: shared,
+                    failed,
+                    note: None,
+                }),
+                ..all_on()
+            };
+            let (buf, rows) = render(&status, SymbolSet::Emoji);
+            (rows[1].clone(), marker(&buf, 1))
+        };
+        let amber = Color::Yellow;
+        assert_eq!(
+            row(false, two.clone(), false, 1),
+            (
+                "  !  Encoding  gpu: AMD Radeon 780M + RTX 5070, 1 of 2 GPUs failed".to_string(),
+                amber
+            )
+        );
+        assert_eq!(
+            row(false, vec![radeon()], false, 1),
+            (
+                "  !  Encoding  gpu: AMD Radeon 780M, GPU failed, tiles on CPU".to_string(),
+                amber
+            )
+        );
+        assert_eq!(
+            row(true, two.clone(), false, 9).0,
+            "  !  Encoding  auto: CPU + 2 GPUs, all 2 GPUs failed, tiles on CPU"
+        );
+        assert_eq!(row(true, vec![], false, 3).0, "  🌐 Encoding  auto: CPU");
+        assert_eq!(
+            row(true, two, true, 1),
+            (
+                "  !  Encoding  auto: CPU + 2 GPUs, shared with X-Plane, 1 of 2 GPUs failed"
+                    .to_string(),
+                amber
+            )
+        );
+    }
+
+    /// `gpu` with no GPU (preflight should prevent it) is not left blank.
+    #[test]
+    fn gpu_mode_with_no_gpu_says_none_or_the_note() {
+        let line = |note: Option<&str>| {
+            let status = FeatureStatus {
+                encoder: Some(EncoderStatus::Scheduled {
+                    auto: false,
+                    gpus: vec![],
+                    shared_with_sim: false,
+                    failed: 0,
+                    note: note.map(str::to_string),
+                }),
+                ..all_on()
+            };
+            render(&status, SymbolSet::Emoji).1[1].clone()
+        };
+        assert_eq!(line(None), "  🌐 Encoding  gpu: none");
+        assert_eq!(line(Some("no adapter")), "  🌐 Encoding  gpu: no adapter");
     }
 
     /// No failure, or a CPU encoder, is the status as it is: a healthy tick
