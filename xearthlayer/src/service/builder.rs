@@ -200,14 +200,11 @@ fn scheduled_components(
     config: &ServiceConfig,
     kind: crate::system::CompressorKind,
 ) -> Result<EncoderComponents, ServiceError> {
-    use crate::dds::calibration::{StartTrial, TrialTile};
-    use crate::dds::compute::{GpuUnit, RouteMode, Scheduler};
-    use crate::dds::gpu_channel::{
-        start_gpu_unit, DemandChannel, GpuLane, GpuWorkerHandle, UnitSpec, WgpuTileProcessor,
-    };
-    use crate::dds::gpu_health::SharedGpuHealth;
+    use crate::dds::calibration::TrialTile;
+    use crate::dds::compute::Scheduler;
+    use crate::dds::gpu_channel::WgpuTileProcessor;
     use crate::dds::{Bc1Kernel, IspcCompressor, TILE_PIXELS};
-    use crate::system::{CompressorKind, GpuAdapter, GpuInventory, PlannedGpu};
+    use crate::system::GpuInventory;
 
     let missing = |value: &str, check: &str| {
         ServiceError::ConfigError(format!(
@@ -224,86 +221,26 @@ fn scheduled_components(
         None if plan.gpus.is_empty() => GpuInventory::default(),
         None => return Err(missing("the detected GPUs", "gpu-detect")),
     };
-    let (mode, demand) = match kind {
-        CompressorKind::Gpu => (RouteMode::Forced, DemandChannel::FORCED),
-        _ => (RouteMode::Auto, DemandChannel::SCHEDULED),
-    };
+    let (mode, demand) = routing_of(kind);
 
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    // The units started so far stop if a later one stops the startup.
-    let stop_on_error = shutdown.clone().drop_guard();
-    let tile = TrialTile::new(TILE_PIXELS);
-    // `planned` opened and started as unit `place`, or why it could not be.
-    let start = |place: usize,
-                 planned: &PlannedGpu,
-                 adapter: &GpuAdapter|
-     -> Result<(GpuUnit, GpuWorkerHandle, GpuUnitInfo), String> {
-        let handle = inventory
-            .handle(planned.index)
-            .ok_or("no wgpu adapter to open: the inventory only describes it")?;
-        let health = SharedGpuHealth::new();
-        let (device, queue) =
-            crate::dds::create_gpu_device(handle, &health).map_err(|e| e.to_string())?;
-        let processor = WgpuTileProcessor::new(device, queue, Bc1Kernel::default())
-            .with_upload_slots(TILE_PIXELS, health.clone());
-        let spec = UnitSpec::new(
-            place,
-            adapter.clone(),
-            demand,
-            prefetch_gpu_capacity(config),
-        )
-        .with_trial(StartTrial::new(tile.clone()));
-        let (unit, worker) = start_gpu_unit(processor, spec, shutdown.clone(), health.clone())
-            .map_err(|e| format!("GPU worker thread: {e}"))?;
-        // Each lane's per-minute `GPU encode sample` line, ended with the
-        // worker by the shutdown token (#419, #421).
-        for lane in GpuLane::ALL {
-            crate::dds::gpu_stats::start_sample_log(
-                lane,
-                Arc::downgrade(unit.channel(lane).stats()),
-                health.clone(),
-                shutdown.clone(),
-            );
-        }
-        let info = GpuUnitInfo {
-            adapter: adapter.clone(),
-            warning: planned.warning.clone(),
-            health,
-        };
-        Ok((unit, worker, info))
-    };
+    let started = start_units(
+        plan,
+        inventory.adapters(),
+        demand,
+        prefetch_gpu_capacity(config),
+        Some(&TrialTile::new(TILE_PIXELS)),
+        |planned, health| {
+            let handle = inventory
+                .handle(planned.index)
+                .ok_or("no wgpu adapter to open: the inventory only describes it")?;
+            let (device, queue) =
+                crate::dds::create_gpu_device(handle, health).map_err(|e| e.to_string())?;
+            Ok(WgpuTileProcessor::new(device, queue, Bc1Kernel::default())
+                .with_upload_slots(TILE_PIXELS, health.clone()))
+        },
+    )?;
 
-    let (mut units, mut workers, mut infos) = (Vec::new(), Vec::new(), Vec::new());
-    for planned in &plan.gpus {
-        let adapter = inventory
-            .adapters()
-            .get(planned.index)
-            .cloned()
-            .ok_or_else(|| {
-                ServiceError::ConfigError(format!(
-                    "the GPU plan names adapter {}, which the detected GPUs do not hold",
-                    planned.index
-                ))
-            })?;
-        // Its place among the units started: the scheduler's index.
-        let place = units.len();
-        let (unit, worker, info) = start(place, planned, &adapter).map_err(|error| {
-            ServiceError::ConfigError(format!(
-                "GPU compressor: {adapter} could not be started: {error}"
-            ))
-        })?;
-        tracing::info!(
-            unit = place + 1,
-            adapter = %adapter,
-            "GPU unit started; its start trial runs before its first tile"
-        );
-        units.push(unit);
-        workers.push(worker);
-        infos.push(info);
-    }
-    stop_on_error.disarm();
-
-    let scheduler = Arc::new(Scheduler::new(mode, units));
+    let scheduler = Arc::new(Scheduler::new(mode, started.units));
     let (encoder, prefetch_encoder) = lane_encoders(
         Arc::new(IspcCompressor),
         &scheduler,
@@ -314,12 +251,151 @@ fn scheduled_components(
         prefetch_encoder,
         backend: EncoderBackend::Scheduled {
             mode: kind,
-            gpus: infos,
+            gpus: started.infos,
             note: plan.note.clone(),
         },
-        gpu_workers: workers,
+        gpu_workers: started.workers,
         scheduler,
     })
+}
+
+/// How a compressor's units are scheduled (#475): `gpu` forces every tile
+/// to a GPU and its demand channel waits, as before #502; `auto` routes
+/// each tile before its send, which never waits.
+fn routing_of(
+    kind: crate::system::CompressorKind,
+) -> (
+    crate::dds::compute::RouteMode,
+    crate::dds::gpu_channel::DemandChannel,
+) {
+    use crate::dds::compute::RouteMode;
+    use crate::dds::gpu_channel::DemandChannel;
+    match kind {
+        crate::system::CompressorKind::Gpu => (RouteMode::Forced, DemandChannel::FORCED),
+        _ => (RouteMode::Auto, DemandChannel::SCHEDULED),
+    }
+}
+
+/// How long a GPU worker is waited for after it is stopped, at shutdown and
+/// when a startup is refused: it finishes the tiles it has begun first (two
+/// at most, #425), each bounded by its deadline from when it was taken, and
+/// the second is taken while the first is on the GPU, so both end within
+/// about one deadline.
+pub(super) const GPU_WORKER_STOP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Stops `worker`, the worker of the GPU `adapter`, waits up to
+/// [`GPU_WORKER_STOP`] for it and logs how it ended, naming the GPU. A
+/// worker that has not ended by then is left to the process exit.
+pub(super) fn stop_gpu_worker(
+    adapter: &crate::system::GpuAdapter,
+    worker: &mut crate::dds::gpu_channel::GpuWorkerHandle,
+) {
+    match worker.stop_blocking(GPU_WORKER_STOP) {
+        Some(Ok(())) => {
+            tracing::info!(device = %adapter, "GPU pipeline worker shut down cleanly")
+        }
+        Some(Err(_)) => tracing::warn!(device = %adapter, "GPU pipeline worker thread panicked"),
+        None => tracing::warn!(
+            device = %adapter,
+            "GPU pipeline worker did not stop within {}s",
+            GPU_WORKER_STOP.as_secs()
+        ),
+    }
+}
+
+/// The GPU units [`start_units`] started, in the plan's order.
+#[derive(Default)]
+struct StartedUnits {
+    units: Vec<crate::dds::compute::GpuUnit>,
+    workers: Vec<crate::dds::gpu_channel::GpuWorkerHandle>,
+    infos: Vec<GpuUnitInfo>,
+}
+
+/// Starts one unit per GPU of `plan` (#475), each at its place among the
+/// units started, on the processor `open` makes for it with the unit's own
+/// health, with `trial`'s start trial when given. A GPU that cannot be
+/// started stops the startup with an error naming it and why; the units
+/// already started are stopped and their workers joined first
+/// ([`stop_gpu_worker`]).
+fn start_units<P: crate::dds::gpu_channel::PipelinedProcessor + 'static>(
+    plan: &crate::system::UnitPlan,
+    adapters: &[crate::system::GpuAdapter],
+    demand: crate::dds::gpu_channel::DemandChannel,
+    prefetch_capacity: usize,
+    trial: Option<&crate::dds::calibration::TrialTile>,
+    mut open: impl FnMut(
+        &crate::system::PlannedGpu,
+        &crate::dds::gpu_health::SharedGpuHealth,
+    ) -> Result<P, String>,
+) -> Result<StartedUnits, ServiceError> {
+    use crate::dds::calibration::StartTrial;
+    use crate::dds::gpu_channel::{start_gpu_unit, GpuLane, UnitSpec};
+    use crate::dds::gpu_health::SharedGpuHealth;
+
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let mut started = StartedUnits::default();
+    // A GPU that cannot be started: the units started so far are stopped
+    // and their workers joined before the error is returned, so none is
+    // still in its trial or dropping its device while the process exits.
+    let refuse = |started: StartedUnits, error: ServiceError| {
+        shutdown.cancel();
+        for (info, mut worker) in started.infos.iter().zip(started.workers) {
+            stop_gpu_worker(&info.adapter, &mut worker);
+        }
+        error
+    };
+    for planned in &plan.gpus {
+        let Some(adapter) = adapters.get(planned.index).cloned() else {
+            let error = ServiceError::ConfigError(format!(
+                "the GPU plan names adapter {}, which the detected GPUs do not hold",
+                planned.index
+            ));
+            return Err(refuse(started, error));
+        };
+        // Its place among the units started: the scheduler's index.
+        let place = started.units.len();
+        let health = SharedGpuHealth::new();
+        let mut spec = UnitSpec::new(place, adapter.clone(), demand, prefetch_capacity);
+        if let Some(tile) = trial {
+            spec = spec.with_trial(StartTrial::new(tile.clone()));
+        }
+        let opened = open(planned, &health).and_then(|processor| {
+            start_gpu_unit(processor, spec, shutdown.clone(), health.clone())
+                .map_err(|e| format!("GPU worker thread: {e}"))
+        });
+        let (unit, worker) = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                let error = ServiceError::ConfigError(format!(
+                    "GPU compressor: {adapter} could not be started: {error}"
+                ));
+                return Err(refuse(started, error));
+            }
+        };
+        // Each lane's per-minute `GPU encode sample` line, ended with the
+        // worker by the shutdown token (#419, #421).
+        for lane in GpuLane::ALL {
+            crate::dds::gpu_stats::start_sample_log(
+                lane,
+                Arc::downgrade(unit.channel(lane).stats()),
+                health.clone(),
+                shutdown.clone(),
+            );
+        }
+        tracing::info!(
+            unit = place + 1,
+            adapter = %adapter,
+            "GPU unit started; its start trial runs before its first tile"
+        );
+        started.units.push(unit);
+        started.workers.push(worker);
+        started.infos.push(GpuUnitInfo {
+            adapter,
+            warning: planned.warning.clone(),
+            health,
+        });
+    }
+    Ok(started)
 }
 
 #[cfg(test)]
@@ -423,6 +499,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "needs a GPU"]
     async fn test_create_encoder_gpu_compiles() {
         // This host's GPUs, as preflight detects and plans them. A host
         // with no GPU has no plan for `gpu`, and nothing to build.
@@ -569,6 +646,66 @@ mod tests {
             "{error}"
         );
         assert!(warnings(&events).is_empty(), "{events:?}");
+    }
+
+    /// `gpu` forces every tile to a GPU, whose demand channel waits as
+    /// before #502 (#475): checked without a GPU.
+    #[test]
+    fn gpu_is_routed_forced_on_a_waiting_demand_channel() {
+        assert_eq!(
+            routing_of(crate::system::CompressorKind::Gpu),
+            (
+                crate::dds::compute::RouteMode::Forced,
+                crate::dds::gpu_channel::DemandChannel::FORCED
+            )
+        );
+    }
+
+    /// A GPU that cannot be started stops the units already started, and
+    /// their workers are joined before the error is returned (#475): no
+    /// worker thread outlives a refused startup, still in its trial or
+    /// dropping its device while the process exits. The first unit's
+    /// processor is slow to drop, as a device can be, so a worker left
+    /// detached has not dropped it when the error comes back.
+    #[tokio::test]
+    async fn a_gpu_that_cannot_start_stops_the_units_already_started() {
+        use crate::dds::gpu_upload::test_slots::SlottedProcessor;
+        use crate::system::PlannedGpu;
+        use std::sync::atomic::Ordering;
+
+        let (inventory, mut plan) = described_gpus(crate::system::CompressorKind::Gpu, "auto");
+        plan.gpus = (0..2)
+            .map(|index| PlannedGpu {
+                index,
+                warning: None,
+            })
+            .collect();
+        let first = SlottedProcessor::new()
+            .on_drop(|| std::thread::sleep(std::time::Duration::from_millis(300)));
+        let dropped = first.dropped();
+        let mut first = Some(first);
+        let result = start_units(
+            &plan,
+            inventory.adapters(),
+            crate::dds::gpu_channel::DemandChannel::FORCED,
+            4,
+            None,
+            |planned, _health| match planned.index {
+                0 => Ok(first.take().expect("opened once")),
+                _ => Err("test: the device cannot be opened".to_string()),
+            },
+        );
+        let error = result.err().expect("the second GPU stops the startup");
+        let error = error.to_string();
+        assert!(
+            error.contains("NVIDIA GeForce RTX 4070")
+                && error.contains("test: the device cannot be opened"),
+            "{error}"
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the first unit's worker ended and was joined before the error"
+        );
     }
 
     /// The prefetch lane's GPU channel holds its CPU pool's worth of

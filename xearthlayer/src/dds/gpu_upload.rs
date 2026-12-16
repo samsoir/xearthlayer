@@ -659,6 +659,8 @@ pub(crate) mod test_slots {
         /// For the first `begin`: told when it is entered, then held until
         /// released.
         begin_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+        /// Called when dropped, before `dropped` is set.
+        on_drop: Option<Box<dyn FnOnce() + Send>>,
         dropped: Arc<std::sync::atomic::AtomicBool>,
     }
 
@@ -672,6 +674,9 @@ pub(crate) mod test_slots {
 
     impl Drop for SlottedProcessor {
         fn drop(&mut self) {
+            if let Some(f) = self.on_drop.take() {
+                f();
+            }
             self.dropped
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -688,6 +693,7 @@ pub(crate) mod test_slots {
                 failing_writes: false,
                 on_finish: None,
                 begin_gate: None,
+                on_drop: None,
                 dropped: Arc::default(),
             }
         }
@@ -707,6 +713,14 @@ pub(crate) mod test_slots {
         /// Publishes targets whose `write` returns an error.
         pub(crate) fn failing_writes(mut self) -> Self {
             self.failing_writes = true;
+            self
+        }
+
+        /// Runs `f` when the processor is dropped, before
+        /// [`dropped`](Self::dropped) is set: a slow drop, as a GPU device's
+        /// can be.
+        pub(crate) fn on_drop(mut self, f: impl FnOnce() + Send + 'static) -> Self {
+            self.on_drop = Some(Box::new(f));
             self
         }
 

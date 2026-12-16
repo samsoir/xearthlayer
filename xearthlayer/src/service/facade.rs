@@ -721,29 +721,18 @@ mod tests {
     }
 }
 
-/// How long shutdown waits for the GPU worker to end after stopping it: it
-/// finishes the tiles it has begun first (two at most, #425), each bounded
-/// by its deadline from when it was taken, and the second is taken while
-/// the first is on the GPU, so both end within about one deadline.
-const GPU_WORKER_STOP: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Logs how the GPU worker ended, `None` if it had not within
-/// [`GPU_WORKER_STOP`]: its thread is then left to the process exit.
-fn log_gpu_worker_end(ended: Option<std::thread::Result<()>>) {
-    match ended {
-        Some(Ok(())) => tracing::info!("GPU pipeline worker shut down cleanly"),
-        Some(Err(_)) => tracing::warn!("GPU pipeline worker thread panicked"),
-        None => tracing::warn!("GPU pipeline worker did not stop within 5s"),
-    }
-}
-
 impl Drop for XEarthLayerService {
     fn drop(&mut self) {
         // Stop the GPU workers and wait for each: their threads are not the
         // runtime's, so nothing else ends them while an encoder is alive.
         // They share one shutdown token, so they stop together.
-        for mut handle in self.gpu_workers.drain(..) {
-            log_gpu_worker_end(handle.stop_blocking(GPU_WORKER_STOP));
+        // Each is named by its GPU: the workers are in the units' order.
+        let gpus = match &self.encoder_backend {
+            crate::service::EncoderBackend::Scheduled { gpus, .. } => gpus.as_slice(),
+            _ => &[],
+        };
+        for (gpu, mut handle) in gpus.iter().zip(self.gpu_workers.drain(..)) {
+            builder::stop_gpu_worker(&gpu.adapter, &mut handle);
         }
     }
 }
