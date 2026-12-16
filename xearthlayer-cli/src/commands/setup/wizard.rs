@@ -10,17 +10,15 @@
 //!
 //! - System detection: [`xearthlayer::system::SystemInfo`]
 //! - Recommendations: [`xearthlayer::system::RecommendedSettings`]
-//! - GPU enumeration: [`xearthlayer::system::gpu`]
+//! - GPUs: detected by the `gpu-detect` preflight check (`crate::preflight::gpu`), never here
 //! - X-Plane detection: [`xearthlayer::config::detect_scenery_dir`]
 //! - Configuration: [`xearthlayer::config::ConfigFile`]
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use console::style;
 use dialoguer::{theme::ColorfulTheme, Confirm, Input, Password, Select};
-use indicatif::{ProgressBar, ProgressStyle};
 
 use xearthlayer::config::{
     config_file_path, detect_scenery_dir, format_size, ConfigFile, NetworkLevel,
@@ -28,8 +26,8 @@ use xearthlayer::config::{
 };
 use xearthlayer::provider::catalog::{find as find_provider, PROVIDERS};
 use xearthlayer::system::{
-    enumerate_gpus, CompressorKind, DefaultEncoderPolicy, EncoderPolicy, GpuAdapter,
-    HardwareProfile, SystemInfo, MIN_DISK_CACHE_BYTES, MIN_MEMORY_CACHE_BYTES,
+    CompressorKind, DefaultEncoderPolicy, EncoderPolicy, GpuInventory, SystemInfo,
+    MIN_DISK_CACHE_BYTES, MIN_MEMORY_CACHE_BYTES,
 };
 
 use crate::error::CliError;
@@ -74,7 +72,7 @@ struct ProviderSelection {
 }
 
 /// Run the interactive setup wizard.
-pub fn run_wizard() -> Result<(), CliError> {
+pub fn run_wizard(gpus: Option<&GpuInventory>) -> Result<(), CliError> {
     let theme = ColorfulTheme::default();
 
     print_banner();
@@ -126,7 +124,7 @@ pub fn run_wizard() -> Result<(), CliError> {
 
     // Step 6: DDS Encoding (GPU selection if multi-GPU)
     print_step_header("Step 6: DDS Encoding");
-    let (texture_compressor, texture_gpu_device) = step_encoding(&theme)?;
+    let (texture_compressor, texture_gpu_device) = step_encoding(&theme, gpus)?;
 
     // Step 7: Third-party Scenery. Last: it needs Step 1's Custom Scenery folder.
     print_step_header("Step 7: Third-party Scenery");
@@ -885,9 +883,30 @@ fn prompt_memory_cache_size(
 ///
 /// The choice goes through the [`EncoderPolicy`] (#203): with one GPU or
 /// none there is nothing to offer, because that GPU is the one X-Plane
-/// renders with, and the policy's default (ISPC) stands.
-fn step_encoding(theme: &ColorfulTheme) -> Result<(String, String), CliError> {
-    let hw = HardwareProfile::new(enumerate_with_spinner());
+/// renders with, and the policy's default (ISPC) stands. The GPUs are the
+/// ones the `gpu-detect` preflight check detected (#475): the wizard never
+/// enumerates.
+fn step_encoding(
+    theme: &ColorfulTheme,
+    gpus: Option<&GpuInventory>,
+) -> Result<(String, String), CliError> {
+    if cfg!(target_os = "macos") {
+        // `gpu-detect` does not run for `setup` on a Mac: its one GPU
+        // renders X-Plane, so there is nothing to choose.
+        println!(
+            "{}",
+            style("macOS: tiles are encoded on the CPU with ISPC; there is no GPU to choose.")
+                .cyan()
+        );
+        return Ok((
+            CompressorKind::Ispc.config_value().to_string(),
+            "integrated".to_string(),
+        ));
+    }
+    let hw = gpus
+        .ok_or_else(|| CliError::Config(crate::preflight::gpu::NOT_DETECTED.to_string()))?
+        .profile()
+        .clone();
     let policy = DefaultEncoderPolicy;
     let candidates = hw.encoding_candidates();
 
@@ -960,24 +979,6 @@ fn step_encoding(theme: &ColorfulTheme) -> Result<(String, String), CliError> {
         );
         Ok((decision.backend.config_value().to_string(), gpu_device))
     }
-}
-
-/// Enumerate adapters while showing a spinner — wgpu's first call can
-/// take 30+ seconds on multi-adapter systems while it opens each
-/// driver. Without feedback the wizard appears frozen.
-fn enumerate_with_spinner() -> Vec<GpuAdapter> {
-    let spinner = ProgressBar::new_spinner();
-    spinner.set_style(
-        ProgressStyle::with_template("{spinner:.cyan} {msg}")
-            .unwrap_or_else(|_| ProgressStyle::default_spinner()),
-    );
-    spinner.set_message("Detecting GPUs (this may take a moment)…");
-    spinner.enable_steady_tick(Duration::from_millis(120));
-
-    let adapters = enumerate_gpus();
-
-    spinner.finish_and_clear();
-    adapters
 }
 
 /// Write the setup configuration to config.ini.

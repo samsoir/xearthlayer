@@ -21,7 +21,8 @@ mod xworld;
 
 use crate::error::CliError;
 
-/// Run the setup wizard.
-pub fn run() -> Result<(), CliError> {
-    wizard::run_wizard()
+/// Run the setup wizard, with the GPUs the `gpu-detect` preflight check
+/// detected (none on a Mac, where it does not run for `setup`).
+pub fn run(ctx: &xearthlayer::preflight::BootstrapContext) -> Result<(), CliError> {
+    wizard::run_wizard(ctx.gpu_inventory())
 }

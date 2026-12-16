@@ -323,12 +323,12 @@ fn main() -> ExitCode {
         None => commands::run::run(commands::run::RunArgs::default(), &ctx),
 
         Some(Commands::Init) => commands::init::run(),
-        Some(Commands::Setup) => commands::setup::run(),
+        Some(Commands::Setup) => commands::setup::run(&ctx),
         Some(Commands::Config { command }) => commands::config::run(command),
         Some(Commands::Cache { action }) => commands::cache::run(action),
         Some(Commands::Migrate { action, dry_run }) => commands::migrate::run(action, dry_run),
         Some(Commands::SceneryIndex { action }) => commands::scenery_index::run(action),
-        Some(Commands::Diagnostics) => commands::diagnostics::run(),
+        Some(Commands::Diagnostics) => commands::diagnostics::run(&ctx),
         Some(Commands::Packages { command }) => commands::packages::run(command),
         Some(Commands::Patches { command }) => commands::patches::run(command),
         Some(Commands::Run {

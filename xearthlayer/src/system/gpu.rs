@@ -1,4 +1,4 @@
-//! GPU adapter enumeration for the wizard and diagnostics report.
+//! GPU adapter enumeration: the `gpu-detect` preflight check's [`GpuInventory`], read by the service, the setup wizard and the diagnostics report (#475).
 //!
 //! Wraps `wgpu::Instance::enumerate_adapters` so callers don't have to
 //! depend on wgpu types directly. Also provides the inverse mapping —
@@ -277,6 +277,65 @@ pub fn enumerate_raw() -> Vec<wgpu::Adapter> {
 /// Enumerate all GPU adapters as metadata-only [`GpuAdapter`] records.
 pub fn enumerate() -> Vec<GpuAdapter> {
     enumerate_raw().iter().map(GpuAdapter::from_wgpu).collect()
+}
+
+/// The GPU adapters this host offers, enumerated once (#475): each one
+/// described, for the encoder policy and the reports, and openable, so the
+/// service can create a device on a planned GPU without enumerating again.
+/// The `gpu-detect` preflight check detects it; every reader takes it from
+/// the bootstrap context.
+#[derive(Debug, Clone, Default)]
+pub struct GpuInventory {
+    profile: super::HardwareProfile,
+    /// The wgpu adapters, in `profile`'s order; empty for an inventory that
+    /// only describes its adapters.
+    handles: Vec<wgpu::Adapter>,
+}
+
+impl GpuInventory {
+    /// Enumerates the adapters on the probe backends ([`enumerate_raw`]).
+    /// Blocking, and slow on some hosts (see the module documentation): the
+    /// one enumeration a process makes.
+    pub fn detect() -> Self {
+        Self::from_adapters(enumerate_raw())
+    }
+
+    /// The inventory of `adapters`, in their order.
+    pub fn from_adapters(adapters: Vec<wgpu::Adapter>) -> Self {
+        Self {
+            profile: super::HardwareProfile::new(
+                adapters.iter().map(GpuAdapter::from_wgpu).collect(),
+            ),
+            handles: adapters,
+        }
+    }
+
+    /// Adapters described, none to open: a device asked of one is refused.
+    /// For tests, which plan on described hosts and drive the paths where a
+    /// GPU cannot be started.
+    pub fn described(profile: super::HardwareProfile) -> Self {
+        Self {
+            profile,
+            handles: Vec::new(),
+        }
+    }
+
+    /// Every adapter, as the encoder policy reads them.
+    pub fn profile(&self) -> &super::HardwareProfile {
+        &self.profile
+    }
+
+    /// Every adapter, described.
+    pub fn adapters(&self) -> &[GpuAdapter] {
+        &self.profile.adapters
+    }
+
+    /// The wgpu adapter at `index` (an index into
+    /// [`adapters`](Self::adapters)), to open a device on; `None` when the
+    /// inventory only describes it.
+    pub fn handle(&self, index: usize) -> Option<&wgpu::Adapter> {
+        self.handles.get(index)
+    }
 }
 
 /// Find a live `wgpu::Adapter` matching the given `gpu_device` selector.
@@ -1024,6 +1083,89 @@ mod tests {
             text.contains("'RTX'") && text.contains("'NVIDIA'") && text.contains("RTX 5070"),
             "{text}"
         );
+    }
+
+    /// `discrete` with two discrete GPUs and no `xplane_device`: either may
+    /// be X-Plane's, so the entry is skipped, never selected (#487).
+    #[test]
+    fn discrete_is_skipped_when_any_discrete_gpu_may_be_x_planes() {
+        let two_discrete = [
+            adapter("NVIDIA GeForce RTX 5090", GpuKind::Discrete),
+            adapter("AMD Radeon Graphics", GpuKind::Integrated),
+            adapter("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+        ];
+        let unknown = xplane_gpu(&two_discrete, "");
+        let resolution = resolve_gpus(&two_discrete, &list(&["discrete"]), unknown).unwrap();
+        assert!(resolution.found.is_empty(), "{resolution:?}");
+        assert_eq!(resolution.skipped, vec!["discrete"]);
+        assert!(resolution.missing.is_empty());
+    }
+
+    /// `discrete` with two discrete GPUs and `xplane_device` naming one of
+    /// them: the other discrete GPU is selected (#487).
+    #[test]
+    fn discrete_selects_the_discrete_gpu_x_plane_does_not_render_with() {
+        let two_discrete = [
+            adapter("NVIDIA GeForce RTX 5090", GpuKind::Discrete),
+            adapter("AMD Radeon Graphics", GpuKind::Integrated),
+            adapter("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+        ];
+        let told = xplane_gpu(&two_discrete, "RTX 5090");
+        let resolution = resolve_gpus(&two_discrete, &list(&["discrete"]), told).unwrap();
+        assert_eq!(resolution.found, vec![2]);
+        assert!(resolution.skipped.is_empty() && resolution.missing.is_empty());
+        let told = xplane_gpu(&two_discrete, "RTX 4090");
+        let resolution = resolve_gpus(&two_discrete, &list(&["discrete"]), told).unwrap();
+        assert_eq!(resolution.found, vec![0]);
+    }
+
+    /// Two integrated GPUs and no discrete one: X-Plane's is assumed to be
+    /// the first, and `integrated` selects the second (#487).
+    #[test]
+    fn integrated_selects_the_integrated_gpu_x_plane_does_not_render_with() {
+        let two_integrated = [
+            adapter("Intel UHD Graphics 770", GpuKind::Integrated),
+            adapter("AMD Radeon 780M", GpuKind::Integrated),
+        ];
+        let x = xplane_gpu(&two_integrated, "");
+        assert_eq!(
+            x,
+            XplaneGpu::Known {
+                index: 0,
+                assumed: true
+            }
+        );
+        let resolution = resolve_gpus(&two_integrated, &list(&["integrated"]), x).unwrap();
+        assert_eq!(resolution.found, vec![1]);
+        assert!(resolution.skipped.is_empty() && resolution.missing.is_empty());
+    }
+
+    /// A described inventory names its adapters and opens none: what tests
+    /// hand the checks and the builder (#475).
+    #[test]
+    fn a_described_inventory_names_its_gpus_and_opens_none() {
+        let inventory =
+            GpuInventory::described(crate::system::HardwareProfile::new(igpu_and_dgpu()));
+        assert_eq!(inventory.adapters(), igpu_and_dgpu().as_slice());
+        assert_eq!(inventory.profile().adapters, igpu_and_dgpu());
+        assert!(inventory.handle(0).is_none() && inventory.handle(1).is_none());
+        let empty = GpuInventory::from_adapters(Vec::new());
+        assert!(empty.adapters().is_empty() && empty.handle(0).is_none());
+        assert!(GpuInventory::default().adapters().is_empty());
+    }
+
+    /// Each adapter detected is described as wgpu reports it, in order, and
+    /// can be opened. Enumerates: by hand.
+    #[test]
+    #[ignore]
+    fn a_detected_inventory_describes_what_it_can_open() {
+        let inventory = GpuInventory::detect();
+        for (index, described) in inventory.adapters().iter().enumerate() {
+            let handle = inventory
+                .handle(index)
+                .expect("every detected adapter can be opened");
+            assert_eq!(&GpuAdapter::from_wgpu(handle), described);
+        }
     }
 
     #[test]

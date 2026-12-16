@@ -37,6 +37,8 @@ pub struct BootstrapContext {
     custom_scenery_path: Option<PathBuf>,
     xworld_pro: Option<crate::xworld_pro::Detection>,
     xworld_order_accepted: bool,
+    gpu_inventory: Option<crate::system::GpuInventory>,
+    gpu_plan: Option<crate::system::UnitPlan>,
     startup_warnings: Vec<String>,
 }
 
@@ -51,6 +53,8 @@ impl BootstrapContext {
             custom_scenery_path: None,
             xworld_pro: None,
             xworld_order_accepted: false,
+            gpu_inventory: None,
+            gpu_plan: None,
             startup_warnings: Vec::new(),
         }
     }
@@ -116,6 +120,35 @@ impl BootstrapContext {
         self.xworld_order_accepted = true;
     }
 
+    /// The session's compressor (#475): `texture.compressor`, once the
+    /// configuration is contributed; `None` before that.
+    pub fn compressor(&self) -> Option<crate::system::CompressorKind> {
+        self.config
+            .as_ref()
+            .and_then(|config| crate::system::CompressorKind::parse(&config.texture.compressor))
+    }
+
+    /// The GPUs the `gpu-detect` check found (#475), once it has run.
+    pub fn gpu_inventory(&self) -> Option<&crate::system::GpuInventory> {
+        self.gpu_inventory.as_ref()
+    }
+
+    /// Contribute the detected GPUs.
+    pub fn set_gpu_inventory(&mut self, inventory: crate::system::GpuInventory) {
+        self.gpu_inventory = Some(inventory);
+    }
+
+    /// X-Plane's GPU and the GPUs XEarthLayer encodes on, as the
+    /// `gpu-selection` check planned them (#475, #487), once it has run.
+    pub fn gpu_plan(&self) -> Option<&crate::system::UnitPlan> {
+        self.gpu_plan.as_ref()
+    }
+
+    /// Contribute the GPU plan.
+    pub fn set_gpu_plan(&mut self, plan: crate::system::UnitPlan) {
+        self.gpu_plan = Some(plan);
+    }
+
     /// The warnings the checks reported, in order, for a front end that
     /// replaces the screen they were printed on (#326).
     pub fn startup_warnings(&self) -> &[String] {
@@ -143,6 +176,36 @@ mod tests {
         assert!(ctx.custom_scenery_path().is_none());
         assert!(ctx.xworld_pro().is_none());
         assert!(!ctx.xworld_order_accepted());
+        assert!(ctx.gpu_inventory().is_none());
+        assert!(ctx.gpu_plan().is_none());
+        assert!(ctx.compressor().is_none());
+    }
+
+    #[test]
+    fn the_gpus_and_their_plan_are_contributed() {
+        use crate::system::{GpuInventory, UnitPlan, XplaneGpu};
+        let mut ctx = BootstrapContext::new("run", None);
+        ctx.set_gpu_inventory(GpuInventory::default());
+        let plan = UnitPlan {
+            xplane: XplaneGpu::NotFound,
+            gpus: Vec::new(),
+            note: Some("why".to_string()),
+            warnings: Vec::new(),
+        };
+        ctx.set_gpu_plan(plan.clone());
+        assert!(ctx.gpu_inventory().is_some());
+        assert_eq!(ctx.gpu_plan(), Some(&plan));
+    }
+
+    /// The session's compressor is the configuration's, once it is loaded.
+    #[test]
+    fn the_compressor_is_read_from_the_configuration() {
+        let mut ctx = BootstrapContext::new("run", None);
+        assert_eq!(ctx.compressor(), None, "nothing to read before load-config");
+        let mut config = ConfigFile::default();
+        config.texture.compressor = "gpu".to_string();
+        ctx.set_config(config);
+        assert_eq!(ctx.compressor(), Some(crate::system::CompressorKind::Gpu));
     }
 
     #[test]

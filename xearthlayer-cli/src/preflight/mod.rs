@@ -16,6 +16,7 @@ use xearthlayer::preflight::{BootstrapContext, PreflightError, RunOutcome, Runne
 /// dispatches on them: a typo would silently fall through to the generic arm
 /// and change what the user sees.
 pub mod config;
+pub mod gpu;
 pub mod migrate;
 pub mod paths;
 pub mod proposal;
@@ -39,6 +40,8 @@ pub mod names {
     pub const MACFUSE_AVAILABLE: &str = "macfuse-available";
     pub const MOUNT_VOLUME_OWNERSHIP: &str = "mount-volume-ownership";
     pub const NO_RUNNING_INSTANCE: &str = "no-running-instance";
+    pub const GPU_DETECT: &str = "gpu-detect";
+    pub const GPU_SELECTION: &str = "gpu-selection";
 }
 
 /// The pre-0.5.0 installation directory.
@@ -83,6 +86,8 @@ pub struct RegistryEnv {
     pub lock_path: PathBuf,
     pub macfuse_probe: PathBuf,
     pub detect_custom_scenery: Box<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    /// The GPU enumeration (#475): `gpu::detect_with_spinner` for real.
+    pub detect_gpus: gpu::DetectGpus,
 }
 
 impl RegistryEnv {
@@ -95,6 +100,7 @@ impl RegistryEnv {
             lock_path: default_lock_path(),
             macfuse_probe: PathBuf::from(system::MACFUSE_MFMOUNT),
             detect_custom_scenery: Box::new(|| xearthlayer::config::detect_custom_scenery().ok()),
+            detect_gpus: Box::new(gpu::detect_with_spinner),
         }
     }
 }
@@ -117,6 +123,7 @@ pub fn build_registry_with(env: RegistryEnv) -> Runner<BootstrapContext> {
         lock_path,
         macfuse_probe,
         detect_custom_scenery,
+        detect_gpus,
     } = env;
 
     let mut runner = Runner::new();
@@ -156,10 +163,18 @@ pub fn build_registry_with(env: RegistryEnv) -> Runner<BootstrapContext> {
     )));
     runner.register(Box::new(system::MountVolumeOwnership::default()));
 
-    // Last: the lock is claimed only for a run that will actually proceed.
-    // Claiming it earlier would leave a lock behind for a run rejected by a
-    // later prerequisite.
+    // After every check of the installation: the lock is claimed only for a
+    // run whose installation is ready.
     runner.register(Box::new(system::NoRunningInstance::new(lock_path)));
+    // Last, the GPU checks (#475): after the lock, so a second instance is
+    // refused before it waits for an enumeration. A run they stop leaves its
+    // lock, as every run does, and the next start clears it as stale.
+    // Detection, then the selection that reads it.
+    runner.register(Box::new(gpu::GpuDetect::new(
+        detect_gpus,
+        cfg!(target_os = "macos"),
+    )));
+    runner.register(Box::new(gpu::GpuSelect::new(cfg!(target_os = "macos"))));
     runner
 }
 
@@ -265,6 +280,8 @@ pub fn to_cli_error(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use xearthlayer::system::{GpuAdapter, GpuInventory, GpuKind, HardwareProfile};
 
     #[test]
     fn the_reporter_keeps_every_warning_for_the_front_end() {
@@ -353,6 +370,7 @@ mod tests {
             lock_path: dir.path().join("xearthlayer.lock"),
             macfuse_probe: macfuse,
             detect_custom_scenery: Box::new(|| None),
+            detect_gpus: Box::new(GpuInventory::default),
         };
         (dir, env)
     }
@@ -366,6 +384,7 @@ mod tests {
             lock_path: dir.path().join("xearthlayer.lock"),
             macfuse_probe: dir.path().join("absent-MFMount"),
             detect_custom_scenery: Box::new(|| None),
+            detect_gpus: Box::new(GpuInventory::default),
         }
     }
 
@@ -396,6 +415,9 @@ mod tests {
         // With packages.xworld_pro off (the fixture's default) no detection is
         // contributed; the X-World Pro checks only report.
         assert!(ctx.xworld_pro().is_none());
+        // With `ispc`, the default, nothing is enumerated or planned.
+        assert!(ctx.gpu_inventory().is_none());
+        assert!(ctx.gpu_plan().is_none());
     }
 
     #[test]
@@ -460,6 +482,8 @@ mod tests {
                 names::MACFUSE_AVAILABLE,
                 names::MOUNT_VOLUME_OWNERSHIP,
                 names::NO_RUNNING_INSTANCE,
+                names::GPU_DETECT,
+                names::GPU_SELECTION,
             ]
         );
     }
@@ -476,13 +500,99 @@ mod tests {
             .into_iter()
             .map(|(name, _)| name.to_string())
             .collect();
+        let mut expected = vec![names::LAYOUT_MIGRATION];
+        // The wizard's GPU questions read the detected GPUs; a Mac has none
+        // to ask about (#475).
+        if !cfg!(target_os = "macos") {
+            expected.push(names::GPU_DETECT);
+        }
         assert_eq!(
-            applying,
-            vec![names::LAYOUT_MIGRATION],
-            "setup must inherit the layout migration and nothing else: the \
-             wizard needs the migrated layout, but it exists to create the \
-             state every other prerequisite requires"
+            applying, expected,
+            "setup must inherit the layout migration and, off macOS, the GPU \
+             detection its GPU questions read, and nothing else: the wizard \
+             exists to create the state every other prerequisite requires"
         );
+    }
+
+    /// A detector of a PC with an integrated and a discrete GPU, described
+    /// only, counting its calls in `calls`.
+    fn counting_detector(calls: Arc<AtomicUsize>) -> gpu::DetectGpus {
+        Box::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let gpu = |name: &str, kind| GpuAdapter {
+                name: name.to_string(),
+                kind,
+                backend: "vulkan".to_string(),
+            };
+            GpuInventory::described(HardwareProfile::new(vec![
+                gpu("AMD Radeon 780M", GpuKind::Integrated),
+                gpu("NVIDIA GeForce RTX 4070", GpuKind::Discrete),
+            ]))
+        })
+    }
+
+    /// The complete environment, its configuration encoding with `gpu`.
+    fn fabricate_gpu_environment() -> (tempfile::TempDir, RegistryEnv) {
+        let (dir, env) = fabricate_complete_environment();
+        let text = std::fs::read_to_string(&env.config_path).unwrap();
+        std::fs::write(
+            &env.config_path,
+            format!("{text}\n[texture]\ncompressor = gpu\n"),
+        )
+        .unwrap();
+        (dir, env)
+    }
+
+    /// With `texture.compressor = gpu` the pipeline detects the GPUs once
+    /// and plans them, both left in the context for `run` (#475).
+    #[test]
+    fn with_gpu_the_pipeline_detects_once_and_plans() {
+        let (_dir, mut env) = fabricate_gpu_environment();
+        let calls = Arc::new(AtomicUsize::new(0));
+        env.detect_gpus = counting_detector(Arc::clone(&calls));
+        let mut registry = build_registry_with(env);
+        let mut ctx = BootstrapContext::new("run", None);
+        let outcome = registry.enforce(&mut ctx).expect("no remediation failure");
+        assert!(matches!(outcome, RunOutcome::AllSatisfied), "{outcome:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "enumerated once");
+        assert_eq!(ctx.gpu_inventory().expect("detected").adapters().len(), 2);
+        assert!(!ctx.gpu_plan().expect("planned").gpus.is_empty());
+    }
+
+    /// A second instance is refused before it waits for an enumeration:
+    /// the GPU checks come after `no-running-instance` (#475).
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_second_instance_never_detects_the_gpus() {
+        let (_dir, mut env) = fabricate_gpu_environment();
+        // The lock of a process that is alive: this test's parent.
+        std::fs::write(
+            &env.lock_path,
+            std::os::unix::process::parent_id().to_string(),
+        )
+        .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        env.detect_gpus = counting_detector(Arc::clone(&calls));
+        let mut registry = build_registry_with(env);
+        let mut ctx = BootstrapContext::new("run", None);
+        match registry.enforce(&mut ctx).expect("no remediation failure") {
+            RunOutcome::Failed { check, .. } => assert_eq!(check, names::NO_RUNNING_INSTANCE),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no enumeration");
+    }
+
+    /// `diagnostics` lists the detected GPUs and runs nothing of `run`'s.
+    #[test]
+    fn diagnostics_inherits_the_gpu_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = build_registry_with(fabricate_empty_environment(&dir));
+        let applying: Vec<String> = registry
+            .report(&BootstrapContext::new("diagnostics", None))
+            .into_iter()
+            .map(|(name, _)| name.to_string())
+            .collect();
+        assert_eq!(applying, vec![names::LAYOUT_MIGRATION, names::GPU_DETECT]);
     }
 
     #[test]
@@ -537,6 +647,8 @@ mod tests {
             names::MACFUSE_AVAILABLE,
             names::MOUNT_VOLUME_OWNERSHIP,
             names::NO_RUNNING_INSTANCE,
+            names::GPU_DETECT,
+            names::GPU_SELECTION,
         ];
         let mut seen: Vec<&str> = all.to_vec();
         seen.sort_unstable();

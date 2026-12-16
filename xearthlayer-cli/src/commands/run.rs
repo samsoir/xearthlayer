@@ -8,7 +8,7 @@ use xearthlayer::dds::DdsFormat;
 use xearthlayer::manager::LocalPackageStore;
 use xearthlayer::panic as panic_handler;
 use xearthlayer::service::{
-    OrchestratorConfig, ServiceConfig, ServiceOrchestrator, StartupProgress,
+    OrchestratorConfig, ServiceConfig, ServiceConfigBuilder, ServiceOrchestrator, StartupProgress,
 };
 use xearthlayer::xplane::XPlaneEnvironment;
 use xearthlayer_package::PackageType;
@@ -34,6 +34,18 @@ pub struct RunArgs {
     pub no_cache: bool,
     pub no_prefetch: bool,
     pub airport: Option<String>,
+}
+
+/// The GPUs preflight detected and the plan it chose (#475, #487), for the
+/// service, which opens the planned GPUs and never enumerates or selects
+/// again. Neither is set unless the session's compressor needs them.
+fn with_session_gpus(
+    builder: ServiceConfigBuilder,
+    ctx: &BootstrapContext,
+) -> ServiceConfigBuilder {
+    builder
+        .gpu_inventory(ctx.gpu_inventory().cloned())
+        .gpu_plan(ctx.gpu_plan().cloned())
 }
 
 /// Run the run command.
@@ -105,7 +117,7 @@ pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
         semaphore_timeout_secs: config.control_plane.semaphore_timeout_secs,
     };
 
-    let service_config = ServiceConfig::builder()
+    let service_config = with_session_gpus(ServiceConfig::builder(), ctx)
         .texture(texture_config)
         .chunk_request_timeout_secs(chunk_request_timeout_secs)
         .chunk_max_retries(config.executor.max_retries)
@@ -403,6 +415,32 @@ fn resolve_chunk_timeout_secs(flag: Option<u64>, configured: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The GPUs preflight detected and the plan it chose reach the
+    /// service's configuration (#475); with neither contributed, neither
+    /// is set.
+    #[test]
+    fn the_gpus_preflight_chose_reach_the_service() {
+        use xearthlayer::system::{GpuInventory, UnitPlan, XplaneGpu};
+        let plan = UnitPlan {
+            xplane: XplaneGpu::NotFound,
+            gpus: Vec::new(),
+            note: Some("why".to_string()),
+            warnings: Vec::new(),
+        };
+        let mut ctx = BootstrapContext::new("run", None);
+        ctx.set_gpu_inventory(GpuInventory::default());
+        ctx.set_gpu_plan(plan.clone());
+        let config = with_session_gpus(ServiceConfig::builder(), &ctx).build();
+        assert_eq!(config.gpu_plan(), Some(&plan));
+        assert!(config.gpu_inventory().is_some());
+        let none = with_session_gpus(
+            ServiceConfig::builder(),
+            &BootstrapContext::new("run", None),
+        )
+        .build();
+        assert!(none.gpu_plan().is_none() && none.gpu_inventory().is_none());
+    }
 
     #[test]
     fn the_cache_line_names_both_tiers() {
