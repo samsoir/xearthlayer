@@ -1,0 +1,219 @@
+# Compute Scheduling Design
+
+**Status**: Approved, being implemented for 0.5.2
+**Created**: 2026-12-15 (approved), written into the repository 2026-12-16
+**Issues**: #475 (phases 3 to 5), #464 (part 2), #477 (the compute library), #484, #486, #487
+
+## Summary
+
+XEarthLayer encodes each tile on one compute unit: the CPU, or one of the
+GPUs the user selected. With `texture.compressor = auto` a scheduler decides,
+tile by tile, which unit will finish it first, from figures it measures in the
+running session: each GPU's latency for a lone tile and its period under a
+backlog, and the CPU's time to compress a tile on one thread. A start trial
+gives each GPU its first figures and picks its faster BC1 kernel. The
+dashboard gains a Compute pane with one line per unit XEarthLayer uses, each
+with its load split by lane. `texture.compressor = gpu` becomes a forced mode
+(every tile to a GPU) for comparison, and `ispc` stays the default.
+
+## Motivation
+
+- **Forced `gpu` on a small integrated GPU halves a scene load.** On the same
+  KSFO scene with empty caches, `gpu` on a Radeon iGPU served 497 tiles in the
+  first minute against 958 with `ispc`: every demand tile queued behind the GPU
+  while most cores were idle.
+- **A fixed queue length suits no GPU.** #502 gave the demand channel one
+  slot, handing the next tile to ISPC when it is taken. In calibration bursts
+  of 32 that tripled the iGPU's throughput (74 to 231 tiles/s), but on an
+  RTX 5090 it moved 89 of 96 tiles to the CPU for no gain (260 against 250
+  tiles/s): the 5090 finishes a lone tile in 4 ms, the CPU in 30 ms.
+- **The fastest BC1 kernel depends on the driver.** On one 2-CU iGPU the
+  `block_compression` kernel took 22.6 ms with Mesa 25.0.7 and 5.1 ms with
+  26.2.4, against 11.6 and 10.1 ms for XEarthLayer's own (#484). No default is
+  right everywhere.
+- **Only one GPU can be used.** A machine with an iGPU beside the GPU X-Plane
+  renders with, or with two discrete GPUs, cannot spread the work.
+
+## Terms
+
+- **Compute unit**: what encodes a tile. One **CPU unit** (the lanes' CPU
+  pools: ISPC, or the software encoder) and one **GPU unit** per adapter the
+  user selected for XEarthLayer.
+- **Lane**: demand (tiles X-Plane is waiting for) or prefetch.
+- **`L`**: a GPU's latency for a lone tile: the process time of tiles begun
+  with no other in flight.
+- **`P`**: a GPU's period under backlog: the time between completions while
+  its worker had more work.
+- **`C`**: the CPU's time to compress one tile on one thread (decode is left
+  out: both routes decode on the CPU).
+- **`ahead`**: what a GPU must finish before a new tile: tiles routed to it
+  and not yet taken, tiles in flight, and at most one prefetch tile (the worker
+  never preempts).
+- **Start trial**: a short measurement each GPU worker runs before its first
+  tile.
+
+## Compute units
+
+- One **CPU unit**: the lanes' CPU pools as today. Every tile is decoded on
+  the CPU whatever unit encodes it. A demand tile routed to the CPU is built a
+  chunk row at a time and may borrow idle CPU permits for helper threads
+  ([Chunk-Row Build](chunk-row-build-design.md)).
+- One **GPU unit** per adapter listed in `texture.gpu_device`, which becomes a
+  comma-separated list. Each entry keeps today's matching rules (`integrated`,
+  `discrete`, or part of the adapter's name); two entries that resolve to one
+  adapter are an error when the configuration is read. Each GPU unit has its
+  own worker (`GpuWorkerHandle`), its own demand and prefetch channels (#421)
+  and its own `SharedGpuHealth` (#420). A GPU that fails leaves the schedule;
+  the other units carry on.
+
+## Measurement
+
+Figures come from the running session, so they include X-Plane's load,
+thermals and the driver in use. Nothing is cached between sessions (this
+departs on purpose from #475's section 2, which proposed a stored
+calibration).
+
+- For each GPU unit, `L` and `P` are running estimates that follow a change
+  within about ten tiles.
+- For the CPU unit, `C` is a running estimate from the compress time of tiles
+  built on the CPU (one thread's share: helpers do not lower it).
+- **Start trial**: before a GPU worker takes its first tile it encodes a
+  synthetic 4096 chain a few times with each BC1 kernel (`Bc1Kernel`), keeps
+  the faster (#484), logs the medians at info and reports them in
+  `xearthlayer diagnostics`. The trial seeds `L`, and `P = L` (conservative;
+  corrected as tiles complete). `C` is seeded the same way on one ISPC thread.
+  Until its trial is done a GPU is "starting" and the CPU serves its share: the
+  mount never waits for a trial.
+- The trial is one library, a `dds` calibration module built from today's
+  `tests/gpu_calibration.rs` and `tests/support/gpu_bench.rs`. The
+  `xearthlayer benchmark` command calls it later for its report. #477 is closed
+  by this library; its command line, wizard and report parts belong with the
+  benchmark work.
+
+## Routing
+
+One pure function from the scheduler's state to a decision, tested state by
+state.
+
+- **A demand tile, with `auto`**: for each healthy GPU whose trial is done,
+  the expected finish is `L + P x ahead`. The soonest GPU takes the tile if
+  its expected finish beats `C`; otherwise the CPU does, on the CPU permit the
+  build task already holds. `C` is one thread's figure even though a CPU build
+  may borrow helpers (decided 2026-12-16): the GPU takes a tile whenever it is
+  comparable, and leaves X-Plane its cores, since XEarthLayer's idle permits
+  are not necessarily idle cores while the simulator runs.
+- **The decision is made before the tile is assembled**, and reserves its
+  place (an atomic count per unit), so concurrent decisions see one another
+  and a send never waits with `auto`. The CPU route is the chunk-row build,
+  with no 4096 x 4096 image; the GPU route assembles the image the GPU needs.
+  If at the send the GPU's expected finish no longer beats `C`, the image is
+  encoded on the CPU, byte for byte what `ispc` makes.
+- **A prefetch tile**: the soonest healthy GPU, waiting for that unit's
+  prefetch channel. The prefetch lane's CPU pool encodes only when no GPU is
+  healthy.
+- **#420's queue-age valve stays** as the backstop for a GPU that stalls.
+- **One routing record per decision**: unit, lane, and outcome (GPU; CPU
+  because sooner; CPU after a failure or the valve). The Compute pane's
+  counters and the `GPU encode sample` line read these records.
+
+This replaces #502's one-slot demand channel in `auto` (#464's part 2).
+
+## Level 0 copied by the caller (#486)
+
+The caller copies its level 0 into a free upload slot on its own thread,
+under the CPU permit it holds; the worker only records and submits. The
+caller keeps its image, for a hand-back. A slot is claimed and released with
+the tile's resource set (#425's `free_set`), and #421's ordering is kept.
+
+## Configuration
+
+- `texture.compressor`: `ispc` (the default, unchanged), `software`, `gpu`
+  and `auto`. `auto` schedules across the CPU and every listed GPU.
+- **`gpu` forces the GPU**: every tile to a GPU (the soonest listed one), the
+  CPU only after a failure or the valve, and the demand channel back to
+  `WhenFull::Wait` and `CHANNEL_CAPACITY`: the behaviour before #502, kept for
+  comparison. The CHANGELOG says that the overflow to the CPU lives in `auto`.
+- `run --compressor=<auto|ispc|gpu|software>` for one session.
+- The setup wizard asks which GPU renders X-Plane, then offers the others for
+  XEarthLayer as a multiple choice. On macOS there is no GPU selection, and
+  `auto` means the CPU until testing shows otherwise.
+- `EncoderPolicy`: `auto` with no usable GPU runs on the CPU and says so. The
+  warning for a GPU shared with the simulator (#203) is given per selected
+  GPU.
+- The new values are validated when the configuration is read and by
+  `config set`; a configuration written by 0.5.1 loads unchanged.
+
+## Dashboard
+
+A **Compute** pane between Scenery System and Input/Output, as tall as the
+units it shows plus two lines. It shows only the units XEarthLayer uses: the
+CPU line always (it decodes every tile, and with `ispc` it is the only line),
+and the GPUs XEarthLayer selected and started this session; never the GPU
+that renders X-Plane or other adapters in the machine. A GPU that failed this
+session keeps its line, in red, with the reason.
+
+```text
+┌ Compute ─────────────────────────────────────────────────────────────┐
+│ CPU    32 thr      ██▓▓░░░░░░  38% ▂▃▅▇▅▃  dem 12/s  pre  0/s  wait 0 │
+│ GPU 1  Radeon 890M ████▓▓▓░░░  71% ▃▅▇▇▆▅  dem 28/s  pre 64/s  wait 1 │
+│ GPU 2  RTX 5070    failed: device lost (Unknown), tiles on CPU        │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+- The meter is split by lane, in two colours (demand, prefetch). The CPU's
+  load is CPU permits in use over capacity, both lanes, borrowed permits
+  included. A GPU's load is the share of the window with tiles in flight,
+  split by lane by tile time.
+- The sparkline is 12 cells of one second, as the Prefetch pane's.
+- `dem` and `pre`: tiles encoded per second on that unit, by lane. `wait`:
+  tiles routed to that unit and not yet taken.
+- A GPU shows "starting" while its trial runs. The kernel chosen is not on the
+  line (it is logged at info and shown by `xearthlayer diagnostics`).
+- The Status pane keeps one summary line: `Encoding  auto: CPU + 2 GPUs` (or
+  `ispc`, `gpu: Radeon 890M`, ...), with #203's warning for a shared GPU.
+- The data reaches the dashboard as a `ComputeSnapshot` through
+  `ServiceOrchestrator`, read every tick. The `GPU encode sample` log line
+  gains `device`.
+
+## Failure
+
+A GPU that fails (#420's rules: a caught panic, a device lost, three misses
+in a row, a worker gone) leaves the schedule for the session, with its
+Compute line in red. Its queued tiles come back to their callers and are
+encoded on the CPU; later tiles are routed among the units still healthy.
+Because routing happens before assembly, a tile routed to the CPU after a
+failure takes the chunk-row build, not a 4096 x 4096 image.
+
+## Testing
+
+- Routing is a pure function, tested state by state.
+- The start trial and the scheduling are driven through the real worker loop
+  with fake processors (#419): no GPU and no timers.
+- Bytes: a tile is what its unit alone makes. Tiles from the CPU are
+  identical to `ispc`'s; tiles from a GPU to that kernel's reference.
+- Configuration: the new values, lists of GPUs, and configurations written by
+  0.5.1. The wizard's new steps. The dashboard's mapping: the units shown, a
+  failed GPU's line, a GPU starting.
+- Flights before the PR: a scene load at EDDK and a cruise, on an iGPU (RADV,
+  Mesa 26.2.4) and an RTX 5090, each with `ispc`, `gpu` and `auto`: FUSE
+  p50 and p95, XEarthLayer's CPU, X-Plane's frame time, and the share of tiles
+  per unit.
+
+## Out of scope
+
+- A rate cap on a GPU, for the CPU slowdown a shared-memory iGPU causes (#475
+  measured 30 to 40% on one iGPU and 4.7 to 12% on another): only if flights
+  show a frame-time cost.
+- Decoding chunk rows straight into a GPU upload slot: it would drop the
+  4096 x 4096 image on the GPU route, but a hand-back needs that image.
+- Running a build's unstarted helpers detached, so a finished tile never waits
+  for a blocking thread to run a helper that finds no row (noted in the
+  chunk-row build's review).
+
+## Related
+
+- [Chunk-Row Build](chunk-row-build-design.md): the CPU route
+- [GPU Encoding](gpu-encoding-design.md): the GPU worker, channels, health,
+  the BC1 kernels
+- [DDS Implementation](dds-implementation.md): the encoder
+- [Job Executor Design](job-executor-design.md): lanes, resource pools
