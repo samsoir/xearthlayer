@@ -66,6 +66,10 @@ impl GpuUnitLoad {
 
     /// The worker: `tiles` are in flight from `at`, its clock's time. The
     /// unit is busy while any is.
+    ///
+    /// One writer only: the unit's worker thread. Concurrent writers could
+    /// apply the busy transitions out of order, and a reader may briefly see
+    /// [`in_flight`](Self::in_flight) and [`busy`](Self::busy) disagree.
     pub fn set_in_flight(&self, tiles: usize, at: Instant) {
         let before = self.in_flight.swap(tiles, Ordering::AcqRel);
         let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);

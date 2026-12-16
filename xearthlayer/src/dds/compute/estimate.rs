@@ -33,16 +33,25 @@ impl RunningEstimate {
 
     /// Sets the estimate to `value` when there is none: a start trial's
     /// figure, which the unit's own tiles then correct. A measured sample
-    /// that came first is kept.
+    /// that came first is kept. A zero `value` is a failed measurement, not
+    /// a real one, and is ignored: an empty estimate stays empty.
     pub fn seed(&self, value: Duration) {
+        if value.is_zero() {
+            return;
+        }
         let _ =
             self.nanos
                 .compare_exchange(0, nanos_of(value), Ordering::AcqRel, Ordering::Acquire);
     }
 
     /// Moves the estimate towards `sample` by [`WEIGHT`](Self::WEIGHT), or
-    /// takes it as the estimate when there is none.
+    /// takes it as the estimate when there is none. A zero `sample` is a
+    /// failed measurement, not a real one, and is ignored: an empty estimate
+    /// stays empty and an existing one keeps its value.
     pub fn record(&self, sample: Duration) {
+        if sample.is_zero() {
+            return;
+        }
         let sample = nanos_of(sample);
         let _ = self
             .nanos
@@ -57,7 +66,8 @@ impl RunningEstimate {
     }
 }
 
-/// `d` in nanoseconds, at least one: 0 stands for no estimate.
+/// `d` in nanoseconds, at least one for any non-zero `d`: 0 stands for no
+/// estimate.
 fn nanos_of(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX).max(1)
 }
@@ -115,9 +125,14 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_sample_is_still_an_estimate() {
+    fn a_zero_sample_is_not_an_estimate() {
         let e = RunningEstimate::new();
         e.record(Duration::ZERO);
-        assert_eq!(e.get(), Some(Duration::from_nanos(1)));
+        e.seed(Duration::ZERO);
+        assert_eq!(e.get(), None);
+        e.record(ms(10));
+        e.record(Duration::ZERO);
+        e.seed(Duration::ZERO);
+        assert_eq!(e.get(), Some(ms(10)));
     }
 }
