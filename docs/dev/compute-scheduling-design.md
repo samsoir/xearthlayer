@@ -173,6 +173,11 @@ the tile's resource set (#425's `free_set`), and #421's ordering is kept.
   CPU only after a failure or the valve, and the demand channel back to
   `WhenFull::Wait` and `CHANNEL_CAPACITY`: the behaviour before #502, kept for
   comparison. The CHANGELOG says that the overflow to the CPU lives in `auto`.
+  When `gpu.devices` selects no GPU but X-Plane's (a machine with one GPU, or a
+  0.5.1 file whose `discrete` is the card X-Plane renders with), `gpu` encodes
+  on X-Plane's GPU with #203's warning, as 0.5.1 does: it is an explicit
+  opt-in (decided 2026-12-16). `auto` never encodes on X-Plane's GPU unless
+  `gpu.devices` names it.
 - `run --compressor=<auto|ispc|gpu|software>` for one session.
 - The setup wizard asks which GPU renders X-Plane and saves it as
   `gpu.xplane_device`, then offers the others for XEarthLayer as a multiple
