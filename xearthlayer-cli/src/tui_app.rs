@@ -26,7 +26,6 @@ use xearthlayer::config::ConfigFile;
 use xearthlayer::executor::LaneSizing;
 use xearthlayer::manager::{InstalledPackage, LocalPackageStore};
 use xearthlayer::prefetch::{PrewarmHandle, SharedPrefetchStatus};
-use xearthlayer::service::EncoderBackend;
 use xearthlayer::service::{PrewarmOrchestrator, ServiceOrchestrator, StartupProgress};
 use xearthlayer::update::{RemoteUpdateChecker, UpdateChecker, UpdateInfo};
 use xearthlayer::xplane::XPlaneEnvironment;
@@ -190,14 +189,6 @@ pub fn run_tui(config: TuiAppConfig) -> Result<CancellationToken, CliError> {
     }
 
     let encoder_backend = orchestrator.encoder_backend();
-    // The first GPU's health, read every tick: a GPU that fails during the
-    // session turns the encoder line amber (#420).
-    if let Some(EncoderBackend::Scheduled { gpus, .. }) = &encoder_backend {
-        if let Some(first) = gpus.first() {
-            dashboard = dashboard.with_gpu_health(first.health.clone());
-        }
-    }
-
     // The imagery hosts' protocol, read every tick: the Provider line shows
     // `(http/2)` once the provider's hosts answer over HTTP/2.
     if let Some(imagery_protocol) = orchestrator.imagery_protocol() {

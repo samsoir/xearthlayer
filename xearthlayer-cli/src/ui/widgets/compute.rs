@@ -199,8 +199,7 @@ impl ComputeHistory {
         u16::try_from(self.lines.len().max(1)).unwrap_or(u16::MAX)
     }
 
-    /// GPUs shown failed (tests only: no pane reads it).
-    #[cfg(test)]
+    /// GPUs shown failed, for the Status pane's Encoding line.
     pub fn failed_gpus(&self) -> usize {
         self.lines
             .iter()
