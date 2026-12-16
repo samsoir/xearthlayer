@@ -403,14 +403,6 @@ fn cache_banner(memory_size: usize, disk_size: usize, no_cache: bool) -> String 
     }
 }
 
-/// Resolve the per-chunk HTTP timeout from the `--timeout` flag and config.
-///
-/// The flag wins when given, otherwise `executor.request_timeout_secs` applies.
-///
-/// Both inputs were inert before #249: the flag and the key each landed in a
-/// `ServiceConfig::download()` that has no production reader, so the effective
-/// per-chunk timeout was a compile-time constant that no configuration could
-/// reach. Extracted so that resolution rule is assertable.
 /// The session's texture configuration (#487): BC1, encoded with the
 /// session's compressor (`run --compressor`, else `texture.compressor`, as
 /// the bootstrap context resolves it). Mipmap levels are left unset so the
@@ -419,6 +411,14 @@ fn session_texture(compressor: CompressorKind) -> TextureConfig {
     TextureConfig::new(DdsFormat::BC1).with_compressor(compressor.config_value().to_string())
 }
 
+/// Resolve the per-chunk HTTP timeout from the `--timeout` flag and config.
+///
+/// The flag wins when given, otherwise `executor.request_timeout_secs` applies.
+///
+/// Both inputs were inert before #249: the flag and the key each landed in a
+/// `ServiceConfig::download()` that has no production reader, so the effective
+/// per-chunk timeout was a compile-time constant that no configuration could
+/// reach. Extracted so that resolution rule is assertable.
 fn resolve_chunk_timeout_secs(flag: Option<u64>, configured: u64) -> u64 {
     flag.unwrap_or(configured)
 }
