@@ -121,6 +121,9 @@ where
 
     /// Whether jobs re-check the cache when they start (prefetch lane, #296)
     probe_cache: bool,
+
+    /// Idle CPU permits each job's build may borrow for helpers (#450)
+    build_helpers: usize,
 }
 
 impl<P, E, M, DD, D, X> DefaultDdsJobFactory<P, E, M, DD, D, X>
@@ -153,7 +156,21 @@ where
             executor,
             download_config,
             probe_cache: false,
+            build_helpers: 0,
         }
+    }
+
+    /// Lets every job's build borrow up to `helpers` idle CPU permits of
+    /// its lane (#450). Only the demand lane does.
+    pub fn with_build_helpers(mut self, helpers: usize) -> Self {
+        self.build_helpers = helpers;
+        self
+    }
+
+    /// The helpers each job's build may borrow.
+    #[cfg(test)]
+    pub(crate) fn build_helpers(&self) -> usize {
+        self.build_helpers
     }
 
     /// Makes every job re-check the cache when it starts, so a tile cached
@@ -210,6 +227,7 @@ where
         if let Some(deadline) = deadline {
             job = job.with_deadline(deadline);
         }
+        job = job.with_build_helpers(self.build_helpers);
         if self.probe_cache {
             Box::new(job.with_cache_probe())
         } else {

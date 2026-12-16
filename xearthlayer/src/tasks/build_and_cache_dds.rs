@@ -33,6 +33,12 @@ use std::sync::Arc;
 use tracing::Instrument;
 use tracing::{debug, warn};
 
+/// CPU permits a demand tile's build may borrow for helper threads when its
+/// lane has them idle (#450): a lone tile's build gets five threads. The
+/// gain flattens after four helpers (16 chunk rows, and the copy and
+/// levels 7 to 12 stay on the owner). The prefetch lane lends none.
+pub const DEMAND_BUILD_HELPERS: usize = 4;
+
 /// Task that builds a DDS texture from downloaded chunks and caches it.
 ///
 /// This task combines two sequential operations:
@@ -100,6 +106,10 @@ where
 
     /// Executor for CPU-bound blocking operations
     executor: Arc<X>,
+
+    /// Idle CPU permits this task borrows for its build's helpers (#450):
+    /// `DEMAND_BUILD_HELPERS` on the demand lane, 0 on the prefetch lane.
+    build_helpers: usize,
 }
 
 impl<E, M, DD, D, X> BuildAndCacheDdsTask<E, M, DD, D, X>
@@ -136,7 +146,15 @@ where
             dds_disk_cache,
             chunk_cache,
             executor,
+            build_helpers: 0,
         }
+    }
+
+    /// Lets the build borrow up to `helpers` idle CPU permits of its lane
+    /// for helper threads (#450).
+    pub fn with_build_helpers(mut self, helpers: usize) -> Self {
+        self.build_helpers = helpers;
+        self
     }
 
     /// Spawns the fire-and-forget memory and DDS disk cache writes of an
@@ -285,11 +303,20 @@ where
                 let all_downloaded = chunks.is_complete();
                 let source = Arc::new(TileChunks::new(chunks));
 
+                // Idle CPU permits for helper threads (#450): never waited
+                // for, and only for an encoder that builds by chunk row.
+                let helpers = if self.build_helpers > 0 && self.encoder.uses_build_helpers() {
+                    ctx.try_borrow_cpu(self.build_helpers)
+                } else {
+                    Vec::new()
+                };
+
                 debug!(
                     job_id = %job_id,
                     tile = ?self.tile,
                     success_count = success_count,
                     failure_count = failure_count,
+                    helpers = helpers.len(),
                     "Starting chunk-row build"
                 );
 
@@ -298,7 +325,7 @@ where
                 let encode = EncodeGuard::start(&metrics);
                 let build = TileBuild {
                     source: Arc::clone(&source) as Arc<dyn ChunkRowSource>,
-                    helpers: Vec::new(),
+                    helpers,
                     stop: ctx.shutdown_token().clone(),
                 };
                 // A job's cancel lets the build finish, so a complete tile
@@ -1499,5 +1526,111 @@ mod tests {
         let result = result_of(handle).await;
         assert!(matches!(result, TaskResult::Cancelled), "got {result:?}");
         assert!(!written(&mut mem_rx).await && !written(&mut disk_rx).await);
+    }
+
+    // ------------------------------------------------------------------
+    // Helpers borrowed from the lane's idle CPU permits (#450)
+    // ------------------------------------------------------------------
+
+    use crate::executor::{
+        encode_canvas, EncodedTile, ResourcePoolConfig, ResourcePools, ResourceType, TileBuild,
+        TokioExecutor,
+    };
+    use std::sync::Mutex;
+
+    /// Records how many helpers it was lent, then encodes as the default.
+    struct HelperProbe {
+        uses: bool,
+        lent: Mutex<Option<usize>>,
+    }
+    impl TextureEncoderAsync for HelperProbe {
+        fn encode_blocking(&self, _image: image::RgbaImage) -> Result<Vec<u8>, TextureEncodeError> {
+            Ok(stub_dds())
+        }
+        fn uses_build_helpers(&self) -> bool {
+            self.uses
+        }
+        async fn encode_tile<X: BlockingExecutor>(
+            self: &Arc<Self>,
+            tile: TileBuild,
+            cancel: &CancellationToken,
+            blocking: &X,
+        ) -> Result<Result<EncodedTile, TextureEncodeError>, ExecutorError> {
+            *self.lent.lock().unwrap() = Some(tile.helpers.len());
+            encode_canvas(self, tile, cancel, blocking).await
+        }
+    }
+
+    /// Lent to an encoder that uses them: the idle permits, at most the
+    /// task's helpers, returned when the build ends.
+    async fn helpers_lent(uses: bool, task_helpers: usize, cpu: usize, held: usize) -> usize {
+        let pools = Arc::new(ResourcePools::new(ResourcePoolConfig::new(1, 1, cpu)));
+        let _held: Vec<_> = (0..held)
+            .map(|_| pools.try_acquire(ResourceType::CPU).unwrap())
+            .collect();
+        let (task, _mem, _disk, ctx) = make_task(
+            complete_chunks(),
+            HelperProbe {
+                uses,
+                lent: Mutex::new(None),
+            },
+            InlineBlockingExecutor,
+            CancellationToken::new(),
+        );
+        let task = task.with_build_helpers(task_helpers);
+        let mut ctx = ctx.with_resource_pools(Arc::clone(&pools));
+        assert!(matches!(
+            task.execute(&mut ctx).await,
+            TaskResult::SuccessWithOutput(_)
+        ));
+        assert_eq!(
+            pools.in_flight(ResourceType::CPU),
+            held,
+            "lent permits are returned"
+        );
+        let lent = task.encoder.lent.lock().unwrap().unwrap();
+        lent
+    }
+
+    #[tokio::test]
+    async fn a_build_borrows_idle_cpu_permits_for_its_helpers() {
+        assert_eq!(helpers_lent(true, 4, 8, 0).await, 4);
+        assert_eq!(helpers_lent(true, 4, 6, 5).await, 1, "only the idle one");
+        assert_eq!(
+            helpers_lent(true, 4, 6, 6).await,
+            0,
+            "a busy lane lends nothing"
+        );
+        assert_eq!(
+            helpers_lent(true, 0, 8, 0).await,
+            0,
+            "the prefetch lane's tasks"
+        );
+        assert_eq!(
+            helpers_lent(false, 4, 8, 0).await,
+            0,
+            "an encoder that would not use them"
+        );
+    }
+
+    /// With real helpers on real threads, the old path's bytes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn helpers_leave_the_bytes_unchanged() {
+        let chunks = corpus_chunks();
+        let want = whole_image_dds(&chunks);
+        let pools = Arc::new(ResourcePools::new(ResourcePoolConfig::new(1, 1, 8)));
+        for helpers in [0, 1, 2, 4] {
+            let (task, _mem, _disk, ctx) = make_task(
+                chunks.clone(),
+                DdsEncoder::new(DdsFormat::BC1),
+                TokioExecutor::new(),
+                CancellationToken::new(),
+            );
+            let task = task.with_build_helpers(helpers);
+            let mut ctx = ctx.with_resource_pools(Arc::clone(&pools));
+            let dds = dds_of(task.execute(&mut ctx).await);
+            assert!(dds.as_ref() == want.as_slice(), "{helpers} helpers");
+            assert_eq!(pools.in_flight(ResourceType::CPU), 0);
+        }
     }
 }

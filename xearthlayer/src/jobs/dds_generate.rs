@@ -89,6 +89,9 @@ where
     /// When X-Plane stops waiting for the tile, on the demand lane; the
     /// download hedges stalled chunks while it is ahead (#491)
     deadline: Option<tokio::time::Instant>,
+
+    /// Idle CPU permits the build task may borrow for helper threads (#450)
+    build_helpers: usize,
 }
 
 impl<P, E, M, DD, D, X> DdsGenerateJob<P, E, M, DD, D, X>
@@ -139,7 +142,21 @@ where
             download_config,
             probe_cache: false,
             deadline: None,
+            build_helpers: 0,
         }
+    }
+
+    /// Lets the build task borrow up to `helpers` idle CPU permits of its
+    /// lane (#450).
+    pub fn with_build_helpers(mut self, helpers: usize) -> Self {
+        self.build_helpers = helpers;
+        self
+    }
+
+    /// The helpers the build task may borrow.
+    #[cfg(test)]
+    pub(crate) fn build_helpers(&self) -> usize {
+        self.build_helpers
     }
 
     /// Starts the job with a cache probe, so it becomes a no-op when the
@@ -214,14 +231,17 @@ where
         }
         tasks.extend([
             Box::new(download) as Box<dyn Task>,
-            Box::new(BuildAndCacheDdsTask::new(
-                self.tile,
-                Arc::clone(&self.encoder),
-                Arc::clone(&self.memory_cache),
-                Arc::clone(&self.dds_disk_cache),
-                Arc::clone(&self.disk_cache),
-                Arc::clone(&self.executor),
-            )),
+            Box::new(
+                BuildAndCacheDdsTask::new(
+                    self.tile,
+                    Arc::clone(&self.encoder),
+                    Arc::clone(&self.memory_cache),
+                    Arc::clone(&self.dds_disk_cache),
+                    Arc::clone(&self.disk_cache),
+                    Arc::clone(&self.executor),
+                )
+                .with_build_helpers(self.build_helpers),
+            ),
         ]);
         tasks
     }
@@ -414,6 +434,12 @@ mod tests {
             Arc::new(StubExecutor),
             DownloadConfig::default(),
         )
+    }
+
+    #[test]
+    fn a_job_passes_its_build_helpers_on() {
+        assert_eq!(make_job().build_helpers(), 0);
+        assert_eq!(make_job().with_build_helpers(3).build_helpers(), 3);
     }
 
     #[test]
