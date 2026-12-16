@@ -1227,6 +1227,57 @@ mod tests {
         assert_eq!(disk_put, (100, 200, 15));
     }
 
+    /// Cancels the job's token when its first closure starts, then runs it
+    /// inline: the job is killed while the chunk-row build is running.
+    struct CancelOnFirstClosure {
+        job: CancellationToken,
+    }
+    impl BlockingExecutor for CancelOnFirstClosure {
+        fn execute_blocking<F, R>(
+            &self,
+            f: F,
+        ) -> Pin<Box<dyn Future<Output = Result<R, ExecutorError>> + Send>>
+        where
+            F: FnOnce() -> R + Send + 'static,
+            R: Send + 'static,
+        {
+            let job = self.job.clone();
+            Box::pin(async move {
+                job.cancel();
+                Ok(f())
+            })
+        }
+    }
+
+    /// The real encoder's chunk-row build does not read the job's cancel
+    /// (#385): a job killed mid-build still finishes the tile, which is
+    /// complete and so reaches both caches.
+    #[tokio::test]
+    async fn chunk_row_build_ignores_a_job_cancel_and_the_tile_is_cached() {
+        let job = CancellationToken::new();
+        let (task, mut mem_rx, mut disk_rx, mut ctx) = make_task(
+            complete_chunks(),
+            DdsEncoder::new(DdsFormat::BC1),
+            CancelOnFirstClosure { job: job.clone() },
+            job.clone(),
+        );
+
+        let result = task.execute(&mut ctx).await;
+        assert!(job.is_cancelled(), "the cancel happened during the build");
+        assert!(matches!(result, TaskResult::Cancelled), "got {result:?}");
+
+        let mem_put = tokio::time::timeout(Duration::from_secs(1), mem_rx.recv())
+            .await
+            .expect("memory cache put must fire for a tile built under a job cancel")
+            .expect("memory cache channel closed unexpectedly");
+        assert_eq!(mem_put, (100, 200, 15));
+        let disk_put = tokio::time::timeout(Duration::from_secs(1), disk_rx.recv())
+            .await
+            .expect("DDS disk cache put must fire for a tile built under a job cancel")
+            .expect("DDS disk cache channel closed unexpectedly");
+        assert_eq!(disk_put, (100, 200, 15));
+    }
+
     /// Like [`cancelled_mid_encode`], but the cancel comes from the
     /// executor shutting down.
     fn cancelled_by_shutdown_mid_encode(

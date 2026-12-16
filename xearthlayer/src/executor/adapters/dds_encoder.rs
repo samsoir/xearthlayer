@@ -68,6 +68,8 @@ impl TextureEncoderAsync for DdsEncoder {
         if self.has_gpu() {
             return encode_canvas(self, tile, cancel, blocking).await;
         }
+        // `cancel` is deliberately not read on this path: a job's cancel lets
+        // the build finish (#385), and only `stop` ends it.
         let TileBuild {
             source,
             helpers,

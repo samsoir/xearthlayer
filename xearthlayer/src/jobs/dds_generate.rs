@@ -257,7 +257,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::jobs) mod tests {
     use super::*;
 
     // Note: Full integration tests require mock implementations of the traits.
@@ -282,7 +282,7 @@ mod tests {
         assert_eq!("DdsGenerate", "DdsGenerate");
     }
 
-    struct StubProvider;
+    pub(in crate::jobs) struct StubProvider;
     impl ChunkProvider for StubProvider {
         fn download_chunk(
             &self,
@@ -309,7 +309,7 @@ mod tests {
         }
     }
 
-    struct StubMemory;
+    pub(in crate::jobs) struct StubMemory;
     impl MemoryCache for StubMemory {
         fn get(
             &self,
@@ -336,7 +336,7 @@ mod tests {
         }
     }
 
-    struct StubDdsDisk;
+    pub(in crate::jobs) struct StubDdsDisk;
     impl DdsDiskCache for StubDdsDisk {
         fn get(
             &self,
@@ -365,7 +365,7 @@ mod tests {
         }
     }
 
-    struct StubDisk;
+    pub(in crate::jobs) struct StubDisk;
     impl DiskCache for StubDisk {
         fn get(
             &self,
@@ -400,7 +400,7 @@ mod tests {
         }
     }
 
-    struct StubExecutor;
+    pub(in crate::jobs) struct StubExecutor;
     impl BlockingExecutor for StubExecutor {
         fn execute_blocking<F, R>(
             &self,
