@@ -8,9 +8,15 @@
 //!   waiting by lane, tiles in flight, `L`, `P`, busy time), and
 //!   [`Reservation`], one tile's place in its waiting count.
 //! - [`CpuUnitLoad`]: the CPU's `C`.
+//! - [`route`]: the decision, a pure function of a [`ScheduleView`];
+//!   [`still_sooner`], the check at the send.
 
 mod estimate;
+mod route;
 mod unit;
 
 pub use estimate::RunningEstimate;
+pub use route::{
+    route, still_sooner, GpuView, Outcome, Route, RouteMode, RoutingRecord, ScheduleView, Unit,
+};
 pub use unit::{CpuUnitLoad, GpuUnitLoad, Reservation};
