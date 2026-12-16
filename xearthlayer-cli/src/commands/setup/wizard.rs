@@ -26,8 +26,9 @@ use xearthlayer::config::{
 };
 use xearthlayer::provider::catalog::{find as find_provider, PROVIDERS};
 use xearthlayer::system::{
-    CompressorKind, DefaultEncoderPolicy, EncoderPolicy, GpuAdapter, GpuInventory, GpuKind,
-    HardwareProfile, SystemInfo, GPU_DEVICES_AUTO, MIN_DISK_CACHE_BYTES, MIN_MEMORY_CACHE_BYTES,
+    parse_gpu_devices, resolve_gpus, xplane_gpu, CompressorKind, DefaultEncoderPolicy,
+    EncoderPolicy, GpuAdapter, GpuInventory, GpuKind, HardwareProfile, SystemInfo, XplaneGpu,
+    GPU_DEVICES_AUTO, MIN_DISK_CACHE_BYTES, MIN_MEMORY_CACHE_BYTES,
 };
 
 use crate::error::CliError;
@@ -897,18 +898,42 @@ fn ispc_choice(xplane_device: String) -> EncodingChoice {
     }
 }
 
+/// The real GPUs (never a software rasteriser) when there are two or more:
+/// only then is there a question about which one renders X-Plane (#487).
+/// Indices into `hw.adapters`; `None` means one GPU or none.
+fn gpu_question(hw: &HardwareProfile) -> Option<Vec<usize>> {
+    let real: Vec<usize> = hw
+        .adapters
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.kind != GpuKind::Cpu)
+        .map(|(i, _)| i)
+        .collect();
+    (real.len() >= 2).then_some(real)
+}
+
 /// Step 6: the GPU X-Plane renders with, and the GPUs XEarthLayer may
-/// encode on (#487). With two GPUs or more it asks which one renders
+/// encode on (#487). With two real GPUs or more it asks which one renders
 /// X-Plane, saved as `gpu.xplane_device`, then offers the others; any chosen
-/// make `auto` over the CPU and them. One GPU or none, or a Mac: ISPC, the
-/// policy's default, and no GPU question (a Mac's `[gpu]` section is not
-/// written). The GPUs are the ones the `gpu-detect` preflight check
-/// detected (#475): the wizard never enumerates.
+/// make `auto` over the CPU and them. One GPU or none (a software rasteriser
+/// is not a GPU), or a Mac: ISPC, the policy's default, and no GPU question
+/// (a Mac's `[gpu]` section is not written). The GPUs are the ones the
+/// `gpu-detect` preflight check detected (#475): the wizard never enumerates.
 fn step_encoding(
     theme: &ColorfulTheme,
     gpus: Option<&GpuInventory>,
 ) -> Result<EncodingChoice, CliError> {
-    if cfg!(target_os = "macos") {
+    step_encoding_on(theme, gpus, cfg!(target_os = "macos"))
+}
+
+/// [`step_encoding`] on a Mac (`apple`) or not, so both outcomes are tested
+/// on any host.
+fn step_encoding_on(
+    theme: &ColorfulTheme,
+    gpus: Option<&GpuInventory>,
+    apple: bool,
+) -> Result<EncodingChoice, CliError> {
+    if apple {
         // `gpu-detect` does not run for `setup` on a Mac: its one GPU
         // renders X-Plane, so there is nothing to choose.
         println!(
@@ -923,10 +948,9 @@ fn step_encoding(
         .profile()
         .clone();
     let policy = DefaultEncoderPolicy;
-    let candidates = hw.encoding_candidates();
 
-    if candidates.is_empty() {
-        match hw.adapters.first() {
+    let Some(real) = gpu_question(&hw) else {
+        match hw.adapters.iter().find(|a| a.kind != GpuKind::Cpu) {
             None => println!(
                 "{}",
                 style("No GPU adapters detected: using ISPC (CPU-based, recommended).").cyan()
@@ -944,32 +968,36 @@ fn step_encoding(
             compressor: decision.backend.config_value().to_string(),
             ..ispc_choice(String::new())
         });
-    }
+    };
 
-    println!("Multiple GPUs detected:");
-    for (i, adapter) in candidates.iter().enumerate() {
-        println!("  {}. {}", i + 1, adapter);
-    }
+    println!("Multiple GPUs detected.");
     println!();
 
-    let mut items: Vec<String> = candidates.iter().map(ToString::to_string).collect();
+    let mut items: Vec<String> = real.iter().map(|&i| hw.adapters[i].to_string()).collect();
     items.push("Not sure".to_string());
-    let render = Select::with_theme(theme)
+    let asked = Select::with_theme(theme)
         .with_prompt("Which GPU does X-Plane render with?")
         .items(&items)
-        .default(candidates.len())
+        .default(real.len())
         .interact()
         .map_err(|e| CliError::Config(format!("Selection error: {}", e)))?;
-    if render == candidates.len() {
+    if asked == real.len() {
         println!(
             "  {} ISPC (CPU): XEarthLayer leaves the GPUs alone when it cannot tell which renders X-Plane",
             style("✓").green()
         );
         return Ok(ispc_choice(String::new()));
     }
+    let render = real[asked];
 
-    let offered = offered_gpus(candidates, render);
-    let labels: Vec<String> = offered.iter().map(ToString::to_string).collect();
+    let offered = offered_gpus(&hw.adapters, render);
+    if offered.is_empty() {
+        return Ok(ispc_choice(hw.adapters[render].name.clone()));
+    }
+    let labels: Vec<String> = offered
+        .iter()
+        .map(|&i| hw.adapters[i].to_string())
+        .collect();
     let picked = MultiSelect::with_theme(theme)
         .with_prompt(
             "GPUs XEarthLayer may encode on (space to choose, enter to confirm; none keeps ISPC)",
@@ -977,65 +1005,145 @@ fn step_encoding(
         .items(&labels)
         .interact()
         .map_err(|e| CliError::Config(format!("Selection error: {}", e)))?;
-    let chosen: Vec<&GpuAdapter> = picked.into_iter().map(|i| offered[i]).collect();
-    let choice = encoding_choice(&hw, &candidates[render], &offered, &chosen);
-    if chosen.is_empty() {
-        println!("  {} ISPC (CPU)", style("✓").green());
-    } else {
+    let chosen: Vec<usize> = picked.into_iter().map(|i| offered[i]).collect();
+    let (choice, note) = encoding_choice(&hw, render, &offered, &chosen);
+    if let Some(note) = note {
+        println!("{}", style(note).yellow());
+    }
+    if choice.compressor == CompressorKind::Auto.config_value() {
         println!(
-            "  {} auto: each tile on the CPU or {}, whichever finishes it first (gpu.devices = {})",
+            "  {} auto: each tile on the CPU or the chosen GPUs, whichever finishes it first (gpu.devices = {})",
             style("✓").green(),
-            chosen
-                .iter()
-                .map(|a| a.short_name())
-                .collect::<Vec<_>>()
-                .join(" or "),
             choice.devices
         );
+    } else {
+        println!("  {} ISPC (CPU)", style("✓").green());
     }
     Ok(choice)
 }
 
-/// The GPUs offered to XEarthLayer (#487): every candidate but the one
-/// X-Plane renders with, and never a software rasteriser.
-fn offered_gpus(candidates: &[GpuAdapter], render: usize) -> Vec<&GpuAdapter> {
-    candidates
+/// The GPUs offered to XEarthLayer (#487), as indices into `adapters`:
+/// every GPU but the one X-Plane renders with (`render`), and never a
+/// software rasteriser.
+fn offered_gpus(adapters: &[GpuAdapter], render: usize) -> Vec<usize> {
+    adapters
         .iter()
         .enumerate()
         .filter(|(i, adapter)| *i != render && adapter.kind != GpuKind::Cpu)
-        .map(|(_, adapter)| adapter)
+        .map(|(i, _)| i)
         .collect()
 }
 
-/// What the step writes once X-Plane renders with `render` and `chosen` of
-/// `offered` are XEarthLayer's (#487): X-Plane's GPU by its full name;
-/// `auto` with `gpu.devices = auto` when every offered GPU is chosen, with
-/// their list (each entry its `config_value`, which selects it again) when
-/// some are; ISPC when none is.
+/// The GPUs `gpu.devices` selects, read back as the service reads the
+/// configuration: `None` when `devices` does not parse or resolve.
+fn read_back(adapters: &[GpuAdapter], xplane: XplaneGpu, devices: &str) -> Option<Vec<usize>> {
+    let parsed = parse_gpu_devices(devices).ok()?;
+    let mut found = resolve_gpus(adapters, &parsed, xplane).ok()?.found;
+    found.sort_unstable();
+    Some(found)
+}
+
+/// What the step writes once X-Plane renders with adapter `render` and
+/// `chosen` of `offered` are XEarthLayer's (#487), and a note when the
+/// answer could not be written as given. X-Plane's GPU is saved by its full
+/// name; `auto` with `gpu.devices = auto` when every offered GPU is chosen,
+/// with their list (each entry its `config_value`) when some are; ISPC when
+/// none is.
+///
+/// Selectors name a GPU by its name or a part of it, the first that
+/// matches, so two GPUs of one name, or one name inside another, cannot
+/// always be told apart. The choice is read back as the service reads it
+/// (`xplane_gpu`, `resolve_gpus`) and only what selects the GPUs the user
+/// answered is kept: XEarthLayer never encodes on X-Plane's GPU unless it
+/// is named.
 fn encoding_choice(
     hw: &HardwareProfile,
-    render: &GpuAdapter,
-    offered: &[&GpuAdapter],
-    chosen: &[&GpuAdapter],
-) -> EncodingChoice {
-    let xplane_device = render.name.clone();
+    render: usize,
+    offered: &[usize],
+    chosen: &[usize],
+) -> (EncodingChoice, Option<String>) {
+    let adapters = &hw.adapters;
+    let render_name = adapters[render].name.clone();
     if chosen.is_empty() {
-        return ispc_choice(xplane_device);
+        return (ispc_choice(render_name), None);
     }
-    let devices = if chosen.len() == offered.len() {
-        GPU_DEVICES_AUTO.to_string()
+    let mut want = chosen.to_vec();
+    want.sort_unstable();
+
+    let named = xplane_gpu(adapters, &render_name);
+    let named_ok = matches!(named, XplaneGpu::Known { index, .. } if index == render);
+    let (xplane_device, xplane) = if named_ok {
+        (render_name.clone(), named)
     } else {
-        chosen
-            .iter()
-            .map(|adapter| adapter.config_value(&hw.adapters))
-            .collect::<Vec<_>>()
-            .join(", ")
+        (String::new(), xplane_gpu(adapters, ""))
     };
-    EncodingChoice {
-        compressor: CompressorKind::Auto.config_value().to_string(),
-        xplane_device,
-        devices,
+
+    if !named_ok {
+        // X-Plane's GPU cannot be named; `auto` leaves out whatever may be it.
+        let auto = read_back(adapters, xplane, GPU_DEVICES_AUTO).unwrap_or_default();
+        let note = format!(
+            "The configuration cannot tell {render_name} from another GPU of a similar name, so it cannot say which renders X-Plane."
+        );
+        if !auto.is_empty() && auto.iter().all(|i| want.contains(i)) {
+            return (
+                EncodingChoice {
+                    compressor: CompressorKind::Auto.config_value().to_string(),
+                    xplane_device,
+                    devices: GPU_DEVICES_AUTO.to_string(),
+                },
+                Some(format!(
+                    "{note} XEarthLayer uses only the GPUs that cannot be X-Plane's."
+                )),
+            );
+        }
+        return (
+            ispc_choice(xplane_device),
+            Some(format!(
+                "{note} XEarthLayer leaves the GPUs alone and encodes on the CPU."
+            )),
+        );
     }
+
+    if chosen.len() == offered.len()
+        && read_back(adapters, xplane, GPU_DEVICES_AUTO).as_deref() == Some(want.as_slice())
+    {
+        return (
+            EncodingChoice {
+                compressor: CompressorKind::Auto.config_value().to_string(),
+                xplane_device,
+                devices: GPU_DEVICES_AUTO.to_string(),
+            },
+            None,
+        );
+    }
+
+    // A list: keep each entry that selects exactly its GPU.
+    let mut entries: Vec<(usize, String)> = Vec::new();
+    for &index in chosen {
+        let entry = adapters[index].config_value(adapters);
+        if read_back(adapters, xplane, &entry).as_deref() == Some(&[index][..]) {
+            entries.push((index, entry));
+        }
+    }
+    let note = (entries.len() != chosen.len()).then(|| {
+        "Some of the chosen GPUs share a name with, or are named inside the name of, another GPU, so the configuration cannot select them; XEarthLayer leaves those alone.".to_string()
+    });
+    if entries.is_empty() {
+        return (ispc_choice(xplane_device), note);
+    }
+    let devices = entries
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .collect::<Vec<_>>()
+        .join(", ");
+    (
+        EncodingChoice {
+            compressor: CompressorKind::Auto.config_value().to_string(),
+            xplane_device,
+            devices,
+        },
+        note,
+    )
 }
 
 /// Write the setup configuration to config.ini.
@@ -1106,13 +1214,75 @@ mod tests {
         ])
     }
 
+    fn profile(gpus: &[(&str, GpuKind)]) -> HardwareProfile {
+        HardwareProfile::new(gpus.iter().map(|(n, k)| gpu(n, *k)).collect())
+    }
+
+    /// What the service finds from a choice: X-Plane's GPU and the GPUs
+    /// XEarthLayer encodes on, with `gpu.devices` read as it reads it.
+    fn service_reads(hw: &HardwareProfile, choice: &EncodingChoice) -> (XplaneGpu, Vec<usize>) {
+        let xplane = xplane_gpu(&hw.adapters, &choice.xplane_device);
+        if choice.compressor != "auto" {
+            return (xplane, Vec::new());
+        }
+        let devices = parse_gpu_devices(&choice.devices).unwrap();
+        let mut found = resolve_gpus(&hw.adapters, &devices, xplane).unwrap().found;
+        found.sort_unstable();
+        (xplane, found)
+    }
+
+    fn assert_never_on_xplane(hw: &HardwareProfile, render: usize, choice: &EncodingChoice) {
+        let (xplane, found) = service_reads(hw, choice);
+        assert!(
+            !found.contains(&render),
+            "{choice:?} encodes on X-Plane's GPU"
+        );
+        for i in found {
+            assert!(!xplane.may_be(&hw.adapters, i), "{choice:?}");
+        }
+    }
+
+    #[test]
+    fn only_real_gpus_make_the_question() {
+        let asked = |gpus: &[(&str, GpuKind)]| gpu_question(&profile(gpus));
+        assert_eq!(
+            asked(&[
+                ("NVIDIA GeForce RTX 5090", GpuKind::Discrete),
+                ("llvmpipe (LLVM 17)", GpuKind::Cpu)
+            ]),
+            None
+        );
+        assert_eq!(
+            asked(&[
+                ("AMD Radeon 890M", GpuKind::Integrated),
+                ("llvmpipe (LLVM 17)", GpuKind::Cpu)
+            ]),
+            None
+        );
+        assert_eq!(
+            asked(&[("NVIDIA GeForce RTX 5090", GpuKind::Discrete)]),
+            None
+        );
+        assert_eq!(
+            asked(&[
+                ("AMD Radeon 890M", GpuKind::Integrated),
+                ("llvmpipe (LLVM 17)", GpuKind::Cpu),
+                ("NVIDIA GeForce RTX 5090", GpuKind::Discrete),
+            ]),
+            Some(vec![0, 2])
+        );
+    }
+
+    #[test]
+    fn a_mac_asks_nothing() {
+        let choice = step_encoding_on(&ColorfulTheme::default(), None, true).unwrap();
+        assert_eq!(choice, ispc_choice(String::new()));
+    }
+
     #[test]
     fn the_gpu_x_plane_renders_with_and_software_rasterisers_are_not_offered() {
         let hw = three_gpus();
-        assert_eq!(
-            offered_gpus(&hw.adapters, 1),
-            vec![&hw.adapters[0], &hw.adapters[2]]
-        );
+        assert_eq!(offered_gpus(&hw.adapters, 1), vec![0, 2]);
     }
 
     /// X-Plane's GPU is saved by its full name; all the others make `auto`
@@ -1121,9 +1291,9 @@ mod tests {
     #[test]
     fn the_answers_make_x_planes_gpu_and_xearthlayers() {
         let hw = three_gpus();
-        let render = &hw.adapters[1];
         let offered = offered_gpus(&hw.adapters, 1);
-        let all = encoding_choice(&hw, render, &offered, &offered);
+        let (all, note) = encoding_choice(&hw, 1, &offered, &offered);
+        assert_eq!(note, None);
         assert_eq!(
             all,
             EncodingChoice {
@@ -1132,21 +1302,65 @@ mod tests {
                 devices: "auto".to_string(),
             }
         );
-        let some = encoding_choice(&hw, render, &offered, &[&hw.adapters[2]]);
+        let (some, _) = encoding_choice(&hw, 1, &offered, &[2]);
         assert_eq!(some.devices, "NVIDIA GeForce RTX 4090");
         assert_eq!(
-            encoding_choice(&hw, render, &offered, &[]),
+            encoding_choice(&hw, 1, &offered, &[]).0,
             ispc_choice("NVIDIA GeForce RTX 5090".to_string())
         );
-        // Read back as the service reads them: the same GPUs.
-        let xplane = xearthlayer::system::xplane_gpu(&hw.adapters, &all.xplane_device);
-        for (choice, want) in [(&all, vec![0, 2]), (&some, vec![2])] {
-            let devices = xearthlayer::system::parse_gpu_devices(&choice.devices).unwrap();
-            let found = xearthlayer::system::resolve_gpus(&hw.adapters, &devices, xplane)
-                .unwrap()
-                .found;
-            assert_eq!(found, want, "{choice:?}");
+        assert_eq!(service_reads(&hw, &all).1, vec![0, 2]);
+        assert_eq!(service_reads(&hw, &some).1, vec![2]);
+    }
+
+    #[test]
+    fn two_gpus_of_one_name_never_put_xearthlayer_on_x_planes() {
+        let hw = profile(&[
+            ("AMD Radeon 890M", GpuKind::Integrated),
+            ("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+            ("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+        ]);
+        for (render, all_chosen) in [(1usize, true), (2, true), (1, false), (2, false)] {
+            let offered = offered_gpus(&hw.adapters, render);
+            let chosen: Vec<usize> = if all_chosen {
+                offered.clone()
+            } else {
+                vec![3 - render] // the other 4090
+            };
+            let (choice, note) = encoding_choice(&hw, render, &offered, &chosen);
+            assert_never_on_xplane(&hw, render, &choice);
+            if choice.compressor == "auto" {
+                let (_, found) = service_reads(&hw, &choice);
+                assert!(!found.is_empty());
+                assert!(found.iter().all(|i| chosen.contains(i)), "{choice:?}");
+            }
+            if render == 2 {
+                // Named, it reads back as the first: left empty, with a note.
+                assert_eq!(choice.xplane_device, "", "{choice:?}");
+                assert!(note.is_some());
+            }
         }
+        // X-Plane on the second, everything chosen: the iGPU only.
+        let offered = offered_gpus(&hw.adapters, 2);
+        let (choice, _) = encoding_choice(&hw, 2, &offered, &offered);
+        assert_eq!(service_reads(&hw, &choice).1, vec![0]);
+    }
+
+    #[test]
+    fn a_name_inside_another_never_puts_xearthlayer_on_x_planes() {
+        let hw = profile(&[
+            ("NVIDIA GeForce RTX 4070 Ti", GpuKind::Discrete),
+            ("NVIDIA GeForce RTX 4070", GpuKind::Discrete),
+        ]);
+        // X-Plane on the 4070, XEarthLayer on the Ti.
+        let offered = offered_gpus(&hw.adapters, 1);
+        let (choice, _) = encoding_choice(&hw, 1, &offered, &offered);
+        assert_never_on_xplane(&hw, 1, &choice);
+        assert_eq!(service_reads(&hw, &choice).1, vec![0], "{choice:?}");
+        // X-Plane on the Ti, XEarthLayer on the 4070: only the first match is
+        // the Ti, so the 4070 is selected by its exact name.
+        let offered = offered_gpus(&hw.adapters, 0);
+        let (choice, _) = encoding_choice(&hw, 0, &offered, &offered);
+        assert_never_on_xplane(&hw, 0, &choice);
     }
 
     #[test]

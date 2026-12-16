@@ -379,9 +379,15 @@ fn select_index(adapters: &[GpuAdapter], gpu_device: &str) -> Option<usize> {
     if let Some(kind) = target_kind {
         adapters.iter().position(|a| a.kind == kind)
     } else {
+        // An exact name first, so "RTX 4070" is not taken for "RTX 4070 Ti".
         adapters
             .iter()
-            .position(|a| a.name.to_lowercase().contains(&needle))
+            .position(|a| a.name.to_lowercase() == needle)
+            .or_else(|| {
+                adapters
+                    .iter()
+                    .position(|a| a.name.to_lowercase().contains(&needle))
+            })
     }
 }
 
@@ -811,6 +817,20 @@ mod tests {
         ];
         assert_eq!(select_index(&adapters, "rtx"), Some(1));
         assert_eq!(select_index(&adapters, "RADEON"), Some(0));
+    }
+
+    #[test]
+    fn select_index_prefers_an_exact_name_to_a_longer_one_containing_it() {
+        let adapters = vec![
+            adapter("NVIDIA GeForce RTX 4070 Ti", GpuKind::Discrete),
+            adapter("NVIDIA GeForce RTX 4070", GpuKind::Discrete),
+        ];
+        assert_eq!(select_index(&adapters, "NVIDIA GeForce RTX 4070"), Some(1));
+        assert_eq!(
+            select_index(&adapters, "nvidia geforce rtx 4070 ti"),
+            Some(0)
+        );
+        assert_eq!(select_index(&adapters, "4070"), Some(0));
     }
 
     #[test]
