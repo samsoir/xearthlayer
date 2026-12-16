@@ -104,8 +104,8 @@ mod types;
 
 // Public API
 pub use chunk_row::{
-    assemble_canvas, BuiltTile, ChunkRowBuild, ChunkRowOutcome, ChunkRowSource, CHUNK_ROWS,
-    CHUNK_ROW_LEN, CHUNK_ROW_LEVELS, TILE_PIXELS,
+    assemble_canvas, BuiltTile, ChunkRowBuild, ChunkRowHelper, ChunkRowOutcome, ChunkRowSource,
+    CHUNK_ROWS, CHUNK_ROW_LEN, CHUNK_ROW_LEVELS, TILE_PIXELS,
 };
 pub use compressor::{
     compress_level, compress_level_into, create_gpu_resources, default_compressor, ChainOutcome,

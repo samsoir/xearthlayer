@@ -27,6 +27,7 @@ use super::types::{DdsError, DdsFormat};
 use crate::coord::{CHUNKS_PER_TILE_SIDE, CHUNK_PIXELS};
 use image::RgbaImage;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -178,6 +179,11 @@ pub struct ChunkRowBuild {
     levels: usize,
     /// The DDS file, header written, levels to fill.
     file: Vec<u8>,
+    /// Rows the helpers built, or a helper's error.
+    results: Receiver<Result<HelperRow, DdsError>>,
+    /// Cloned into each helper; dropped by [`run`](Self::run) before it
+    /// waits, so the channel closes once every helper has ended.
+    sender: Sender<Result<HelperRow, DdsError>>,
 }
 
 impl ChunkRowBuild {
@@ -189,6 +195,7 @@ impl ChunkRowBuild {
         file: Vec<u8>,
         stop: CancellationToken,
     ) -> Self {
+        let (sender, results) = channel();
         Self {
             shared: Arc::new(Shared {
                 source,
@@ -202,6 +209,8 @@ impl ChunkRowBuild {
             }),
             levels,
             file,
+            results,
+            sender,
         }
     }
 
@@ -217,6 +226,8 @@ impl ChunkRowBuild {
             shared,
             levels,
             mut file,
+            results,
+            sender,
         } = self;
         let format = shared.format;
         let payload = &mut file[layout::HEADER_LEN..];
@@ -233,8 +244,35 @@ impl ChunkRowBuild {
             }
             rows_done += 1;
         }
-        if rows_done < CHUNK_ROWS {
+        // Rows the helpers took: wait for each, copy it into place.
+        // A tile whose rows are all built is complete, stopped or not.
+        if rows_done < CHUNK_ROWS && shared.stop.is_cancelled() {
             return Ok(ChunkRowOutcome::Stopped);
+        }
+        drop(sender);
+        while rows_done < CHUNK_ROWS {
+            match results.recv() {
+                Ok(Ok(row)) => {
+                    let lengths = (0..shared.row_levels).map(|level| row_len(level, format));
+                    let slots = row_slots(payload, row.chunk_row, shared.row_levels, format);
+                    let mut from = 0;
+                    for (slot, len) in slots.into_iter().zip(lengths) {
+                        slot.copy_from_slice(&row.blocks[from..from + len]);
+                        from += len;
+                    }
+                    if let (Some(level6), Some(pixels)) = (level6.as_mut(), row.level6.as_ref()) {
+                        place_level6(level6, row.chunk_row, pixels);
+                    }
+                    rows_done += 1;
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) if shared.stop.is_cancelled() => return Ok(ChunkRowOutcome::Stopped),
+                Err(_) => {
+                    return Err(DdsError::CompressionFailed(
+                        "a chunk-row helper ended with a chunk row unbuilt".into(),
+                    ))
+                }
+            }
         }
 
         if let Some(level6) = level6 {
@@ -262,6 +300,76 @@ impl ChunkRowBuild {
     }
 }
 
+/// A chunk row a helper built: its blocks for levels 0 to `row_levels - 1`
+/// back to back, and its level 6 pixels when the chain goes below level 6.
+struct HelperRow {
+    chunk_row: u32,
+    blocks: Vec<u8>,
+    level6: Option<Vec<u8>>,
+}
+
+/// A thread lent to a build (#450): takes chunk rows from the same counter
+/// as the owner and builds each into buffers of its own (a blocking closure
+/// is `'static`, so it cannot borrow the owner's file); the owner copies
+/// them into place. Made by [`ChunkRowBuild::helper`].
+pub struct ChunkRowHelper {
+    shared: Arc<Shared>,
+    results: Sender<Result<HelperRow, DdsError>>,
+}
+
+impl ChunkRowBuild {
+    /// A helper for this build. Make every helper before calling
+    /// [`run`](Self::run), and run each on a thread of its own.
+    pub fn helper(&self) -> ChunkRowHelper {
+        ChunkRowHelper {
+            shared: Arc::clone(&self.shared),
+            results: self.sender.clone(),
+        }
+    }
+}
+
+impl ChunkRowHelper {
+    /// Builds chunk rows until none is left, the build is stopped, or the
+    /// owner is gone. Allocates nothing when it finds no row. Blocking.
+    pub fn run(self) {
+        let shared = &self.shared;
+        let lengths: Vec<usize> = (0..shared.row_levels)
+            .map(|level| row_len(level, shared.format))
+            .collect();
+        let mut scratch = None;
+        while let Some(chunk_row) = shared.take_row() {
+            let scratch = scratch.get_or_insert_with(|| RowScratch::new(shared.row_levels));
+            let mut blocks = vec![0u8; lengths.iter().sum::<usize>()];
+            let built = {
+                let mut slots = split_lengths(&mut blocks, &lengths);
+                shared.build_row(chunk_row, scratch, &mut slots)
+            };
+            let row = built.map(|()| HelperRow {
+                chunk_row,
+                blocks,
+                level6: (shared.row_levels == CHUNK_ROW_LEVELS)
+                    .then(|| scratch.levels[CHUNK_ROW_LEVELS - 1].as_raw().clone()),
+            });
+            let failed = row.is_err();
+            if self.results.send(row).is_err() || failed {
+                return;
+            }
+        }
+    }
+}
+
+/// `blocks` cut into consecutive slices of `lengths`.
+fn split_lengths<'a>(blocks: &'a mut [u8], lengths: &[usize]) -> Vec<&'a mut [u8]> {
+    let mut slots = Vec::with_capacity(lengths.len());
+    let mut rest = blocks;
+    for &len in lengths {
+        let (slot, tail) = std::mem::take(&mut rest).split_at_mut(len);
+        slots.push(slot);
+        rest = tail;
+    }
+    slots
+}
+
 /// Bytes of one chunk row's blocks at `level`.
 fn row_len(level: usize, format: DdsFormat) -> usize {
     layout::level_len(TILE_PIXELS >> level, CHUNK_PIXELS >> level, format)
@@ -269,9 +377,7 @@ fn row_len(level: usize, format: DdsFormat) -> usize {
 
 /// Where level `level` starts in a 4096 tile's payload.
 fn level_offset(level: usize, format: DdsFormat) -> usize {
-    (0..level)
-        .map(|l| layout::level_len(TILE_PIXELS >> l, TILE_PIXELS >> l, format))
-        .sum()
+    layout::chain_len(TILE_PIXELS, TILE_PIXELS, level as u32, format)
 }
 
 /// The slots chunk row `chunk_row` fills in levels 0 to `row_levels - 1`
@@ -503,5 +609,146 @@ mod tests {
         );
         assert!(matches!(result, Err(DdsError::UnsupportedFormat(_))));
         assert_eq!(source.fill_counts(), vec![0; CHUNK_ROWS as usize]);
+    }
+
+    /// A helper that takes every chunk row before the owner starts: the
+    /// owner places all 16 from the channel.
+    #[test]
+    fn rows_built_by_a_helper_are_placed_by_the_owner() {
+        let encoder = DdsEncoder::new(DdsFormat::BC1);
+        let source = Arc::new(NoiseSource::new(450));
+        let build = encoder
+            .chunk_row_build(
+                Arc::clone(&source) as Arc<dyn ChunkRowSource>,
+                CancellationToken::new(),
+            )
+            .unwrap();
+        build.helper().run();
+        let tile = built(build.run().unwrap());
+        assert_same_bytes(&tile.dds, &reference(&encoder, 450));
+        assert_eq!(source.fill_counts(), vec![1; CHUNK_ROWS as usize]);
+    }
+
+    #[test]
+    fn helpers_on_their_own_threads_make_the_same_bytes() {
+        let encoder = DdsEncoder::new(DdsFormat::BC1);
+        let want = reference(&encoder, 451);
+        for helpers in [1, 2, 4] {
+            let source = Arc::new(NoiseSource::new(451));
+            let build = encoder
+                .chunk_row_build(
+                    Arc::clone(&source) as Arc<dyn ChunkRowSource>,
+                    CancellationToken::new(),
+                )
+                .unwrap();
+            let handles: Vec<ChunkRowHelper> = (0..helpers).map(|_| build.helper()).collect();
+            let tile = std::thread::scope(|scope| {
+                for helper in handles {
+                    scope.spawn(move || helper.run());
+                }
+                built(build.run().unwrap())
+            });
+            assert_same_bytes(&tile.dds, &want);
+            assert_eq!(
+                source.fill_counts(),
+                vec![1; CHUNK_ROWS as usize],
+                "{helpers} helpers"
+            );
+        }
+    }
+
+    /// The owner finished every row before the helper ran: it fills nothing.
+    #[test]
+    fn a_helper_with_no_row_left_does_nothing() {
+        let encoder = DdsEncoder::new(DdsFormat::BC1);
+        let source = Arc::new(NoiseSource::new(452));
+        let build = encoder
+            .chunk_row_build(
+                Arc::clone(&source) as Arc<dyn ChunkRowSource>,
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let helper = build.helper();
+        built(build.run().unwrap());
+        helper.run();
+        assert_eq!(source.fill_counts(), vec![1; CHUNK_ROWS as usize]);
+    }
+
+    /// A helper that panics in the middle of chunk row 5 fails the build;
+    /// the owner does not wait for that row forever.
+    #[test]
+    fn a_helper_that_panics_fails_the_build() {
+        let encoder = DdsEncoder::new(DdsFormat::BC1);
+        let source = Arc::new(Hooked {
+            inner: NoiseSource::new(453),
+            at_row: 5,
+            hook: Box::new(|| panic!("source failed (test)")),
+        });
+        let build = encoder
+            .chunk_row_build(source, CancellationToken::new())
+            .unwrap();
+        let helper = build.helper();
+        assert!(std::thread::spawn(move || helper.run()).join().is_err());
+        assert!(matches!(build.run(), Err(DdsError::CompressionFailed(_))));
+    }
+
+    /// A stop while a helper fills chunk row 2: it finishes that row, takes
+    /// no other, and the owner reports the build stopped.
+    #[test]
+    fn a_stop_reaches_helpers_between_chunk_rows() {
+        let encoder = DdsEncoder::new(DdsFormat::BC1);
+        let stop = CancellationToken::new();
+        let source = Arc::new(Hooked {
+            inner: NoiseSource::new(454),
+            at_row: 2,
+            hook: Box::new({
+                let stop = stop.clone();
+                move || stop.cancel()
+            }),
+        });
+        let build = encoder
+            .chunk_row_build(Arc::clone(&source) as Arc<dyn ChunkRowSource>, stop)
+            .unwrap();
+        build.helper().run();
+        assert!(matches!(build.run().unwrap(), ChunkRowOutcome::Stopped));
+        let filled: u32 = source.inner.fill_counts().iter().sum();
+        assert_eq!(filled, 3, "rows 0 to 2");
+    }
+
+    /// Fails its first call, then compresses as ISPC does.
+    struct FailsFirst(AtomicU32);
+
+    impl ImageCompressor for FailsFirst {
+        fn compress(&self, image: &RgbaImage, format: DdsFormat) -> Result<Vec<u8>, DdsError> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(DdsError::CompressionFailed("refused (test)".into()));
+            }
+            IspcCompressor.compress(image, format)
+        }
+        fn name(&self) -> &str {
+            "fails-first"
+        }
+    }
+
+    /// A compressor error fails the build, on the owner and on a helper:
+    /// here the helper's first row fails, the owner's rows succeed, and the
+    /// owner reports the helper's error.
+    #[test]
+    fn a_compressor_error_fails_the_build_on_the_owner_and_on_a_helper() {
+        let owner_only = DdsEncoder::new(DdsFormat::BC1)
+            .with_compressor(Arc::new(FailsFirst(AtomicU32::new(0))));
+        let result = owner_only
+            .chunk_row_build(Arc::new(NoiseSource::new(5)), CancellationToken::new())
+            .unwrap()
+            .run();
+        assert!(matches!(result, Err(DdsError::CompressionFailed(_))));
+
+        let with_helper = DdsEncoder::new(DdsFormat::BC1)
+            .with_compressor(Arc::new(FailsFirst(AtomicU32::new(0))));
+        let build = with_helper
+            .chunk_row_build(Arc::new(NoiseSource::new(5)), CancellationToken::new())
+            .unwrap();
+        build.helper().run();
+        assert!(matches!(build.run(), Err(DdsError::CompressionFailed(_))));
     }
 }
