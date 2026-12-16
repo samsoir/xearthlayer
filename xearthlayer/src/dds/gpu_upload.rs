@@ -336,16 +336,7 @@ mod tests {
     use super::*;
     use futures::FutureExt;
 
-    /// Level 0 kept in a `Vec`.
-    #[derive(Default)]
-    struct VecTarget(Mutex<Vec<u8>>);
-
-    impl UploadTarget for VecTarget {
-        fn write(&self, image: &RgbaImage) -> Result<(), DdsError> {
-            *self.0.lock().unwrap() = image.as_raw().clone();
-            Ok(())
-        }
-    }
+    use super::test_slots::VecTarget;
 
     /// Two slots, both published.
     fn two_free() -> (Arc<UploadSlots>, [Arc<VecTarget>; 2]) {
@@ -648,6 +639,29 @@ pub(crate) mod test_slots {
         slots: Arc<UploadSlots>,
         targets: [Arc<VecTarget>; 2],
         seen: Arc<Mutex<Vec<Level0>>>,
+        publishing: Publishing,
+        abandon_panics: bool,
+        /// Called at the start of each `finish`.
+        on_finish: Option<Box<dyn Fn() + Send>>,
+        /// For the first `begin`: told when it is entered, then held until
+        /// released.
+        begin_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    /// What `publish_slots` does.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Publishing {
+        Works,
+        Fails,
+        Panics,
+    }
+
+    impl Drop for SlottedProcessor {
+        fn drop(&mut self) {
+            self.dropped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     impl SlottedProcessor {
@@ -656,6 +670,56 @@ pub(crate) mod test_slots {
                 slots: UploadSlots::new(2),
                 targets: Default::default(),
                 seen: Arc::default(),
+                publishing: Publishing::Works,
+                abandon_panics: false,
+                on_finish: None,
+                begin_gate: None,
+                dropped: Arc::default(),
+            }
+        }
+
+        /// What `publish_slots` does.
+        pub(crate) fn publishing(mut self, publishing: Publishing) -> Self {
+            self.publishing = publishing;
+            self
+        }
+
+        /// `abandon` panics (outside every `catch_unwind` of the loop).
+        pub(crate) fn abandon_panics(mut self) -> Self {
+            self.abandon_panics = true;
+            self
+        }
+
+        /// Runs `f` at the start of every `finish`.
+        pub(crate) fn on_finish(mut self, f: impl Fn() + Send + 'static) -> Self {
+            self.on_finish = Some(Box::new(f));
+            self
+        }
+
+        /// The first `begin` sends on the first handle when entered and
+        /// waits for the second's send before returning.
+        pub(crate) fn gate_first_begin(
+            mut self,
+        ) -> (
+            Self,
+            std::sync::mpsc::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            self.begin_gate = Some((entered_tx, release_rx));
+            (self, entered_rx, release_tx)
+        }
+
+        /// Whether the processor has been dropped (not leaked).
+        pub(crate) fn dropped(&self) -> Arc<std::sync::atomic::AtomicBool> {
+            Arc::clone(&self.dropped)
+        }
+
+        fn pass_gate(&mut self) {
+            if let Some((entered, release)) = self.begin_gate.take() {
+                let _ = entered.send(());
+                let _ = release.recv();
             }
         }
 
@@ -682,6 +746,7 @@ pub(crate) mod test_slots {
             _deadline: Instant,
             _timing: &mut GpuTileTiming,
         ) -> Result<Option<usize>, DdsError> {
+            self.pass_gate();
             self.seen.lock().unwrap().push(Level0::Worker);
             Ok(None)
         }
@@ -696,6 +761,7 @@ pub(crate) mod test_slots {
             _deadline: Instant,
             _timing: &mut GpuTileTiming,
         ) -> Result<Option<usize>, DdsError> {
+            self.pass_gate();
             let index = slot.take_over();
             let matches = *self.targets[index].0.lock().unwrap() == *image.as_raw();
             self.seen.lock().unwrap().push(Level0::Caller { matches });
@@ -710,6 +776,9 @@ pub(crate) mod test_slots {
             _timing: &mut GpuTileTiming,
             _payload: &mut [u8],
         ) -> Result<(), DdsError> {
+            if let Some(f) = &self.on_finish {
+                f();
+            }
             if let Some(index) = tile {
                 self.republish(index);
             }
@@ -717,6 +786,7 @@ pub(crate) mod test_slots {
         }
 
         fn abandon(&mut self, tile: Option<usize>) {
+            assert!(!self.abandon_panics, "test: abandon panicked");
             if let Some(index) = tile {
                 self.republish(index);
             }
@@ -727,6 +797,13 @@ pub(crate) mod test_slots {
         }
 
         fn publish_slots(&mut self) -> Result<(), DdsError> {
+            match self.publishing {
+                Publishing::Works => {}
+                Publishing::Fails => {
+                    return Err(DdsError::CompressionFailed("test: no slots".to_string()))
+                }
+                Publishing::Panics => panic!("test: publishing panicked"),
+            }
             self.republish(0);
             self.republish(1);
             Ok(())

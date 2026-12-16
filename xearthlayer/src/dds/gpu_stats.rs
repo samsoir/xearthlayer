@@ -14,6 +14,11 @@
 //! each window keeps at most [`WINDOW_CAP`] tiles. The numbers go to the
 //! log and, as spans, to the profile trace only: no metric events,
 //! telemetry or dashboard.
+//!
+//! With upload slots (#486) a tile's queue stage runs from its slot claim
+//! (`SlotClaim::asked_at`), so it includes the wait for a slot and the
+//! caller's own write of level 0, and the copy into the upload buffer no
+//! longer shows as `upload`.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, Weak};
