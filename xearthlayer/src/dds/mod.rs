@@ -90,6 +90,7 @@ pub(crate) mod bc1;
 pub mod calibration;
 pub(crate) mod chunk_row;
 mod compressor;
+pub mod compute;
 mod conversion;
 mod encoder;
 mod gpu_bc1;

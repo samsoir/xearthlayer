@@ -144,6 +144,17 @@ mod inner {
     }
 
     impl GpuLane {
+        /// Both lanes, demand first.
+        pub const ALL: [GpuLane; 2] = [GpuLane::Demand, GpuLane::Prefetch];
+
+        /// The lane's place in per-lane arrays: demand 0, prefetch 1.
+        pub fn index(self) -> usize {
+            match self {
+                Self::Demand => 0,
+                Self::Prefetch => 1,
+            }
+        }
+
         /// The lane's name in the log.
         pub fn name(self) -> &'static str {
             match self {
