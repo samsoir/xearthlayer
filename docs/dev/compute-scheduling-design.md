@@ -455,7 +455,15 @@ below 30 fps.
   (reading a frame rate) and how much it limits, plus its notes, for example
   `Governor  frame rate  waiting for X-Plane`, `active, open`, `active,
   limiting prefetch to 25%`. It does not repeat the frame rate, which the
-  Status pane shows. The Prefetch line's state gains `Throttled (frame rate)`
+  Status pane shows. The column leads with a traffic light,
+  `GovernorStatus`'s light, which every governor reports and the column
+  draws with the dashboard's symbol set:
+  - grey: disabled, no signal input (X-Plane not started, paused, in replay
+    or loading scenery, or the Web API off);
+  - green: active, not limiting;
+  - yellow: limiting;
+  - red: limiting at its maximum (`FrameRateGovernor`: at the floor, 10% of
+    the reference). The Prefetch line's state gains `Throttled (frame rate)`
   after `Paused (demand)`.
 - **Log.** INFO when it engages, at each step down and when it opens again
   (frame rate, limit, reference); DEBUG at each step up; the 60 s prefetch
