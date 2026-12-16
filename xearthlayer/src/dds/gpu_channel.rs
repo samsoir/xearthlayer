@@ -1543,7 +1543,7 @@ mod inner {
         pub fn new(device: wgpu::Device, queue: wgpu::Queue, kernel: Bc1Kernel) -> Self {
             let mips = MipPipeline::new(&device, &queue, gpu_filter());
             let bc1 = Bc1Encoder::new(kernel, &device, &queue);
-            tracing::info!(kernel = ?bc1.kernel(), "GPU BC1 kernel");
+            tracing::debug!(kernel = ?bc1.kernel(), "GPU BC1 kernel");
             Self {
                 device,
                 queue,
@@ -1941,6 +1941,10 @@ mod inner {
             if self.bc1.kernel() == kernel {
                 return;
             }
+            debug_assert!(
+                !self.busy.contains(&true),
+                "the kernel is switched with no tile in flight"
+            );
             self.bc1 = Bc1Encoder::new(kernel, &self.device, &self.queue);
             self.sets = Default::default();
             self.busy = [false; RESOURCE_SETS];
@@ -2028,31 +2032,34 @@ mod inner {
             /// Whether any of the misses ran late.
             hung: bool,
         },
-        /// The start trial failed or panicked (#475): the GPU is failed and
-        /// never took a tile.
+        /// The start trial failed, ran late or panicked (#475): the GPU is
+        /// failed and never took a tile.
         TrialFailed {
-            /// Whether it panicked: nothing is known of the device then.
-            panicked: bool,
+            /// Whether the processor is left undropped: the trial panicked
+            /// (nothing is known of the device) or a tile ran late (the GPU
+            /// may never finish its work).
+            abandon: bool,
         },
     }
 
     impl LoopEnd {
         /// What becomes of the processor after this end: it is left
-        /// undropped after a panic or misses with a late tile among them
-        /// (the GPU may never finish its work), and dropped after every
-        /// other end: a shutdown, a closed channel, a device lost (wgpu's
-        /// wait for the queue returns at once on a lost device) and tiles
-        /// that all failed in time.
+        /// undropped after a panic, misses with a late tile among them or
+        /// a start trial that panicked or ran late (the GPU may never
+        /// finish its work), and dropped after every other end: a
+        /// shutdown, a closed channel, a device lost (wgpu's wait for the
+        /// queue returns at once on a lost device), tiles that all failed
+        /// in time and a start trial that failed in time.
         pub(super) fn ending(self) -> Ending {
             match self {
                 Self::Panicked
                 | Self::Missed { hung: true }
-                | Self::TrialFailed { panicked: true } => Ending::Abandon,
+                | Self::TrialFailed { abandon: true } => Ending::Abandon,
                 Self::ShutDown
                 | Self::Closed
                 | Self::DeviceLost
                 | Self::Missed { hung: false }
-                | Self::TrialFailed { panicked: false } => Ending::Release,
+                | Self::TrialFailed { abandon: false } => Ending::Release,
             }
         }
     }
@@ -2062,8 +2069,15 @@ mod inner {
     pub enum TrialError {
         /// The worker was shut down during the trial.
         ShutDown,
-        /// A trial tile failed or ran past the deadline.
-        Failed(String),
+        /// The trial gave no figures: a tile ran past the deadline (`hung`:
+        /// the GPU may never finish it), every kernel failed in time, or no
+        /// tile was timed.
+        Failed {
+            /// Why.
+            reason: String,
+            /// Whether a tile ran late.
+            hung: bool,
+        },
     }
 
     /// A start trial on `processor` (#475, #484): with each of its kernels,
@@ -2072,10 +2086,15 @@ mod inner {
     /// and reported. A processor with one kernel is timed as it is. The
     /// tile's chain is the full one, in BC1, as the service encodes.
     ///
+    /// A kernel whose tile fails in time is left out with a warning and the
+    /// trial goes on with the others (the default kernel shipped and works:
+    /// one kernel's failure does not take the GPU down).
+    ///
     /// # Errors
     ///
-    /// A shutdown between tiles, or a tile that fails or takes the rule's
-    /// deadline or longer.
+    /// A shutdown between tiles; a tile that takes the rule's deadline or
+    /// longer (`hung`), failed or not; every kernel failing; a kept median
+    /// of zero (no timed tile, or a clock that did not move).
     pub fn run_start_trial<P: PipelinedProcessor>(
         processor: &mut P,
         trial: &StartTrial,
@@ -2094,7 +2113,8 @@ mod inner {
             kernels.into_iter().map(Some).collect()
         };
         let mut runs = Vec::with_capacity(candidates.len());
-        for kernel in candidates {
+        let mut errors = Vec::new();
+        'kernels: for kernel in candidates {
             if let Some(kernel) = kernel {
                 processor.use_kernel(kernel);
             }
@@ -2118,16 +2138,33 @@ mod inner {
                     )
                     .and_then(|tile| {
                         processor.finish(tile, owned, deadline, &mut timing, &mut payload)
-                    })
-                    .map_err(|e| TrialError::Failed(e.to_string()));
+                    });
                 let took = clock.now().saturating_duration_since(started);
-                tile?;
+                // Late is judged first, whatever the result: a GPU that
+                // stopped making progress answers with an error at the
+                // deadline, and its processor must not be dropped.
                 if rule.is_late(took) {
-                    return Err(TrialError::Failed(format!(
-                        "a trial tile took {} ms, past the {} ms deadline",
-                        took.as_millis(),
-                        rule.deadline.as_millis()
-                    )));
+                    let result = match &tile {
+                        Ok(()) => String::new(),
+                        Err(e) => format!(" ({e})"),
+                    };
+                    return Err(TrialError::Failed {
+                        reason: format!(
+                            "a trial tile took {} ms, past the {} ms deadline{result}",
+                            took.as_millis(),
+                            rule.deadline.as_millis()
+                        ),
+                        hung: true,
+                    });
+                }
+                if let Err(e) = tile {
+                    tracing::warn!(
+                        kernel = kernel_name(kernel),
+                        error = %e,
+                        "GPU start trial: kernel left out, its tile failed"
+                    );
+                    errors.push(format!("{}: {e}", kernel_name(kernel)));
+                    continue 'kernels;
                 }
                 if run > 0 {
                     samples.push(took);
@@ -2138,8 +2175,16 @@ mod inner {
                 median: median(&mut samples),
             });
         }
-        let report = TrialReport::from_runs(runs)
-            .ok_or_else(|| TrialError::Failed("no kernel was timed".to_string()))?;
+        let report = TrialReport::from_runs(runs).ok_or_else(|| TrialError::Failed {
+            reason: format!("every kernel failed: {}", errors.join("; ")),
+            hung: false,
+        })?;
+        if report.latency().is_zero() {
+            return Err(TrialError::Failed {
+                reason: "the trial timed no tile".to_string(),
+                hung: false,
+            });
+        }
         if let Some(kernel) = report.kernel() {
             processor.use_kernel(kernel);
         }
@@ -2163,14 +2208,14 @@ mod inner {
             let report = match outcome {
                 Ok(Ok(report)) => report,
                 Ok(Err(TrialError::ShutDown)) => return Err(LoopEnd::ShutDown),
-                Ok(Err(TrialError::Failed(reason))) => {
+                Ok(Err(TrialError::Failed { reason, hung })) => {
                     health.fail(format!("GPU start trial failed: {reason}"));
-                    return Err(LoopEnd::TrialFailed { panicked: false });
+                    return Err(LoopEnd::TrialFailed { abandon: hung });
                 }
                 Err(panic) => {
                     let message = crate::panic::panic_message(panic.as_ref());
                     health.fail(format!("GPU start trial panicked: {message}"));
-                    return Err(LoopEnd::TrialFailed { panicked: true });
+                    return Err(LoopEnd::TrialFailed { abandon: true });
                 }
             };
             let ms = |d: Duration| (d.as_secs_f64() * 1e5).round() / 100.0;
@@ -2195,16 +2240,25 @@ mod inner {
         Ok(())
     }
 
+    /// Fails every queued request with the shutdown, releasing its place:
+    /// what a shutdown always does with the queue.
+    fn fail_queue_at_shutdown(queues: &mut WorkerQueues) {
+        let failed = queues.drain(|mut request| {
+            request.release_places();
+            let _ = request
+                .response
+                .send(GpuEncodeReply::failed(SHUT_DOWN, GpuTileTiming::default()));
+        });
+        if failed > 0 {
+            tracing::debug!(failed, "GPU worker failed its queue at shutdown");
+        }
+    }
+
     /// Answers the queue when the loop ends before its first tile: failed
     /// at a shutdown, as [`Serving`] fails it, else handed back.
     fn end_before_serving(queues: &mut WorkerQueues, end: LoopEnd, health: &SharedGpuHealth) {
         if end == LoopEnd::ShutDown {
-            queues.drain(|mut request| {
-                request.release_places();
-                let _ = request
-                    .response
-                    .send(GpuEncodeReply::failed(SHUT_DOWN, GpuTileTiming::default()));
-            });
+            fail_queue_at_shutdown(queues);
         } else {
             hand_back_all(queues, health.failure().unwrap_or("GPU start trial failed"));
         }
@@ -2339,15 +2393,7 @@ mod inner {
                 if self.begun.is_empty() {
                     if self.shutdown.is_cancelled() {
                         tracing::info!("GPU pipeline worker: shutdown signal received");
-                        let failed = self.queues.drain(|mut request| {
-                            request.release_places();
-                            let _ = request
-                                .response
-                                .send(GpuEncodeReply::failed(SHUT_DOWN, GpuTileTiming::default()));
-                        });
-                        if failed > 0 {
-                            tracing::debug!(failed, "GPU worker failed its queue at shutdown");
-                        }
+                        fail_queue_at_shutdown(self.queues);
                         return LoopEnd::ShutDown;
                     }
                     // Failed from outside the loop: the device was lost.
@@ -3071,7 +3117,13 @@ mod inner {
     ///   from outside (the device was lost), or `rule.misses` tiles in a row
     ///   end at or past `rule.deadline` or fail before it. `health` turns
     ///   Failed with the reason, and every tile begun and not finished and
-    ///   every queued request of either lane is handed back.
+    ///   every queued request of either lane is handed back;
+    /// - when the unit's start trial fails (see [`UnitWorker::trial`]): it
+    ///   runs before any request is taken, and a trial that panics, runs
+    ///   late, has every kernel fail or times nothing fails the GPU, hands
+    ///   the queue back and, after a panic or a late tile, leaves the
+    ///   processor undropped; a shutdown during it fails the queue as
+    ///   above.
     ///
     /// A processor of depth two ([`PipelinedProcessor::DEPTH`]) has the
     /// next tile begun while the one before is on the GPU, by
@@ -3165,7 +3217,10 @@ mod inner {
     }
 
     /// [`try_spawn_tile_worker_with_clock`] for a GPU unit (#475): the loop
-    /// publishes its load to `unit` as it begins and finishes tiles.
+    /// publishes its load to `unit` as it begins and finishes tiles. With
+    /// `unit.trial` the worker runs the start trial before it takes the
+    /// first request (kernel kept, `L` and `P` seeded, unit marked ready);
+    /// without one the unit is ready at once.
     ///
     /// # Errors
     ///
@@ -3595,8 +3650,8 @@ mod tests {
             (LoopEnd::Missed { hung: false }, Ending::Release),
             (LoopEnd::Missed { hung: true }, Ending::Abandon),
             (LoopEnd::Panicked, Ending::Abandon),
-            (LoopEnd::TrialFailed { panicked: true }, Ending::Abandon),
-            (LoopEnd::TrialFailed { panicked: false }, Ending::Release),
+            (LoopEnd::TrialFailed { abandon: true }, Ending::Abandon),
+            (LoopEnd::TrialFailed { abandon: false }, Ending::Release),
         ] {
             assert_eq!(end.ending(), ending, "{end:?}");
         }
@@ -5951,6 +6006,14 @@ mod tests {
         ) -> Result<(), DdsError> {
             self.inner
                 .process(image, format, levels, deadline, timing, payload)
+        }
+
+        fn kernels(&self) -> Vec<Bc1Kernel> {
+            self.inner.kernels()
+        }
+
+        fn use_kernel(&mut self, kernel: Bc1Kernel) {
+            self.inner.use_kernel(kernel);
         }
     }
 
@@ -8598,7 +8661,17 @@ mod tests {
         ran: Arc<std::sync::Mutex<Vec<Bc1Kernel>>>,
         gate: Option<std::sync::mpsc::Receiver<()>>,
         reached: Option<mpsc::UnboundedSender<()>>,
+        /// Every tile fails.
         fail: bool,
+        /// Every tile of this kernel fails.
+        fail_kernel: Option<Bc1Kernel>,
+        /// Every tile panics.
+        panic: bool,
+        /// Every tile takes this long, whatever its kernel.
+        took: Option<Duration>,
+        /// The first tile after a kernel is chosen takes 100 ms more.
+        slow_first: bool,
+        fresh: bool,
     }
 
     impl KernelClock {
@@ -8610,6 +8683,11 @@ mod tests {
                 gate: None,
                 reached: None,
                 fail: false,
+                fail_kernel: None,
+                panic: false,
+                took: None,
+                slow_first: false,
+                fresh: true,
             }
         }
     }
@@ -8630,17 +8708,23 @@ mod tests {
             if let Some(gate) = &self.gate {
                 let _ = gate.recv();
             }
-            if self.fail {
+            let mut took = self.took.unwrap_or_else(|| {
+                Duration::from_millis(match self.kernel {
+                    Bc1Kernel::BlockCompression => 12,
+                    Bc1Kernel::FitRefine => 30,
+                })
+            });
+            if self.slow_first && std::mem::take(&mut self.fresh) {
+                took += Duration::from_millis(100);
+            }
+            self.clock.advance(took);
+            assert!(!self.panic, "test: the kernel panicked");
+            if self.fail || self.fail_kernel == Some(self.kernel) {
                 return Err(DdsError::CompressionFailed(
                     "test: the kernel failed".into(),
                 ));
             }
             self.ran.lock().unwrap().push(self.kernel);
-            let ms = match self.kernel {
-                Bc1Kernel::BlockCompression => 12,
-                Bc1Kernel::FitRefine => 30,
-            };
-            self.clock.advance(Duration::from_millis(ms));
             Ok(())
         }
 
@@ -8650,6 +8734,7 @@ mod tests {
 
         fn use_kernel(&mut self, kernel: Bc1Kernel) {
             self.kernel = kernel;
+            self.fresh = true;
         }
     }
 
@@ -8683,15 +8768,19 @@ mod tests {
         .expect("the OS starts the GPU worker's thread")
     }
 
-    /// Each kernel runs one untimed tile and `runs` timed ones; the faster,
-    /// `block_compression`, is kept although `fit_refine` ran last, and its
-    /// median seeds `L` and `P`. Catches: the faster kernel not switched
-    /// back to, the warm-up counted, the figures not seeded.
+    /// Each kernel runs one untimed tile (slow here, 100 ms more) and `runs`
+    /// timed ones; the faster, `block_compression`, is kept although
+    /// `fit_refine` ran last, and its median seeds `L` and `P`. Catches: the
+    /// faster kernel not switched back to, the warm-up counted (with one
+    /// timed run it would be the upper median), the figures not seeded.
     #[tokio::test]
     async fn the_start_trial_keeps_the_faster_kernel_and_seeds_the_figures() {
         let clock = FakeClock::new();
         let load = Arc::new(GpuUnitLoad::new());
-        let processor = KernelClock::new(&clock);
+        let processor = KernelClock {
+            slow_first: true,
+            ..KernelClock::new(&clock)
+        };
         let ran = Arc::clone(&processor.ran);
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
         let worker = spawn_trial(
@@ -8701,14 +8790,14 @@ mod tests {
             SharedGpuHealth::new(),
             &clock,
             &load,
-            3,
+            1,
         );
         waits_for("the trial ends", || load.is_ready()).await;
         let ms = Duration::from_millis;
         assert_eq!(load.latency.get(), Some(ms(12)));
         assert_eq!(load.period.get(), Some(ms(12)), "P starts at L");
-        let mut expected = vec![Bc1Kernel::BlockCompression; 4];
-        expected.extend([Bc1Kernel::FitRefine; 4]);
+        let mut expected = vec![Bc1Kernel::BlockCompression; 2];
+        expected.extend([Bc1Kernel::FitRefine; 2]);
         assert_eq!(*ran.lock().unwrap(), expected);
 
         processed(reply_of(one(&tx, &clock, 4)).await).0.unwrap();
@@ -8735,6 +8824,7 @@ mod tests {
             reached: Some(reached_tx),
             ..KernelClock::new(&clock)
         };
+        let ran = Arc::clone(&processor.ran);
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
         let worker = spawn_trial(
             processor,
@@ -8754,6 +8844,14 @@ mod tests {
         drop(open);
         processed(reply_of(reply).await).0.unwrap();
         assert!(load.is_ready());
+        let mut expected = vec![Bc1Kernel::BlockCompression; 2];
+        expected.extend([Bc1Kernel::FitRefine; 2]);
+        expected.push(Bc1Kernel::BlockCompression);
+        assert_eq!(
+            *ran.lock().unwrap(),
+            expected,
+            "every trial tile, then the real tile on the kernel kept"
+        );
         drop(tx);
         loop_ends(worker).await;
     }
@@ -8766,7 +8864,8 @@ mod tests {
         let load = Arc::new(GpuUnitLoad::new());
         let health = SharedGpuHealth::new();
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
-        let reply = one(&tx, &clock, 4);
+        let (req, reply) = reserved(&clock, &load, 4);
+        tx.try_send(req).unwrap();
         let processor = KernelClock {
             fail: true,
             ..KernelClock::new(&clock)
@@ -8780,7 +8879,9 @@ mod tests {
             &load,
             2,
         );
-        let (image, reason) = returned(reply_of(reply).await);
+        let reply = reply_of(reply).await;
+        assert_eq!(load.waiting(GpuLane::Demand), 0, "its place is released");
+        let (image, reason) = returned(reply);
         assert_eq!(image.width(), 4);
         assert!(reason.starts_with("GPU start trial failed: "), "{reason}");
         assert!(health.is_failed());
@@ -8804,7 +8905,8 @@ mod tests {
             ..KernelClock::new(&clock)
         };
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
-        let reply = one(&tx, &clock, 4);
+        let (req, reply) = reserved(&clock, &load, 4);
+        tx.try_send(req).unwrap();
         let worker = spawn_trial(
             processor,
             rx,
@@ -8819,12 +8921,139 @@ mod tests {
             .expect("the trial reaches its first tile");
         shutdown.cancel();
         drop(open);
-        let (result, _) = processed(reply_of(reply).await);
+        let reply = reply_of(reply).await;
+        assert_eq!(load.waiting(GpuLane::Demand), 0, "its place is released");
+        let (result, _) = processed(reply);
         assert_eq!(
             error_text(&result),
             "Compression failed: GPU worker shut down"
         );
         assert!(!health.is_failed());
+        loop_ends(worker).await;
+    }
+
+    /// A trial on `processor` with `runs` timed tiles, one request queued:
+    /// the worker's end, the request's answer and the probe of its drop.
+    async fn failed_trial(
+        processor: KernelClock,
+        runs: usize,
+    ) -> (
+        SharedGpuHealth,
+        Arc<GpuUnitLoad>,
+        (RgbaImage, String),
+        Probe,
+    ) {
+        let clock = processor.clock.clone();
+        let load = Arc::new(GpuUnitLoad::new());
+        let health = SharedGpuHealth::new();
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let (req, reply) = reserved(&clock, &load, 4);
+        tx.try_send(req).unwrap();
+        let (processor, probe) = released(processor);
+        let worker = spawn_trial(
+            processor,
+            rx,
+            CancellationToken::new(),
+            health.clone(),
+            &clock,
+            &load,
+            runs,
+        );
+        let reply = reply_of(reply).await;
+        assert_eq!(load.waiting(GpuLane::Demand), 0, "its place is released");
+        let handed = returned(reply);
+        loop_ends(worker).await;
+        (health, load, handed, probe)
+    }
+
+    /// A trial tile that runs late, failing or not, fails the GPU with the
+    /// deadline named and leaves the processor undropped: its drop would
+    /// wait for a GPU that may never finish. Catches: the lateness checked
+    /// after the error, and a hung GPU's processor dropped.
+    #[tokio::test]
+    async fn a_late_trial_tile_fails_the_gpu_and_leaves_the_processor_undropped() {
+        for fail in [false, true] {
+            let clock = FakeClock::new();
+            let processor = KernelClock {
+                took: Some(LATE),
+                fail,
+                ..KernelClock::new(&clock)
+            };
+            let (health, load, (image, reason), probe) = failed_trial(processor, 1).await;
+            assert_eq!(image.width(), 4);
+            assert!(
+                reason.starts_with("GPU start trial failed: ") && reason.contains("deadline"),
+                "{reason}"
+            );
+            assert!(health.is_failed());
+            assert!(!load.is_ready());
+            assert!(!probe.dropped(), "fail = {fail}: the processor was dropped");
+        }
+    }
+
+    /// A trial with no timed tile has no figures: the GPU fails, never
+    /// ready, rather than serve without `L` and `P`.
+    #[tokio::test]
+    async fn a_start_trial_that_times_nothing_fails_the_gpu() {
+        let clock = FakeClock::new();
+        let (health, load, (_, reason), probe) = failed_trial(KernelClock::new(&clock), 0).await;
+        assert!(reason.starts_with("GPU start trial failed: "), "{reason}");
+        assert!(reason.contains("timed no tile"), "{reason}");
+        assert!(health.is_failed());
+        assert!(!load.is_ready());
+        assert_eq!(load.latency.get(), None);
+        assert!(probe.dropped(), "an in-time failure releases the processor");
+    }
+
+    /// A panic in the trial fails the GPU, hands the queue back and leaves
+    /// the processor undropped, as a panic in the loop does.
+    #[tokio::test]
+    async fn a_panic_in_the_start_trial_fails_the_gpu_and_leaves_the_processor_undropped() {
+        let clock = FakeClock::new();
+        let processor = KernelClock {
+            panic: true,
+            ..KernelClock::new(&clock)
+        };
+        let (health, load, (image, reason), probe) = failed_trial(processor, 1).await;
+        assert_eq!(image.width(), 4);
+        assert!(reason.starts_with("GPU start trial panicked: "), "{reason}");
+        assert!(health.is_failed());
+        assert!(!load.is_ready());
+        assert!(!probe.dropped(), "the processor was dropped");
+    }
+
+    /// A kernel that errors in time is left out with a warning and the
+    /// other is kept: the GPU is ready on its figures.
+    #[tokio::test]
+    async fn a_kernel_that_errors_in_the_start_trial_is_left_out() {
+        let clock = FakeClock::new();
+        let load = Arc::new(GpuUnitLoad::new());
+        let health = SharedGpuHealth::new();
+        let processor = KernelClock {
+            fail_kernel: Some(Bc1Kernel::BlockCompression),
+            ..KernelClock::new(&clock)
+        };
+        let ran = Arc::clone(&processor.ran);
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let worker = spawn_trial(
+            processor,
+            rx,
+            CancellationToken::new(),
+            health.clone(),
+            &clock,
+            &load,
+            2,
+        );
+        waits_for("the trial ends", || load.is_ready()).await;
+        assert!(!health.is_failed());
+        assert_eq!(load.latency.get(), Some(Duration::from_millis(30)));
+        processed(reply_of(one(&tx, &clock, 4)).await).0.unwrap();
+        assert_eq!(
+            ran.lock().unwrap().last(),
+            Some(&Bc1Kernel::FitRefine),
+            "the kernel that ran is kept"
+        );
+        drop(tx);
         loop_ends(worker).await;
     }
 
