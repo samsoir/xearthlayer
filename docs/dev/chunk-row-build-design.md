@@ -241,14 +241,15 @@ rejected), and caches a complete tile, as before.
   times faster than the owner alone and than the whole-image encode's
   143.00 ms. With every thread building tiles at once and no helper,
   the chunk-row build makes 126.0 tiles/s against the whole-image encode's
-  114.5: it is not slower with every thread busy. Borrowing costs a busy
-  lane nothing by design, because it lends only idle permits; the saturated
-  run does not measure that. The prefetch lane's factory lends none: prefetch is
-  throughput work, and its tiles do not have X-Plane waiting.
+  114.5: it is not slower with every thread busy. Borrowing lends only
+  permits idle at that moment, so a busy lane lends nothing; the saturated
+  run does not measure the cost to tasks queued during a loan. The prefetch
+  lane's factory lends none: prefetch is throughput work, and its tiles do
+  not have X-Plane waiting.
 - **How.** At the start of the build the task calls
   `TaskContext::try_borrow_cpu(4)`, which takes idle permits from its lane's
   CPU pool with `try_acquire`. It never waits, so a busy lane lends nothing
-  and a borrowing build never delays a queued task. It never takes more
+  and a build borrows only permits idle at that moment. It never takes more
   than the pool holds.
 - **Accounting.** A borrowed permit is a real permit: the dashboard counts
   it as CPU in use, and the tokio blocking pool, capped at one thread per
@@ -261,8 +262,10 @@ rejected), and caches a complete tile, as before.
   one finished row until the owner takes it, and a helper's error stops the
   owner within one row. Returning a permit does not wake the
   executor's dispatch loop; the build task's own completion, milliseconds
-  later, does. Permits are lent only from an idle pool, so no queued task
-  waits on that.
+  later, does. A task already queued is not delayed by a loan, but a CPU task
+  queued after it, or one whose permit is borrowed in the moment between a
+  task finishing and the dispatcher handling it, may wait for a lent permit,
+  at most until the borrowing build ends.
 - **Memory.** A helper holds its own chunk row buffers (5.33 MiB) and one
   finished row (0.67 MiB) until the owner takes it.
 
@@ -320,8 +323,8 @@ level 6 image with scratch), the whole-image encode (`DdsEncoder::encode` of
 `assemble_canvas`) at 74.70 MiB (the 64 MiB canvas and the file), in debug
 and release alike. The test's source holds no JPEG bytes, so neither figure
 includes them: a real build also holds its tile's downloaded chunk bodies,
-freed a chunk row at a time (not measured here). Each helper adds its 5.33 MiB and a
-finished row while lent.
+freed a chunk row at a time (not measured here). Each helper adds its
+5.33 MiB and a finished row while lent.
 
 On the GPU path the canvas is still built, as the GPU's input.
 

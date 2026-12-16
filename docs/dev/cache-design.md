@@ -87,7 +87,7 @@ already downloaded when a job is killed keep their writes (#300).
 **Memory and DDS disk.** `BuildAndCacheDdsTask` writes both, in two spawned tasks,
 only when the tile is complete: `ChunkResults::is_complete()` (256 chunks
 obtained, no failures) and every chunk decoded to a 256×256 image
-(`assemble_chunks` returns an empty `AssembledTile::rejected`; #388). A tile with
+(`TileChunks::rejected()` is empty; #388). A tile with
 any failed or rejected chunk has magenta regions. It is served to X-Plane so the
 sim does not stall, and never persisted (#180). Each rejected chunk is also
 removed from the chunk disk tier (`DiskCache::discard`, in the background), so

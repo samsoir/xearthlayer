@@ -485,7 +485,7 @@ xearthlayer/src/
 ├── tasks/
 │   ├── mod.rs              # Module exports
 │   ├── download_chunks.rs  # Parallel chunk downloads
-│   └── build_and_cache_dds.rs  # JPEG decode, canvas assembly, BC1 encode, cache write
+│   └── build_and_cache_dds.rs  # JPEG decode, chunk-row build, BC1 encode, cache write
 ├── prefetch/
 │   ├── mod.rs              # Module exports
 │   ├── strategy.rs         # Prefetcher trait

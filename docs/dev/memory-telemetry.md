@@ -353,8 +353,9 @@ Supporting reads:
   measured). A real build also holds its tile's downloaded JPEG bytes, freed a
   chunk row at a time (not in either measurement). A demand build lent helpers
   (#450) adds about 6 MiB each while they are lent. The number should track
-  the CPU resource pool capacity; if it runs materially above that, CPU admission control is not bounding the pipeline and
-  the peak is unbounded with it.
+  the CPU resource pool capacity; if it runs materially above that, CPU
+  admission control is not bounding the pipeline and the peak is unbounded
+  with it.
 - **`threads`** climbing toward 512 points at the tokio blocking pool filling
   up. It drives memory two ways: each thread carries a 2 MiB stack (2.21
   MB/thread measured, r = 0.939), and each excursion ratchets the glibc arena
