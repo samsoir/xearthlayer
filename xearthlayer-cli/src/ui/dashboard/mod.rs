@@ -30,6 +30,7 @@ use crossterm::{
 use ratatui::{backend::CrosstermBackend, Terminal};
 use xearthlayer::aircraft_position::web_api::SharedSimState;
 use xearthlayer::aircraft_position::{AircraftPositionProvider, SharedAircraftPosition};
+use xearthlayer::dds::compute::ComputeSnapshot;
 use xearthlayer::dds::gpu_health::SharedGpuHealth;
 use xearthlayer::metrics::TelemetrySnapshot;
 use xearthlayer::prefetch::SharedPrefetchStatus;
@@ -39,7 +40,8 @@ use xearthlayer::update::UpdateInfo;
 
 use crate::ui::symbols::{self, SymbolSet, SystemTerminal};
 use crate::ui::widgets::{
-    CacheConfig, DiskHistory, FeatureStatus, LaneHistory, NetworkHistory, SceneryHistory,
+    CacheConfig, ComputeHistory, DiskHistory, FeatureStatus, LaneHistory, NetworkHistory,
+    SceneryHistory,
 };
 
 // Re-export public types from state module
@@ -58,6 +60,8 @@ pub struct Dashboard {
     network_history: NetworkHistory,
     /// History for scenery system sparklines (new v0.3.0 layout).
     scenery_history: SceneryHistory,
+    /// The compute units, one window a second (#475).
+    compute: ComputeHistory,
     /// History for disk I/O sparklines (new v0.3.0 layout).
     disk_history: DiskHistory,
     /// Prefetch lane utilization, one cell per second, for its sparkline.
@@ -121,7 +125,8 @@ impl Dashboard {
             config,
             network_history: NetworkHistory::new(60), // 60 samples for sparkline
             scenery_history: SceneryHistory::new(12), // 12 samples for scenery sparklines
-            disk_history: DiskHistory::new(12),       // 12 samples for disk I/O sparkline
+            compute: ComputeHistory::new(),
+            disk_history: DiskHistory::new(12), // 12 samples for disk I/O sparkline
             lane_history: LaneHistory::new(),
             shutdown,
             start_time: now,
@@ -349,10 +354,18 @@ impl Dashboard {
                 feature_status.as_deref(),
                 self.symbols,
                 frame_rate,
+                &self.compute,
             );
         })?;
 
         Ok(())
+    }
+
+    /// Records the compute units, read from the service every tick (#475).
+    pub fn record_compute(&mut self, snapshot: Option<ComputeSnapshot>, now: Instant) {
+        if let Some(snapshot) = snapshot {
+            self.compute.record(snapshot, now);
+        }
     }
 
     /// Check for events (non-blocking).

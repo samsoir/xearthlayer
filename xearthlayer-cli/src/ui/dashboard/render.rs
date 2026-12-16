@@ -16,6 +16,8 @@
 //! │ TILE REQUESTS   │   QUEUE (3/12)   │  TILE PROCESSING   │
 //! │ Latency: p50 │ p95 │ max │ cached │ timeouts            │
 //! ├─────────────────────────────────────────────────────────┤
+//! │ Compute (units + 2 lines) - CPU and GPU lines           │
+//! ├─────────────────────────────────────────────────────────┤
 //! │ Input/Output (8 lines) - 2-column                       │
 //! │ NETWORK              │ DISK                             │
 //! ├─────────────────────────────────────────────────────────┤
@@ -44,9 +46,10 @@ use super::state::{PrefetchLaneConfig, PrewarmProgress};
 use super::utils::format_duration;
 use crate::ui::symbols::SymbolSet;
 use crate::ui::widgets::{
-    AircraftPositionWidget, CacheConfig, CacheWidgetCompact, DiskHistory, FeatureStatus,
-    FeatureStatusWidget, FuseLatencyWidget, InputOutputWidget, LaneHistory, LaneView,
-    NetworkHistory, PrefetchSystemWidget, SceneryHistory, ScenerySystemWidget,
+    AircraftPositionWidget, CacheConfig, CacheWidgetCompact, ComputeHistory, ComputeWidget,
+    DiskHistory, FeatureStatus, FeatureStatusWidget, FuseLatencyWidget, InputOutputWidget,
+    LaneHistory, LaneView, NetworkHistory, PrefetchSystemWidget, SceneryHistory,
+    ScenerySystemWidget,
 };
 use xearthlayer::aircraft_position::AircraftPositionStatus;
 
@@ -79,17 +82,19 @@ pub fn render_ui(
     feature_status: Option<&FeatureStatus>,
     symbols: SymbolSet,
     frame_rate: Option<u16>,
+    compute: &ComputeHistory,
 ) {
     let size = frame.area();
 
     // Build constraints dynamically — add a 1-line footer when an update is available
     let mut constraints = vec![
-        Constraint::Length(3), // Header
+        Constraint::Length(3),                        // Header
         Constraint::Length(5), // Aircraft Position (3 content lines + border + padding)
         Constraint::Length(4), // Prefetch System (2 content lines + border + padding)
         Constraint::Length(9), // Scenery System (3 columns + latency row + border + padding)
-        Constraint::Length(8), // Input/Output (2-column)
-        Constraint::Length(4), // Caches (2 content lines + border + padding)
+        Constraint::Length(compute.line_count() + 2), // Compute: a line per unit, border and padding
+        Constraint::Length(8),                        // Input/Output (2-column)
+        Constraint::Length(4),                        // Caches (2 content lines + border + padding)
         // Status: its lines, plus padding above and below and the borders
         Constraint::Length(feature_status.map_or(4, FeatureStatus::line_count) + 4),
     ];
@@ -139,7 +144,15 @@ pub fn render_ui(
         scenery_inner,
     );
 
-    // 5. Input/Output (replaces Network + Chunk Tasks)
+    // 5. Compute (#475): a line per unit, between the tiles and the I/O
+    let compute_block = Block::default()
+        .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(Span::styled(" Compute ", Style::default().fg(Color::Blue)));
+    frame.render_widget(compute_block, chunks[4]);
+    frame.render_widget(ComputeWidget::new(compute), inner_rect(chunks[4], 1, 1));
+
+    // 6. Input/Output (replaces Network + Chunk Tasks)
     let io_block = Block::default()
         .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
         .border_style(Style::default().fg(Color::DarkGray))
@@ -147,44 +160,44 @@ pub fn render_ui(
             " Input / Output ",
             Style::default().fg(Color::Blue),
         ));
-    frame.render_widget(io_block, chunks[4]);
-    let io_inner = inner_rect(chunks[4], 1, 1);
+    frame.render_widget(io_block, chunks[5]);
+    let io_inner = inner_rect(chunks[5], 1, 1);
     frame.render_widget(
         InputOutputWidget::new(snapshot, network_history, provider_name)
             .with_disk_history(disk_history),
         io_inner,
     );
 
-    // 6. Caches (compact format)
+    // 7. Caches (compact format)
     let cache_block = Block::default()
         .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
         .border_style(Style::default().fg(Color::DarkGray))
         .title(Span::styled(" Caches ", Style::default().fg(Color::Blue)));
-    frame.render_widget(cache_block, chunks[5]);
-    let cache_inner = inner_rect(chunks[5], 1, 1);
+    frame.render_widget(cache_block, chunks[6]);
+    let cache_inner = inner_rect(chunks[6], 1, 1);
     frame.render_widget(
         CacheWidgetCompact::new(snapshot).with_config(cache_config.clone()),
         cache_inner,
     );
 
-    // 7. Status (key features' state; closes the dashboard's frame)
+    // 8. Status (key features' state; closes the dashboard's frame)
     let status_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::DarkGray))
         .title(Span::styled(" Status ", Style::default().fg(Color::Blue)));
-    frame.render_widget(status_block, chunks[6]);
+    frame.render_widget(status_block, chunks[7]);
     if let Some(status) = feature_status {
         frame.render_widget(
             FeatureStatusWidget::new(status)
                 .with_symbols(symbols)
                 .with_frame_rate(frame_rate),
-            inner_rect(chunks[6], 1, 2),
+            inner_rect(chunks[7], 1, 2),
         );
     }
 
-    // 8. Update available footer (conditional)
+    // 9. Update available footer (conditional)
     if let Some(info) = update_info {
-        render_update_footer(frame, chunks[7], info);
+        render_update_footer(frame, chunks[8], info);
     }
 
     // Quit confirmation overlay (if active)
@@ -555,5 +568,105 @@ mod tests {
         };
         let lane = lane_view(&telemetry, 70);
         assert_eq!((lane.running, lane.group, lane.queued), (28, 70, 1_904));
+    }
+
+    /// The screen's text, one string per row, for a Compute pane of
+    /// `gpus` GPU lines (the CPU's is always there).
+    fn screen(gpus: usize) -> Vec<String> {
+        use ratatui::{backend::TestBackend, Terminal};
+        use std::time::Instant;
+        use xearthlayer::dds::compute::{
+            ComputeSnapshot, CpuUnitSnapshot, GpuUnitSnapshot, GpuUnitState,
+        };
+
+        let gpu = |i: usize| GpuUnitSnapshot {
+            name: format!("GPU name {i}"),
+            state: GpuUnitState::Ready,
+            busy: Duration::ZERO,
+            tile_time: [Duration::ZERO; 2],
+            encoded: [0, 0],
+            waiting: 0,
+            latency: None,
+            period: None,
+        };
+        let mut compute = ComputeHistory::new();
+        compute.record(
+            ComputeSnapshot {
+                cpu: CpuUnitSnapshot {
+                    threads: 8,
+                    in_use: [0, 0],
+                    capacity: 10,
+                    encoded: [0, 0],
+                    compress: None,
+                },
+                gpus: (0..gpus).map(gpu).collect(),
+            },
+            Instant::now(),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(110, 70)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_ui(
+                    frame,
+                    &TelemetrySnapshot::default(),
+                    &NetworkHistory::new(12),
+                    &SceneryHistory::new(12),
+                    &DiskHistory::new(12),
+                    &LaneHistory::new(),
+                    "bing",
+                    Duration::ZERO,
+                    &CacheConfig::default(),
+                    &PrefetchStatusSnapshot::default(),
+                    &AircraftPositionStatus::default(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    PrefetchLaneConfig {
+                        group: 1,
+                        generation_timeout: Duration::from_secs(10),
+                    },
+                    None,
+                    SymbolSet::Plain,
+                    None,
+                    &compute,
+                );
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn row_of(rows: &[String], title: &str) -> usize {
+        rows.iter()
+            .position(|r| r.contains(title))
+            .unwrap_or_else(|| panic!("no {title} row"))
+    }
+
+    /// The pane sits between Scenery System and Input / Output, its height
+    /// the units' lines plus two; the panes above it do not move.
+    #[test]
+    fn the_compute_pane_is_its_units_plus_two_lines_between_scenery_and_io() {
+        for gpus in 0..3 {
+            let rows = screen(gpus);
+            let (scenery, compute, io) = (
+                row_of(&rows, "Scenery System"),
+                row_of(&rows, " Compute "),
+                row_of(&rows, "Input / Output"),
+            );
+            assert!(scenery < compute, "{gpus} gpus");
+            assert_eq!(io - compute, gpus + 1 + 2, "{gpus} gpus");
+            assert_eq!(compute - scenery, 9, "Scenery System keeps its height");
+            assert_eq!(scenery, 3 + 5 + 4, "panes above are unmoved");
+            assert!(rows[compute + 1].contains("CPU"), "{}", rows[compute + 1]);
+        }
     }
 }

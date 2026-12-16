@@ -377,6 +377,7 @@ pub fn run_tui(config: TuiAppConfig) -> Result<CancellationToken, CliError> {
 
         // Update dashboard at tick rate
         if last_tick.elapsed() >= tick_rate {
+            dashboard.record_compute(orchestrator.compute_snapshot(), Instant::now());
             let snapshot = orchestrator.telemetry_snapshot();
             match dashboard.draw(&snapshot) {
                 Ok(()) => {}

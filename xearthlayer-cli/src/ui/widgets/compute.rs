@@ -1,0 +1,505 @@
+//! Compute pane (#475): one line per unit XEarthLayer encodes on. The CPU
+//! line always (it decodes every tile, and with `ispc` it is the only
+//! line), then each GPU XEarthLayer selected and started this session, in
+//! `gpu.devices` order; never the GPU X-Plane renders with
+//! (`gpu.xplane_device`, or the one assumed) unless `gpu.devices` names it,
+//! nor any other adapter. A GPU that failed keeps its line, in red, with the
+//! reason;
+//! a GPU whose start trial runs says so.
+//!
+//! Each working line: a meter split by lane (demand, prefetch), its
+//! percentage, a sparkline of twelve one-second cells, tiles encoded per
+//! second by lane (`dem`, `pre`), and `wait`, the tiles routed to the unit
+//! and not yet taken. The CPU's load is its CPU permits in use over both
+//! lanes' permits, borrowed ones included, averaged over the second; a
+//! GPU's is the share of the second with tiles in flight, split by lane by
+//! tile time. A CPU tile is built under the permit its task already holds,
+//! so the CPU's `wait` is always 0.
+
+use std::time::{Duration, Instant};
+
+use ratatui::{
+    buffer::Buffer,
+    layout::Rect,
+    style::{Color, Style},
+    text::{Line, Span},
+    widgets::{Paragraph, Widget},
+};
+use xearthlayer::dds::compute::{ComputeSnapshot, GpuUnitState};
+
+use super::primitives::SparklineHistory;
+
+const LABEL: Color = Color::DarkGray;
+/// The demand lane's part of a meter.
+const DEMAND: Color = Color::Green;
+/// The prefetch lane's part, as the Prefetch pane draws its lane.
+const PREFETCH: Color = Color::Cyan;
+const METER_WIDTH: usize = 10;
+/// Cells in a unit's sparkline, one per [`PERIOD`], as the Prefetch pane's.
+pub const SPARKLINE_WIDTH: usize = 12;
+/// What one cell, and one rate, covers.
+const PERIOD: Duration = Duration::from_secs(1);
+/// Characters of a GPU's name on its line.
+const NAME_CHARS: usize = 11;
+
+/// What a line shows.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UnitState {
+    Working,
+    /// A GPU whose start trial runs.
+    Starting,
+    /// A GPU that failed this session, for this reason.
+    Failed(String),
+}
+
+/// One unit's line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnitLine {
+    /// `CPU`, `GPU 1`, ...
+    pub label: String,
+    /// The CPU's threads, a GPU's short name.
+    pub detail: String,
+    pub state: UnitState,
+    /// Share of the unit's capacity in use, by lane: demand, prefetch.
+    pub load: [f64; 2],
+    /// Tiles encoded per second, by lane.
+    pub rates: [f64; 2],
+    /// Tiles routed to the unit and not yet taken.
+    pub waiting: usize,
+}
+
+fn state_of(state: &GpuUnitState) -> UnitState {
+    match state {
+        GpuUnitState::Ready => UnitState::Working,
+        GpuUnitState::Starting => UnitState::Starting,
+        GpuUnitState::Failed(reason) => UnitState::Failed(reason.clone()),
+    }
+}
+
+/// The CPU's load now, by lane: permits in use over both lanes' permits.
+fn cpu_share(snapshot: &ComputeSnapshot) -> [f64; 2] {
+    let capacity = snapshot.cpu.capacity.max(1) as f64;
+    snapshot
+        .cpu
+        .in_use
+        .map(|in_use| (in_use as f64 / capacity).min(1.0))
+}
+
+/// The lines for the `window` between `start` and `end`, the CPU's load
+/// being `cpu_load` (averaged by the caller). A GPU's load is its busy time
+/// in the window, split by the lanes' tile time in it (or in the session,
+/// when no tile finished in the window); rates are tiles per second.
+pub fn unit_lines(
+    start: &ComputeSnapshot,
+    end: &ComputeSnapshot,
+    window: Duration,
+    cpu_load: [f64; 2],
+) -> Vec<UnitLine> {
+    let secs = window.as_secs_f64().max(f64::EPSILON);
+    let rate = |now: u64, then: u64| now.saturating_sub(then) as f64 / secs;
+    let mut lines = vec![UnitLine {
+        label: "CPU".to_string(),
+        detail: format!("{} thr", end.cpu.threads),
+        state: UnitState::Working,
+        load: cpu_load,
+        rates: [0, 1].map(|lane| rate(end.cpu.encoded[lane], start.cpu.encoded[lane])),
+        waiting: 0,
+    }];
+    for (i, now) in end.gpus.iter().enumerate() {
+        let then = start.gpus.get(i);
+        let busy = now
+            .busy
+            .saturating_sub(then.map_or(Duration::ZERO, |t| t.busy));
+        let total = (busy.as_secs_f64() / secs).min(1.0);
+        let in_window = [0, 1].map(|lane| {
+            now.tile_time[lane]
+                .saturating_sub(then.map_or(Duration::ZERO, |t| t.tile_time[lane]))
+                .as_secs_f64()
+        });
+        let in_session = [0, 1].map(|lane| now.tile_time[lane].as_secs_f64());
+        let demand_share = [in_window, in_session]
+            .into_iter()
+            .find(|t| t[0] + t[1] > 0.0)
+            .map_or(1.0, |t| t[0] / (t[0] + t[1]));
+        lines.push(UnitLine {
+            label: format!("GPU {}", i + 1),
+            detail: now.name.chars().take(NAME_CHARS).collect(),
+            state: state_of(&now.state),
+            load: [total * demand_share, total * (1.0 - demand_share)],
+            rates: [0, 1].map(|lane| rate(now.encoded[lane], then.map_or(0, |t| t.encoded[lane]))),
+            waiting: now.waiting,
+        });
+    }
+    lines
+}
+
+/// The pane's state across ticks: one window a second, its lines, and a
+/// sparkline per unit.
+#[derive(Debug, Default)]
+pub struct ComputeHistory {
+    /// When the open window began, and the snapshot then.
+    window: Option<(Instant, ComputeSnapshot)>,
+    /// The CPU's load summed over the window's ticks, by lane.
+    cpu_sum: [f64; 2],
+    cpu_samples: u32,
+    lines: Vec<UnitLine>,
+    sparks: Vec<SparklineHistory>,
+}
+
+impl ComputeHistory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records the units at `now`. A snapshot a full second or more after
+    /// the window began closes it: its rates and loads become the lines,
+    /// and each unit's load its next sparkline cell. In between, only the
+    /// GPUs' states and waiting tiles change.
+    pub fn record(&mut self, snapshot: ComputeSnapshot, now: Instant) {
+        let cpu = cpu_share(&snapshot);
+        self.cpu_sum[0] += cpu[0];
+        self.cpu_sum[1] += cpu[1];
+        self.cpu_samples += 1;
+        match self.window.take() {
+            None => {
+                self.lines = unit_lines(&snapshot, &snapshot, PERIOD, cpu);
+                self.window = Some((now, snapshot));
+            }
+            Some((since, start)) if now.duration_since(since) >= PERIOD => {
+                let samples = f64::from(self.cpu_samples.max(1));
+                let mean = self.cpu_sum.map(|sum| sum / samples);
+                self.lines = unit_lines(&start, &snapshot, now.duration_since(since), mean);
+                self.sparks
+                    .resize_with(self.lines.len(), || SparklineHistory::new(SPARKLINE_WIDTH));
+                for (spark, line) in self.sparks.iter_mut().zip(&self.lines) {
+                    spark.push(line.load[0] + line.load[1]);
+                }
+                self.cpu_sum = [0.0; 2];
+                self.cpu_samples = 0;
+                self.window = Some((now, snapshot));
+            }
+            Some(window) => {
+                for (line, gpu) in self.lines.iter_mut().skip(1).zip(&snapshot.gpus) {
+                    line.state = state_of(&gpu.state);
+                    line.waiting = gpu.waiting;
+                }
+                self.window = Some(window);
+            }
+        }
+    }
+
+    pub fn lines(&self) -> &[UnitLine] {
+        &self.lines
+    }
+
+    /// Lines the pane draws: the CPU's before the first snapshot.
+    pub fn line_count(&self) -> u16 {
+        u16::try_from(self.lines.len().max(1)).unwrap_or(u16::MAX)
+    }
+
+    /// GPUs shown failed (tests only: no pane reads it).
+    #[cfg(test)]
+    pub fn failed_gpus(&self) -> usize {
+        self.lines
+            .iter()
+            .filter(|l| matches!(l.state, UnitState::Failed(_)))
+            .count()
+    }
+
+    /// Unit `unit`'s sparkline, [`SPARKLINE_WIDTH`] wide, scaled against a
+    /// full unit, padded on the left while its history is short.
+    pub fn sparkline(&self, unit: usize) -> String {
+        let values = self
+            .sparks
+            .get(unit)
+            .map_or(&[][..], SparklineHistory::values);
+        if values.is_empty() {
+            return " ".repeat(SPARKLINE_WIDTH);
+        }
+        let drawn = SparklineHistory::render_sparkline_with_max(values, 1.0);
+        let padding = SPARKLINE_WIDTH.saturating_sub(drawn.chars().count());
+        format!("{}{drawn}", " ".repeat(padding))
+    }
+}
+
+/// One unit's line, `spark` its sparkline.
+fn unit_line(line: &UnitLine, spark: String) -> Line<'static> {
+    let head = format!(" {:<6} {:<12}", line.label, line.detail);
+    let styled = |text: String, colour: Color| Span::styled(text, Style::default().fg(colour));
+    match &line.state {
+        UnitState::Starting => Line::from(vec![
+            styled(head, LABEL),
+            styled("starting: measuring this GPU".to_string(), LABEL),
+        ]),
+        UnitState::Failed(reason) => Line::from(vec![
+            styled(head, Color::Red),
+            styled(format!("failed: {reason}, tiles on CPU"), Color::Red),
+        ]),
+        UnitState::Working => {
+            let total = (line.load[0] + line.load[1]).clamp(0.0, 1.0);
+            let cells = (total * METER_WIDTH as f64).round() as usize;
+            let demand =
+                ((line.load[0].clamp(0.0, 1.0) * METER_WIDTH as f64).round() as usize).min(cells);
+            Line::from(vec![
+                styled(head, LABEL),
+                styled("█".repeat(demand), DEMAND),
+                styled("▓".repeat(cells - demand), PREFETCH),
+                styled("░".repeat(METER_WIDTH - cells), LABEL),
+                styled(
+                    format!(" {:>3}%", (total * 100.0).round() as u64),
+                    Color::White,
+                ),
+                styled(format!(" {spark}"), PREFETCH),
+                styled(
+                    format!(
+                        "  dem {:>2.0}/s  pre {:>2.0}/s  wait {}",
+                        line.rates[0], line.rates[1], line.waiting
+                    ),
+                    LABEL,
+                ),
+            ])
+        }
+    }
+}
+
+/// The pane's lines.
+pub struct ComputeWidget<'a> {
+    history: &'a ComputeHistory,
+}
+
+impl<'a> ComputeWidget<'a> {
+    pub fn new(history: &'a ComputeHistory) -> Self {
+        Self { history }
+    }
+}
+
+impl Widget for ComputeWidget<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let lines: Vec<Line<'static>> = self
+            .history
+            .lines()
+            .iter()
+            .enumerate()
+            .map(|(unit, line)| unit_line(line, self.history.sparkline(unit)))
+            .collect();
+        Paragraph::new(lines).render(area, buf);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xearthlayer::dds::compute::{CpuUnitSnapshot, GpuUnitSnapshot};
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    fn snapshot(
+        cpu_encoded: [u64; 2],
+        in_use: [usize; 2],
+        gpus: Vec<GpuUnitSnapshot>,
+    ) -> ComputeSnapshot {
+        ComputeSnapshot {
+            cpu: CpuUnitSnapshot {
+                threads: 32,
+                in_use,
+                capacity: 40,
+                encoded: cpu_encoded,
+                compress: None,
+            },
+            gpus,
+        }
+    }
+
+    fn gpu(
+        name: &str,
+        state: GpuUnitState,
+        busy: u64,
+        tile: [u64; 2],
+        encoded: [u64; 2],
+        waiting: usize,
+    ) -> GpuUnitSnapshot {
+        GpuUnitSnapshot {
+            name: name.to_string(),
+            state,
+            busy: ms(busy),
+            tile_time: tile.map(ms),
+            encoded,
+            waiting,
+            latency: None,
+            period: None,
+        }
+    }
+
+    fn rows(history: &ComputeHistory) -> (Buffer, Vec<String>) {
+        let area = Rect::new(0, 0, 100, history.line_count());
+        let mut buf = Buffer::empty(area);
+        ComputeWidget::new(history).render(area, &mut buf);
+        let rows = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+        (buf, rows)
+    }
+
+    /// With `ispc` the CPU is the only line.
+    #[test]
+    fn with_no_gpu_the_cpu_is_the_only_line() {
+        let start = snapshot([0, 0], [0, 0], vec![]);
+        let end = snapshot([12, 3], [16, 4], vec![]);
+        let lines = unit_lines(&start, &end, PERIOD, [0.4, 0.1]);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            (lines[0].label.as_str(), lines[0].detail.as_str()),
+            ("CPU", "32 thr")
+        );
+        assert_eq!(lines[0].rates, [12.0, 3.0]);
+        assert_eq!(lines[0].load, [0.4, 0.1]);
+        assert_eq!(lines[0].waiting, 0);
+    }
+
+    /// A GPU busy 700 ms of the second, three quarters of its tile time on
+    /// demand: 52.5% demand, 17.5% prefetch; its rates by lane.
+    #[test]
+    fn a_working_gpu_shows_its_load_split_by_lane_and_its_rates() {
+        let start = snapshot(
+            [0, 0],
+            [0, 0],
+            vec![gpu(
+                "Radeon 890M",
+                GpuUnitState::Ready,
+                0,
+                [0, 0],
+                [0, 0],
+                0,
+            )],
+        );
+        let end = snapshot(
+            [0, 0],
+            [0, 0],
+            vec![gpu(
+                "Radeon 890M",
+                GpuUnitState::Ready,
+                700,
+                [300, 100],
+                [28, 64],
+                1,
+            )],
+        );
+        let lines = unit_lines(&start, &end, PERIOD, [0.0, 0.0]);
+        let line = &lines[1];
+        assert_eq!(
+            (line.label.as_str(), line.detail.as_str()),
+            ("GPU 1", "Radeon 890M")
+        );
+        assert!(
+            (line.load[0] - 0.525).abs() < 1e-9 && (line.load[1] - 0.175).abs() < 1e-9,
+            "{:?}",
+            line.load
+        );
+        assert_eq!(line.rates, [28.0, 64.0]);
+        assert_eq!(line.waiting, 1);
+    }
+
+    /// A failed GPU keeps its line, in red, with the reason; a starting GPU
+    /// says so.
+    #[test]
+    fn a_failed_gpu_keeps_its_line_in_red_and_a_starting_one_says_so() {
+        let mut history = ComputeHistory::new();
+        history.record(
+            snapshot(
+                [0, 0],
+                [0, 0],
+                vec![
+                    gpu(
+                        "RTX 5070",
+                        GpuUnitState::Failed("device lost (Unknown)".to_string()),
+                        0,
+                        [0, 0],
+                        [0, 0],
+                        0,
+                    ),
+                    gpu("Radeon 890M", GpuUnitState::Starting, 0, [0, 0], [0, 0], 0),
+                ],
+            ),
+            Instant::now(),
+        );
+        let (buf, rows) = rows(&history);
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].starts_with(" CPU    32 thr"), "{}", rows[0]);
+        assert_eq!(
+            rows[1],
+            " GPU 1  RTX 5070    failed: device lost (Unknown), tiles on CPU"
+        );
+        assert_eq!(buf[(1, 1)].fg, Color::Red);
+        assert_eq!(rows[2], " GPU 2  Radeon 890M starting: measuring this GPU");
+        assert_eq!(history.failed_gpus(), 1);
+    }
+
+    #[test]
+    fn a_working_line_reads_as_the_spec_draws_it() {
+        let t0 = Instant::now();
+        let mut history = ComputeHistory::new();
+        history.record(snapshot([0, 0], [16, 4], vec![]), t0);
+        history.record(snapshot([12, 0], [16, 4], vec![]), t0 + PERIOD);
+        let (buf, rows) = rows(&history);
+        assert!(
+            rows[0].starts_with(" CPU    32 thr      ████▓░░░░░  50% "),
+            "{}",
+            rows[0]
+        );
+        assert!(
+            rows[0].ends_with("dem 12/s  pre  0/s  wait 0"),
+            "{}",
+            rows[0]
+        );
+        assert_eq!(buf[(20, 0)].fg, DEMAND);
+        assert_eq!(buf[(24, 0)].fg, PREFETCH);
+    }
+
+    /// A window closes once a second: rates and loads change then, and each
+    /// unit gains a sparkline cell; a GPU's state changes at once.
+    #[test]
+    fn the_history_closes_a_window_each_second() {
+        let t0 = Instant::now();
+        let ready = |busy, encoded| {
+            vec![gpu(
+                "Radeon 890M",
+                GpuUnitState::Ready,
+                busy,
+                [busy, 0],
+                encoded,
+                0,
+            )]
+        };
+        let mut history = ComputeHistory::new();
+        history.record(snapshot([0, 0], [0, 0], ready(0, [0, 0])), t0);
+        assert_eq!(history.sparkline(1), " ".repeat(SPARKLINE_WIDTH));
+        history.record(snapshot([0, 0], [0, 0], ready(400, [10, 0])), t0 + ms(500));
+        assert_eq!(history.lines()[1].rates, [0.0, 0.0], "not a second yet");
+        let failed = vec![gpu(
+            "Radeon 890M",
+            GpuUnitState::Failed("x".to_string()),
+            400,
+            [400, 0],
+            [10, 0],
+            0,
+        )];
+        history.record(snapshot([0, 0], [0, 0], failed), t0 + ms(600));
+        assert_eq!(
+            history.lines()[1].state,
+            UnitState::Failed("x".to_string()),
+            "at once"
+        );
+        history.record(snapshot([0, 0], [0, 0], ready(1000, [20, 0])), t0 + PERIOD);
+        assert_eq!(history.lines()[1].rates, [20.0, 0.0]);
+        assert_eq!(history.lines()[1].load, [1.0, 0.0]);
+        assert_eq!(history.sparkline(1).trim_start().chars().count(), 1);
+    }
+}
