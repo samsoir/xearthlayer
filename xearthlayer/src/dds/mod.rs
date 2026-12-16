@@ -99,6 +99,7 @@ pub mod gpu_health;
 mod gpu_mips;
 pub mod gpu_stats;
 pub mod gpu_timestamps;
+pub mod gpu_upload;
 mod header;
 pub mod layout;
 mod mipmap;
