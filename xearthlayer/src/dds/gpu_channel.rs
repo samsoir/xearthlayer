@@ -1516,6 +1516,21 @@ mod inner {
             }
         }
 
+        /// Whether the upload buffer is mapped, without waiting: a pending
+        /// map that has answered `Ok` counts as done.
+        fn upload_ready(&mut self) -> bool {
+            match &self.upload_map {
+                None => true,
+                Some(pending) => match pending.try_recv() {
+                    Ok(Ok(())) => {
+                        self.upload_map = None;
+                        true
+                    }
+                    _ => false,
+                },
+            }
+        }
+
         fn fits(&self, width: u32, height: u32, format: DdsFormat) -> bool {
             (self.width, self.height, self.format) == (width, height, format)
         }
@@ -1692,15 +1707,15 @@ mod inner {
         submitted: Option<Submitted>,
     }
 
-    /// With [`with_upload_slots`](Self::with_upload_slots), both sets are
-    /// made before the first tile and their upload buffers are callers'
-    /// slots (#486): the worker records and submits, and makes a set's
-    /// resources again only after a failed tile.
-    ///
     /// The production [`PipelinedProcessor`], of depth two (#425): the GPU
     /// device, its queue, the BC1 kernel's and the mip shader's pipelines, owned by the worker thread, and two resource sets
     /// (#423), each the resources of the tile size it last encoded, one per
     /// tile in flight.
+    ///
+    /// With [`with_upload_slots`](Self::with_upload_slots), both sets are
+    /// made before the first tile and their upload buffers are callers'
+    /// slots (#486): the worker records and submits, and makes a set's
+    /// resources again only after a failed or abandoned tile.
     pub struct WgpuTileProcessor {
         device: wgpu::Device,
         queue: wgpu::Queue,
@@ -1751,8 +1766,11 @@ mod inner {
             self
         }
 
-        /// Makes set `set` at the slot size if it is missing or another
-        /// size, waits for its upload buffer's map, and publishes it.
+        /// Publishes set `set` at the slot size, never waiting: a kept set
+        /// whose upload buffer is mapped is published as it is, a missing
+        /// one, another size or one whose map has not answered is made
+        /// again (error scopes around the creation: a set that failed to be
+        /// made is never published, #486).
         fn republish(&mut self, set: usize) -> Result<(), DdsError> {
             let Some(mode) = &self.slots else {
                 return Ok(());
@@ -1767,22 +1785,24 @@ mod inner {
                 ..
             } = self;
             let resources = &mut sets[set];
-            if !resources
-                .as_ref()
-                .is_some_and(|r| r.fits(size, size, DdsFormat::BC1))
-            {
-                *resources = Some(TileResources::new(
-                    device,
-                    queue,
-                    mips,
-                    bc1,
-                    size,
-                    size,
-                    DdsFormat::BC1,
-                ));
+            let keep = resources
+                .as_mut()
+                .is_some_and(|r| r.fits(size, size, DdsFormat::BC1) && r.upload_ready());
+            if !keep {
+                *resources = None;
+                let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+                let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let made = TileResources::new(device, queue, mips, bc1, size, size, DdsFormat::BC1);
+                let validation = pollster::block_on(validation.pop());
+                let oom = pollster::block_on(oom.pop());
+                if let Some(e) = validation.or(oom) {
+                    return Err(DdsError::CompressionFailed(format!(
+                        "GPU resources for an upload slot failed: {e}"
+                    )));
+                }
+                *resources = Some(made);
             }
             let resources = resources.as_mut().expect("made above");
-            resources.upload_mapped(device, Instant::now() + TILE_DEADLINE)?;
             let level0 = resources.chain.plan()[0];
             slots.publish(
                 set,
@@ -1801,6 +1821,15 @@ mod inner {
         /// the slots.
         fn release(&mut self, set: usize) {
             if !self.published {
+                return;
+            }
+            // A failed GPU makes no more sets: the slot stays taken over and
+            // the worker's guard closes the slots.
+            if self
+                .slots
+                .as_ref()
+                .is_some_and(|mode| mode.health.failure().is_some())
+            {
                 return;
             }
             if let Err(e) = self.republish(set) {
@@ -2209,6 +2238,7 @@ mod inner {
                 !self.busy.contains(&true),
                 "the kernel is switched with no tile in flight"
             );
+            debug_assert!(!self.published, "published targets would be orphaned");
             self.bc1 = Bc1Encoder::new(kernel, &self.device, &self.queue);
             self.sets = Default::default();
             self.busy = [false; RESOURCE_SETS];
@@ -2271,6 +2301,9 @@ mod inner {
             outcome
         }
 
+        /// Creates device resources through `release` outside every
+        /// `catch_unwind`: a panic there unwinds the worker, whose guard
+        /// fails the GPU, and the processor is dropped during the unwind.
         fn abandon(&mut self, tile: WgpuTile) {
             self.busy[tile.set] = false;
             self.discard(tile.set);
@@ -2289,6 +2322,7 @@ mod inner {
             timing: &mut GpuTileTiming,
         ) -> Result<WgpuTile, DdsError> {
             let set = slot.take_over();
+            debug_assert!(!self.busy[set], "a published set holds no tile");
             let (width, height) = image.dimensions();
             let planned = plan_tile((width, height), format, levels, payload_len);
             match planned.and_then(|tile| {
@@ -8481,73 +8515,156 @@ mod tests {
         }
     }
 
+    /// A slotted processor and the tile the worker writes itself, for a
+    /// `size` x `size` tile (#486).
+    struct SlotRig {
+        slotted: WgpuTileProcessor,
+        slots: Arc<crate::dds::gpu_upload::UploadSlots>,
+        image: RgbaImage,
+        want: Vec<u8>,
+        levels: usize,
+        payload_len: usize,
+    }
+
+    impl SlotRig {
+        fn new(size: u32) -> Option<Self> {
+            let (device, queue) = gpu_resources_or_skip()?;
+            let image = varied(size, size);
+            let levels = layout::full_chain_levels(size, size);
+            let payload_len = layout::chain_len(size, size, levels, DdsFormat::BC1);
+            let levels = levels as usize;
+            let mut plain =
+                WgpuTileProcessor::new(device.clone(), queue.clone(), Bc1Kernel::default());
+            let mut want = vec![0; payload_len];
+            plain
+                .process(
+                    image.clone(),
+                    DdsFormat::BC1,
+                    levels,
+                    Instant::now() + TILE_DEADLINE,
+                    &mut GpuTileTiming::default(),
+                    &mut want,
+                )
+                .unwrap();
+            let mut slotted = WgpuTileProcessor::new(device, queue, Bc1Kernel::default())
+                .with_upload_slots(size, SharedGpuHealth::new());
+            slotted.publish_slots().unwrap();
+            let slots = slotted.upload_slots().expect("slotted");
+            assert_eq!(slots.states(), vec!["free", "free"]);
+            Some(Self {
+                slotted,
+                slots,
+                image,
+                want,
+                levels,
+                payload_len,
+            })
+        }
+
+        fn claim(&self) -> crate::dds::gpu_upload::SlotClaim {
+            let claim =
+                pollster::block_on(self.slots.claim(GpuLane::Demand, Instant::now())).unwrap();
+            claim.write(&self.image).unwrap();
+            claim
+        }
+
+        fn begin(
+            &mut self,
+            claim: crate::dds::gpu_upload::SlotClaim,
+            payload_len: usize,
+        ) -> Result<WgpuTile, DdsError> {
+            self.slotted.begin_written(
+                claim,
+                &self.image,
+                DdsFormat::BC1,
+                self.levels,
+                payload_len,
+                Instant::now() + TILE_DEADLINE,
+                &mut GpuTileTiming::default(),
+            )
+        }
+
+        /// A tile through a claimed slot, finished: its bytes.
+        fn tile(&mut self) -> Vec<u8> {
+            let claim = self.claim();
+            let tile = self.begin(claim, self.payload_len).unwrap();
+            let mut got = vec![0; self.payload_len];
+            self.slotted
+                .finish(
+                    tile,
+                    self.image.clone(),
+                    Instant::now() + TILE_DEADLINE,
+                    &mut GpuTileTiming::default(),
+                    &mut got,
+                )
+                .unwrap();
+            got
+        }
+    }
+
     /// A tile whose caller writes level 0 into an upload slot is the tile
-    /// the worker makes writing it itself, byte for byte (#486). Run with
+    /// the worker makes writing it itself, byte for byte, the first time
+    /// and again through the republished slot, with rows 256-byte aligned
+    /// (256) and not (260) (#486). Run with
     /// `cargo test -p xearthlayer --lib a_tile_through_an_upload_slot -- --ignored --test-threads=4`.
     #[test]
     #[ignore = "needs a GPU"]
     fn a_tile_through_an_upload_slot_is_the_tile_the_worker_writes() {
-        let Some((device, queue)) = gpu_resources_or_skip() else {
+        for size in [256, 260] {
+            let Some(mut rig) = SlotRig::new(size) else {
+                return;
+            };
+            assert!(rig.tile() == rig.want, "{size}: the bytes differ");
+            assert_eq!(rig.slots.states(), vec!["free", "free"], "published again");
+            assert!(rig.tile() == rig.want, "{size}: the second tile differs");
+            assert!(rig.tile() == rig.want, "{size}: the third tile differs");
+            let mut timing = GpuTileTiming::default();
+            assert!(
+                rig.slotted
+                    .begin(
+                        &rig.image,
+                        DdsFormat::BC1,
+                        rig.levels,
+                        rig.payload_len,
+                        Instant::now() + TILE_DEADLINE,
+                        &mut timing
+                    )
+                    .is_err(),
+                "with its slots out, the worker does not write level 0"
+            );
+        }
+    }
+
+    /// An abandoned tile's slot is published again, made again, and a tile
+    /// through it is the tile the worker writes (#486).
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn an_abandoned_tile_publishes_its_slot_again() {
+        let Some(mut rig) = SlotRig::new(256) else {
             return;
         };
-        let size = 256;
-        let image = varied(size, size);
-        let levels = layout::full_chain_levels(size, size);
-        let payload_len = layout::chain_len(size, size, levels, DdsFormat::BC1);
-        let levels = levels as usize;
-        let deadline = || Instant::now() + TILE_DEADLINE;
-
-        let mut plain = WgpuTileProcessor::new(device.clone(), queue.clone(), Bc1Kernel::default());
-        let mut want = vec![0; payload_len];
-        plain
-            .process(
-                image.clone(),
-                DdsFormat::BC1,
-                levels,
-                deadline(),
-                &mut GpuTileTiming::default(),
-                &mut want,
-            )
-            .unwrap();
-
-        let mut slotted = WgpuTileProcessor::new(device, queue, Bc1Kernel::default())
-            .with_upload_slots(size, SharedGpuHealth::new());
-        slotted.publish_slots().unwrap();
-        let slots = slotted.upload_slots().expect("slotted");
-        assert_eq!(slots.states(), vec!["free", "free"]);
-        let claim = pollster::block_on(slots.claim(GpuLane::Demand, Instant::now())).unwrap();
-        claim.write(&image).unwrap();
-        let mut timing = GpuTileTiming::default();
-        let tile = slotted
-            .begin_written(
-                claim,
-                &image,
-                DdsFormat::BC1,
-                levels,
-                payload_len,
-                deadline(),
-                &mut timing,
-            )
-            .unwrap();
-        let mut got = vec![0; payload_len];
-        slotted
-            .finish(tile, image.clone(), deadline(), &mut timing, &mut got)
-            .unwrap();
-        assert!(got == want, "the bytes differ");
-        assert_eq!(slots.states(), vec!["free", "free"], "published again");
-        assert!(
-            slotted
-                .begin(
-                    &image,
-                    DdsFormat::BC1,
-                    levels,
-                    payload_len,
-                    deadline(),
-                    &mut timing
-                )
-                .is_err(),
-            "with its slots out, the worker does not write level 0"
+        let claim = rig.claim();
+        let tile = rig.begin(claim, rig.payload_len).unwrap();
+        assert_eq!(
+            rig.slots.states().iter().filter(|s| **s == "free").count(),
+            1
         );
+        rig.slotted.abandon(tile);
+        assert_eq!(rig.slots.states(), vec!["free", "free"]);
+        assert!(rig.tile() == rig.want, "the re-made slot's tile differs");
+    }
+
+    /// A tile that fails to begin publishes its slot again too (#486).
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_tile_that_fails_to_begin_publishes_its_slot_again() {
+        let Some(mut rig) = SlotRig::new(256) else {
+            return;
+        };
+        let claim = rig.claim();
+        assert!(rig.begin(claim, rig.payload_len - 1).is_err());
+        assert_eq!(rig.slots.states(), vec!["free", "free"]);
+        assert!(rig.tile() == rig.want, "the re-made slot's tile differs");
     }
 
     /// A channel on a real GPU worker.
