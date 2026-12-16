@@ -317,7 +317,7 @@ where
                     success_count = success_count,
                     failure_count = failure_count,
                     helpers = helpers.len(),
-                    "Starting chunk-row build"
+                    "Starting tile build"
                 );
 
                 // The guard ends the build in `encodes_active` on every way
@@ -385,7 +385,7 @@ where
                 let cancelled = ctx.is_cancelled();
 
                 // Cache writes are gated on tile completeness (decided above,
-                // after assembly). A tile assembled with any chunk that failed
+                // after the build). A tile built with any chunk that failed
                 // to download or to decode contains magenta-filled regions
                 // that would be structurally indistinguishable from a
                 // successful tile once persisted, and would never be

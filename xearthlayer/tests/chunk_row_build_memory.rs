@@ -1,9 +1,9 @@
 //! How much memory a tile's build holds (#449): the chunk-row build against
 //! the whole-image encode it replaces on the CPU path.
 //!
-//! A binary of its own, because measuring needs the counting global
-//! allocator (`support/counting_alloc.rs`), which no other test binary
-//! needs. Counts are per thread, so the build runs with no helper, all on
+//! A binary of its own, because the counting allocator
+//! (`support/counting_alloc.rs`) must be the global allocator of the process
+//! it measures. Counts are per thread, so the build runs with no helper, all on
 //! the measuring thread.
 
 #[path = "support/counting_alloc.rs"]
@@ -12,15 +12,17 @@ mod counting_alloc;
 use counting_alloc::{held_at_peak, CountingAllocator};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
-use xearthlayer::dds::{assemble_canvas, ChunkRowOutcome, ChunkRowSource, DdsEncoder, DdsFormat};
+use xearthlayer::dds::{
+    assemble_canvas, layout, ChunkRowOutcome, ChunkRowSource, DdsEncoder, DdsFormat,
+};
 
 #[global_allocator]
 static COUNTING: CountingAllocator = CountingAllocator;
 
 const MIB: usize = 1 << 20;
 
-/// The 13-level DDS file of a 4096 tile.
-const FILE: usize = 11_184_952;
+/// The 13-level DDS file of a 4096 tile (11,184,952 bytes).
+const FILE: usize = layout::file_len(4096, 4096, 13, DdsFormat::BC1);
 
 /// Each chunk row a shade of its own.
 struct Shades;

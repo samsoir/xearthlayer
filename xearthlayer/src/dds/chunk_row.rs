@@ -251,7 +251,8 @@ impl ChunkRowBuild {
             }
         }
         // Rows the helpers took: wait for each, copy it into place.
-        // A tile whose rows are all built is complete, stopped or not.
+        // A tile whose rows are all placed is complete, stopped or not; a
+        // stop with rows still missing ends the build here.
         if rows_done < CHUNK_ROWS && shared.stop.is_cancelled() {
             return Ok(ChunkRowOutcome::Stopped);
         }
@@ -297,7 +298,9 @@ impl ChunkRowBuild {
 }
 
 /// A chunk row a helper built: its blocks for levels 0 to `row_levels - 1`
-/// back to back, and its level 6 pixels when the chain goes below level 6.
+/// back to back, and its level 6 pixels whenever rows are built to level 6
+/// (`row_levels == CHUNK_ROW_LEVELS`), a 7-level chain, where the owner does
+/// not keep it, included.
 struct HelperRow {
     chunk_row: u32,
     blocks: Vec<u8>,
@@ -326,18 +329,18 @@ impl ChunkRowBuild {
 
 impl ChunkRowHelper {
     /// Builds chunk rows until none is left, the build is stopped, or the
-    /// owner is gone. Allocates nothing when it finds no row. Blocking.
+    /// owner is gone. Allocates nothing when it finds no row (its row lengths are
+    /// on the stack). Blocking.
     pub fn run(self) {
         let shared = &self.shared;
-        let lengths: Vec<usize> = (0..shared.row_levels)
-            .map(|level| row_len(level, shared.format))
-            .collect();
+        let lengths = row_lengths(shared.row_levels, shared.format);
+        let lengths = &lengths[..shared.row_levels];
         let mut scratch = None;
         while let Some(chunk_row) = shared.take_row() {
             let scratch = scratch.get_or_insert_with(|| RowScratch::new(shared.row_levels));
             let mut blocks = vec![0u8; lengths.iter().sum::<usize>()];
             let built = {
-                let mut slots = split_lengths(&mut blocks, &lengths);
+                let mut slots = split_lengths(&mut blocks, lengths);
                 shared.build_row(chunk_row, scratch, &mut slots)
             };
             let row = built.map(|()| HelperRow {
@@ -364,11 +367,9 @@ fn place_helper_row(
     shared: &Shared,
 ) -> Result<(), DdsError> {
     let row = message?;
-    let lengths: Vec<usize> = (0..shared.row_levels)
-        .map(|level| row_len(level, shared.format))
-        .collect();
+    let lengths = row_lengths(shared.row_levels, shared.format);
     let mut blocks = row.blocks;
-    let from = split_lengths(&mut blocks, &lengths);
+    let from = split_lengths(&mut blocks, &lengths[..shared.row_levels]);
     let slots = row_slots(payload, row.chunk_row, shared.row_levels, shared.format);
     for (slot, built) in slots.into_iter().zip(from) {
         slot.copy_from_slice(built);
@@ -389,6 +390,16 @@ fn split_lengths<'a>(blocks: &'a mut [u8], lengths: &[usize]) -> Vec<&'a mut [u8
         rest = tail;
     }
     slots
+}
+
+/// [`row_len`] of levels 0 to `row_levels - 1` (the rest are zero), on the
+/// stack.
+fn row_lengths(row_levels: usize, format: DdsFormat) -> [usize; CHUNK_ROW_LEVELS] {
+    let mut lengths = [0; CHUNK_ROW_LEVELS];
+    for (level, len) in lengths.iter_mut().enumerate().take(row_levels) {
+        *len = row_len(level, format);
+    }
+    lengths
 }
 
 /// Bytes of one chunk row's blocks at `level`.
