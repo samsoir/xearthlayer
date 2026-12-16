@@ -577,7 +577,11 @@ mod inner {
         /// The tile's place in its GPU unit's count of tiles routed and not
         /// yet taken (#475): dropped once the worker has the tile in flight,
         /// or before its caller is answered on any other path. `None` outside
-        /// the scheduler.
+        /// the scheduler. After its caller abandons a sent request the place
+        /// still counts as waiting until the worker pops it: the tile is
+        /// still routed and not yet taken. Declared before `response`, so a
+        /// request dropped whole releases its place before its caller wakes
+        /// with `Dropped`.
         pub reservation: Option<Reservation>,
         /// One-shot channel for returning the compressed data (or error).
         pub response: oneshot::Sender<GpuEncodeReply>,
@@ -2107,7 +2111,9 @@ mod inner {
         /// The unit's load, published as tiles begin and finish (#475).
         load: &'a GpuUnitLoad,
         /// Whether, at the last finish, the worker had more work: the next
-        /// finish is then a period sample (`P`).
+        /// finish is then a period sample (`P`). Cleared when the worker
+        /// goes idle: work that never started (its caller left, its job was
+        /// cancelled, the valve handed it back) is no backlog.
         backlogged: bool,
     }
 
@@ -2136,6 +2142,9 @@ mod inner {
                     let (lane, request) = match self.queues.take() {
                         Taken::Request(lane, request) => (lane, request),
                         Taken::Empty => {
+                            // An idle worker has no backlog: the wait
+                            // below must not end up in a period (#475).
+                            self.backlogged = false;
                             match wait_for_work(self.queues, self.shutdown, self.health) {
                                 Woken::Request(lane, request) => (lane, request),
                                 // A shutdown, a failure or a lane closed: the
@@ -2195,6 +2204,10 @@ mod inner {
         fn start(&mut self, lane: GpuLane, mut request: GpuEncodeRequest) -> Result<(), LoopEnd> {
             // The tile counts as waiting until it is in flight (#475).
             let reservation = request.reservation.take();
+            debug_assert!(
+                reservation.as_ref().is_none_or(|r| r.lane() == lane),
+                "a request reserved for one lane was sent on the other's channel"
+            );
             let taken = self.clock.now();
             let queue_wait = taken.saturating_duration_since(request.sent_at);
             match admit(
@@ -2466,11 +2479,19 @@ mod inner {
         /// their images back, oldest first; the others stay begun.
         fn abandon_begun(&mut self, reason: &str, which: impl Fn(GpuLane) -> bool) {
             let mut kept = std::collections::VecDeque::new();
+            let mut handed = Vec::new();
             while let Some(begun) = self.begun.pop_front() {
-                if !which(begun.lane) {
+                if which(begun.lane) {
+                    handed.push(begun);
+                } else {
                     kept.push_back(begun);
-                    continue;
                 }
+            }
+            self.begun = kept;
+            // What remains in flight is published before any caller hears
+            // its tile came back (#475).
+            self.load.set_in_flight(self.begun.len(), self.clock.now());
+            for begun in handed {
                 if let Ok(tile) = begun.tile {
                     self.processor.abandon(tile);
                 }
@@ -2484,8 +2505,6 @@ mod inner {
                     reason: reason.to_string(),
                 });
             }
-            self.begun = kept;
-            self.load.set_in_flight(self.begun.len(), self.clock.now());
         }
 
         /// The processor panicked in a tile's `begin` or `finish`: that tile
@@ -2505,13 +2524,15 @@ mod inner {
             // The image was inside the processor: this tile is lost.
             let _ = response.send(GpuEncodeReply::failed(message, timing));
             let reason = self.health.failure().unwrap_or_default().to_string();
-            for begun in std::mem::take(&mut self.begun) {
+            // Nothing is in flight before any caller hears (#475).
+            let handed = std::mem::take(&mut self.begun);
+            self.load.set_in_flight(0, self.clock.now());
+            for begun in handed {
                 let _ = begun.response.send(GpuEncodeReply::Returned {
                     image: begun.image,
                     reason: reason.clone(),
                 });
             }
-            self.load.set_in_flight(0, self.clock.now());
             hand_back_all(self.queues, &reason);
             LoopEnd::Panicked
         }
@@ -4502,6 +4523,216 @@ mod tests {
         assert_eq!(load.waiting(GpuLane::Demand), 1);
         drop(request);
         assert_eq!(load.waiting(GpuLane::Demand), 0);
+    }
+
+    /// A request with a reservation on `load`, queued on `tx`.
+    fn reserved(
+        tx: &mpsc::Sender<GpuEncodeRequest>,
+        clock: &FakeClock,
+        load: &Arc<GpuUnitLoad>,
+        width: u32,
+    ) -> (GpuEncodeRequest, oneshot::Receiver<GpuEncodeReply>) {
+        let (req, reply) = request(clock, width);
+        let _ = tx;
+        (req.with_reservation(load.reserve(GpuLane::Demand)), reply)
+    }
+
+    /// An idle worker has no backlog: a request left in the queue whose
+    /// caller went away is not work, so the next tile, however much later,
+    /// is not a period sample spanning the idle time.
+    /// Catches: `backlogged` kept across an idle wait.
+    #[tokio::test]
+    async fn an_idle_gap_is_not_a_period() {
+        let clock = FakeClock::new();
+        let load = Arc::new(GpuUnitLoad::new());
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let (r1, reply1) = request(&clock, 4);
+        let (r2, _reply2) = request(&clock, 8);
+        assert!(r2.claim.abandon(), "the caller of the second left");
+        let (processor, open) = gated(timed_tiles(&clock, &[10]));
+        let r2 = r2.with_reservation(load.reserve(GpuLane::Demand));
+        tx.try_send(r1).unwrap();
+        tx.try_send(r2).unwrap();
+        let worker = spawn_for_unit(processor, rx, SharedGpuHealth::new(), &clock, &load);
+        drop(open);
+        processed(reply_of(reply1).await).0.unwrap();
+        waits_for("the worker is idle once more", || {
+            load.waiting(GpuLane::Demand) == 0
+        })
+        .await;
+        clock.advance(Duration::from_secs(1));
+        processed(reply_of(one(&tx, &clock, 12)).await).0.unwrap();
+        assert_eq!(load.period.get(), None, "an idle second is no period");
+        drop(tx);
+        loop_ends(worker).await;
+    }
+
+    /// `L` is a sample only for a tile begun with nothing in flight: of two
+    /// tiles begun together, the second is not. Tile 4 takes 10 ms alone;
+    /// tile 8, begun beside it, finishes 10 ms later (20 ms from its
+    /// begin), and that is a period, not a latency.
+    /// Catches: the `overlapped` guard missing (L would be 12 ms).
+    #[tokio::test]
+    async fn a_tile_begun_beside_another_is_no_latency() {
+        let ms = Duration::from_millis;
+        let clock = FakeClock::new();
+        let load = Arc::new(GpuUnitLoad::new());
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let replies = queue(&tx, &clock, &[4, 8]);
+        let ticking = clock.clone();
+        let processor = TwoPhase::new().0.on_finish(move |_| {
+            ticking.advance(ms(10));
+            Ok(())
+        });
+        let worker = spawn_for_unit(processor, rx, SharedGpuHealth::new(), &clock, &load);
+        for reply in replies {
+            encoded(reply_of(reply).await);
+        }
+        assert_eq!(load.latency.get(), Some(ms(10)));
+        assert_eq!(load.period.get(), Some(ms(10)));
+        drop(tx);
+        loop_ends(worker).await;
+    }
+
+    /// A panic in a `begin` counts the tile out, the tile begun beside it
+    /// and every queued request: nothing waits and nothing is in flight.
+    #[tokio::test]
+    async fn a_begin_that_panics_releases_every_place() {
+        let clock = FakeClock::new();
+        let load = Arc::new(GpuUnitLoad::new());
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let mut replies = Vec::new();
+        for width in [4, 8, 12] {
+            let (req, reply) = reserved(&tx, &clock, &load, width);
+            tx.try_send(req).unwrap();
+            replies.push(reply);
+        }
+        let processor = TwoPhase::new().0.on_begin(|width| {
+            if width == 8 {
+                panic!("test: begin asserted");
+            }
+            Ok(())
+        });
+        let worker = spawn_for_unit(processor, rx, SharedGpuHealth::new(), &clock, &load);
+        for reply in replies {
+            let _ = reply_of(reply).await;
+        }
+        loop_ends(worker).await;
+        assert_eq!(load.waiting(GpuLane::Demand), 0);
+        assert_eq!(load.in_flight(), 0);
+    }
+
+    /// A request whose job was cancelled is skipped, counted out, and never
+    /// reaches the processor.
+    #[tokio::test]
+    async fn a_skipped_tile_no_longer_waits() {
+        let clock = FakeClock::new();
+        let load = Arc::new(GpuUnitLoad::new());
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let (req, reply) = GpuEncodeRequest::new(
+            RgbaImage::new(4, 4),
+            DdsFormat::BC1,
+            1,
+            file(4, 4, 1),
+            clock.now(),
+            cancel,
+        );
+        tx.try_send(req.with_reservation(load.reserve(GpuLane::Demand)))
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let processor = FnProcessor(move |_: RgbaImage, _: &mut GpuTileTiming| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let worker = spawn_for_unit(processor, rx, SharedGpuHealth::new(), &clock, &load);
+        assert!(matches!(reply_of(reply).await, GpuEncodeReply::Cancelled));
+        assert_eq!(load.waiting(GpuLane::Demand), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        drop(tx);
+        loop_ends(worker).await;
+    }
+
+    /// A request whose caller left is counted out and never processed.
+    #[tokio::test]
+    async fn a_tile_whose_caller_left_no_longer_waits() {
+        let clock = FakeClock::new();
+        let load = Arc::new(GpuUnitLoad::new());
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let (req, _reply) = request(&clock, 4);
+        assert!(req.claim.abandon());
+        tx.try_send(req.with_reservation(load.reserve(GpuLane::Demand)))
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let processor = FnProcessor(move |_: RgbaImage, _: &mut GpuTileTiming| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let worker = spawn_for_unit(processor, rx, SharedGpuHealth::new(), &clock, &load);
+        waits_for("the worker takes the tile", || {
+            load.waiting(GpuLane::Demand) == 0
+        })
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        drop(tx);
+        loop_ends(worker).await;
+    }
+
+    /// A demand tile that waited past the deadline is handed back by the
+    /// queue-age valve, counted out before its caller hears.
+    #[tokio::test]
+    async fn a_tile_the_valve_hands_back_no_longer_waits() {
+        let clock = FakeClock::new();
+        let load = Arc::new(GpuUnitLoad::new());
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let (req, reply) = request(&clock, 4);
+        clock.advance(LATE);
+        tx.try_send(req.with_reservation(load.reserve(GpuLane::Demand)))
+            .unwrap();
+        let worker = spawn_for_unit(
+            timed_tiles(&clock, &[]),
+            rx,
+            SharedGpuHealth::new(),
+            &clock,
+            &load,
+        );
+        let (image, _) = returned(reply_of(reply).await);
+        assert_eq!(image.width(), 4);
+        assert_eq!(load.waiting(GpuLane::Demand), 0);
+        drop(tx);
+        loop_ends(worker).await;
+    }
+
+    /// The shutdown drain counts out what it fails.
+    #[tokio::test]
+    async fn a_tile_failed_at_shutdown_no_longer_waits() {
+        let clock = FakeClock::new();
+        let load = Arc::new(GpuUnitLoad::new());
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let (req, reply) = request(&clock, 4);
+        tx.try_send(req.with_reservation(load.reserve(GpuLane::Demand)))
+            .unwrap();
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        let worker = try_spawn_unit_worker(
+            timed_tiles(&clock, &[]),
+            rx,
+            shutdown,
+            SharedGpuHealth::new(),
+            RULE,
+            clock.shared(),
+            UnitWorker {
+                load: Arc::clone(&load),
+                ..UnitWorker::detached()
+            },
+        )
+        .expect("the OS starts the GPU worker's thread");
+        assert!(processed(reply_of(reply).await).0.is_err());
+        assert_eq!(load.waiting(GpuLane::Demand), 0);
+        loop_ends(worker).await;
     }
 
     // =========================================================================
