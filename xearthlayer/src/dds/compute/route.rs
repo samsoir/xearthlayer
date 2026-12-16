@@ -130,7 +130,13 @@ pub enum Route {
 ///   healthy one, whose tiles wait for its trial.
 /// - `auto`, prefetch: the soonest ready GPU; the CPU only when none is.
 /// - `auto`, demand: the soonest ready GPU when its expected finish beats
-///   `C` (or `C` is not known yet), else the CPU.
+///   `C`, else the CPU. While `C` is not known yet (before the CPU's first
+///   sample) the soonest ready GPU takes the tile only when nothing is
+///   ahead of it, else the CPU, whose tiles give `C` its first sample: a
+///   start-up burst is not queued on one GPU.
+///
+/// A GPU is ready only once its start trial has seeded `L` and `P`, so a
+/// ready GPU without figures does not occur; were it to, it is left out.
 ///
 /// The soonest is the lowest expected finish, the first listed of equals.
 pub fn route(view: &ScheduleView<'_>, lane: GpuLane) -> Route {
@@ -152,7 +158,10 @@ pub fn route(view: &ScheduleView<'_>, lane: GpuLane) -> Route {
         (RouteMode::Forced, _, None) => Route::Gpu(first_healthy),
         (RouteMode::Auto, GpuLane::Prefetch, Some((_, gpu))) => Route::Gpu(gpu),
         (RouteMode::Auto, GpuLane::Demand, Some((finish, gpu)))
-            if view.cpu.is_none_or(|cpu| finish < cpu) =>
+            if view.cpu.map_or_else(
+                || view.gpus[gpu].ahead(lane, false) == 0,
+                |cpu| finish < cpu,
+            ) =>
         {
             Route::Gpu(gpu)
         }
@@ -162,7 +171,8 @@ pub fn route(view: &ScheduleView<'_>, lane: GpuLane) -> Route {
 
 /// At the send, after the image is assembled: whether a tile routed to
 /// `gpu` still goes there. Only an `auto` demand tile is checked again, its
-/// own reservation left out of `ahead`; an unhealthy GPU is left to the send,
+/// own reservation left out of `ahead`; with `C` unknown it stays only when
+/// nothing else is ahead (as `route` sends it); an unhealthy GPU is left to the send,
 /// which hands the tile back as a failure.
 pub fn still_sooner(view: &ScheduleView<'_>, lane: GpuLane, gpu: usize) -> bool {
     let Some(g) = view.gpus.get(gpu) else {
@@ -173,7 +183,8 @@ pub fn still_sooner(view: &ScheduleView<'_>, lane: GpuLane, gpu: usize) -> bool 
     }
     match (g.expected_finish(lane, true), view.cpu) {
         (Some(finish), Some(cpu)) => finish < cpu,
-        _ => true,
+        (_, None) => g.ahead(lane, true) == 0,
+        (None, Some(_)) => true,
     }
 }
 
@@ -318,14 +329,78 @@ mod tests {
         );
     }
 
-    #[test]
-    fn without_c_a_ready_gpu_takes_the_demand_tile() {
-        let view = ScheduleView {
+    fn no_c(gpus: &[GpuView]) -> ScheduleView<'_> {
+        ScheduleView {
             mode: RouteMode::Auto,
             cpu: None,
-            gpus: &[gpu(500, 500, 9)],
+            gpus,
+        }
+    }
+
+    /// Ruling 8: until `C` has a sample, a GPU takes a demand tile only
+    /// when nothing is ahead of it, so a start-up burst is not queued on
+    /// one GPU.
+    #[test]
+    fn without_c_an_idle_gpu_takes_the_demand_tile_and_a_busy_one_does_not() {
+        assert_eq!(
+            route(&no_c(&[gpu(500, 500, 0)]), GpuLane::Demand),
+            Route::Gpu(0)
+        );
+        assert_eq!(
+            route(&no_c(&[gpu(500, 500, 1)]), GpuLane::Demand),
+            Route::Cpu(Outcome::CpuSooner)
+        );
+        assert_eq!(
+            route(&no_c(&[gpu(500, 500, 9)]), GpuLane::Prefetch),
+            Route::Gpu(0),
+            "prefetch is unchanged"
+        );
+    }
+
+    #[test]
+    fn without_c_the_check_at_the_send_wants_nothing_else_ahead() {
+        assert!(still_sooner(&no_c(&[gpu(10, 10, 1)]), GpuLane::Demand, 0));
+        assert!(!still_sooner(&no_c(&[gpu(10, 10, 2)]), GpuLane::Demand, 0));
+    }
+
+    /// The tile's own lane reaches `expected_finish`: queued prefetch tiles
+    /// are nothing to a demand tile.
+    #[test]
+    fn the_tiles_lane_decides_what_is_ahead() {
+        let g = GpuView {
+            waiting: [0, 5],
+            ..gpu(10, 10, 0)
         };
-        assert_eq!(route(&view, GpuLane::Demand), Route::Gpu(0));
+        assert_eq!(route(&auto(30, &[g]), GpuLane::Demand), Route::Gpu(0));
+    }
+
+    /// `route` and the check at the send agree: the tile `route` sent to a
+    /// GPU stays there with only its own reservation added, and leaves when
+    /// one more tile has been routed.
+    #[test]
+    fn the_check_at_the_send_agrees_with_the_route() {
+        assert_eq!(
+            route(&auto(25, &[gpu(10, 10, 1)]), GpuLane::Demand),
+            Route::Gpu(0)
+        );
+        assert!(still_sooner(
+            &auto(25, &[gpu(10, 10, 2)]),
+            GpuLane::Demand,
+            0
+        ));
+        assert!(!still_sooner(
+            &auto(25, &[gpu(10, 10, 3)]),
+            GpuLane::Demand,
+            0
+        ));
+        assert!(
+            still_sooner(&auto(25, &[gpu(10, 10, 2)]), GpuLane::Demand, 0),
+            "20 with the reservation left out, 30 without"
+        );
+        assert!(
+            !still_sooner(&auto(30, &[gpu(10, 10, 3)]), GpuLane::Demand, 0),
+            "exactly C is not below C"
+        );
     }
 
     #[test]
