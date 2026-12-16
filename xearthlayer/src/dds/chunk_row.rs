@@ -243,6 +243,12 @@ impl ChunkRowBuild {
                 place_level6(level6, chunk_row, &scratch.levels[CHUNK_ROW_LEVELS - 1]);
             }
             rows_done += 1;
+            // A helper's finished row waits no longer than one of ours, and
+            // its error ends the build here.
+            while let Ok(message) = results.try_recv() {
+                place_helper_row(message, payload, level6.as_mut(), &shared)?;
+                rows_done += 1;
+            }
         }
         // Rows the helpers took: wait for each, copy it into place.
         // A tile whose rows are all built is complete, stopped or not.
@@ -252,20 +258,10 @@ impl ChunkRowBuild {
         drop(sender);
         while rows_done < CHUNK_ROWS {
             match results.recv() {
-                Ok(Ok(row)) => {
-                    let lengths = (0..shared.row_levels).map(|level| row_len(level, format));
-                    let slots = row_slots(payload, row.chunk_row, shared.row_levels, format);
-                    let mut from = 0;
-                    for (slot, len) in slots.into_iter().zip(lengths) {
-                        slot.copy_from_slice(&row.blocks[from..from + len]);
-                        from += len;
-                    }
-                    if let (Some(level6), Some(pixels)) = (level6.as_mut(), row.level6.as_ref()) {
-                        place_level6(level6, row.chunk_row, pixels);
-                    }
+                Ok(message) => {
+                    place_helper_row(message, payload, level6.as_mut(), &shared)?;
                     rows_done += 1;
                 }
-                Ok(Err(e)) => return Err(e),
                 Err(_) if shared.stop.is_cancelled() => return Ok(ChunkRowOutcome::Stopped),
                 Err(_) => {
                     return Err(DdsError::CompressionFailed(
@@ -356,6 +352,31 @@ impl ChunkRowHelper {
             }
         }
     }
+}
+
+/// Places one helper message: a built row goes into its slots of the file
+/// (and its level 6 into the 64 x 64 image when one is kept); a helper's
+/// error is returned.
+fn place_helper_row(
+    message: Result<HelperRow, DdsError>,
+    payload: &mut [u8],
+    level6: Option<&mut RgbaImage>,
+    shared: &Shared,
+) -> Result<(), DdsError> {
+    let row = message?;
+    let lengths: Vec<usize> = (0..shared.row_levels)
+        .map(|level| row_len(level, shared.format))
+        .collect();
+    let mut blocks = row.blocks;
+    let from = split_lengths(&mut blocks, &lengths);
+    let slots = row_slots(payload, row.chunk_row, shared.row_levels, shared.format);
+    for (slot, built) in slots.into_iter().zip(from) {
+        slot.copy_from_slice(built);
+    }
+    if let (Some(level6), Some(pixels)) = (level6, row.level6.as_ref()) {
+        place_level6(level6, row.chunk_row, pixels);
+    }
+    Ok(())
 }
 
 /// `blocks` cut into consecutive slices of `lengths`.
@@ -741,7 +762,10 @@ mod tests {
             .chunk_row_build(Arc::new(NoiseSource::new(5)), CancellationToken::new())
             .unwrap()
             .run();
-        assert!(matches!(result, Err(DdsError::CompressionFailed(_))));
+        assert_eq!(
+            result.unwrap_err(),
+            DdsError::CompressionFailed("refused (test)".into())
+        );
 
         let with_helper = DdsEncoder::new(DdsFormat::BC1)
             .with_compressor(Arc::new(FailsFirst(AtomicU32::new(0))));
@@ -749,6 +773,32 @@ mod tests {
             .chunk_row_build(Arc::new(NoiseSource::new(5)), CancellationToken::new())
             .unwrap();
         build.helper().run();
-        assert!(matches!(build.run(), Err(DdsError::CompressionFailed(_))));
+        assert_eq!(
+            build.run().unwrap_err(),
+            DdsError::CompressionFailed("refused (test)".into())
+        );
+    }
+
+    /// A helper's error ends the owner's build within one of its own rows:
+    /// the helper fails chunk row 0 and stops, the owner builds row 1, finds
+    /// the error waiting and returns it with 14 rows still to take.
+    #[test]
+    fn a_helpers_error_stops_the_owner_within_one_row() {
+        let encoder = DdsEncoder::new(DdsFormat::BC1)
+            .with_compressor(Arc::new(FailsFirst(AtomicU32::new(0))));
+        let source = Arc::new(NoiseSource::new(6));
+        let build = encoder
+            .chunk_row_build(
+                Arc::clone(&source) as Arc<dyn ChunkRowSource>,
+                CancellationToken::new(),
+            )
+            .unwrap();
+        build.helper().run();
+        assert_eq!(
+            build.run().unwrap_err(),
+            DdsError::CompressionFailed("refused (test)".into())
+        );
+        let filled: u32 = source.fill_counts().iter().sum();
+        assert_eq!(filled, 2, "the helper's row 0 and the owner's row 1");
     }
 }
