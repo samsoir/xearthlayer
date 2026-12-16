@@ -1,6 +1,6 @@
 # Compute Scheduling Design
 
-**Status**: Implemented (0.5.2)
+**Status**: Implemented (0.5.2); extended 2026-12-16 (GPU identity, frame-rate governor), being implemented
 **Created**: 2026-12-15 (approved and written into the repository)
 **Issues**: #475 (phases 3 to 5), #464 (part 2), #477 (the compute library), #484, #486, #487
 
@@ -365,6 +365,102 @@ A planned GPU that cannot be started (its device or its worker) stops a `gpu`
 run, after the GPUs already started are stopped and their workers joined;
 under `auto` it is left out with a warning.
 
+## GPU identity (extension, decided 2026-12-16)
+
+After the first implementation's review: X-Plane's GPU must never be a guess
+at one adapter, and identical GPUs are common.
+
+- **X-Plane's GPU is the set of adapters the setting could mean.** A setting
+  that selects exactly one adapter (a name no other adapter shares, a `pci:`
+  address, a keyword with one adapter of that kind) names X-Plane's GPU. A
+  keyword with several adapters of its kind, a name part that several names
+  contain, or a name several adapters share means all of them. Left empty:
+  the one discrete GPU; with no discrete GPU, the integrated GPU; with several
+  discrete GPUs, all of them; with neither, the only real adapter (a lone
+  virtual GPU is not taken unnamed). `auto`, and `integrated` or `discrete` in
+  `gpu.devices`, leave out every adapter in the set; naming one of them
+  explicitly still selects it, with #203's warning.
+- **One physical GPU, one adapter.** `gpu-detect` merges adapters that report
+  the same vendor, device and PCI address (one card seen by two Vulkan
+  drivers, such as amdvlk and RADV), keeping the first. Adapters with no PCI
+  address are kept as reported.
+- **A `pci:` selector** for `gpu.xplane_device` and `gpu.devices` entries:
+  `pci:0000:01:00.0`, the address wgpu reports (`device_pci_bus_id`, from the
+  Vulkan driver), or `pci:01:00.0` as `lspci` prints it (domain `0000`).
+  It tells identical GPUs apart. `xearthlayer diagnostics` lists each
+  adapter's address; the startup line and the Compute pane show it only to
+  tell two adapters of one name apart. A `pci:` selector that matches nothing
+  is treated as a name that matches nothing.
+- **The wizard** writes `pci:` for a GPU whose name another real adapter
+  shares, when the driver reports an address; without one it keeps leaving
+  `xplane_device` empty and says why.
+- **`xearthlayer config gpu`**: a command that lists the real GPUs (name,
+  kind, PCI address) from the `gpu-detect` check, asks which one X-Plane
+  renders with, offers the others to XEarthLayer, and saves `gpu.xplane_device`,
+  `gpu.devices` and, when GPUs are chosen, `texture.compressor = auto`, with the
+  wizard's read-back guard. Without a terminal it prints the GPUs and the
+  current settings. On macOS there is nothing to choose. It is refused while
+  `run` is active. Every hint that today says to set `gpu.xplane_device` or
+  run the wizard names this command.
+- **Migration:** 0.5.1's default `texture.gpu_device = integrated` (in almost
+  every 0.5.1 file) moves to `gpu.devices = auto`; any other value moves
+  unchanged. `config upgrade` says so and suggests `xearthlayer config gpu`.
+
+## Frame-rate governor (extension, decided 2026-12-16)
+
+Prefetch costs X-Plane frames whatever encodes the tiles: every prefetch tile
+is downloaded, decoded and assembled on the CPU, and with a GPU its level 0 is
+copied into the GPU's buffer, which on an integrated GPU competes with X-Plane
+for memory bandwidth. With the admission gate open, prefetch has cost up to
+10 fps even with every tile on the integrated GPU. A governor limits the rate
+prefetch tiles enter the prefetch lane when, and only when, the sim drops
+below 30 fps.
+
+- **Scope.** The prefetch lane, in every mode (`ispc`, `gpu`, `auto`). Demand
+  tiles, the tiles X-Plane is waiting for, are never limited. Under `gpu` and
+  `auto` prefetch already goes to the GPU whatever the expected finish, so the
+  GPU carries all the prefetch encoding it can before anything is limited.
+- **An interface.** `prefetch::governor` is a self-contained module: the trait
+  `PrefetchGovernor` (`observe(&Observation) -> Limit`, `status() ->
+  GovernorStatus`, `name()`), object safe, so a governor can be chosen at
+  startup and others brought later. An `Observation` (non-exhaustive, so
+  signals can be added) carries the time, the frame rate and whether it can be
+  trusted, and the prefetch tiles admitted since the last one. A `Limit` is
+  `Open` or a number of tiles per second. A governor sees nothing else and
+  touches nothing else.
+- **Optional, chosen in preflight.** The prefetch lane takes an optional
+  governor; without one, nothing changes from today. The `prefetch-governor`
+  preflight check, registered last, applies to `run` when prefetch is on and
+  contributes the choice (`FrameRate`, the only one in this iteration); the
+  service builds it. A frame rate that has not arrived (X-Plane not started,
+  the Web API off) is the governor's normal waiting state, not a warning.
+- **The driver** (in the module) reads the sim state every 500 ms, builds the
+  `Observation` (trusted only when the Web API is connected and X-Plane is not
+  paused, in replay or loading scenery), asks the governor and publishes the
+  `Limit` and the status. The prefetch executor admits a queued tile job only
+  with a token from a bucket refilled at the limit; cache GC jobs pass; a new
+  limit wakes the executor.
+- **`FrameRateGovernor`**, the one implementation:
+  - Its reference is the prefetch admission rate measured while open, over the
+    last 10 s before it first cuts.
+  - Below 30 fps for 2 s: halve the limit from the rate prefetch is actually
+    running at, never below 10% of the reference; again every 2 s while below.
+  - At 30 fps or more: every 10 s raise the limit by 10% of the reference;
+    reaching the reference opens it.
+  - An untrusted or missing frame rate opens it at once.
+  - Fixed constants, no settings: 30 fps, 2 s, 10 s, halving, 10% up, 10%
+    floor.
+- **Display.** When a governor is loaded, the Compute pane draws a governor
+  column beside its unit lines, from `GovernorStatus`: whether it is active
+  (reading a frame rate) and how much it limits, plus its notes, for example
+  `Governor  frame rate  waiting for X-Plane`, `active, open`, `active,
+  limiting prefetch to 25%`. It does not repeat the frame rate, which the
+  Status pane shows. The Prefetch line's state gains `Throttled (frame rate)`
+  after `Paused (demand)`.
+- **Log.** INFO when it engages, at each step down and when it opens again
+  (frame rate, limit, reference); DEBUG at each step up; the 60 s prefetch
+  sample carries its state and limit.
+
 ## Testing
 
 - Routing is a pure function, tested state by state.
@@ -377,6 +473,15 @@ under `auto` it is left out with a warning.
 - Configuration: the new values, lists of GPUs, and configurations written by
   0.5.1. The wizard's new steps. The dashboard's mapping: the units shown, a
   failed GPU's line, a GPU starting.
+- GPU identity: every shape of X-Plane's GPU (a keyword or name meaning
+  several adapters, identical names with and without PCI addresses, one card
+  seen twice, a lone virtual adapter, `pci:` with and without the domain),
+  `config gpu` through its pure functions, and the migration fold.
+- The governor: `FrameRateGovernor` tick by tick on a fake clock (engaging,
+  halving to the floor, stepping up, reopening, every untrusted case, nothing
+  while open at 30 fps or more); the executor's token bucket (tile jobs wait,
+  GC jobs pass, a new limit wakes it), without sleeps; the preflight check;
+  the governor column drawn only with a governor.
 - Flights before the PR: a scene load at EDDK and a cruise, on an iGPU (RADV,
   Mesa 26.2.4) and an RTX 5090, each with `ispc`, `gpu` and `auto`: FUSE
   p50 and p95, XEarthLayer's CPU, X-Plane's frame time, and the share of tiles
@@ -384,9 +489,12 @@ under `auto` it is left out with a warning.
 
 ## Out of scope
 
-- A rate cap on a GPU, for the CPU slowdown a shared-memory iGPU causes (#475
-  measured 30 to 40% on one iGPU and 4.7 to 12% on another): only if flights
-  show a frame-time cost.
+- A rate cap on a GPU itself: the frame-rate governor limits prefetch, the
+  work whose cost the sim feels; demand is never limited.
+- Bounding prefetch tiles parked, each with its 4096 x 4096 image, while they
+  wait for a GPU upload slot under `auto`: measured in the flights (RSS,
+  prefetch tiles per second against `ispc`) before deciding (the owner,
+  2026-12-16).
 - Decoding chunk rows straight into a GPU upload slot: it would drop the
   4096 x 4096 image on the GPU route, but a hand-back needs that image.
 - Running a build's unstarted helpers detached, so a finished tile never waits
