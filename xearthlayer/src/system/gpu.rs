@@ -162,6 +162,14 @@ pub enum GpuSelectError {
         gpu_device: String,
         available: String,
     },
+    /// Two entries of `gpu.devices` select one adapter (#487): one adapter
+    /// is one unit.
+    #[error("'{first}' and '{second}' in gpu.devices both select {adapter}: list each GPU once")]
+    SameAdapter {
+        first: String,
+        second: String,
+        adapter: String,
+    },
 }
 
 /// Backends probed when enumerating GPU adapters.
@@ -292,11 +300,7 @@ pub fn find_adapter<'a>(
         .map(|idx| &adapters[idx])
         .ok_or_else(|| GpuSelectError::NoMatch {
             gpu_device: gpu_device.to_string(),
-            available: metadata
-                .iter()
-                .map(|a| format!("  - {}", a))
-                .collect::<Vec<_>>()
-                .join("\n"),
+            available: list_adapters(&metadata),
         })
 }
 
@@ -320,6 +324,252 @@ fn select_index(adapters: &[GpuAdapter], gpu_device: &str) -> Option<usize> {
             .iter()
             .position(|a| a.name.to_lowercase().contains(&needle))
     }
+}
+
+/// The adapters as the selection errors list them, one per line.
+fn list_adapters(adapters: &[GpuAdapter]) -> String {
+    adapters
+        .iter()
+        .map(|a| format!("  - {a}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The index of the adapter `selector` names by [`find_adapter`]'s rule,
+/// which 0.5.1's `texture.gpu_device` used (#487): the first of a kind for
+/// `integrated` and `discrete`, else the first whose name contains it.
+pub fn select_adapter(adapters: &[GpuAdapter], selector: &str) -> Option<usize> {
+    select_index(adapters, selector)
+}
+
+/// `gpu.devices`' value for every GPU but X-Plane's (#487).
+pub const GPU_DEVICES_AUTO: &str = "auto";
+
+/// `gpu.devices` (#487): the GPUs XEarthLayer encodes on with
+/// `texture.compressor = gpu` or `auto`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GpuDevices {
+    /// Every GPU except the one X-Plane renders with.
+    Auto,
+    /// These selectors, in order: `integrated`, `discrete`, or part of an
+    /// adapter's name.
+    List(Vec<String>),
+}
+
+/// Parses `gpu.devices`: `auto` alone, or comma-separated selectors, each
+/// trimmed.
+///
+/// # Errors
+///
+/// No entry, an empty entry, `auto` inside a list, or one entry twice,
+/// ignoring case.
+pub fn parse_gpu_devices(value: &str) -> Result<GpuDevices, String> {
+    if value.trim().eq_ignore_ascii_case(GPU_DEVICES_AUTO) {
+        return Ok(GpuDevices::Auto);
+    }
+    if value.trim().is_empty() {
+        return Err("must be auto or name at least one GPU".to_string());
+    }
+    let mut entries: Vec<String> = Vec::new();
+    for entry in value.split(',').map(str::trim) {
+        if entry.is_empty() {
+            return Err("has an empty entry: separate GPUs with one comma".to_string());
+        }
+        if entry.eq_ignore_ascii_case(GPU_DEVICES_AUTO) {
+            return Err("auto stands alone: it means every GPU but X-Plane's".to_string());
+        }
+        if entries.iter().any(|e| e.eq_ignore_ascii_case(entry)) {
+            return Err(format!("names '{entry}' twice"));
+        }
+        entries.push(entry.to_string());
+    }
+    Ok(GpuDevices::List(entries))
+}
+
+/// The GPU X-Plane renders with (#487), which XEarthLayer leaves alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XplaneGpu {
+    /// This adapter: named by `gpu.xplane_device`, or `assumed` (the one
+    /// discrete GPU, or the integrated GPU when there is no discrete one).
+    Known { index: usize, assumed: bool },
+    /// No `gpu.xplane_device` and several discrete GPUs: any of them may be
+    /// X-Plane's.
+    OneOfTheDiscrete,
+    /// None it could be: no GPU but software rasterisers.
+    NotFound,
+}
+
+impl XplaneGpu {
+    /// Whether adapter `index` is, or may be, X-Plane's.
+    pub fn may_be(self, adapters: &[GpuAdapter], index: usize) -> bool {
+        match self {
+            Self::Known { index: xplane, .. } => xplane == index,
+            Self::OneOfTheDiscrete => adapters
+                .get(index)
+                .is_some_and(|a| a.kind == GpuKind::Discrete),
+            Self::NotFound => false,
+        }
+    }
+
+    /// The GPU `texture.compressor = gpu` encodes on when `gpu.devices`
+    /// leaves no other: X-Plane's, or the first discrete GPU when it may be
+    /// any of them (0.5.1's `discrete`).
+    pub fn fallback(self, adapters: &[GpuAdapter]) -> Option<usize> {
+        match self {
+            Self::Known { index, .. } => Some(index),
+            Self::OneOfTheDiscrete => adapters.iter().position(|a| a.kind == GpuKind::Discrete),
+            Self::NotFound => None,
+        }
+    }
+
+    /// X-Plane's GPU for the startup line.
+    pub fn describe(self, adapters: &[GpuAdapter]) -> String {
+        match self {
+            Self::Known { index, assumed } => {
+                let name = adapters[index].short_name();
+                if assumed {
+                    format!("{name} (assumed)")
+                } else {
+                    name
+                }
+            }
+            Self::OneOfTheDiscrete => {
+                "one of the discrete GPUs (gpu.xplane_device not set)".to_string()
+            }
+            Self::NotFound => "no GPU found".to_string(),
+        }
+    }
+}
+
+/// Whether an adapter of `kind` renders or encodes: anything but a software
+/// rasteriser posing as a GPU.
+fn is_real_gpu(kind: GpuKind) -> bool {
+    !matches!(kind, GpuKind::Cpu)
+}
+
+/// The GPU X-Plane renders with (#487): the adapter `xplane_device` names
+/// by [`find_adapter`]'s rule; left empty, or naming no GPU (the policy
+/// warns), the one discrete GPU, or the integrated GPU when there is no
+/// discrete one. Assuming rather than knowing nothing keeps `auto` off the
+/// GPU most likely to be X-Plane's.
+pub fn xplane_gpu(adapters: &[GpuAdapter], xplane_device: &str) -> XplaneGpu {
+    let setting = xplane_device.trim();
+    if let Some(index) = (!setting.is_empty())
+        .then(|| select_index(adapters, setting))
+        .flatten()
+    {
+        return XplaneGpu::Known {
+            index,
+            assumed: false,
+        };
+    }
+    let discrete: Vec<usize> = adapters
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.kind == GpuKind::Discrete)
+        .map(|(i, _)| i)
+        .collect();
+    match discrete.as_slice() {
+        [index] => XplaneGpu::Known {
+            index: *index,
+            assumed: true,
+        },
+        [] => adapters
+            .iter()
+            .position(|a| a.kind == GpuKind::Integrated)
+            .map_or(XplaneGpu::NotFound, |index| XplaneGpu::Known {
+                index,
+                assumed: true,
+            }),
+        _ => XplaneGpu::OneOfTheDiscrete,
+    }
+}
+
+/// The GPUs `gpu.devices` selects (#487).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GpuResolution {
+    /// Indices into the adapters: in the list's order, or the adapters'
+    /// for `auto`.
+    pub found: Vec<usize>,
+    /// Entries that match no GPU: a name no adapter contains, or a kind no
+    /// adapter has.
+    pub missing: Vec<String>,
+    /// `integrated` or `discrete` entries whose only GPU of that kind is,
+    /// or may be, X-Plane's.
+    pub skipped: Vec<String>,
+}
+
+impl GpuResolution {
+    /// The error `texture.compressor = gpu` stops on when an entry matches
+    /// no GPU, listing the adapters there are; `None` when every one did.
+    pub fn missing_error(&self, adapters: &[GpuAdapter]) -> Option<GpuSelectError> {
+        (!self.missing.is_empty()).then(|| GpuSelectError::NoMatch {
+            gpu_device: self.missing.join("', '"),
+            available: list_adapters(adapters),
+        })
+    }
+}
+
+/// The kind `integrated` or `discrete` names, else `None` (a name).
+fn keyword_kind(selector: &str) -> Option<GpuKind> {
+    match selector.to_lowercase().as_str() {
+        "integrated" => Some(GpuKind::Integrated),
+        "discrete" => Some(GpuKind::Discrete),
+        _ => None,
+    }
+}
+
+/// The GPUs `devices` selects on `adapters`, X-Plane's being `xplane`
+/// (#487). `auto` is every GPU that is not, and may not be, X-Plane's,
+/// never a software rasteriser. In a list a name selects the first adapter
+/// whose name contains it, X-Plane's included (the policy warns), and
+/// `integrated` or `discrete` the first GPU of that kind that is not, and
+/// may not be, X-Plane's.
+///
+/// # Errors
+///
+/// Two entries that select one adapter.
+pub fn resolve_gpus(
+    adapters: &[GpuAdapter],
+    devices: &GpuDevices,
+    xplane: XplaneGpu,
+) -> Result<GpuResolution, GpuSelectError> {
+    let usable = |i: usize| is_real_gpu(adapters[i].kind) && !xplane.may_be(adapters, i);
+    let mut resolution = GpuResolution::default();
+    let entries = match devices {
+        GpuDevices::Auto => {
+            resolution.found = (0..adapters.len()).filter(|&i| usable(i)).collect();
+            return Ok(resolution);
+        }
+        GpuDevices::List(entries) => entries,
+    };
+    let mut chosen: Vec<(usize, &str)> = Vec::new();
+    for selector in entries {
+        let kind = keyword_kind(selector);
+        let index = match kind {
+            Some(kind) => (0..adapters.len()).find(|&i| adapters[i].kind == kind && usable(i)),
+            None => select_index(adapters, selector),
+        };
+        let Some(index) = index else {
+            let only_x_planes = kind.is_some_and(|k| adapters.iter().any(|a| a.kind == k));
+            if only_x_planes {
+                resolution.skipped.push(selector.clone());
+            } else {
+                resolution.missing.push(selector.clone());
+            }
+            continue;
+        };
+        if let Some((_, first)) = chosen.iter().find(|(i, _)| *i == index) {
+            return Err(GpuSelectError::SameAdapter {
+                first: (*first).to_string(),
+                second: selector.clone(),
+                adapter: adapters[index].name.clone(),
+            });
+        }
+        chosen.push((index, selector));
+        resolution.found.push(index);
+    }
+    Ok(resolution)
 }
 
 fn gpu_kind_from(device_type: wgpu::DeviceType) -> GpuKind {
@@ -565,5 +815,223 @@ mod tests {
         assert_eq!(GpuKind::Virtual.display(), "Virtual");
         assert_eq!(GpuKind::Cpu.display(), "Software fallback");
         assert_eq!(GpuKind::Other.display(), "Other");
+    }
+
+    fn list(entries: &[&str]) -> GpuDevices {
+        GpuDevices::List(entries.iter().map(|e| e.to_string()).collect())
+    }
+
+    #[test]
+    fn gpu_devices_is_auto_or_a_list_of_selectors() {
+        assert_eq!(parse_gpu_devices("auto").unwrap(), GpuDevices::Auto);
+        assert_eq!(parse_gpu_devices(" AUTO ").unwrap(), GpuDevices::Auto);
+        assert_eq!(
+            parse_gpu_devices("integrated").unwrap(),
+            list(&["integrated"])
+        );
+        assert_eq!(
+            parse_gpu_devices(" integrated , RTX 5090 ").unwrap(),
+            list(&["integrated", "RTX 5090"])
+        );
+    }
+
+    /// No entry, an empty entry, `auto` inside a list, or an entry twice:
+    /// none is a set of GPUs the user meant (#487).
+    #[test]
+    fn gpu_devices_refuses_what_is_no_set_of_gpus() {
+        for value in [
+            "",
+            "   ",
+            "integrated,,discrete",
+            "integrated,",
+            ",discrete",
+            "auto, integrated",
+        ] {
+            assert!(parse_gpu_devices(value).is_err(), "{value:?}");
+        }
+        let twice = parse_gpu_devices("Radeon, radeon").unwrap_err();
+        assert!(twice.contains("twice"), "{twice}");
+    }
+
+    fn igpu_and_dgpu() -> Vec<GpuAdapter> {
+        vec![
+            adapter("AMD Radeon 890M", GpuKind::Integrated),
+            adapter("NVIDIA GeForce RTX 5070", GpuKind::Discrete),
+        ]
+    }
+
+    /// The setting names X-Plane's GPU; left empty, or naming no GPU (a
+    /// card replaced since), the one discrete GPU is assumed, else the
+    /// integrated GPU; with several discrete GPUs it cannot be told (#487).
+    #[test]
+    fn x_planes_gpu_is_the_setting_or_the_assumption() {
+        let host = igpu_and_dgpu();
+        assert_eq!(
+            xplane_gpu(&host, "Radeon"),
+            XplaneGpu::Known {
+                index: 0,
+                assumed: false
+            }
+        );
+        assert_eq!(
+            xplane_gpu(&host, "Tesla"),
+            XplaneGpu::Known {
+                index: 1,
+                assumed: true
+            },
+            "a setting that names no GPU falls back on the assumption"
+        );
+        assert_eq!(
+            xplane_gpu(&host, ""),
+            XplaneGpu::Known {
+                index: 1,
+                assumed: true
+            }
+        );
+        let igpu_only = [adapter("AMD Radeon 780M", GpuKind::Integrated)];
+        assert_eq!(
+            xplane_gpu(&igpu_only, " "),
+            XplaneGpu::Known {
+                index: 0,
+                assumed: true
+            }
+        );
+        let two_discrete = [
+            adapter("NVIDIA GeForce RTX 5090", GpuKind::Discrete),
+            adapter("AMD Radeon Graphics", GpuKind::Integrated),
+            adapter("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+        ];
+        let unknown = xplane_gpu(&two_discrete, "");
+        assert_eq!(unknown, XplaneGpu::OneOfTheDiscrete);
+        assert!(unknown.may_be(&two_discrete, 0) && unknown.may_be(&two_discrete, 2));
+        assert!(!unknown.may_be(&two_discrete, 1));
+        assert_eq!(unknown.fallback(&two_discrete), Some(0));
+        assert_eq!(
+            xplane_gpu(&[adapter("llvmpipe", GpuKind::Cpu)], ""),
+            XplaneGpu::NotFound
+        );
+        assert_eq!(xplane_gpu(&[], ""), XplaneGpu::NotFound);
+        assert_eq!(
+            XplaneGpu::Known {
+                index: 1,
+                assumed: true
+            }
+            .describe(&host),
+            "NVIDIA GeForce RTX 5070 (assumed)"
+        );
+        assert_eq!(
+            XplaneGpu::Known {
+                index: 0,
+                assumed: false
+            }
+            .describe(&host),
+            "AMD Radeon 890M"
+        );
+    }
+
+    /// `auto` is every GPU but X-Plane's, never a software rasteriser, and
+    /// none of the discrete GPUs when X-Plane's cannot be told.
+    #[test]
+    fn auto_selects_every_gpu_but_x_planes() {
+        let host = igpu_and_dgpu();
+        let x = xplane_gpu(&host, "");
+        assert_eq!(
+            resolve_gpus(&host, &GpuDevices::Auto, x).unwrap().found,
+            vec![0]
+        );
+        let named = xplane_gpu(&host, "Radeon");
+        assert_eq!(
+            resolve_gpus(&host, &GpuDevices::Auto, named).unwrap().found,
+            vec![1]
+        );
+        let mut with_llvmpipe = host.clone();
+        with_llvmpipe.push(adapter("llvmpipe (LLVM 17)", GpuKind::Cpu));
+        assert_eq!(
+            resolve_gpus(&with_llvmpipe, &GpuDevices::Auto, x)
+                .unwrap()
+                .found,
+            vec![0]
+        );
+        let two_discrete = [
+            adapter("NVIDIA GeForce RTX 5090", GpuKind::Discrete),
+            adapter("AMD Radeon Graphics", GpuKind::Integrated),
+            adapter("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+        ];
+        let unknown = xplane_gpu(&two_discrete, "");
+        assert_eq!(
+            resolve_gpus(&two_discrete, &GpuDevices::Auto, unknown)
+                .unwrap()
+                .found,
+            vec![1]
+        );
+        let told = xplane_gpu(&two_discrete, "RTX 5090");
+        assert_eq!(
+            resolve_gpus(&two_discrete, &GpuDevices::Auto, told)
+                .unwrap()
+                .found,
+            vec![1, 2]
+        );
+    }
+
+    /// In a list, `integrated` and `discrete` never match X-Plane's GPU, a
+    /// name may, and a name that matches nothing is missing (#487).
+    #[test]
+    fn a_list_selects_by_name_and_by_kind_but_never_x_planes_by_kind() {
+        let host = igpu_and_dgpu();
+        let x = xplane_gpu(&host, "");
+        let both = resolve_gpus(&host, &list(&["discrete", "integrated"]), x).unwrap();
+        assert_eq!(both.found, vec![0]);
+        assert_eq!(
+            both.skipped,
+            vec!["discrete"],
+            "only X-Plane's GPU is discrete"
+        );
+        let named = resolve_gpus(&host, &list(&["RTX 5070", "Tesla"]), x).unwrap();
+        assert_eq!(named.found, vec![1], "a name may select X-Plane's GPU");
+        assert_eq!(named.missing, vec!["Tesla"]);
+        let text = named
+            .missing_error(&host)
+            .expect("Tesla matched nothing")
+            .to_string();
+        assert!(
+            text.contains("Tesla") && text.contains("RTX 5070"),
+            "{text}"
+        );
+        let lone = [adapter("NVIDIA GeForce RTX 4070", GpuKind::Discrete)];
+        let none_integrated =
+            resolve_gpus(&lone, &list(&["integrated"]), xplane_gpu(&lone, "")).unwrap();
+        assert_eq!(
+            none_integrated.missing,
+            vec!["integrated"],
+            "no GPU of that kind at all"
+        );
+        assert!(GpuResolution::default().missing_error(&host).is_none());
+    }
+
+    /// One adapter is one unit: two entries that select it are refused,
+    /// naming both and the adapter.
+    #[test]
+    fn two_entries_of_one_adapter_are_refused() {
+        let host = igpu_and_dgpu();
+        let x = xplane_gpu(&host, "");
+        let error = resolve_gpus(&host, &list(&["RTX", "NVIDIA"]), x).unwrap_err();
+        assert!(
+            matches!(error, GpuSelectError::SameAdapter { .. }),
+            "{error:?}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains("'RTX'") && text.contains("'NVIDIA'") && text.contains("RTX 5070"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn select_adapter_is_find_adapters_rule() {
+        let host = igpu_and_dgpu();
+        assert_eq!(select_adapter(&host, "discrete"), Some(1));
+        assert_eq!(select_adapter(&host, "integrated"), Some(0));
+        assert_eq!(select_adapter(&host, "rtx"), Some(1));
+        assert_eq!(select_adapter(&host, "Tesla"), None);
     }
 }
