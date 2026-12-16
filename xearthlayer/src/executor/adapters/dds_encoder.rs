@@ -195,6 +195,65 @@ mod tests {
         );
     }
 
+    /// How long a rendezvous fill waits for a second thread. It exists so a
+    /// build whose helpers never run fails the thread count instead of
+    /// hanging the suite; a build that works never waits near it.
+    const RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Fills like `NoiseSource`, but each fill waits until two distinct
+    /// threads have entered `fill`, so the owner alone cannot get past its
+    /// first row.
+    struct Rendezvous {
+        inner: NoiseSource,
+        threads: std::sync::Mutex<std::collections::HashSet<std::thread::ThreadId>>,
+        arrived: std::sync::Condvar,
+    }
+
+    impl ChunkRowSource for Rendezvous {
+        fn fill(&self, chunk_row: u32, pixels: &mut [u8]) {
+            let mut seen = self.threads.lock().unwrap();
+            seen.insert(std::thread::current().id());
+            self.arrived.notify_all();
+            let _ = self
+                .arrived
+                .wait_timeout_while(seen, RENDEZVOUS_TIMEOUT, |seen| seen.len() < 2)
+                .unwrap();
+            self.inner.fill(chunk_row, pixels);
+        }
+    }
+
+    /// The owner and the helpers are driven together: with four lent
+    /// permits, more than one thread fills chunk rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tiles_helpers_build_its_chunk_rows_beside_the_owner() {
+        let encoder = Arc::new(DdsEncoder::new(DdsFormat::BC1));
+        let pools = ResourcePools::new(ResourcePoolConfig::new(1, 1, 8));
+        let permits = (0..4)
+            .map(|_| pools.try_acquire(ResourceType::CPU).unwrap())
+            .collect();
+        let source = Arc::new(Rendezvous {
+            inner: NoiseSource::new(463),
+            threads: Default::default(),
+            arrived: Default::default(),
+        });
+        let tile = TileBuild {
+            source: source.clone(),
+            helpers: permits,
+            stop: CancellationToken::new(),
+        };
+        let tile = encoder
+            .encode_tile(tile, &CancellationToken::new(), &TokioExecutor::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            source.threads.lock().unwrap().len() >= 2,
+            "only one thread filled chunk rows"
+        );
+        assert_same_bytes(&tile.dds, &whole_image(&encoder, 463));
+        assert_eq!(pools.in_flight(ResourceType::CPU), 0);
+    }
+
     #[tokio::test]
     async fn a_stopped_build_is_an_encode_error() {
         let encoder = Arc::new(DdsEncoder::new(DdsFormat::BC1));
