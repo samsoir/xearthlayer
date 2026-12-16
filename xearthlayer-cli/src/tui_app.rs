@@ -189,11 +189,13 @@ pub fn run_tui(config: TuiAppConfig) -> Result<CancellationToken, CliError> {
         dashboard = dashboard.with_runtime_health(runtime_health);
     }
 
-    // The GPU encoder's health, read every tick: a GPU that fails during
-    // the session turns the encoder line amber (#420).
     let encoder_backend = orchestrator.encoder_backend();
-    if let Some(EncoderBackend::Gpu { health, .. }) = &encoder_backend {
-        dashboard = dashboard.with_gpu_health(health.clone());
+    // The first GPU's health, read every tick: a GPU that fails during the
+    // session turns the encoder line amber (#420).
+    if let Some(EncoderBackend::Scheduled { gpus, .. }) = &encoder_backend {
+        if let Some(first) = gpus.first() {
+            dashboard = dashboard.with_gpu_health(first.health.clone());
+        }
     }
 
     // The imagery hosts' protocol, read every tick: the Provider line shows

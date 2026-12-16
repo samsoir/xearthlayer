@@ -25,7 +25,7 @@
 //! [`GpuEncoderChannel`] then answers [`ChainOutcome::Returned`] and
 //! `DdsEncoder` encodes the image with its fallback compressor (ISPC). The
 //! health turns Failed, for the rest of the session, on a panic the loop
-//! catches, on a lost device (the callback `create_gpu_resources` registers)
+//! catches, on a lost device (the callback `create_gpu_device` registers)
 //! and on [`MISSES_BEFORE_FAILED`] tiles in a row that missed: past their
 //! [`TILE_DEADLINE`], or failed in time, as every tile does on a destroyed
 //! device ([`HangRule`]). Then the worker hands its whole queue back, both

@@ -88,16 +88,11 @@ impl From<&EncoderBackend> for EncoderStatus {
         match backend {
             EncoderBackend::Software => Self::Software,
             EncoderBackend::Ispc => Self::Ispc,
-            EncoderBackend::Gpu {
-                adapter,
-                warning: Some(_),
-                ..
-            } => Self::GpuSharedWithSim(adapter.clone()),
-            EncoderBackend::Gpu {
-                adapter,
-                warning: None,
-                ..
-            } => Self::Gpu(adapter.clone()),
+            EncoderBackend::Scheduled { gpus, .. } => match gpus.first() {
+                Some(gpu) if gpu.warning.is_some() => Self::GpuSharedWithSim(gpu.adapter.clone()),
+                Some(gpu) => Self::Gpu(gpu.adapter.clone()),
+                None => Self::Ispc,
+            },
         }
     }
 }
@@ -445,10 +440,14 @@ mod tests {
             EncoderStatus::from(&EncoderBackend::Ispc),
             EncoderStatus::Ispc
         );
-        let gpu = |warning: Option<&str>| EncoderBackend::Gpu {
-            adapter: radeon(),
-            warning: warning.map(str::to_string),
-            health: SharedGpuHealth::new(),
+        let gpu = |warning: Option<&str>| EncoderBackend::Scheduled {
+            mode: xearthlayer::system::CompressorKind::Gpu,
+            gpus: vec![xearthlayer::service::GpuUnitInfo {
+                adapter: radeon(),
+                warning: warning.map(str::to_string),
+                health: SharedGpuHealth::new(),
+            }],
+            note: None,
         };
         assert_eq!(
             EncoderStatus::from(&gpu(None)),

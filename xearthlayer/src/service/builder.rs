@@ -64,6 +64,17 @@ pub async fn create_async_provider(
     })
 }
 
+/// One GPU unit the service started (#475), for display.
+#[derive(Debug, Clone)]
+pub struct GpuUnitInfo {
+    pub adapter: crate::system::GpuAdapter,
+    /// The encoder policy's warning when this GPU is the one X-Plane
+    /// renders with (#203).
+    pub warning: Option<String>,
+    /// Read every tick by the dashboard (#420).
+    pub health: crate::dds::gpu_health::SharedGpuHealth,
+}
+
 /// The texture encoder the service built: what it selected, for display.
 #[derive(Debug, Clone)]
 pub enum EncoderBackend {
@@ -71,35 +82,33 @@ pub enum EncoderBackend {
     Software,
     /// The ISPC SIMD encoder on the CPU.
     Ispc,
-    /// The GPU pipeline worker, with ISPC as its fallback (#420).
-    Gpu {
-        /// The GPU the encoder selected.
-        adapter: crate::system::GpuAdapter,
-        /// The encoder policy's warning when the GPU is the one X-Plane
-        /// renders with (#203).
-        warning: Option<String>,
-        /// Read every tick by the dashboard (#420).
-        health: crate::dds::gpu_health::SharedGpuHealth,
+    /// `gpu` or `auto` (#475): the compute scheduler over the CPU (ISPC)
+    /// and the GPUs started this session.
+    Scheduled {
+        /// `Gpu` or `Auto`.
+        mode: crate::system::CompressorKind,
+        /// The GPUs started, in the plan's order (`gpu.devices`).
+        gpus: Vec<GpuUnitInfo>,
+        /// Why `auto` encodes on the CPU alone, when it does.
+        note: Option<String>,
     },
 }
 
-/// Result of [`create_encoder`], including the optional GPU worker handle.
+/// Result of [`create_encoder`].
 pub struct EncoderComponents {
     /// The demand lane's texture encoder (and the service's, for sizes).
     pub encoder: Arc<DdsEncoder>,
-    /// The prefetch lane's texture encoder (#421). With a CPU backend it is
-    /// [`encoder`](Self::encoder) itself; with the GPU it sends on the
-    /// prefetch channel, which the worker reads only while the demand
-    /// channel is empty.
+    /// The prefetch lane's texture encoder: the same scheduler, its own
+    /// lane (#421, #475).
     pub prefetch_encoder: Arc<DdsEncoder>,
     /// What was built, for display.
     pub backend: EncoderBackend,
-    /// The GPU worker to stop at shutdown; `Some` exactly when `backend` is
-    /// `Gpu`. Stop it
+    /// One worker per GPU unit, in the plan's order; stop each at shutdown
     /// ([`GpuWorkerHandle::stop`](crate::dds::gpu_channel::GpuWorkerHandle::stop))
-    /// so the GPU's resources are released: the channels stay open while
-    /// anything holds an encoder, so the worker does not end by itself.
-    pub gpu_worker: Option<crate::dds::gpu_channel::GpuWorkerHandle>,
+    /// so the GPUs' resources are released.
+    pub gpu_workers: Vec<crate::dds::gpu_channel::GpuWorkerHandle>,
+    /// The scheduler both lanes' encoders route through (#475).
+    pub scheduler: Arc<crate::dds::compute::Scheduler>,
 }
 
 /// The prefetch lane's GPU channel capacity (#421): its CPU pool, as no
@@ -110,21 +119,23 @@ fn prefetch_gpu_capacity(config: &ServiceConfig) -> usize {
         .cpu
 }
 
-/// The demand and prefetch lanes' encoders on the two GPU channels (#421),
-/// each with ISPC as the fallback for the images the GPU hands back. Named,
-/// not left to the encoder's default: the WARN and the Status pane say a
-/// failed GPU's tiles are encoded on ISPC (#420).
-pub(crate) fn gpu_lane_encoders(
-    channels: crate::dds::gpu_channel::GpuEncoderChannels,
+/// Both lanes' encoders on one scheduler (#475), `cpu` the CPU unit's
+/// compressor: ISPC whenever a GPU may hand a tile back, so a failed GPU's
+/// tiles are ISPC's bytes (#420).
+pub(crate) fn lane_encoders(
+    cpu: Arc<dyn crate::dds::ImageCompressor>,
+    scheduler: &Arc<crate::dds::compute::Scheduler>,
     format: crate::dds::DdsFormat,
 ) -> (Arc<DdsEncoder>, Arc<DdsEncoder>) {
-    let on = |channel: crate::dds::gpu_channel::GpuEncoderChannel| {
+    use crate::dds::gpu_channel::GpuLane;
+    let on = |lane| {
         Arc::new(
             DdsEncoder::new(format)
-                .with_mipmap_compressor(Arc::new(channel), Arc::new(crate::dds::IspcCompressor)),
+                .with_compressor(Arc::clone(&cpu))
+                .with_scheduler(Arc::clone(scheduler), lane),
         )
     };
-    (on(channels.demand), on(channels.prefetch))
+    (on(GpuLane::Demand), on(GpuLane::Prefetch))
 }
 
 /// Create texture encoder from configuration.
@@ -134,14 +145,12 @@ pub(crate) fn gpu_lane_encoders(
 /// - `"software"` — Pure-Rust fallback
 /// - `"gpu"` — GPU compute via wgpu
 ///
-/// The GPU path runs the choice past the [`EncoderPolicy`] with the
-/// adapters its own enumeration produced, so a host whose only GPU is the
-/// one X-Plane renders with gets its contention warning without a second
-/// enumeration (#203).
+/// The GPU path builds the units the `gpu-selection` preflight check
+/// planned on the adapters `gpu-detect` found, both carried by `config`
+/// (#475): nothing is enumerated or selected here.
 pub fn create_encoder(config: &ServiceConfig) -> Result<EncoderComponents, ServiceError> {
-    use crate::dds::gpu_channel::GpuLane;
     use crate::dds::{IspcCompressor, SoftwareCompressor};
-    use crate::system::{CompressorKind, DefaultEncoderPolicy, EncoderPolicy};
+    use crate::system::CompressorKind;
 
     // Before anything else, the GPU device in particular: an unsupported
     // format fails at startup rather than once per tile (#395).
@@ -158,77 +167,159 @@ pub fn create_encoder(config: &ServiceConfig) -> Result<EncoderComponents, Servi
         ))
     })?;
 
-    let cpu_components = |compressor: Arc<dyn crate::dds::ImageCompressor>,
-                          backend: EncoderBackend| {
-        let encoder =
-            Arc::new(DdsEncoder::new(config.texture().format()).with_compressor(compressor));
+    let format = config.texture().format();
+    let cpu_only = |compressor: Arc<dyn crate::dds::ImageCompressor>, backend| {
+        let scheduler = Arc::new(crate::dds::compute::Scheduler::cpu_only());
+        let (encoder, prefetch_encoder) = lane_encoders(compressor, &scheduler, format);
         EncoderComponents {
-            // Both lanes encode on their own CPU pools: one encoder.
-            prefetch_encoder: Arc::clone(&encoder),
             encoder,
+            prefetch_encoder,
             backend,
-            gpu_worker: None,
+            gpu_workers: Vec::new(),
+            scheduler,
         }
     };
 
     match kind {
-        CompressorKind::Gpu => {
-            use crate::dds::gpu_channel::create_gpu_encoder_channels;
-
-            let shutdown_token = tokio_util::sync::CancellationToken::new();
-            let (channels, worker_handle, selection) = create_gpu_encoder_channels(
-                config.texture().gpu_device(),
-                prefetch_gpu_capacity(config),
-                shutdown_token.clone(),
-                crate::dds::Bc1Kernel::default(),
-            )
-            .map_err(|e| ServiceError::ConfigError(format!("GPU compressor: {e}")))?;
-
-            let decision = DefaultEncoderPolicy.select(&selection.host, Some(CompressorKind::Gpu));
-            if let Some(warning) = &decision.warning {
-                tracing::warn!(adapter = %selection.adapter, "{warning}");
-            }
-
-            // The per-minute `GPU encode sample` line of each lane, ended
-            // with the worker by the shutdown token or when its channel is
-            // dropped (#419, #421).
-            for (lane, channel) in [
-                (GpuLane::Demand, &channels.demand),
-                (GpuLane::Prefetch, &channels.prefetch),
-            ] {
-                crate::dds::gpu_stats::start_sample_log(
-                    lane,
-                    Arc::downgrade(channel.stats()),
-                    channel.health().clone(),
-                    shutdown_token.clone(),
-                );
-            }
-            let gpu_health = channels.demand.health().clone();
-
-            tracing::info!("GPU pipeline encoder created with dedicated worker");
-
-            let (encoder, prefetch_encoder) =
-                gpu_lane_encoders(channels, config.texture().format());
-            Ok(EncoderComponents {
-                encoder,
-                prefetch_encoder,
-                backend: EncoderBackend::Gpu {
-                    adapter: selection.adapter,
-                    warning: decision.warning,
-                    health: gpu_health,
-                },
-                gpu_worker: Some(worker_handle),
-            })
-        }
-        CompressorKind::Software => Ok(cpu_components(
+        CompressorKind::Gpu => scheduled_components(config, kind),
+        CompressorKind::Software => Ok(cpu_only(
             Arc::new(SoftwareCompressor),
             EncoderBackend::Software,
         )),
-        CompressorKind::Ispc => Ok(cpu_components(
-            Arc::new(IspcCompressor),
-            EncoderBackend::Ispc,
-        )),
+        CompressorKind::Ispc => Ok(cpu_only(Arc::new(IspcCompressor), EncoderBackend::Ispc)),
     }
+}
+
+/// `gpu` (#475, #487): one unit per GPU the `gpu-selection` preflight check
+/// planned, on the adapters `gpu-detect` found, each with its own device,
+/// worker, channels, upload slots (#486) and start trial, under one
+/// scheduler. Nothing is enumerated or selected here, and nothing of the
+/// plan is logged again: the check reported its warnings and logged the
+/// startup line.
+fn scheduled_components(
+    config: &ServiceConfig,
+    kind: crate::system::CompressorKind,
+) -> Result<EncoderComponents, ServiceError> {
+    use crate::dds::calibration::{StartTrial, TrialTile};
+    use crate::dds::compute::{GpuUnit, RouteMode, Scheduler};
+    use crate::dds::gpu_channel::{
+        start_gpu_unit, DemandChannel, GpuLane, GpuWorkerHandle, UnitSpec, WgpuTileProcessor,
+    };
+    use crate::dds::gpu_health::SharedGpuHealth;
+    use crate::dds::{Bc1Kernel, IspcCompressor, TILE_PIXELS};
+    use crate::system::{CompressorKind, GpuAdapter, GpuInventory, PlannedGpu};
+
+    let missing = |value: &str, check: &str| {
+        ServiceError::ConfigError(format!(
+            "texture.compressor = {kind} needs {value}, which the {check} preflight check \
+             contributes: it did not run"
+        ))
+    };
+    let plan = config
+        .gpu_plan()
+        .ok_or_else(|| missing("the GPU plan", "gpu-selection"))?;
+    // The detected adapters open the planned GPUs, and are needed only then.
+    let inventory = match config.gpu_inventory() {
+        Some(inventory) => inventory.clone(),
+        None if plan.gpus.is_empty() => GpuInventory::default(),
+        None => return Err(missing("the detected GPUs", "gpu-detect")),
+    };
+    let (mode, demand) = match kind {
+        CompressorKind::Gpu => (RouteMode::Forced, DemandChannel::FORCED),
+        _ => (RouteMode::Auto, DemandChannel::SCHEDULED),
+    };
+
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    // The units started so far stop if a later one stops the startup.
+    let stop_on_error = shutdown.clone().drop_guard();
+    let tile = TrialTile::new(TILE_PIXELS);
+    // `planned` opened and started as unit `place`, or why it could not be.
+    let start = |place: usize,
+                 planned: &PlannedGpu,
+                 adapter: &GpuAdapter|
+     -> Result<(GpuUnit, GpuWorkerHandle, GpuUnitInfo), String> {
+        let handle = inventory
+            .handle(planned.index)
+            .ok_or("no wgpu adapter to open: the inventory only describes it")?;
+        let health = SharedGpuHealth::new();
+        let (device, queue) =
+            crate::dds::create_gpu_device(handle, &health).map_err(|e| e.to_string())?;
+        let processor = WgpuTileProcessor::new(device, queue, Bc1Kernel::default())
+            .with_upload_slots(TILE_PIXELS, health.clone());
+        let spec = UnitSpec::new(
+            place,
+            adapter.clone(),
+            demand,
+            prefetch_gpu_capacity(config),
+        )
+        .with_trial(StartTrial::new(tile.clone()));
+        let (unit, worker) = start_gpu_unit(processor, spec, shutdown.clone(), health.clone())
+            .map_err(|e| format!("GPU worker thread: {e}"))?;
+        // Each lane's per-minute `GPU encode sample` line, ended with the
+        // worker by the shutdown token (#419, #421).
+        for lane in GpuLane::ALL {
+            crate::dds::gpu_stats::start_sample_log(
+                lane,
+                Arc::downgrade(unit.channel(lane).stats()),
+                health.clone(),
+                shutdown.clone(),
+            );
+        }
+        let info = GpuUnitInfo {
+            adapter: adapter.clone(),
+            warning: planned.warning.clone(),
+            health,
+        };
+        Ok((unit, worker, info))
+    };
+
+    let (mut units, mut workers, mut infos) = (Vec::new(), Vec::new(), Vec::new());
+    for planned in &plan.gpus {
+        let adapter = inventory
+            .adapters()
+            .get(planned.index)
+            .cloned()
+            .ok_or_else(|| {
+                ServiceError::ConfigError(format!(
+                    "the GPU plan names adapter {}, which the detected GPUs do not hold",
+                    planned.index
+                ))
+            })?;
+        // Its place among the units started: the scheduler's index.
+        let place = units.len();
+        let (unit, worker, info) = start(place, planned, &adapter).map_err(|error| {
+            ServiceError::ConfigError(format!(
+                "GPU compressor: {adapter} could not be started: {error}"
+            ))
+        })?;
+        tracing::info!(
+            unit = place + 1,
+            adapter = %adapter,
+            "GPU unit started; its start trial runs before its first tile"
+        );
+        units.push(unit);
+        workers.push(worker);
+        infos.push(info);
+    }
+    stop_on_error.disarm();
+
+    let scheduler = Arc::new(Scheduler::new(mode, units));
+    let (encoder, prefetch_encoder) = lane_encoders(
+        Arc::new(IspcCompressor),
+        &scheduler,
+        config.texture().format(),
+    );
+    Ok(EncoderComponents {
+        encoder,
+        prefetch_encoder,
+        backend: EncoderBackend::Scheduled {
+            mode: kind,
+            gpus: infos,
+            note: plan.note.clone(),
+        },
+        gpu_workers: workers,
+        scheduler,
+    })
 }
 
 #[cfg(test)]
@@ -237,13 +328,59 @@ mod tests {
     use crate::config::TextureConfig;
     use crate::dds::DdsFormat;
 
+    /// A PC with an integrated and a discrete GPU, described only (no
+    /// adapter can be opened), and `kind`'s plan on it with `gpu.devices`
+    /// set to `devices`: what the preflight checks contribute on such a
+    /// host.
+    fn described_gpus(
+        kind: crate::system::CompressorKind,
+        devices: &str,
+    ) -> (crate::system::GpuInventory, crate::system::UnitPlan) {
+        use crate::system::{plan_gpus, GpuAdapter, GpuInventory, GpuKind, HardwareProfile};
+        let gpu = |name: &str, gpu_kind| GpuAdapter {
+            name: name.to_string(),
+            kind: gpu_kind,
+            backend: "vulkan".to_string(),
+        };
+        let hw = HardwareProfile::new(vec![
+            gpu("AMD Radeon 780M", GpuKind::Integrated),
+            gpu("NVIDIA GeForce RTX 4070", GpuKind::Discrete),
+        ]);
+        let plan = plan_gpus(&hw, kind, "", devices, false).unwrap();
+        (GpuInventory::described(hw), plan)
+    }
+
+    /// `compressor` on this host's GPUs, detected and planned as the
+    /// `gpu-detect` and `gpu-selection` checks do with the default GPU
+    /// settings; `None` when that plan is refused (no GPU for `gpu`).
+    fn detected_config(compressor: &str) -> Option<ServiceConfig> {
+        use crate::system::{plan_gpus, CompressorKind, GpuInventory};
+        let kind = CompressorKind::parse(compressor)?;
+        let inventory = GpuInventory::detect();
+        let plan = plan_gpus(
+            inventory.profile(),
+            kind,
+            "",
+            "auto",
+            cfg!(target_os = "macos"),
+        )
+        .ok()?;
+        Some(
+            ServiceConfig::builder()
+                .texture(TextureConfig::default().with_compressor(compressor.to_string()))
+                .gpu_inventory(Some(inventory))
+                .gpu_plan(Some(plan))
+                .build(),
+        )
+    }
+
     #[test]
     fn test_create_encoder_default_is_ispc() {
         let config = ServiceConfig::default();
         let components = create_encoder(&config).unwrap();
         assert_eq!(components.encoder.format(), DdsFormat::BC1);
         assert!(
-            matches!(components.backend, EncoderBackend::Ispc) && components.gpu_worker.is_none()
+            matches!(components.backend, EncoderBackend::Ispc) && components.gpu_workers.is_empty()
         );
     }
 
@@ -287,41 +424,41 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_encoder_gpu_compiles() {
-        // Verify the GPU code path compiles and handles missing GPU gracefully.
-        // On CI without GPU, this returns an error — that's fine.
-        // Needs a Tokio runtime because GpuEncoderChannel spawns a worker task.
-        let config = ServiceConfig::builder()
-            .texture(TextureConfig::default().with_compressor("gpu".to_string()))
-            .build();
-        let result = create_encoder(&config);
-        match result {
+        // This host's GPUs, as preflight detects and plans them. A host
+        // with no GPU has no plan for `gpu`, and nothing to build.
+        let Some(config) = detected_config("gpu") else {
+            return;
+        };
+        let plan = config.gpu_plan().cloned().expect("planned");
+        match create_encoder(&config) {
             Ok(components) => {
-                assert!(components.encoder.has_gpu());
-                assert!(components.gpu_worker.is_some());
-                let EncoderBackend::Gpu {
-                    adapter,
-                    warning,
-                    health,
-                } = &components.backend
-                else {
-                    panic!("a GPU encoder reports the Gpu backend");
+                let EncoderBackend::Scheduled { mode, gpus, note } = &components.backend else {
+                    panic!("a GPU encoder reports the scheduled backend");
                 };
-                // The dashboard names the adapter the worker actually chose.
-                assert!(!adapter.name.is_empty());
-                assert!(!health.is_failed(), "a new GPU is healthy");
-                // The WARN and the Status pane say a failed GPU falls back
-                // to ISPC: the encoder must name it.
+                assert_eq!(*mode, crate::system::CompressorKind::Gpu);
+                assert!(note.is_none());
+                assert_eq!(gpus.len(), plan.gpus.len(), "one unit per planned GPU");
+                assert_eq!(components.gpu_workers.len(), gpus.len());
+                assert_eq!(components.scheduler.gpus().len(), gpus.len());
+                assert_eq!(
+                    components.scheduler.mode(),
+                    crate::dds::compute::RouteMode::Forced
+                );
                 let debug = format!("{:?}", components.encoder);
                 assert!(debug.contains(r#"cpu: "ispc""#), "{debug}");
-                // The policy's verdict must match the host: a lone GPU is the
-                // one X-Plane renders with and warns, two or more do not (#203).
-                let host = crate::system::HardwareProfile::new(crate::system::enumerate_gpus());
-                assert_eq!(
-                    warning.is_some(),
-                    host.shares_render_gpu(),
-                    "warning {warning:?} on host {host:?}"
-                );
+                // Each unit is its planned GPU, with the plan's #203 warning.
+                let inventory = config.gpu_inventory().expect("detected");
+                for (gpu, planned) in gpus.iter().zip(&plan.gpus) {
+                    assert!(!gpu.health.is_failed(), "a new GPU is healthy");
+                    assert_eq!(gpu.adapter, inventory.adapters()[planned.index]);
+                    assert_eq!(gpu.warning, planned.warning);
+                }
+                let mut workers = components.gpu_workers;
+                for worker in &mut workers {
+                    let _ = worker.stop(std::time::Duration::from_secs(30)).await;
+                }
             }
+            // A GPU the driver lists but cannot open.
             Err(e) => assert!(
                 e.to_string().contains("GPU"),
                 "error should mention GPU, got: {e}"
@@ -335,23 +472,20 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires GPU hardware
     async fn test_gpu_worker_handle_completes_on_encoder_drop() {
-        let config = ServiceConfig::builder()
-            .texture(TextureConfig::default().with_compressor("gpu".to_string()))
-            .build();
-
+        let Some(config) = detected_config("gpu") else {
+            return; // No GPU available
+        };
         let components = match create_encoder(&config) {
             Ok(c) => c,
             Err(_) => return, // No GPU available
         };
-
-        let mut worker_handle = components
-            .gpu_worker
-            .expect("GPU compressor should return a worker handle");
-
-        // Drop both lanes' encoders: this drops both GpuEncoderChannels
-        // (senders), closing the channels and causing the worker to exit.
+        let mut workers = components.gpu_workers;
+        // Drop both lanes' encoders and the scheduler, which holds the
+        // units' channels too: the channels close and the worker exits.
         drop(components.encoder);
         drop(components.prefetch_encoder);
+        drop(components.scheduler);
+        let mut worker_handle = workers.remove(0);
 
         // The worker must end. The bound is a guard against a hang, not a
         // measurement: dropping the device can take seconds on a discrete
@@ -363,20 +497,78 @@ mod tests {
         assert!(ended.is_ok(), "GPU worker should not panic during shutdown");
     }
 
-    /// With a CPU encoder both lanes encode on their own CPU pools, so they
-    /// share one encoder (#421).
+    /// Every compressor gives each lane its own encoder on one scheduler,
+    /// so the CPU's tiles are counted by lane (#475); with `ispc` and
+    /// `software` the scheduler has no GPU.
     #[test]
-    fn a_cpu_encoder_is_shared_by_both_lanes() {
+    fn each_lane_has_its_own_encoder_on_one_scheduler() {
         for compressor in ["software", "ispc"] {
             let config = ServiceConfig::builder()
                 .texture(TextureConfig::default().with_compressor(compressor.to_string()))
                 .build();
             let components = create_encoder(&config).unwrap();
-            assert!(
-                Arc::ptr_eq(&components.encoder, &components.prefetch_encoder),
+            let (demand, demand_lane) = components.encoder.scheduled().expect("scheduled");
+            let (prefetch, prefetch_lane) =
+                components.prefetch_encoder.scheduled().expect("scheduled");
+            assert!(Arc::ptr_eq(demand, prefetch) && Arc::ptr_eq(demand, &components.scheduler));
+            assert_eq!(
+                (demand_lane, prefetch_lane),
+                (
+                    crate::dds::gpu_channel::GpuLane::Demand,
+                    crate::dds::gpu_channel::GpuLane::Prefetch
+                ),
                 "{compressor}"
             );
+            assert!(components.scheduler.gpus().is_empty());
+            assert!(components.gpu_workers.is_empty());
         }
+    }
+
+    /// `gpu` without the values preflight contributes is refused, naming
+    /// the value and the check that owes it (#475): the builder never
+    /// enumerates or selects in their place.
+    #[test]
+    fn gpu_without_the_preflight_values_is_refused_naming_them() {
+        let gpu = || {
+            ServiceConfig::builder()
+                .texture(TextureConfig::default().with_compressor("gpu".to_string()))
+        };
+        let error = create_encoder(&gpu().build()).err().expect("no plan");
+        assert!(error.to_string().contains("gpu-selection"), "{error}");
+        let (_, plan) = described_gpus(crate::system::CompressorKind::Gpu, "auto");
+        let error = create_encoder(&gpu().gpu_plan(Some(plan)).build())
+            .err()
+            .expect("no detected GPUs");
+        assert!(error.to_string().contains("gpu-detect"), "{error}");
+    }
+
+    /// A planned GPU that cannot be started stops a `gpu` startup, naming
+    /// it and why (#475). The inventory only describes its adapters, so
+    /// opening one fails on any host. The plan's warnings (the `discrete`
+    /// entry skipped, #203's warning on X-Plane's GPU, which `gpu` falls
+    /// back on) were the `gpu-selection` check's to report: the builder
+    /// logs none of them.
+    #[test]
+    fn gpu_stops_when_a_planned_gpu_cannot_be_started() {
+        use crate::dds::gpu_health::tests::{capture, warnings};
+        let (inventory, plan) = described_gpus(crate::system::CompressorKind::Gpu, "discrete");
+        assert_eq!(
+            plan.all_warnings().len(),
+            2,
+            "a plan with warnings to not log"
+        );
+        let config = ServiceConfig::builder()
+            .texture(TextureConfig::default().with_compressor("gpu".to_string()))
+            .gpu_inventory(Some(inventory))
+            .gpu_plan(Some(plan))
+            .build();
+        let (result, events) = capture(|| create_encoder(&config));
+        let error = result.err().expect("refused");
+        assert!(
+            error.to_string().contains("NVIDIA GeForce RTX 4070"),
+            "{error}"
+        );
+        assert!(warnings(&events).is_empty(), "{events:?}");
     }
 
     /// The prefetch lane's GPU channel holds its CPU pool's worth of
@@ -400,7 +592,7 @@ mod tests {
         let config = ServiceConfig::default(); // defaults to ispc
         let components = create_encoder(&config).unwrap();
         assert!(
-            components.gpu_worker.is_none(),
+            components.gpu_workers.is_empty(),
             "ISPC compressor should not have a GPU worker handle"
         );
         assert!(matches!(components.backend, EncoderBackend::Ispc));

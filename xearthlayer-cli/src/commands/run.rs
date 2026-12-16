@@ -103,9 +103,8 @@ pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
     // texture size — a truncated chain makes X-Plane clamp sampling and band
     // sloped terrain at grazing angles.
     // BC1 is the only format XEarthLayer encodes (#395).
-    let texture_config = TextureConfig::new(DdsFormat::BC1)
-        .with_compressor(config.texture.compressor.clone())
-        .with_gpu_device(config.texture.gpu_device.clone());
+    let texture_config =
+        TextureConfig::new(DdsFormat::BC1).with_compressor(config.texture.compressor.clone());
     let dds_format = texture_config.format();
 
     // Check if we'll use TUI (need to know before creating services)

@@ -78,10 +78,9 @@ pub struct XEarthLayerService {
     memory_cache_bridge: Option<Arc<MemoryCacheBridge>>,
     /// What the encoder selected, for display.
     encoder_backend: crate::service::EncoderBackend,
-    /// The GPU pipeline worker (present exactly when the backend is `Gpu`),
-    /// stopped at shutdown so the GPU's resources are released cleanly
-    /// (#423).
-    gpu_worker: Option<crate::dds::gpu_channel::GpuWorkerHandle>,
+    /// One worker per GPU unit (#475), stopped at shutdown so the GPUs'
+    /// resources are released cleanly (#423).
+    gpu_workers: Vec<crate::dds::gpu_channel::GpuWorkerHandle>,
     /// Which protocol the imagery hosts speak (HTTP/2, 0.5.2), read by the
     /// dashboard's Provider line.
     imagery_protocol: crate::provider::ProtocolReader,
@@ -175,7 +174,7 @@ impl XEarthLayerService {
         let dds_encoder = encoder_components.encoder;
         let prefetch_encoder = encoder_components.prefetch_encoder;
         let encoder_backend = encoder_components.backend;
-        let gpu_worker = encoder_components.gpu_worker;
+        let gpu_workers = encoder_components.gpu_workers;
 
         // 6. Create XEarthLayer runtime with cache bridges
         // Clone metrics_client before passing to RuntimeBuilder (we need it for GC daemon)
@@ -294,7 +293,7 @@ impl XEarthLayerService {
             memory_cache_bridge: Some(cache_layer.memory_bridge()),
             cache_layer: Some(cache_layer),
             encoder_backend,
-            gpu_worker,
+            gpu_workers,
             imagery_protocol,
         })
     }
@@ -740,9 +739,10 @@ fn log_gpu_worker_end(ended: Option<std::thread::Result<()>>) {
 
 impl Drop for XEarthLayerService {
     fn drop(&mut self) {
-        // Stop the GPU worker and wait for it: its thread is not the
-        // runtime's, so nothing else ends it while an encoder is alive.
-        if let Some(mut handle) = self.gpu_worker.take() {
+        // Stop the GPU workers and wait for each: their threads are not the
+        // runtime's, so nothing else ends them while an encoder is alive.
+        // They share one shutdown token, so they stop together.
+        for mut handle in self.gpu_workers.drain(..) {
             log_gpu_worker_end(handle.stop_blocking(GPU_WORKER_STOP));
         }
     }

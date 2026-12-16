@@ -455,23 +455,44 @@ mod tests {
         assert!(Arc::ptr_eq(&demand, &encoder) && Arc::ptr_eq(&prefetch, &own));
     }
 
-    /// The wiring test of #421: with the GPU encoder, the demand factory's
-    /// encoder sends on the demand channel and the prefetch factory's on
-    /// the prefetch channel, from the service's lane encoders through the
-    /// factories the runtime is built with.
+    /// The wiring test of #421 and #475: each lane's factory encodes
+    /// through the scheduler on its own lane, so a tile routed to the GPU
+    /// reaches that GPU's channel of the lane, from the service's lane
+    /// encoders through the factories the runtime is built with.
     #[tokio::test]
     async fn each_lane_factory_encodes_on_its_own_gpu_channel() {
-        use crate::dds::gpu_channel::{gpu_lanes, GpuEncodeReply, GpuTileTiming};
+        use crate::dds::compute::{GpuUnit, GpuUnitLoad, RouteMode, Scheduler};
+        use crate::dds::gpu_channel::{gpu_lanes, DemandChannel, GpuEncodeReply, GpuTileTiming};
         use crate::dds::gpu_health::SharedGpuHealth;
-        use crate::executor::TextureEncoderAsync;
+        use crate::executor::{TextureEncoderAsync, TileBuild};
+        use tokio_util::sync::CancellationToken;
 
         let (channels, mut queues) = gpu_lanes(
-            crate::dds::gpu_channel::DemandChannel::SCHEDULED,
+            DemandChannel::SCHEDULED,
             4,
             SharedGpuHealth::new(),
-            tokio_util::sync::CancellationToken::new(),
+            CancellationToken::new(),
         );
-        let encoders = crate::service::builder::gpu_lane_encoders(channels, DdsFormat::BC1);
+        let unit = GpuUnit {
+            index: 0,
+            adapter: crate::system::GpuAdapter {
+                name: "Test GPU".to_string(),
+                kind: crate::system::GpuKind::Integrated,
+                backend: "vulkan".to_string(),
+            },
+            channels,
+            load: Arc::new(GpuUnitLoad::new()),
+        };
+        unit.load.latency.seed(Duration::from_millis(1));
+        unit.load.period.seed(Duration::from_millis(1));
+        unit.load.mark_ready();
+        let scheduler = Arc::new(Scheduler::new(RouteMode::Auto, vec![unit]));
+        scheduler.cpu().compress.seed(Duration::from_secs(1));
+        let encoders = crate::service::builder::lane_encoders(
+            Arc::new(crate::dds::IspcCompressor),
+            &scheduler,
+            DdsFormat::BC1,
+        );
         let temp_dir = tempfile::tempdir().unwrap();
         let config = crate::service::ServiceConfig::builder()
             .cache_directory(temp_dir.path().join("cache"))
@@ -493,20 +514,23 @@ mod tests {
         );
 
         for (factory, lane) in [(&demand, "demand"), (&prefetch, "prefetch")] {
-            // The production path: the job's awaited encode (#422).
             let encoder = Arc::clone(factory.encoder());
             let caller = tokio::spawn(async move {
-                let cancel = tokio_util::sync::CancellationToken::new();
+                let tile = TileBuild {
+                    source: Arc::new(crate::dds::chunk_row::test_sources::NoiseSource::new(1)),
+                    helpers: Vec::new(),
+                    stop: CancellationToken::new(),
+                };
                 encoder
-                    .encode(image::RgbaImage::new(4, 4), &cancel, &TokioExecutor::new())
+                    .encode_tile(tile, &CancellationToken::new(), &TokioExecutor::new())
                     .await
-                    .expect("no blocking work")
+                    .expect("no blocking failure")
             });
             let (ours, other) = match lane {
                 "demand" => (&mut queues.demand, &mut queues.prefetch),
                 _ => (&mut queues.prefetch, &mut queues.demand),
             };
-            let request = tokio::time::timeout(Duration::from_secs(5), ours.recv())
+            let request = tokio::time::timeout(Duration::from_secs(30), ours.recv())
                 .await
                 .unwrap_or_else(|_| panic!("the {lane} encoder sent on the {lane} channel"))
                 .unwrap();
@@ -514,16 +538,15 @@ mod tests {
                 other.try_recv().is_err(),
                 "{lane}: nothing on the other lane"
             );
-            // The worker's answer: the file it was sent, filled in place.
             let _ = request.response.send(GpuEncodeReply::Processed {
                 result: Ok(request.output),
                 timing: GpuTileTiming::default(),
             });
-            let dds = caller.await.unwrap().expect("the reply is the tile");
-            let levels = crate::dds::layout::full_chain_levels(4, 4);
+            let tile = caller.await.unwrap().expect("the reply is the tile");
+            let levels = crate::dds::layout::full_chain_levels(4096, 4096);
             assert_eq!(
-                dds.len(),
-                crate::dds::layout::file_len(4, 4, levels, DdsFormat::BC1),
+                tile.dds.len(),
+                crate::dds::layout::file_len(4096, 4096, levels, DdsFormat::BC1),
                 "{lane}"
             );
         }
