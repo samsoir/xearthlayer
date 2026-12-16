@@ -141,11 +141,12 @@ pub(crate) fn lane_encoders(
 /// Create texture encoder from configuration.
 ///
 /// The backend is `texture.compressor`, parsed as a [`CompressorKind`]:
-/// - `"ispc"` — SIMD-optimized via Intel ISPC (default)
-/// - `"software"` — Pure-Rust fallback
-/// - `"gpu"` — GPU compute via wgpu
+/// - `"ispc"`: SIMD-optimized via Intel ISPC (default)
+/// - `"software"`: pure-Rust fallback
+/// - `"gpu"`: every tile to a GPU, via wgpu
+/// - `"auto"`: each tile to the CPU or a GPU, whichever finishes it first
 ///
-/// The GPU path builds the units the `gpu-selection` preflight check
+/// The GPU paths build the units the `gpu-selection` preflight check
 /// planned on the adapters `gpu-detect` found, both carried by `config`
 /// (#475): nothing is enumerated or selected here.
 pub fn create_encoder(config: &ServiceConfig) -> Result<EncoderComponents, ServiceError> {
@@ -162,7 +163,7 @@ pub fn create_encoder(config: &ServiceConfig) -> Result<EncoderComponents, Servi
 
     let kind = CompressorKind::parse(config.texture().compressor()).ok_or_else(|| {
         ServiceError::ConfigError(format!(
-            "Unknown texture compressor '{}'. Valid options: software, ispc, gpu",
+            "Unknown texture compressor '{}'. Valid options: software, ispc, gpu, auto",
             config.texture().compressor()
         ))
     })?;
@@ -181,7 +182,7 @@ pub fn create_encoder(config: &ServiceConfig) -> Result<EncoderComponents, Servi
     };
 
     match kind {
-        CompressorKind::Gpu => scheduled_components(config, kind),
+        CompressorKind::Gpu | CompressorKind::Auto => scheduled_components(config, kind),
         CompressorKind::Software => Ok(cpu_only(
             Arc::new(SoftwareCompressor),
             EncoderBackend::Software,
@@ -190,18 +191,20 @@ pub fn create_encoder(config: &ServiceConfig) -> Result<EncoderComponents, Servi
     }
 }
 
-/// `gpu` (#475, #487): one unit per GPU the `gpu-selection` preflight check
-/// planned, on the adapters `gpu-detect` found, each with its own device,
-/// worker, channels, upload slots (#486) and start trial, under one
-/// scheduler. Nothing is enumerated or selected here, and nothing of the
-/// plan is logged again: the check reported its warnings and logged the
-/// startup line.
+/// `gpu` and `auto` (#475, #487): one unit per GPU the `gpu-selection`
+/// preflight check planned, on the adapters `gpu-detect` found, each with
+/// its own device, worker, channels, upload slots (#486) and start trial,
+/// under one scheduler; with `auto` and a GPU, the CPU's own trial on a
+/// thread of its own. Nothing is enumerated or selected here, and nothing
+/// of the plan is logged again: the check reported its warnings and logged
+/// the startup line. A GPU that cannot be started stops `gpu`; `auto`
+/// leaves it out, warned, and carries on.
 fn scheduled_components(
     config: &ServiceConfig,
     kind: crate::system::CompressorKind,
 ) -> Result<EncoderComponents, ServiceError> {
     use crate::dds::calibration::TrialTile;
-    use crate::dds::compute::Scheduler;
+    use crate::dds::compute::{RouteMode, Scheduler};
     use crate::dds::gpu_channel::WgpuTileProcessor;
     use crate::dds::{Bc1Kernel, IspcCompressor, TILE_PIXELS};
     use crate::system::GpuInventory;
@@ -221,14 +224,15 @@ fn scheduled_components(
         None if plan.gpus.is_empty() => GpuInventory::default(),
         None => return Err(missing("the detected GPUs", "gpu-detect")),
     };
-    let (mode, demand) = routing_of(kind);
+    let (mode, _) = routing_of(kind);
+    let tile = TrialTile::new(TILE_PIXELS);
 
     let started = start_units(
         plan,
         inventory.adapters(),
-        demand,
+        kind,
         prefetch_gpu_capacity(config),
-        Some(&TrialTile::new(TILE_PIXELS)),
+        Some(&tile),
         |planned, health| {
             let handle = inventory
                 .handle(planned.index)
@@ -240,7 +244,11 @@ fn scheduled_components(
         },
     )?;
 
+    let note = cpu_alone_note(kind, plan, started.units.len());
     let scheduler = Arc::new(Scheduler::new(mode, started.units));
+    if mode == RouteMode::Auto && !scheduler.gpus().is_empty() {
+        start_cpu_trial(&scheduler, tile);
+    }
     let (encoder, prefetch_encoder) = lane_encoders(
         Arc::new(IspcCompressor),
         &scheduler,
@@ -252,7 +260,7 @@ fn scheduled_components(
         backend: EncoderBackend::Scheduled {
             mode: kind,
             gpus: started.infos,
-            note: plan.note.clone(),
+            note,
         },
         gpu_workers: started.workers,
         scheduler,
@@ -274,6 +282,65 @@ fn routing_of(
         crate::system::CompressorKind::Gpu => (RouteMode::Forced, DemandChannel::FORCED),
         _ => (RouteMode::Auto, DemandChannel::SCHEDULED),
     }
+}
+
+/// Why `kind` encodes on the CPU alone, when it does (#475, #487): the
+/// plan's reason, or, under `auto`, every planned GPU left out (`started`
+/// is how many units were started).
+fn cpu_alone_note(
+    kind: crate::system::CompressorKind,
+    plan: &crate::system::UnitPlan,
+    started: usize,
+) -> Option<String> {
+    plan.note.clone().or_else(|| {
+        (kind == crate::system::CompressorKind::Auto && started == 0 && !plan.gpus.is_empty()).then(
+            || {
+                "texture.compressor = auto could start none of its GPUs: encoding on the CPU"
+                    .to_string()
+            },
+        )
+    })
+}
+
+/// Seeds the CPU's `C` with one ISPC thread's time for the trial tile
+/// (#475), on a thread of its own so the mount never waits for it. Until
+/// it is seeded a GPU takes a demand tile only when nothing is ahead of
+/// it, and the CPU's own tiles give `C` its first figure.
+fn start_cpu_trial(
+    scheduler: &Arc<crate::dds::compute::Scheduler>,
+    tile: crate::dds::calibration::TrialTile,
+) {
+    use crate::dds::calibration::{cpu_trial, TRIAL_RUNS};
+    let scheduler = Arc::clone(scheduler);
+    let started = std::thread::Builder::new()
+        .name("xel-cpu-trial".to_string())
+        .spawn(move || {
+            let took = cpu_trial(tile.image(), TRIAL_RUNS);
+            seed_cpu_figure(scheduler.cpu(), took);
+        });
+    if let Err(e) = started {
+        tracing::warn!(
+            error = %e,
+            "CPU start trial not started: the CPU's figure comes from its first tiles"
+        );
+    }
+}
+
+/// The CPU trial's median `took` as `cpu`'s first `C`, logged; a zero is a
+/// trial that timed nothing (every run failed), which seeds nothing and is
+/// warned about instead.
+fn seed_cpu_figure(cpu: &crate::dds::compute::CpuUnitLoad, took: std::time::Duration) {
+    if took.is_zero() {
+        tracing::warn!(
+            "CPU start trial timed nothing: the CPU's figure comes from its first tiles"
+        );
+        return;
+    }
+    cpu.compress.seed(took);
+    tracing::info!(
+        median_ms = (took.as_secs_f64() * 1e5).round() / 100.0,
+        "CPU start trial: one ISPC thread"
+    );
 }
 
 /// How long a GPU worker is waited for after it is stopped, at shutdown and
@@ -313,14 +380,15 @@ struct StartedUnits {
 
 /// Starts one unit per GPU of `plan` (#475), each at its place among the
 /// units started, on the processor `open` makes for it with the unit's own
-/// health, with `trial`'s start trial when given. A GPU that cannot be
-/// started stops the startup with an error naming it and why; the units
-/// already started are stopped and their workers joined first
-/// ([`stop_gpu_worker`]).
+/// health and `kind`'s demand channel ([`routing_of`]), with `trial`'s
+/// start trial when given. A GPU that cannot be started stops `gpu` with
+/// an error naming it and why, the units already started stopped and
+/// their workers joined first ([`stop_gpu_worker`]); `auto` leaves it out
+/// with a WARN naming it and the error, and starts the others.
 fn start_units<P: crate::dds::gpu_channel::PipelinedProcessor + 'static>(
     plan: &crate::system::UnitPlan,
     adapters: &[crate::system::GpuAdapter],
-    demand: crate::dds::gpu_channel::DemandChannel,
+    kind: crate::system::CompressorKind,
     prefetch_capacity: usize,
     trial: Option<&crate::dds::calibration::TrialTile>,
     mut open: impl FnMut(
@@ -332,6 +400,7 @@ fn start_units<P: crate::dds::gpu_channel::PipelinedProcessor + 'static>(
     use crate::dds::gpu_channel::{start_gpu_unit, GpuLane, UnitSpec};
     use crate::dds::gpu_health::SharedGpuHealth;
 
+    let (_, demand) = routing_of(kind);
     let shutdown = tokio_util::sync::CancellationToken::new();
     let mut started = StartedUnits::default();
     // A GPU that cannot be started: the units started so far are stopped
@@ -365,6 +434,16 @@ fn start_units<P: crate::dds::gpu_channel::PipelinedProcessor + 'static>(
         });
         let (unit, worker) = match opened {
             Ok(opened) => opened,
+            // `auto` carries on with the other units, the CPU when none is
+            // left (#475).
+            Err(error) if kind == crate::system::CompressorKind::Auto => {
+                tracing::warn!(
+                    adapter = %adapter,
+                    error = %error,
+                    "GPU left out: it could not be started; auto carries on without it"
+                );
+                continue;
+            }
             Err(error) => {
                 let error = ServiceError::ConfigError(format!(
                     "GPU compressor: {adapter} could not be started: {error}"
@@ -475,7 +554,7 @@ mod tests {
     /// error names the format whether or not this host has a GPU.
     #[tokio::test]
     async fn test_create_encoder_rejects_unsupported_format() {
-        for compressor in ["software", "ispc", "gpu"] {
+        for compressor in ["software", "ispc", "gpu", "auto"] {
             let config = ServiceConfig::builder()
                 .texture(TextureConfig::new(DdsFormat::BC3).with_compressor(compressor.to_string()))
                 .build();
@@ -540,6 +619,43 @@ mod tests {
                 e.to_string().contains("GPU"),
                 "error should mention GPU, got: {e}"
             ),
+        }
+    }
+
+    /// `auto` on this host's GPUs, as preflight detects and plans them:
+    /// the scheduled backend in `Auto` mode, one unit per planned GPU that
+    /// started, and with a GPU the CPU's trial seeds `C` on its own thread.
+    #[tokio::test]
+    #[ignore = "needs a GPU"]
+    async fn test_create_encoder_auto_on_this_host() {
+        let config = detected_config("auto").expect("auto always plans");
+        let plan = config.gpu_plan().cloned().expect("planned");
+        let components = create_encoder(&config).expect("auto carries on");
+        let EncoderBackend::Scheduled { mode, gpus, note } = &components.backend else {
+            panic!("auto reports the scheduled backend");
+        };
+        assert_eq!(*mode, crate::system::CompressorKind::Auto);
+        assert_eq!(
+            components.scheduler.mode(),
+            crate::dds::compute::RouteMode::Auto
+        );
+        assert!(gpus.len() <= plan.gpus.len());
+        assert_eq!(components.gpu_workers.len(), gpus.len());
+        assert_eq!(components.scheduler.gpus().len(), gpus.len());
+        assert_eq!(note.is_some(), gpus.is_empty(), "{note:?}");
+        if !gpus.is_empty() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while components.scheduler.cpu().compress.get().is_none() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the CPU trial seeds C"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+        let mut workers = components.gpu_workers;
+        for worker in &mut workers {
+            let _ = worker.stop(std::time::Duration::from_secs(30)).await;
         }
     }
 
@@ -687,7 +803,7 @@ mod tests {
         let result = start_units(
             &plan,
             inventory.adapters(),
-            crate::dds::gpu_channel::DemandChannel::FORCED,
+            crate::system::CompressorKind::Gpu,
             4,
             None,
             |planned, _health| match planned.index {
@@ -705,6 +821,213 @@ mod tests {
         assert!(
             dropped.load(Ordering::SeqCst),
             "the first unit's worker ended and was joined before the error"
+        );
+    }
+
+    /// `auto` whose plan has no GPU (here `gpu.devices` matched none)
+    /// encodes on the CPU, starts no worker, needs no detected GPUs and
+    /// says why (#487).
+    #[tokio::test]
+    async fn auto_with_no_gpu_of_its_own_encodes_on_the_cpu() {
+        let (_, plan) = described_gpus(crate::system::CompressorKind::Auto, "no such GPU 7f3e");
+        assert!(plan.gpus.is_empty());
+        let config = ServiceConfig::builder()
+            .texture(TextureConfig::default().with_compressor("auto".to_string()))
+            .gpu_plan(Some(plan))
+            .build();
+        let components = create_encoder(&config).unwrap();
+        let EncoderBackend::Scheduled { mode, gpus, note } = &components.backend else {
+            panic!("auto reports the scheduled backend");
+        };
+        assert_eq!(*mode, crate::system::CompressorKind::Auto);
+        assert!(gpus.is_empty() && components.gpu_workers.is_empty());
+        assert!(components.scheduler.gpus().is_empty());
+        assert_eq!(
+            components.scheduler.mode(),
+            crate::dds::compute::RouteMode::Auto
+        );
+        let note = note.as_deref().expect("says why");
+        assert!(note.contains("CPU"), "{note}");
+    }
+
+    /// Under `auto` a planned GPU that cannot be started is left out with
+    /// one warning naming it and the error, and the startup carries on with
+    /// the other units: here none, so the CPU alone, saying why (#475). The
+    /// plan's own warning (the `Tesla` entry that matches nothing) was the
+    /// `gpu-selection` check's to report, not the builder's.
+    #[test]
+    fn auto_leaves_out_a_gpu_that_cannot_be_started() {
+        use crate::dds::gpu_health::tests::{capture, warnings};
+        let (inventory, plan) =
+            described_gpus(crate::system::CompressorKind::Auto, "Tesla, integrated");
+        assert_eq!(plan.gpus.len(), 1);
+        let config = ServiceConfig::builder()
+            .texture(TextureConfig::default().with_compressor("auto".to_string()))
+            .gpu_inventory(Some(inventory))
+            .gpu_plan(Some(plan))
+            .build();
+        let (components, events) = capture(|| create_encoder(&config).expect("auto carries on"));
+        let EncoderBackend::Scheduled { gpus, note, .. } = &components.backend else {
+            panic!("auto reports the scheduled backend");
+        };
+        assert!(gpus.is_empty() && components.gpu_workers.is_empty());
+        assert!(components.scheduler.gpus().is_empty());
+        assert!(
+            note.as_deref().is_some_and(|n| n.contains("CPU")),
+            "{note:?}"
+        );
+        let warned = warnings(&events);
+        assert_eq!(warned.len(), 1, "{events:?}");
+        assert!(
+            warned[0]
+                .fields
+                .get("adapter")
+                .is_some_and(|a| a.contains("AMD Radeon 780M")),
+            "{:?}",
+            warned[0]
+        );
+        assert!(warned[0].fields.contains_key("error"), "{:?}", warned[0]);
+    }
+
+    /// Both GPUs of the described PC planned, for the seam tests.
+    fn both_gpus_planned() -> (crate::system::GpuInventory, crate::system::UnitPlan) {
+        let (inventory, mut plan) = described_gpus(crate::system::CompressorKind::Auto, "auto");
+        plan.gpus = (0..2)
+            .map(|index| crate::system::PlannedGpu {
+                index,
+                warning: None,
+            })
+            .collect();
+        (inventory, plan)
+    }
+
+    /// Under `auto` the first GPU failing to start leaves it out, warned
+    /// once with its name and the error, and the second is started in its
+    /// place, the scheduler's first GPU (#475); no error.
+    #[tokio::test]
+    async fn auto_starts_the_other_gpus_when_one_cannot_start() {
+        use crate::dds::gpu_health::tests::{capture, warnings};
+        use crate::dds::gpu_upload::test_slots::SlottedProcessor;
+
+        let (inventory, plan) = both_gpus_planned();
+        let mut second = Some(SlottedProcessor::new());
+        let (result, events) = capture(|| {
+            start_units(
+                &plan,
+                inventory.adapters(),
+                crate::system::CompressorKind::Auto,
+                4,
+                None,
+                |planned, _health| match planned.index {
+                    0 => Err("test: the device cannot be opened".to_string()),
+                    _ => Ok(second.take().expect("opened once")),
+                },
+            )
+        });
+        let mut started = result.expect("auto carries on");
+        assert_eq!(started.units.len(), 1);
+        assert_eq!(
+            started.units[0].index, 0,
+            "its place among the units started"
+        );
+        assert_eq!(started.units[0].adapter.name, "NVIDIA GeForce RTX 4070");
+        assert_eq!(started.infos.len(), 1);
+        let warned = warnings(&events);
+        assert_eq!(warned.len(), 1, "{events:?}");
+        assert!(
+            warned[0]
+                .fields
+                .get("adapter")
+                .is_some_and(|a| a.contains("AMD Radeon 780M")),
+            "{:?}",
+            warned[0]
+        );
+        assert!(
+            warned[0]
+                .fields
+                .get("error")
+                .is_some_and(|e| e.contains("test: the device cannot be opened")),
+            "{:?}",
+            warned[0]
+        );
+        let adapter = started.infos[0].adapter.clone();
+        stop_gpu_worker(&adapter, &mut started.workers[0]);
+    }
+
+    /// Under `auto` every GPU failing to start leaves the CPU alone, with a
+    /// warning for each and no error, and the note says why (#475).
+    #[test]
+    fn auto_with_every_gpu_failing_encodes_on_the_cpu_and_says_why() {
+        use crate::dds::gpu_health::tests::{capture, warnings};
+        use crate::dds::gpu_upload::test_slots::SlottedProcessor;
+
+        let (inventory, plan) = both_gpus_planned();
+        let (result, events) = capture(|| {
+            start_units(
+                &plan,
+                inventory.adapters(),
+                crate::system::CompressorKind::Auto,
+                4,
+                None,
+                |_planned, _health| -> Result<SlottedProcessor, String> {
+                    Err("test: the device cannot be opened".to_string())
+                },
+            )
+        });
+        let started = result.expect("auto carries on");
+        assert!(started.units.is_empty() && started.workers.is_empty());
+        assert_eq!(warnings(&events).len(), 2, "{events:?}");
+        let note = cpu_alone_note(crate::system::CompressorKind::Auto, &plan, 0).expect("says why");
+        assert!(note.contains("CPU"), "{note}");
+        assert!(
+            cpu_alone_note(crate::system::CompressorKind::Auto, &plan, 1).is_none(),
+            "a GPU started: nothing to say"
+        );
+    }
+
+    /// `auto` routes each tile before its send, which never waits (#475).
+    #[test]
+    fn auto_is_routed_on_a_scheduled_demand_channel() {
+        assert_eq!(
+            routing_of(crate::system::CompressorKind::Auto),
+            (
+                crate::dds::compute::RouteMode::Auto,
+                crate::dds::gpu_channel::DemandChannel::SCHEDULED
+            )
+        );
+    }
+
+    /// The CPU trial's figure seeds `C`; a trial that timed nothing (every
+    /// run failed) seeds nothing and warns, naming no median of zero.
+    #[test]
+    fn the_cpu_trial_seeds_c_and_a_trial_that_timed_nothing_warns() {
+        use crate::dds::compute::CpuUnitLoad;
+        use crate::dds::gpu_health::tests::{capture, warnings};
+        use std::time::Duration;
+
+        let cpu = CpuUnitLoad::default();
+        let ((), events) = capture(|| seed_cpu_figure(&cpu, Duration::ZERO));
+        assert_eq!(cpu.compress.get(), None);
+        let warned = warnings(&events);
+        assert_eq!(warned.len(), 1, "{events:?}");
+        assert!(
+            warned[0]
+                .message()
+                .is_some_and(|m| m.contains("timed nothing")),
+            "{:?}",
+            warned[0]
+        );
+        assert!(!events.iter().any(|e| e.fields.contains_key("median_ms")));
+
+        let ((), events) = capture(|| seed_cpu_figure(&cpu, Duration::from_millis(40)));
+        assert_eq!(cpu.compress.get(), Some(Duration::from_millis(40)));
+        assert!(warnings(&events).is_empty(), "{events:?}");
+        assert!(
+            events.iter().any(|e| e
+                .fields
+                .get("median_ms")
+                .is_some_and(|m| m.parse::<f64>() == Ok(40.0))),
+            "{events:?}"
         );
     }
 

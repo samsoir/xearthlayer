@@ -74,7 +74,7 @@ pub fn session_plan(
 }
 
 /// Enumerates the adapters once and contributes them (#475): for a `run`
-/// whose compressor encodes on compute units, for `setup`'s GPU questions
+/// whose compressor needs them (`gpu`, and `auto` except on a Mac), for `setup`'s GPU questions
 /// (not on a Mac, which has none to ask), and for `diagnostics`.
 pub struct GpuDetect {
     detect: DetectGpus,
@@ -95,11 +95,15 @@ impl Preflight<BootstrapContext> for GpuDetect {
         names::GPU_DETECT.into()
     }
 
-    /// For `run` also while the compressor is unknown, so `inspect` names
-    /// the missing configuration rather than the check silently not running.
+    /// For `run` when the session's compressor needs the adapters (`gpu`,
+    /// and `auto` except on a Mac), and also while it is unknown, so
+    /// `inspect` names the missing configuration rather than the check
+    /// silently not running.
     fn applies(&self, ctx: &BootstrapContext) -> bool {
         match ctx.command() {
-            "run" => ctx.compressor().is_none_or(CompressorKind::is_scheduled),
+            "run" => ctx
+                .compressor()
+                .is_none_or(|kind| kind.needs_adapters(self.apple)),
             "setup" => !self.apple,
             "diagnostics" => true,
             _ => false,
@@ -133,7 +137,8 @@ impl Preflight<BootstrapContext> for GpuDetect {
 
 /// Chooses X-Plane's GPU and the GPUs XEarthLayer encodes on (#475, #487)
 /// for a `run` on compute units, from the configuration and the detected
-/// adapters; contributes the plan and logs the startup line naming both.
+/// adapters (none for `auto` on a Mac, which encodes on the CPU);
+/// contributes the plan and logs the startup line naming both.
 /// Stops the run on what cannot run (under `gpu`, an entry that matches no
 /// GPU, or no GPU at all; two entries of one adapter) and warns, the run
 /// going on, with everything else the plan says.
@@ -159,10 +164,13 @@ impl GpuSelect {
         let (Some(config), Some(kind)) = (ctx.config(), ctx.compressor()) else {
             return Err("configuration has not been loaded".to_string());
         };
-        let Some(inventory) = ctx.gpu_inventory() else {
-            return Err(NOT_DETECTED.to_string());
+        let hw = match ctx.gpu_inventory() {
+            Some(inventory) => inventory.profile().clone(),
+            // `auto` on a Mac encodes on the CPU: nothing was enumerated.
+            None if !kind.needs_adapters(self.apple) => HardwareProfile::default(),
+            None => return Err(NOT_DETECTED.to_string()),
         };
-        Ok((config, kind, inventory.profile().clone()))
+        Ok((config, kind, hw))
     }
 }
 
@@ -471,6 +479,71 @@ mod tests {
         check.remediate(&mut c).unwrap();
         match check.inspect(&c) {
             Status::Warning(message) => assert!(message.contains("Apple M2 Max"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// `auto` needs the GPUs except on a Mac, where it encodes on the CPU
+    /// and nothing is enumerated; `gpu-selection` plans it there all the
+    /// same (#475).
+    #[test]
+    fn auto_needs_the_gpus_except_on_a_mac() {
+        let (detect, _) = counting(igpu_and_dgpu());
+        assert!(GpuDetect::new(detect, false).applies(&ctx("run", "auto", "auto")));
+        let (detect, _) = counting(igpu_and_dgpu());
+        assert!(!GpuDetect::new(detect, true).applies(&ctx("run", "auto", "auto")));
+        assert!(GpuSelect::new(false).applies(&ctx("run", "auto", "auto")));
+        assert!(GpuSelect::new(true).applies(&ctx("run", "auto", "auto")));
+    }
+
+    /// On a Mac `auto` is planned with no adapters: the CPU alone, and the
+    /// warning says why.
+    #[test]
+    fn auto_on_a_mac_is_planned_on_the_cpu_without_the_gpus() {
+        let check = GpuSelect::new(true);
+        let mut c = ctx("run", "auto", "auto");
+        check.remediate(&mut c).unwrap();
+        assert!(c.gpu_plan().expect("planned").gpus.is_empty());
+        match check.inspect(&c) {
+            Status::Warning(message) => assert!(message.contains("macOS"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Off a Mac, `auto` still needs the detected GPUs: a misordered
+    /// registry is named, never planned as the CPU alone.
+    #[test]
+    fn auto_off_a_mac_names_the_missing_detection() {
+        match GpuSelect::new(false).inspect(&ctx("run", "auto", "auto")) {
+            Status::Unsatisfied {
+                reason,
+                remediable: false,
+                ..
+            } => assert!(reason.contains("gpu-detect"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// `auto` with no GPU but X-Plane's warns and the run goes on, on the
+    /// CPU.
+    #[test]
+    fn auto_with_no_gpu_left_warns_and_carries_on() {
+        let check = GpuSelect::new(false);
+        let mut c = ctx("run", "auto", "auto");
+        c.set_gpu_inventory(GpuInventory::described(HardwareProfile::new(vec![
+            adapter("NVIDIA GeForce RTX 4070", GpuKind::Discrete),
+        ])));
+        assert!(matches!(
+            check.inspect(&c),
+            Status::Unsatisfied {
+                remediable: true,
+                ..
+            }
+        ));
+        check.remediate(&mut c).unwrap();
+        assert!(c.gpu_plan().unwrap().gpus.is_empty());
+        match check.inspect(&c) {
+            Status::Warning(message) => assert!(message.contains("CPU"), "{message}"),
             other => panic!("{other:?}"),
         }
     }

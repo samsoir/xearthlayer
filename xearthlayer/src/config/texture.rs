@@ -33,7 +33,7 @@ use crate::dds::DdsFormat;
 pub struct TextureConfig {
     /// DDS compression format (only BC1 is supported, #395)
     format: DdsFormat,
-    /// Compressor backend: "software", "ispc", or "gpu". The GPUs are not
+    /// Compressor backend: "software", "ispc", "gpu" or "auto". The GPUs are not
     /// here: the service opens the ones the `gpu-selection` preflight check
     /// planned (#475).
     compressor: String,

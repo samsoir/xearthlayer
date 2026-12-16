@@ -110,8 +110,9 @@ disk_size = {}
 dds_disk_ratio = {}
 
 [texture]
-; Texture compressor backend: software, ispc (SIMD, recommended) or gpu
-; (wgpu)
+; Texture compressor backend: ispc (SIMD on the CPU, recommended), software,
+; gpu (every tile to a GPU) or auto (each tile to the CPU or a GPU, whichever
+; finishes it first)
 compressor = {}
 
 {gpu_section}[generation]
@@ -327,8 +328,8 @@ fn gpu_section(config: &ConfigFile, apple: bool) -> String {
          ; Empty: the discrete GPU when there is one, else the integrated GPU.\n\
          ; XEarthLayer never encodes on it unless devices names it.\n\
          xplane_device = {}\n\
-         ; The GPUs XEarthLayer encodes on with texture.compressor = gpu: auto\n\
-         ; (every GPU except X-Plane's) or a comma-separated list.\n\
+         ; The GPUs XEarthLayer encodes on with texture.compressor = gpu or auto:\n\
+         ; auto (every GPU except X-Plane's) or a comma-separated list.\n\
          devices = {}\n\n",
         config.gpu.xplane_device, config.gpu.devices
     )

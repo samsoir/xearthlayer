@@ -619,7 +619,9 @@ impl ConfigKey {
             ConfigKey::CacheMemorySize => Box::new(SizeSpec),
             ConfigKey::CacheDiskSize => Box::new(SizeSpec),
             ConfigKey::CacheDdsDiskRatio => Box::new(FloatRangeSpec::new(0.0, 1.0)),
-            ConfigKey::TextureCompressor => Box::new(OneOfSpec::new(&["software", "ispc", "gpu"])),
+            ConfigKey::TextureCompressor => {
+                Box::new(OneOfSpec::new(&["software", "ispc", "gpu", "auto"]))
+            }
             ConfigKey::GpuXplaneDevice => Box::new(XplaneDeviceSpec),
             ConfigKey::GpuDevices => Box::new(GpuDevicesSpec),
             ConfigKey::GenerationTimeout => Box::new(PositiveIntegerSpec),
@@ -1509,6 +1511,8 @@ mod tests {
         assert!(key.validate("software").is_ok());
         assert!(key.validate("ispc").is_ok());
         assert!(key.validate("gpu").is_ok());
+        assert!(key.validate("auto").is_ok());
+        assert!(key.validate("AUTO").is_ok());
         assert!(key.validate("invalid").is_err());
     }
 

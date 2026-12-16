@@ -91,7 +91,7 @@ pub struct CacheSettings {
 /// Texture configuration.
 #[derive(Debug, Clone)]
 pub struct TextureSettings {
-    /// Compressor backend: "software", "ispc", or "gpu"
+    /// Compressor backend: "software", "ispc", "gpu" or "auto"
     pub compressor: String,
 }
 

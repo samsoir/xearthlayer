@@ -29,6 +29,8 @@ pub enum CompressorKind {
     Ispc,
     /// wgpu compute shaders on a GPU.
     Gpu,
+    /// The CPU and the GPUs `gpu.devices` selects, tile by tile (#475): `auto`.
+    Auto,
 }
 
 impl CompressorKind {
@@ -38,6 +40,7 @@ impl CompressorKind {
             "software" => Some(Self::Software),
             "ispc" => Some(Self::Ispc),
             "gpu" => Some(Self::Gpu),
+            "auto" => Some(Self::Auto),
             _ => None,
         }
     }
@@ -48,13 +51,26 @@ impl CompressorKind {
             Self::Software => "software",
             Self::Ispc => "ispc",
             Self::Gpu => "gpu",
+            Self::Auto => "auto",
         }
     }
 
     /// Whether this compressor encodes on compute units (#475), whose GPUs
-    /// the `gpu-selection` preflight check plans: `gpu`.
+    /// the `gpu-selection` preflight check plans: `gpu` and `auto`.
     pub fn is_scheduled(self) -> bool {
-        matches!(self, Self::Gpu)
+        matches!(self, Self::Gpu | Self::Auto)
+    }
+
+    /// Whether a session with this compressor needs the host's GPU adapters
+    /// (#475): `gpu` everywhere, `auto` except on a Mac (`apple`), where it
+    /// encodes on the CPU. The `gpu-detect` preflight check enumerates for
+    /// `run` exactly then.
+    pub fn needs_adapters(self, apple: bool) -> bool {
+        match self {
+            Self::Gpu => true,
+            Self::Auto => !apple,
+            Self::Software | Self::Ispc => false,
+        }
     }
 }
 
@@ -173,6 +189,11 @@ impl UnitPlan {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        if hw.adapters.is_empty() {
+            // No adapter to name: none was found, or none was looked for
+            // (`auto` on a Mac encodes on the CPU without enumerating).
+            return format!("XEarthLayer encodes on {encoding}");
+        }
         format!(
             "X-Plane renders with {}; XEarthLayer encodes on {}",
             self.xplane.describe(&hw.adapters),
@@ -341,6 +362,45 @@ impl EncoderPolicy for DefaultEncoderPolicy {
         let adapters = &hw.adapters;
         match kind {
             CompressorKind::Software | CompressorKind::Ispc => Ok(UnitPlan::none()),
+            // macOS: the CPU until testing shows otherwise (#475).
+            CompressorKind::Auto if apple => Ok(UnitPlan {
+                xplane: xplane_gpu(adapters, ""),
+                note: Some(
+                    "texture.compressor = auto encodes on the CPU on macOS: the Mac's one GPU \
+                     is the one X-Plane renders with"
+                        .to_string(),
+                ),
+                ..UnitPlan::none()
+            }),
+            // Every GPU `gpu.devices` selects that is not X-Plane's, unless
+            // named; unlike `gpu`, never a fallback on X-Plane's GPU, and an
+            // entry that matches nothing is passed over, warned.
+            CompressorKind::Auto => {
+                let (xplane, mut warnings) = xplane_of(adapters, xplane_device);
+                let resolution = resolve_gpus(adapters, devices, xplane)?;
+                warnings.extend(resolution_warnings(
+                    devices,
+                    xplane,
+                    &resolution.skipped,
+                    None,
+                ));
+                warnings.extend(resolution.missing.iter().map(|entry| {
+                    format!(
+                        "gpu.devices entry '{entry}' matches no GPU; auto carries on without it"
+                    )
+                }));
+                let note = resolution.found.is_empty().then(|| {
+                    "texture.compressor = auto has no GPU of its own (gpu.devices selects none \
+                     but the one X-Plane renders with): encoding on the CPU"
+                        .to_string()
+                });
+                Ok(UnitPlan {
+                    xplane,
+                    gpus: planned(adapters, xplane, &resolution.found),
+                    note,
+                    warnings,
+                })
+            }
             // A Mac's one GPU renders X-Plane; `gpu`, a comparison mode,
             // uses it, warned. Its `[gpu]` settings are not read.
             CompressorKind::Gpu if apple => {
@@ -430,11 +490,13 @@ mod tests {
             CompressorKind::Software,
             CompressorKind::Ispc,
             CompressorKind::Gpu,
+            CompressorKind::Auto,
         ] {
             assert_eq!(CompressorKind::parse(kind.config_value()), Some(kind));
             assert_eq!(kind.to_string(), kind.config_value());
         }
         assert_eq!(CompressorKind::parse("gpu"), Some(CompressorKind::Gpu));
+        assert_eq!(CompressorKind::parse("auto"), Some(CompressorKind::Auto));
         assert_eq!(CompressorKind::parse("cuda"), None);
         assert_eq!(CompressorKind::parse(""), None);
     }
@@ -764,12 +826,122 @@ mod tests {
         }
     }
 
-    /// Only `gpu` encodes on compute units, whose GPUs preflight plans.
+    /// `gpu` and `auto` encode on compute units; `auto` needs no adapter on
+    /// a Mac, where it encodes on the CPU (#475).
     #[test]
-    fn only_gpu_encodes_on_compute_units() {
-        assert!(CompressorKind::Gpu.is_scheduled());
-        assert!(!CompressorKind::Ispc.is_scheduled());
-        assert!(!CompressorKind::Software.is_scheduled());
+    fn gpu_and_auto_encode_on_compute_units_and_auto_needs_no_adapter_on_a_mac() {
+        for (kind, scheduled, pc, mac) in [
+            (CompressorKind::Software, false, false, false),
+            (CompressorKind::Ispc, false, false, false),
+            (CompressorKind::Gpu, true, true, true),
+            (CompressorKind::Auto, true, true, false),
+        ] {
+            assert_eq!(kind.is_scheduled(), scheduled, "{kind}");
+            assert_eq!(kind.needs_adapters(false), pc, "{kind}");
+            assert_eq!(kind.needs_adapters(true), mac, "{kind}");
+        }
+    }
+
+    fn auto(hw: &HardwareProfile, xplane: &str, devices: &str, apple: bool) -> UnitPlan {
+        let devices = crate::system::parse_gpu_devices(devices).unwrap();
+        DefaultEncoderPolicy
+            .plan_units(hw, CompressorKind::Auto, xplane, &devices, apple)
+            .unwrap()
+    }
+
+    /// `auto` encodes on the GPUs that are not X-Plane's, unwarned.
+    #[test]
+    fn auto_takes_every_gpu_but_x_planes() {
+        let plan = auto(&igpu_and_dgpu(), "", "auto", false);
+        assert_eq!(
+            plan.gpus,
+            vec![PlannedGpu {
+                index: 0,
+                warning: None
+            }]
+        );
+        assert!(plan.note.is_none());
+    }
+
+    /// With nothing but X-Plane's GPU, `auto` runs on the CPU and says so
+    /// (#487): unlike `gpu`, it never falls back on X-Plane's GPU.
+    #[test]
+    fn auto_without_a_gpu_of_its_own_encodes_on_the_cpu_and_says_why() {
+        for (hw, devices) in [
+            (lone_discrete(), "auto"),
+            (igpu_and_dgpu(), "discrete"),
+            (igpu_and_dgpu(), "Tesla"),
+        ] {
+            let plan = auto(&hw, "", devices, false);
+            assert!(plan.gpus.is_empty(), "{devices} on {hw:?}");
+            let note = plan.note.expect("says so");
+            assert!(note.contains("CPU"), "{note}");
+        }
+        let tesla = auto(&igpu_and_dgpu(), "", "Tesla, integrated", false);
+        assert_eq!(tesla.gpus.len(), 1, "a missing entry is passed over");
+        assert!(
+            tesla.warnings.iter().any(|w| w.contains("Tesla")),
+            "{:?}",
+            tesla.warnings
+        );
+    }
+
+    /// Naming X-Plane's GPU is the one way `auto` encodes on it, warned.
+    #[test]
+    fn auto_takes_x_planes_gpu_only_when_named() {
+        let plan = auto(&igpu_and_dgpu(), "", "RTX 4070", false);
+        assert_eq!(plan.gpus.len(), 1);
+        assert!(plan.gpus[0].warning.is_some());
+    }
+
+    /// Several discrete GPUs and no `xplane_device`: `auto` encodes on none
+    /// of them, saying how to tell XEarthLayer which is X-Plane's, and on
+    /// the CPU alone when no other GPU is there (#487).
+    #[test]
+    fn auto_with_several_discrete_gpus_and_no_xplane_device_leaves_them_alone() {
+        let two = HardwareProfile::new(vec![
+            adapter("NVIDIA GeForce RTX 5090", GpuKind::Discrete),
+            adapter("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+        ]);
+        let undecided = auto(&two, "", "auto", false);
+        assert!(undecided.gpus.is_empty());
+        assert!(
+            undecided
+                .warnings
+                .iter()
+                .any(|w| w.contains("gpu.xplane_device")),
+            "{:?}",
+            undecided.warnings
+        );
+        assert!(undecided.note.is_some_and(|note| note.contains("CPU")));
+        let told = auto(&two, "RTX 5090", "auto", false);
+        assert_eq!(indices(&told), vec![1]);
+        assert!(told.warnings.is_empty() && told.note.is_none());
+    }
+
+    /// On a Mac `auto` means the CPU until testing shows otherwise (#475),
+    /// planned with or without the adapters: the `gpu-selection` check
+    /// plans it with none, as nothing is enumerated there, and its startup
+    /// line then names no GPU.
+    #[test]
+    fn auto_on_a_mac_encodes_on_the_cpu() {
+        let plan = auto(&apple_silicon(), "", "auto", true);
+        assert!(plan.gpus.is_empty());
+        assert_eq!(
+            plan.startup_line(&apple_silicon()),
+            "X-Plane renders with Apple M2 Max (assumed); XEarthLayer encodes on the CPU alone"
+        );
+        assert!(plan.note.expect("says so").contains("macOS"));
+        let unseen = auto(&HardwareProfile::default(), "", "auto", true);
+        assert!(unseen.gpus.is_empty());
+        assert!(unseen
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("macOS")));
+        assert_eq!(
+            unseen.startup_line(&HardwareProfile::default()),
+            "XEarthLayer encodes on the CPU alone"
+        );
     }
 
     /// Every warning a plan carries, for the `gpu-selection` check, in

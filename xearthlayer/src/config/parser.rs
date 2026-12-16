@@ -110,7 +110,7 @@ pub(super) fn parse_ini(ini: &Ini, apple: bool) -> Result<ConfigFile, ConfigFile
         if let Some(v) = section.get("compressor") {
             let v = v.to_lowercase();
             match v.as_str() {
-                "software" | "ispc" | "gpu" => {
+                "software" | "ispc" | "gpu" | "auto" => {
                     config.texture.compressor = v;
                 }
                 _ => {
@@ -118,7 +118,7 @@ pub(super) fn parse_ini(ini: &Ini, apple: bool) -> Result<ConfigFile, ConfigFile
                         section: "texture".to_string(),
                         key: "compressor".to_string(),
                         value: v,
-                        reason: "must be 'software', 'ispc', or 'gpu'".to_string(),
+                        reason: "must be 'software', 'ispc', 'gpu' or 'auto'".to_string(),
                     });
                 }
             }
@@ -1241,6 +1241,12 @@ max_retries = 5
         let path = temp_dir.path().join("config.ini");
         std::fs::write(&path, text).unwrap();
         ConfigFile::load_from_on(&path, apple)
+    }
+
+    #[test]
+    fn auto_is_read() {
+        let config = load_on("[texture]\ncompressor = auto\n", false).unwrap();
+        assert_eq!(config.texture.compressor, "auto");
     }
 
     #[test]
