@@ -91,6 +91,7 @@ mod inner {
     use tokio::sync::{mpsc, oneshot};
     use tokio_util::sync::CancellationToken;
 
+    use crate::dds::calibration::{kernel_name, median, KernelRun, StartTrial, TrialReport};
     use crate::dds::compressor::{ChainOutcome, MipmapCompressor};
     use crate::dds::compute::{GpuUnitLoad, Reservation};
     use crate::dds::gpu_bc1::{Bc1Encoder, Bc1Kernel};
@@ -761,6 +762,18 @@ mod inner {
             timing: &mut GpuTileTiming,
             payload: &mut [u8],
         ) -> Result<(), DdsError>;
+
+        /// The BC1 kernels the processor can run, for the start trial to
+        /// choose from (#484); empty when it has one.
+        fn kernels(&self) -> Vec<Bc1Kernel> {
+            Vec::new()
+        }
+
+        /// Runs `kernel` from the next tile on. Called only with no tile in
+        /// flight, and only with a kernel [`kernels`](Self::kernels) lists.
+        fn use_kernel(&mut self, kernel: Bc1Kernel) {
+            let _ = kernel;
+        }
     }
 
     /// The worker's processor seam in two phases (#425): [`begin`] starts a
@@ -820,6 +833,18 @@ mod inner {
         /// Ends a begun tile that will not be finished: its image goes back
         /// to its caller. Must not wait for the GPU.
         fn abandon(&mut self, tile: Self::InFlight);
+
+        /// The BC1 kernels the processor can run, for the start trial to
+        /// choose from (#484); empty when it has one.
+        fn kernels(&self) -> Vec<Bc1Kernel> {
+            Vec::new()
+        }
+
+        /// Runs `kernel` from the next tile on. Called only with no tile in
+        /// flight, and only with a kernel [`kernels`](Self::kernels) lists.
+        fn use_kernel(&mut self, kernel: Bc1Kernel) {
+            let _ = kernel;
+        }
     }
 
     /// A [`TileProcessor`] runs each tile start to end in `finish`; its
@@ -852,6 +877,14 @@ mod inner {
         }
 
         fn abandon(&mut self, _tile: Self::InFlight) {}
+
+        fn kernels(&self) -> Vec<Bc1Kernel> {
+            TileProcessor::kernels(self)
+        }
+
+        fn use_kernel(&mut self, kernel: Bc1Kernel) {
+            TileProcessor::use_kernel(self, kernel);
+        }
     }
 
     /// Whether the worker begins another tile before it finishes the ones
@@ -1898,6 +1931,22 @@ mod inner {
         type InFlight = WgpuTile;
         const DEPTH: usize = RESOURCE_SETS;
 
+        fn kernels(&self) -> Vec<Bc1Kernel> {
+            Bc1Kernel::ALL.to_vec()
+        }
+
+        /// A new kernel's state and fresh resource sets: the native kernel
+        /// keeps a bind group per level in each set.
+        fn use_kernel(&mut self, kernel: Bc1Kernel) {
+            if self.bc1.kernel() == kernel {
+                return;
+            }
+            self.bc1 = Bc1Encoder::new(kernel, &self.device, &self.queue);
+            self.sets = Default::default();
+            self.busy = [false; RESOURCE_SETS];
+            tracing::debug!(kernel = kernel.name(), "GPU BC1 kernel switched");
+        }
+
         fn begin(
             &mut self,
             image: &RgbaImage,
@@ -1979,6 +2028,12 @@ mod inner {
             /// Whether any of the misses ran late.
             hung: bool,
         },
+        /// The start trial failed or panicked (#475): the GPU is failed and
+        /// never took a tile.
+        TrialFailed {
+            /// Whether it panicked: nothing is known of the device then.
+            panicked: bool,
+        },
     }
 
     impl LoopEnd {
@@ -1990,11 +2045,168 @@ mod inner {
         /// that all failed in time.
         pub(super) fn ending(self) -> Ending {
             match self {
-                Self::Panicked | Self::Missed { hung: true } => Ending::Abandon,
-                Self::ShutDown | Self::Closed | Self::DeviceLost | Self::Missed { hung: false } => {
-                    Ending::Release
+                Self::Panicked
+                | Self::Missed { hung: true }
+                | Self::TrialFailed { panicked: true } => Ending::Abandon,
+                Self::ShutDown
+                | Self::Closed
+                | Self::DeviceLost
+                | Self::Missed { hung: false }
+                | Self::TrialFailed { panicked: false } => Ending::Release,
+            }
+        }
+    }
+
+    /// Why a start trial gave no report.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum TrialError {
+        /// The worker was shut down during the trial.
+        ShutDown,
+        /// A trial tile failed or ran past the deadline.
+        Failed(String),
+    }
+
+    /// A start trial on `processor` (#475, #484): with each of its kernels,
+    /// one tile not counted (it makes the resources), then `trial.runs`
+    /// tiles timed on `clock`, one at a time; then the fastest kernel is kept
+    /// and reported. A processor with one kernel is timed as it is. The
+    /// tile's chain is the full one, in BC1, as the service encodes.
+    ///
+    /// # Errors
+    ///
+    /// A shutdown between tiles, or a tile that fails or takes the rule's
+    /// deadline or longer.
+    pub fn run_start_trial<P: PipelinedProcessor>(
+        processor: &mut P,
+        trial: &StartTrial,
+        rule: HangRule,
+        clock: &dyn Clock,
+        shutdown: &CancellationToken,
+    ) -> Result<TrialReport, TrialError> {
+        let image = trial.tile.image();
+        let (width, height) = image.dimensions();
+        let levels = layout::full_chain_levels(width, height);
+        let mut payload = vec![0; layout::chain_len(width, height, levels, DdsFormat::BC1)];
+        let kernels = processor.kernels();
+        let candidates: Vec<Option<Bc1Kernel>> = if kernels.is_empty() {
+            vec![None]
+        } else {
+            kernels.into_iter().map(Some).collect()
+        };
+        let mut runs = Vec::with_capacity(candidates.len());
+        for kernel in candidates {
+            if let Some(kernel) = kernel {
+                processor.use_kernel(kernel);
+            }
+            let mut samples = Vec::with_capacity(trial.runs);
+            for run in 0..=trial.runs {
+                if shutdown.is_cancelled() {
+                    return Err(TrialError::ShutDown);
+                }
+                let owned = image.clone();
+                let started = clock.now();
+                let deadline = started + rule.deadline;
+                let mut timing = GpuTileTiming::default();
+                let tile = processor
+                    .begin(
+                        image,
+                        DdsFormat::BC1,
+                        levels as usize,
+                        payload.len(),
+                        deadline,
+                        &mut timing,
+                    )
+                    .and_then(|tile| {
+                        processor.finish(tile, owned, deadline, &mut timing, &mut payload)
+                    })
+                    .map_err(|e| TrialError::Failed(e.to_string()));
+                let took = clock.now().saturating_duration_since(started);
+                tile?;
+                if rule.is_late(took) {
+                    return Err(TrialError::Failed(format!(
+                        "a trial tile took {} ms, past the {} ms deadline",
+                        took.as_millis(),
+                        rule.deadline.as_millis()
+                    )));
+                }
+                if run > 0 {
+                    samples.push(took);
                 }
             }
+            runs.push(KernelRun {
+                kernel,
+                median: median(&mut samples),
+            });
+        }
+        let report = TrialReport::from_runs(runs)
+            .ok_or_else(|| TrialError::Failed("no kernel was timed".to_string()))?;
+        if let Some(kernel) = report.kernel() {
+            processor.use_kernel(kernel);
+        }
+        Ok(report)
+    }
+
+    /// Before the first tile (#475): the start trial, if the unit has one,
+    /// then the unit is ready. `Err` ends the loop before any tile.
+    fn prepare<P: PipelinedProcessor>(
+        processor: &mut P,
+        unit: &UnitWorker,
+        shutdown: &CancellationToken,
+        health: &SharedGpuHealth,
+        rule: HangRule,
+        clock: &dyn Clock,
+    ) -> Result<(), LoopEnd> {
+        if let Some(trial) = &unit.trial {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_start_trial(processor, trial, rule, clock, shutdown)
+            }));
+            let report = match outcome {
+                Ok(Ok(report)) => report,
+                Ok(Err(TrialError::ShutDown)) => return Err(LoopEnd::ShutDown),
+                Ok(Err(TrialError::Failed(reason))) => {
+                    health.fail(format!("GPU start trial failed: {reason}"));
+                    return Err(LoopEnd::TrialFailed { panicked: false });
+                }
+                Err(panic) => {
+                    let message = crate::panic::panic_message(panic.as_ref());
+                    health.fail(format!("GPU start trial panicked: {message}"));
+                    return Err(LoopEnd::TrialFailed { panicked: true });
+                }
+            };
+            let ms = |d: Duration| (d.as_secs_f64() * 1e5).round() / 100.0;
+            for run in &report.runs {
+                tracing::info!(
+                    device = %unit.device,
+                    kernel = kernel_name(run.kernel),
+                    median_ms = ms(run.median),
+                    "GPU start trial"
+                );
+            }
+            tracing::info!(
+                device = %unit.device,
+                kernel = kernel_name(report.kernel()),
+                latency_ms = ms(report.latency()),
+                "GPU start trial: kernel kept"
+            );
+            unit.load.latency.seed(report.latency());
+            unit.load.period.seed(report.latency());
+        }
+        unit.load.mark_ready();
+        Ok(())
+    }
+
+    /// Answers the queue when the loop ends before its first tile: failed
+    /// at a shutdown, as [`Serving`] fails it, else handed back.
+    fn end_before_serving(queues: &mut WorkerQueues, end: LoopEnd, health: &SharedGpuHealth) {
+        if end == LoopEnd::ShutDown {
+            queues.drain(|mut request| {
+                request.release_places();
+                let _ = request
+                    .response
+                    .send(GpuEncodeReply::failed(SHUT_DOWN, GpuTileTiming::default()));
+            });
+        } else {
+            hand_back_all(queues, health.failure().unwrap_or("GPU start trial failed"));
         }
     }
 
@@ -2020,17 +2232,21 @@ mod inner {
         clock: SharedClock,
         unit: UnitWorker,
     ) {
-        // No start trial yet: a unit is ready as its worker starts.
-        unit.load.mark_ready();
-        let end = serve(
-            &mut processor,
-            &mut queues,
-            &shutdown,
-            &health,
-            rule,
-            &*clock,
-            &unit.load,
-        );
+        let end = match prepare(&mut processor, &unit, &shutdown, &health, rule, &*clock) {
+            Ok(()) => serve(
+                &mut processor,
+                &mut queues,
+                &shutdown,
+                &health,
+                rule,
+                &*clock,
+                &unit.load,
+            ),
+            Err(end) => {
+                end_before_serving(&mut queues, end, &health);
+                end
+            }
+        };
         tracing::info!(?end, "GPU pipeline worker shutting down");
         match end.ending() {
             Ending::Release => drop(processor),
@@ -2903,6 +3119,9 @@ mod inner {
         pub load: Arc<GpuUnitLoad>,
         /// The unit's name in the log.
         pub device: String,
+        /// The start trial to run before the first tile (#475), `None` for
+        /// a worker that is ready at once.
+        pub trial: Option<StartTrial>,
     }
 
     impl UnitWorker {
@@ -2912,6 +3131,7 @@ mod inner {
             Self {
                 load: Arc::new(GpuUnitLoad::new()),
                 device: "GPU".to_string(),
+                trial: None,
             }
         }
     }
@@ -3083,6 +3303,7 @@ pub use inner::*;
 mod tests {
     use super::inner::{AfterTile, Ending, LoopEnd, Misses, Verdict};
     use super::*;
+    use crate::dds::calibration::{StartTrial, TrialTile};
     use crate::dds::compressor::tests::varied;
     use crate::dds::compressor::{ChainOutcome, MipmapCompressor};
     use crate::dds::compute::{GpuUnitLoad, Reservation};
@@ -3374,6 +3595,8 @@ mod tests {
             (LoopEnd::Missed { hung: false }, Ending::Release),
             (LoopEnd::Missed { hung: true }, Ending::Abandon),
             (LoopEnd::Panicked, Ending::Abandon),
+            (LoopEnd::TrialFailed { panicked: true }, Ending::Abandon),
+            (LoopEnd::TrialFailed { panicked: false }, Ending::Release),
         ] {
             assert_eq!(end.ending(), ending, "{end:?}");
         }
@@ -8359,5 +8582,276 @@ mod tests {
                 );
             }
         }
+    }
+
+    // =========================================================================
+    // The start trial (#475, #484)
+    // =========================================================================
+
+    /// A processor with both BC1 kernels: tiles take 12 ms with
+    /// `block_compression` and 30 ms with `fit_refine` on `clock`. It records
+    /// the kernel of every tile it runs, can hold its first tile at a gate,
+    /// report that it reached it, and fail every tile.
+    struct KernelClock {
+        clock: FakeClock,
+        kernel: Bc1Kernel,
+        ran: Arc<std::sync::Mutex<Vec<Bc1Kernel>>>,
+        gate: Option<std::sync::mpsc::Receiver<()>>,
+        reached: Option<mpsc::UnboundedSender<()>>,
+        fail: bool,
+    }
+
+    impl KernelClock {
+        fn new(clock: &FakeClock) -> Self {
+            Self {
+                clock: clock.clone(),
+                kernel: Bc1Kernel::FitRefine,
+                ran: Arc::default(),
+                gate: None,
+                reached: None,
+                fail: false,
+            }
+        }
+    }
+
+    impl TileProcessor for KernelClock {
+        fn process(
+            &mut self,
+            _image: RgbaImage,
+            _format: DdsFormat,
+            _levels: usize,
+            _deadline: Instant,
+            _timing: &mut GpuTileTiming,
+            _payload: &mut [u8],
+        ) -> Result<(), DdsError> {
+            if let Some(reached) = self.reached.take() {
+                let _ = reached.send(());
+            }
+            if let Some(gate) = &self.gate {
+                let _ = gate.recv();
+            }
+            if self.fail {
+                return Err(DdsError::CompressionFailed(
+                    "test: the kernel failed".into(),
+                ));
+            }
+            self.ran.lock().unwrap().push(self.kernel);
+            let ms = match self.kernel {
+                Bc1Kernel::BlockCompression => 12,
+                Bc1Kernel::FitRefine => 30,
+            };
+            self.clock.advance(Duration::from_millis(ms));
+            Ok(())
+        }
+
+        fn kernels(&self) -> Vec<Bc1Kernel> {
+            Bc1Kernel::ALL.to_vec()
+        }
+
+        fn use_kernel(&mut self, kernel: Bc1Kernel) {
+            self.kernel = kernel;
+        }
+    }
+
+    /// The worker loop around `processor` with a start trial of `runs` timed
+    /// tiles of an 8 x 8 tile, publishing to `load`.
+    fn spawn_trial<P: PipelinedProcessor + 'static>(
+        processor: P,
+        queues: impl Into<WorkerQueues>,
+        shutdown: CancellationToken,
+        health: SharedGpuHealth,
+        clock: &FakeClock,
+        load: &Arc<GpuUnitLoad>,
+        runs: usize,
+    ) -> GpuWorkerHandle {
+        try_spawn_unit_worker(
+            processor,
+            queues,
+            shutdown,
+            health,
+            RULE,
+            clock.shared(),
+            UnitWorker {
+                load: Arc::clone(load),
+                trial: Some(StartTrial {
+                    tile: TrialTile::new(8),
+                    runs,
+                }),
+                ..UnitWorker::detached()
+            },
+        )
+        .expect("the OS starts the GPU worker's thread")
+    }
+
+    /// Each kernel runs one untimed tile and `runs` timed ones; the faster,
+    /// `block_compression`, is kept although `fit_refine` ran last, and its
+    /// median seeds `L` and `P`. Catches: the faster kernel not switched
+    /// back to, the warm-up counted, the figures not seeded.
+    #[tokio::test]
+    async fn the_start_trial_keeps_the_faster_kernel_and_seeds_the_figures() {
+        let clock = FakeClock::new();
+        let load = Arc::new(GpuUnitLoad::new());
+        let processor = KernelClock::new(&clock);
+        let ran = Arc::clone(&processor.ran);
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let worker = spawn_trial(
+            processor,
+            rx,
+            CancellationToken::new(),
+            SharedGpuHealth::new(),
+            &clock,
+            &load,
+            3,
+        );
+        waits_for("the trial ends", || load.is_ready()).await;
+        let ms = Duration::from_millis;
+        assert_eq!(load.latency.get(), Some(ms(12)));
+        assert_eq!(load.period.get(), Some(ms(12)), "P starts at L");
+        let mut expected = vec![Bc1Kernel::BlockCompression; 4];
+        expected.extend([Bc1Kernel::FitRefine; 4]);
+        assert_eq!(*ran.lock().unwrap(), expected);
+
+        processed(reply_of(one(&tx, &clock, 4)).await).0.unwrap();
+        assert_eq!(
+            ran.lock().unwrap().last(),
+            Some(&Bc1Kernel::BlockCompression),
+            "the first real tile runs on the kernel kept"
+        );
+        drop(tx);
+        loop_ends(worker).await;
+    }
+
+    /// A GPU is starting until its trial ends, and a tile queued meanwhile
+    /// waits for it. Catches: a unit marked ready before its trial, a
+    /// request taken before the trial ends.
+    #[tokio::test]
+    async fn a_unit_is_starting_until_its_trial_ends_and_its_tiles_wait() {
+        let clock = FakeClock::new();
+        let load = Arc::new(GpuUnitLoad::new());
+        let (open, gate) = std::sync::mpsc::channel();
+        let (reached_tx, mut reached) = mpsc::unbounded_channel();
+        let processor = KernelClock {
+            gate: Some(gate),
+            reached: Some(reached_tx),
+            ..KernelClock::new(&clock)
+        };
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let worker = spawn_trial(
+            processor,
+            rx,
+            CancellationToken::new(),
+            SharedGpuHealth::new(),
+            &clock,
+            &load,
+            1,
+        );
+        let mut reply = one(&tx, &clock, 4);
+        tokio::time::timeout(GUARD, reached.recv())
+            .await
+            .expect("the trial reaches its first tile");
+        assert!(!load.is_ready(), "starting while the trial runs");
+        assert!(reply.try_recv().is_err(), "no tile before the trial ends");
+        drop(open);
+        processed(reply_of(reply).await).0.unwrap();
+        assert!(load.is_ready());
+        drop(tx);
+        loop_ends(worker).await;
+    }
+
+    /// A trial whose tiles fail fails the GPU, hands the queue back, and
+    /// never marks the unit ready.
+    #[tokio::test]
+    async fn a_failed_start_trial_fails_the_gpu_and_hands_its_tiles_back() {
+        let clock = FakeClock::new();
+        let load = Arc::new(GpuUnitLoad::new());
+        let health = SharedGpuHealth::new();
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let reply = one(&tx, &clock, 4);
+        let processor = KernelClock {
+            fail: true,
+            ..KernelClock::new(&clock)
+        };
+        let worker = spawn_trial(
+            processor,
+            rx,
+            CancellationToken::new(),
+            health.clone(),
+            &clock,
+            &load,
+            2,
+        );
+        let (image, reason) = returned(reply_of(reply).await);
+        assert_eq!(image.width(), 4);
+        assert!(reason.starts_with("GPU start trial failed: "), "{reason}");
+        assert!(health.is_failed());
+        loop_ends(worker).await;
+        assert!(!load.is_ready());
+    }
+
+    /// A shutdown during the trial ends the worker before any tile and
+    /// fails what is queued, as a shutdown always has; the GPU is not failed.
+    #[tokio::test]
+    async fn a_shutdown_during_the_start_trial_fails_the_queue() {
+        let clock = FakeClock::new();
+        let load = Arc::new(GpuUnitLoad::new());
+        let health = SharedGpuHealth::new();
+        let shutdown = CancellationToken::new();
+        let (open, gate) = std::sync::mpsc::channel();
+        let (reached_tx, mut reached) = mpsc::unbounded_channel();
+        let processor = KernelClock {
+            gate: Some(gate),
+            reached: Some(reached_tx),
+            ..KernelClock::new(&clock)
+        };
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let reply = one(&tx, &clock, 4);
+        let worker = spawn_trial(
+            processor,
+            rx,
+            shutdown.clone(),
+            health.clone(),
+            &clock,
+            &load,
+            2,
+        );
+        tokio::time::timeout(GUARD, reached.recv())
+            .await
+            .expect("the trial reaches its first tile");
+        shutdown.cancel();
+        drop(open);
+        let (result, _) = processed(reply_of(reply).await);
+        assert_eq!(
+            error_text(&result),
+            "Compression failed: GPU worker shut down"
+        );
+        assert!(!health.is_failed());
+        loop_ends(worker).await;
+    }
+
+    /// The start trial on the production processor: both kernels timed,
+    /// the faster kept. Run with
+    /// `cargo test -p xearthlayer --lib the_start_trial_runs_on_the_gpu -- --ignored --test-threads=4`.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn the_start_trial_runs_on_the_gpu() {
+        let Some((device, queue)) = gpu_resources_or_skip() else {
+            return;
+        };
+        let mut processor = WgpuTileProcessor::new(device, queue, Bc1Kernel::default());
+        let trial = StartTrial {
+            tile: TrialTile::new(1024),
+            runs: 2,
+        };
+        let report = run_start_trial(
+            &mut processor,
+            &trial,
+            HangRule::default(),
+            &SystemClock,
+            &CancellationToken::new(),
+        )
+        .expect("the trial runs");
+        assert_eq!(report.runs.len(), 2);
+        assert!(report.runs.iter().all(|run| run.median > Duration::ZERO));
+        eprintln!("{report:?}");
     }
 }
