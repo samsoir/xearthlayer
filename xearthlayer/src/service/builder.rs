@@ -204,7 +204,7 @@ fn scheduled_components(
     kind: crate::system::CompressorKind,
 ) -> Result<EncoderComponents, ServiceError> {
     use crate::dds::calibration::TrialTile;
-    use crate::dds::compute::{RouteMode, Scheduler};
+    use crate::dds::compute::Scheduler;
     use crate::dds::gpu_channel::WgpuTileProcessor;
     use crate::dds::{Bc1Kernel, IspcCompressor, TILE_PIXELS};
     use crate::system::GpuInventory;
@@ -246,9 +246,7 @@ fn scheduled_components(
 
     let note = cpu_alone_note(kind, plan, started.units.len());
     let scheduler = Arc::new(Scheduler::new(mode, started.units));
-    if mode == RouteMode::Auto && !scheduler.gpus().is_empty() {
-        start_cpu_trial(&scheduler, tile);
-    }
+    start_cpu_trial_for_auto(&scheduler, tile);
     let (encoder, prefetch_encoder) = lane_encoders(
         Arc::new(IspcCompressor),
         &scheduler,
@@ -280,7 +278,11 @@ fn routing_of(
     use crate::dds::gpu_channel::DemandChannel;
     match kind {
         crate::system::CompressorKind::Gpu => (RouteMode::Forced, DemandChannel::FORCED),
-        _ => (RouteMode::Auto, DemandChannel::SCHEDULED),
+        // `ispc` and `software` have no GPU unit: the CPU alone, routed as
+        // `auto` with nothing to route to.
+        crate::system::CompressorKind::Auto
+        | crate::system::CompressorKind::Ispc
+        | crate::system::CompressorKind::Software => (RouteMode::Auto, DemandChannel::SCHEDULED),
     }
 }
 
@@ -300,6 +302,22 @@ fn cpu_alone_note(
             },
         )
     })
+}
+
+/// Starts the CPU's trial ([`start_cpu_trial`]) when `scheduler` routes
+/// tile by tile (`auto`) and has a GPU to route to; `gpu` and the CPU
+/// alone never compare against `C`, so they start none. Whether it was
+/// started.
+fn start_cpu_trial_for_auto(
+    scheduler: &Arc<crate::dds::compute::Scheduler>,
+    tile: crate::dds::calibration::TrialTile,
+) -> bool {
+    let wanted =
+        scheduler.mode() == crate::dds::compute::RouteMode::Auto && !scheduler.gpus().is_empty();
+    if wanted {
+        start_cpu_trial(scheduler, tile);
+    }
+    wanted
 }
 
 /// Seeds the CPU's `C` with one ISPC thread's time for the trial tile
@@ -1029,6 +1047,79 @@ mod tests {
                 .is_some_and(|m| m.parse::<f64>() == Ok(40.0))),
             "{events:?}"
         );
+    }
+
+    /// A scheduler in `kind`'s mode over one started `SlottedProcessor`
+    /// unit (no GPU), and its worker to stop.
+    fn one_fake_unit(
+        kind: crate::system::CompressorKind,
+    ) -> (
+        Arc<crate::dds::compute::Scheduler>,
+        crate::dds::gpu_channel::GpuWorkerHandle,
+        crate::system::GpuAdapter,
+    ) {
+        use crate::dds::gpu_upload::test_slots::SlottedProcessor;
+        let (inventory, mut plan) = both_gpus_planned();
+        plan.gpus.truncate(1);
+        let mut started = start_units(
+            &plan,
+            inventory.adapters(),
+            kind,
+            4,
+            None,
+            |_planned, _health| Ok(SlottedProcessor::new()),
+        )
+        .expect("started");
+        let worker = started.workers.remove(0);
+        let adapter = started.infos[0].adapter.clone();
+        let scheduler = Arc::new(crate::dds::compute::Scheduler::new(
+            routing_of(kind).0,
+            started.units,
+        ));
+        (scheduler, worker, adapter)
+    }
+
+    /// Under `auto` with a GPU the CPU's trial runs on its own thread and
+    /// seeds `C` (#475).
+    #[tokio::test]
+    async fn auto_with_a_gpu_seeds_c_from_the_cpu_trial() {
+        let (scheduler, mut worker, adapter) = one_fake_unit(crate::system::CompressorKind::Auto);
+        assert_eq!(scheduler.cpu().compress.get(), None);
+        assert!(start_cpu_trial_for_auto(
+            &scheduler,
+            crate::dds::calibration::TrialTile::new(64)
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while scheduler.cpu().compress.get().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the CPU trial seeds C"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        stop_gpu_worker(&adapter, &mut worker);
+    }
+
+    /// `gpu` never compares against `C`: no CPU trial starts, and `C` stays
+    /// unknown; nor under `auto` with no GPU (#475).
+    #[tokio::test]
+    async fn gpu_and_auto_without_a_gpu_start_no_cpu_trial() {
+        let (scheduler, mut worker, adapter) = one_fake_unit(crate::system::CompressorKind::Gpu);
+        assert!(!start_cpu_trial_for_auto(
+            &scheduler,
+            crate::dds::calibration::TrialTile::new(64)
+        ));
+        assert_eq!(scheduler.cpu().compress.get(), None);
+        stop_gpu_worker(&adapter, &mut worker);
+        let alone = Arc::new(crate::dds::compute::Scheduler::new(
+            crate::dds::compute::RouteMode::Auto,
+            Vec::new(),
+        ));
+        assert!(!start_cpu_trial_for_auto(
+            &alone,
+            crate::dds::calibration::TrialTile::new(64)
+        ));
+        assert_eq!(alone.cpu().compress.get(), None);
     }
 
     /// The prefetch lane's GPU channel holds its CPU pool's worth of

@@ -390,8 +390,7 @@ impl EncoderPolicy for DefaultEncoderPolicy {
                     )
                 }));
                 let note = resolution.found.is_empty().then(|| {
-                    "texture.compressor = auto has no GPU of its own (gpu.devices selects none \
-                     but the one X-Plane renders with): encoding on the CPU"
+                    "texture.compressor = auto has no GPU to encode on: encoding on the CPU"
                         .to_string()
                 });
                 Ok(UnitPlan {
