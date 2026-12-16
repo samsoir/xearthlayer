@@ -18,7 +18,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use console::style;
-use dialoguer::{theme::ColorfulTheme, Confirm, Input, Password, Select};
+use dialoguer::{theme::ColorfulTheme, Confirm, Input, MultiSelect, Password, Select};
 
 use xearthlayer::config::{
     config_file_path, detect_scenery_dir, format_size, ConfigFile, NetworkLevel,
@@ -26,8 +26,8 @@ use xearthlayer::config::{
 };
 use xearthlayer::provider::catalog::{find as find_provider, PROVIDERS};
 use xearthlayer::system::{
-    CompressorKind, DefaultEncoderPolicy, EncoderPolicy, GpuInventory, SystemInfo,
-    GPU_DEVICES_AUTO, MIN_DISK_CACHE_BYTES, MIN_MEMORY_CACHE_BYTES,
+    CompressorKind, DefaultEncoderPolicy, EncoderPolicy, GpuAdapter, GpuInventory, GpuKind,
+    HardwareProfile, SystemInfo, GPU_DEVICES_AUTO, MIN_DISK_CACHE_BYTES, MIN_MEMORY_CACHE_BYTES,
 };
 
 use crate::error::CliError;
@@ -47,10 +47,12 @@ pub struct SetupConfig {
     pub disk_cache_size: usize,
     /// Fraction of disk cache budget allocated to encoded DDS tiles
     pub dds_disk_ratio: f64,
-    /// Texture compressor backend: "software", "ispc", or "gpu"
+    /// `texture.compressor`: "ispc" or "auto" (#487)
     pub texture_compressor: String,
-    /// `gpu.devices`: the GPUs for `gpu` and `auto`, `auto` when none was
-    /// chosen (#487).
+    /// `gpu.xplane_device`: the GPU X-Plane renders with, by its full name;
+    /// empty when not asked (#487).
+    pub gpu_xplane_device: String,
+    /// `gpu.devices`: `auto`, or the GPUs chosen for XEarthLayer (#487).
     pub gpu_devices: String,
     /// Imagery provider (`provider.type`).
     pub provider_type: String,
@@ -124,7 +126,7 @@ pub fn run_wizard(gpus: Option<&GpuInventory>) -> Result<(), CliError> {
 
     // Step 6: DDS Encoding (GPU selection if multi-GPU)
     print_step_header("Step 6: DDS Encoding");
-    let (texture_compressor, gpu_devices) = step_encoding(&theme, gpus)?;
+    let encoding = step_encoding(&theme, gpus)?;
 
     // Step 7: Third-party Scenery. Last: it needs Step 1's Custom Scenery folder.
     print_step_header("Step 7: Third-party Scenery");
@@ -138,8 +140,9 @@ pub fn run_wizard(gpus: Option<&GpuInventory>) -> Result<(), CliError> {
         memory_cache_size: cache_settings.memory_cache_size,
         disk_cache_size: cache_settings.disk_cache_size,
         dds_disk_ratio: cache_settings.dds_disk_ratio,
-        texture_compressor,
-        gpu_devices,
+        texture_compressor: encoding.compressor,
+        gpu_xplane_device: encoding.xplane_device,
+        gpu_devices: encoding.devices,
         provider_type: provider.provider_type,
         google_api_key: provider.google_api_key,
         mapbox_access_token: provider.mapbox_access_token,
@@ -874,21 +877,37 @@ fn prompt_memory_cache_size(
     Ok(clamped_mb * MB)
 }
 
-/// Step 6: DDS encoding backend (and GPU device selection if applicable).
-///
-/// Returns `(compressor, gpu.devices)` ready to write to config: the GPU
-/// chosen, or `auto` (every GPU except X-Plane's) when ISPC is selected
-/// (#487).
-///
-/// The choice goes through the [`EncoderPolicy`] (#203): with one GPU or
-/// none there is nothing to offer, because that GPU is the one X-Plane
-/// renders with, and the policy's default (ISPC) stands. The GPUs are the
-/// ones the `gpu-detect` preflight check detected (#475): the wizard never
-/// enumerates.
+/// What the encoding step writes (#487).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EncodingChoice {
+    /// `texture.compressor`.
+    compressor: String,
+    /// `gpu.xplane_device`.
+    xplane_device: String,
+    /// `gpu.devices`.
+    devices: String,
+}
+
+/// ISPC, with X-Plane's GPU as answered (empty when not asked).
+fn ispc_choice(xplane_device: String) -> EncodingChoice {
+    EncodingChoice {
+        compressor: CompressorKind::Ispc.config_value().to_string(),
+        xplane_device,
+        devices: GPU_DEVICES_AUTO.to_string(),
+    }
+}
+
+/// Step 6: the GPU X-Plane renders with, and the GPUs XEarthLayer may
+/// encode on (#487). With two GPUs or more it asks which one renders
+/// X-Plane, saved as `gpu.xplane_device`, then offers the others; any chosen
+/// make `auto` over the CPU and them. One GPU or none, or a Mac: ISPC, the
+/// policy's default, and no GPU question (a Mac's `[gpu]` section is not
+/// written). The GPUs are the ones the `gpu-detect` preflight check
+/// detected (#475): the wizard never enumerates.
 fn step_encoding(
     theme: &ColorfulTheme,
     gpus: Option<&GpuInventory>,
-) -> Result<(String, String), CliError> {
+) -> Result<EncodingChoice, CliError> {
     if cfg!(target_os = "macos") {
         // `gpu-detect` does not run for `setup` on a Mac: its one GPU
         // renders X-Plane, so there is nothing to choose.
@@ -897,10 +916,7 @@ fn step_encoding(
             style("macOS: tiles are encoded on the CPU with ISPC; there is no GPU to choose.")
                 .cyan()
         );
-        return Ok((
-            CompressorKind::Ispc.config_value().to_string(),
-            GPU_DEVICES_AUTO.to_string(),
-        ));
+        return Ok(ispc_choice(String::new()));
     }
     let hw = gpus
         .ok_or_else(|| CliError::Config(crate::preflight::gpu::NOT_DETECTED.to_string()))?
@@ -913,21 +929,21 @@ fn step_encoding(
         match hw.adapters.first() {
             None => println!(
                 "{}",
-                style("No GPU adapters detected — using ISPC (CPU-based, recommended).").cyan()
+                style("No GPU adapters detected: using ISPC (CPU-based, recommended).").cyan()
             ),
             Some(only) => println!(
                 "{}",
                 style(format!(
-                    "Single GPU detected ({only}) — using ISPC (CPU-based, avoids competing with X-Plane)."
+                    "Single GPU detected ({only}): using ISPC (CPU-based, avoids competing with X-Plane)."
                 ))
                 .cyan()
             ),
         }
         let decision = policy.select(&hw, None);
-        return Ok((
-            decision.backend.config_value().to_string(),
-            GPU_DEVICES_AUTO.to_string(),
-        ));
+        return Ok(EncodingChoice {
+            compressor: decision.backend.config_value().to_string(),
+            ..ispc_choice(String::new())
+        });
     }
 
     println!("Multiple GPUs detected:");
@@ -935,48 +951,90 @@ fn step_encoding(
         println!("  {}. {}", i + 1, adapter);
     }
     println!();
-    println!(
-        "{}",
-        style(
-            "⚠  Do NOT select the GPU that X-Plane uses for rendering — this will\n   cause frame drops. If unsure, keep the default (ISPC)."
-        )
-        .yellow()
-    );
-    println!();
 
-    let mut items: Vec<String> = vec!["ISPC (CPU, recommended default)".to_string()];
-    for adapter in candidates {
-        items.push(format!("GPU: {}", adapter));
-    }
-
-    let idx = Select::with_theme(theme)
-        .with_prompt("Encoding backend")
+    let mut items: Vec<String> = candidates.iter().map(ToString::to_string).collect();
+    items.push("Not sure".to_string());
+    let render = Select::with_theme(theme)
+        .with_prompt("Which GPU does X-Plane render with?")
         .items(&items)
-        .default(0)
+        .default(candidates.len())
         .interact()
         .map_err(|e| CliError::Config(format!("Selection error: {}", e)))?;
-
-    if idx == 0 {
-        println!("  {} ISPC (CPU)", style("✓").green());
-        let decision = policy.select(&hw, Some(CompressorKind::Ispc));
-        Ok((
-            decision.backend.config_value().to_string(),
-            GPU_DEVICES_AUTO.to_string(),
-        ))
-    } else {
-        let adapter = &candidates[idx - 1];
-        let gpu_device = adapter.config_value(&hw.adapters);
-        let decision = policy.select(&hw, Some(CompressorKind::Gpu));
-        if let Some(warning) = &decision.warning {
-            println!("{}", style(format!("⚠  {warning}")).yellow());
-        }
+    if render == candidates.len() {
         println!(
-            "  {} GPU: {} (config: {})",
-            style("✓").green(),
-            adapter,
-            gpu_device
+            "  {} ISPC (CPU): XEarthLayer leaves the GPUs alone when it cannot tell which renders X-Plane",
+            style("✓").green()
         );
-        Ok((decision.backend.config_value().to_string(), gpu_device))
+        return Ok(ispc_choice(String::new()));
+    }
+
+    let offered = offered_gpus(candidates, render);
+    let labels: Vec<String> = offered.iter().map(ToString::to_string).collect();
+    let picked = MultiSelect::with_theme(theme)
+        .with_prompt(
+            "GPUs XEarthLayer may encode on (space to choose, enter to confirm; none keeps ISPC)",
+        )
+        .items(&labels)
+        .interact()
+        .map_err(|e| CliError::Config(format!("Selection error: {}", e)))?;
+    let chosen: Vec<&GpuAdapter> = picked.into_iter().map(|i| offered[i]).collect();
+    let choice = encoding_choice(&hw, &candidates[render], &offered, &chosen);
+    if chosen.is_empty() {
+        println!("  {} ISPC (CPU)", style("✓").green());
+    } else {
+        println!(
+            "  {} auto: each tile on the CPU or {}, whichever finishes it first (gpu.devices = {})",
+            style("✓").green(),
+            chosen
+                .iter()
+                .map(|a| a.short_name())
+                .collect::<Vec<_>>()
+                .join(" or "),
+            choice.devices
+        );
+    }
+    Ok(choice)
+}
+
+/// The GPUs offered to XEarthLayer (#487): every candidate but the one
+/// X-Plane renders with, and never a software rasteriser.
+fn offered_gpus(candidates: &[GpuAdapter], render: usize) -> Vec<&GpuAdapter> {
+    candidates
+        .iter()
+        .enumerate()
+        .filter(|(i, adapter)| *i != render && adapter.kind != GpuKind::Cpu)
+        .map(|(_, adapter)| adapter)
+        .collect()
+}
+
+/// What the step writes once X-Plane renders with `render` and `chosen` of
+/// `offered` are XEarthLayer's (#487): X-Plane's GPU by its full name;
+/// `auto` with `gpu.devices = auto` when every offered GPU is chosen, with
+/// their list (each entry its `config_value`, which selects it again) when
+/// some are; ISPC when none is.
+fn encoding_choice(
+    hw: &HardwareProfile,
+    render: &GpuAdapter,
+    offered: &[&GpuAdapter],
+    chosen: &[&GpuAdapter],
+) -> EncodingChoice {
+    let xplane_device = render.name.clone();
+    if chosen.is_empty() {
+        return ispc_choice(xplane_device);
+    }
+    let devices = if chosen.len() == offered.len() {
+        GPU_DEVICES_AUTO.to_string()
+    } else {
+        chosen
+            .iter()
+            .map(|adapter| adapter.config_value(&hw.adapters))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    EncodingChoice {
+        compressor: CompressorKind::Auto.config_value().to_string(),
+        xplane_device,
+        devices,
     }
 }
 
@@ -1001,6 +1059,7 @@ fn write_config(setup: &SetupConfig) -> Result<ConfigFile, CliError> {
 
     config.texture.compressor = setup.texture_compressor.clone();
     config.gpu.devices = setup.gpu_devices.clone();
+    config.gpu.xplane_device = setup.gpu_xplane_device.clone();
 
     config.provider.provider_type = setup.provider_type.clone();
     // Written only when present, so choosing a credential-free provider does
@@ -1029,6 +1088,78 @@ fn write_config(setup: &SetupConfig) -> Result<ConfigFile, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gpu(name: &str, kind: GpuKind) -> GpuAdapter {
+        GpuAdapter {
+            name: name.to_string(),
+            kind,
+            backend: "vulkan".to_string(),
+        }
+    }
+
+    fn three_gpus() -> HardwareProfile {
+        HardwareProfile::new(vec![
+            gpu("AMD Radeon 890M", GpuKind::Integrated),
+            gpu("NVIDIA GeForce RTX 5090", GpuKind::Discrete),
+            gpu("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+            gpu("llvmpipe (LLVM 17)", GpuKind::Cpu),
+        ])
+    }
+
+    #[test]
+    fn the_gpu_x_plane_renders_with_and_software_rasterisers_are_not_offered() {
+        let hw = three_gpus();
+        assert_eq!(
+            offered_gpus(&hw.adapters, 1),
+            vec![&hw.adapters[0], &hw.adapters[2]]
+        );
+    }
+
+    /// X-Plane's GPU is saved by its full name; all the others make `auto`
+    /// with `gpu.devices = auto`, some of them `auto` with their list, which
+    /// selects them again at startup; none keeps ISPC (#487).
+    #[test]
+    fn the_answers_make_x_planes_gpu_and_xearthlayers() {
+        let hw = three_gpus();
+        let render = &hw.adapters[1];
+        let offered = offered_gpus(&hw.adapters, 1);
+        let all = encoding_choice(&hw, render, &offered, &offered);
+        assert_eq!(
+            all,
+            EncodingChoice {
+                compressor: "auto".to_string(),
+                xplane_device: "NVIDIA GeForce RTX 5090".to_string(),
+                devices: "auto".to_string(),
+            }
+        );
+        let some = encoding_choice(&hw, render, &offered, &[&hw.adapters[2]]);
+        assert_eq!(some.devices, "NVIDIA GeForce RTX 4090");
+        assert_eq!(
+            encoding_choice(&hw, render, &offered, &[]),
+            ispc_choice("NVIDIA GeForce RTX 5090".to_string())
+        );
+        // Read back as the service reads them: the same GPUs.
+        let xplane = xearthlayer::system::xplane_gpu(&hw.adapters, &all.xplane_device);
+        for (choice, want) in [(&all, vec![0, 2]), (&some, vec![2])] {
+            let devices = xearthlayer::system::parse_gpu_devices(&choice.devices).unwrap();
+            let found = xearthlayer::system::resolve_gpus(&hw.adapters, &devices, xplane)
+                .unwrap()
+                .found;
+            assert_eq!(found, want, "{choice:?}");
+        }
+    }
+
+    #[test]
+    fn ispc_writes_no_gpu_to_encode_on() {
+        assert_eq!(
+            ispc_choice(String::new()),
+            EncodingChoice {
+                compressor: "ispc".to_string(),
+                xplane_device: String::new(),
+                devices: "auto".to_string(),
+            }
+        );
+    }
 
     #[test]
     fn the_network_menu_offers_every_level_fastest_first() {
