@@ -102,6 +102,7 @@ mod inner {
     };
     use crate::dds::gpu_stats::GpuEncodeStats;
     use crate::dds::gpu_timestamps::{KernelTimer, TimerError};
+    use crate::dds::gpu_upload::{SlotClaim, UploadSlots};
     use crate::dds::layout;
     use crate::dds::{DdsError, DdsFormat};
 
@@ -584,6 +585,12 @@ mod inner {
         /// request dropped whole releases its place before its caller wakes
         /// with `Dropped`.
         pub reservation: Option<Reservation>,
+        /// The upload slot its caller wrote level 0 into (#486), taken over
+        /// by the worker when the tile begins, freed otherwise. `None`: the
+        /// worker writes level 0. Declared after `reservation` and before
+        /// `response`, so a request dropped whole frees its slot before its
+        /// caller wakes with `Dropped`.
+        pub slot: Option<SlotClaim>,
         /// One-shot channel for returning the compressed data (or error).
         pub response: oneshot::Sender<GpuEncodeReply>,
     }
@@ -610,6 +617,7 @@ mod inner {
                 cancel,
                 claim: RequestClaim::default(),
                 reservation: None,
+                slot: None,
                 response,
             };
             (request, reply)
@@ -626,6 +634,7 @@ mod inner {
         /// waiting before its caller hears of it.
         fn release_places(&mut self) {
             self.reservation = None;
+            self.slot = None;
         }
     }
 
@@ -634,6 +643,8 @@ mod inner {
     pub struct RequestExtras {
         /// Its place in the unit's waiting tiles.
         pub reservation: Option<Reservation>,
+        /// The slot level 0 was written into (#486).
+        pub slot: Option<SlotClaim>,
     }
 
     /// Who has a queued request (#422): the worker, once it starts the tile,
@@ -845,6 +856,38 @@ mod inner {
         fn use_kernel(&mut self, kernel: Bc1Kernel) {
             let _ = kernel;
         }
+
+        /// The processor's upload slots (#486), when its callers write level
+        /// 0 themselves; `None` when its worker writes it.
+        fn upload_slots(&self) -> Option<Arc<UploadSlots>> {
+            None
+        }
+
+        /// Publishes every upload slot, free and mapped (#486). Called once,
+        /// after the start trial and before the first tile.
+        fn publish_slots(&mut self) -> Result<(), DdsError> {
+            Ok(())
+        }
+
+        /// [`begin`](Self::begin) for a tile whose caller already wrote level
+        /// 0 into `slot` (#486): the processor takes the slot over with the
+        /// tile and publishes it again when the tile is over. The default,
+        /// for a processor without slots, gives the slot back and begins as
+        /// `begin` does.
+        #[allow(clippy::too_many_arguments)] // `begin`'s, and the slot
+        fn begin_written(
+            &mut self,
+            slot: SlotClaim,
+            image: &RgbaImage,
+            format: DdsFormat,
+            levels: usize,
+            payload_len: usize,
+            deadline: Instant,
+            timing: &mut GpuTileTiming,
+        ) -> Result<Self::InFlight, DdsError> {
+            drop(slot);
+            self.begin(image, format, levels, payload_len, deadline, timing)
+        }
     }
 
     /// A [`TileProcessor`] runs each tile start to end in `finish`; its
@@ -950,6 +993,8 @@ mod inner {
         clock: SharedClock,
         /// What a send does when the channel is full.
         when_full: WhenFull,
+        /// The worker's upload slots, when callers write level 0 (#486).
+        slots: Option<Arc<UploadSlots>>,
     }
 
     /// What became of a request after the send.
@@ -964,6 +1009,19 @@ mod inner {
         /// the caller left.
         Left,
         Replied(GpuEncodeReply),
+    }
+
+    /// What [`GpuEncoderChannel::claim_slot`] came to (#486).
+    #[derive(Debug)]
+    pub enum SlotOutcome {
+        /// A slot: write level 0 into it, then send it with the tile.
+        Claimed(SlotClaim),
+        /// This GPU's worker writes level 0 itself.
+        NoSlots,
+        /// The GPU failed or its worker stopped, for this reason.
+        Refused(String),
+        /// The job was cancelled while it waited.
+        Cancelled,
     }
 
     impl GpuEncoderChannel {
@@ -982,6 +1040,7 @@ mod inner {
                 shutdown,
                 clock: Arc::new(SystemClock),
                 when_full: WhenFull::Wait,
+                slots: None,
             }
         }
 
@@ -989,6 +1048,39 @@ mod inner {
         pub(super) fn with_when_full(mut self, when_full: WhenFull) -> Self {
             self.when_full = when_full;
             self
+        }
+
+        /// The same handle on its worker's upload slots (#486): callers then
+        /// claim one and write level 0 into it.
+        pub fn with_upload_slots(mut self, slots: Option<Arc<UploadSlots>>) -> Self {
+            self.slots = slots;
+            self
+        }
+
+        /// Whether the worker was told to shut down.
+        pub fn is_shut_down(&self) -> bool {
+            self.shutdown.is_cancelled()
+        }
+
+        /// An upload slot for a tile of `lane` (#486), waiting for one while
+        /// the GPU's slots are held, demand first. The wait is the tile's
+        /// wait for the GPU: the queue-age valve judges it from here.
+        pub async fn claim_slot(&self, lane: GpuLane, cancel: &CancellationToken) -> SlotOutcome {
+            let Some(slots) = &self.slots else {
+                return SlotOutcome::NoSlots;
+            };
+            if let Some(reason) = self.health.failure() {
+                return SlotOutcome::Refused(reason.to_string());
+            }
+            let asked_at = self.clock.now();
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => SlotOutcome::Cancelled,
+                claimed = slots.claim(lane, asked_at) => match claimed {
+                    Ok(slot) => SlotOutcome::Claimed(slot),
+                    Err(reason) => SlotOutcome::Refused(reason),
+                },
+            }
         }
 
         /// The same handle on `clock`, which must be its worker's
@@ -1063,10 +1155,16 @@ mod inner {
             // Counted from before the send (which waits on a full channel)
             // until the reply, the failure or the caller's leaving.
             let in_channel = self.stats.enter();
-            let sent_at = self.clock.now();
+            // A tile that waited for an upload slot waited from its claim
+            // (#486).
+            let sent_at = extras
+                .slot
+                .as_ref()
+                .map_or_else(|| self.clock.now(), SlotClaim::asked_at);
             let (mut request, mut resp_rx) =
                 GpuEncodeRequest::new(image, format, mipmap_count, output, sent_at, cancel.clone());
             request.reservation = extras.reservation;
+            request.slot = extras.slot;
             let claim = request.claim.clone();
 
             // The reply wait, once the request is in the channel.
@@ -2032,8 +2130,8 @@ mod inner {
             /// Whether any of the misses ran late.
             hung: bool,
         },
-        /// The start trial failed, ran late or panicked (#475): the GPU is
-        /// failed and never took a tile.
+        /// The start trial or the upload slots failed, ran late or panicked
+        /// (#475, #486): the GPU is failed and never took a tile.
         TrialFailed {
             /// Whether the processor is left undropped: the trial panicked
             /// (nothing is known of the device) or a tile ran late (the GPU
@@ -2236,6 +2334,20 @@ mod inner {
             unit.load.latency.seed(report.latency());
             unit.load.period.seed(report.latency());
         }
+        let published =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| processor.publish_slots()));
+        match published {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                health.fail(format!("GPU upload slots could not be made: {e}"));
+                return Err(LoopEnd::TrialFailed { abandon: false });
+            }
+            Err(panic) => {
+                let message = crate::panic::panic_message(panic.as_ref());
+                health.fail(format!("GPU upload slots panicked: {message}"));
+                return Err(LoopEnd::TrialFailed { abandon: true });
+            }
+        }
         unit.load.mark_ready();
         Ok(())
     }
@@ -2286,6 +2398,11 @@ mod inner {
         clock: SharedClock,
         unit: UnitWorker,
     ) {
+        // Closes the slots on every way out of the loop, an unwind included.
+        let closing = CloseSlots {
+            slots: processor.upload_slots(),
+            health: health.clone(),
+        };
         let end = match prepare(&mut processor, &unit, &shutdown, &health, rule, &*clock) {
             Ok(()) => serve(
                 &mut processor,
@@ -2301,12 +2418,36 @@ mod inner {
                 end
             }
         };
+        // Callers waiting for a slot, and every later one, are answered
+        // (#486): with the GPU's failure, or the shutdown.
+        drop(closing);
         tracing::info!(?end, "GPU pipeline worker shutting down");
         match end.ending() {
             Ending::Release => drop(processor),
             Ending::Abandon => {
                 tracing::debug!("GPU worker leaves the failed GPU's device undropped");
                 std::mem::forget(processor);
+            }
+        }
+    }
+
+    /// Closes a worker's upload slots when dropped (#486): the loop's end,
+    /// whatever it was, answers the callers waiting for a slot, which sit
+    /// before the queue and so are not seen by its valve.
+    struct CloseSlots {
+        slots: Option<Arc<UploadSlots>>,
+        health: SharedGpuHealth,
+    }
+
+    impl Drop for CloseSlots {
+        fn drop(&mut self) {
+            if let Some(slots) = &self.slots {
+                let reason = if std::thread::panicking() {
+                    WORKER_STOPPED
+                } else {
+                    self.health.failure().unwrap_or(SHUT_DOWN)
+                };
+                slots.close(reason);
             }
         }
     }
@@ -2470,6 +2611,7 @@ mod inner {
         fn start(&mut self, lane: GpuLane, mut request: GpuEncodeRequest) -> Result<(), LoopEnd> {
             // The tile counts as waiting until it is in flight (#475).
             let reservation = request.reservation.take();
+            let slot = request.slot.take();
             debug_assert!(
                 reservation.as_ref().is_none_or(|r| r.lane() == lane),
                 "a request reserved for one lane was sent on the other's channel"
@@ -2488,6 +2630,7 @@ mod inner {
                 // encoded (#422).
                 Admission::Skip => {
                     drop(reservation);
+                    drop(slot);
                     tracing::debug!(
                         lane = lane.name(),
                         "GPU worker skipped a tile whose job was cancelled"
@@ -2497,6 +2640,7 @@ mod inner {
                 }
                 Admission::CallerLeft => {
                     drop(reservation);
+                    drop(slot);
                     tracing::debug!(
                         lane = lane.name(),
                         "GPU worker skipped a tile whose caller left"
@@ -2508,6 +2652,7 @@ mod inner {
                 // the GPU never saw it.
                 Admission::HandBack => {
                     drop(reservation);
+                    drop(slot);
                     let waited_ms = queue_wait.as_millis() as u64;
                     tracing::debug!(
                         waited_ms,
@@ -2533,6 +2678,7 @@ mod inner {
                 cancel: _,
                 claim: _,
                 reservation: _,
+                slot: _,
                 response,
             } = request;
             let mut timing = GpuTileTiming {
@@ -2574,14 +2720,25 @@ mod inner {
                             "the DDS file is shorter than its header".to_string(),
                         )
                     })?;
-                    processor.begin(
-                        &image,
-                        format,
-                        mipmap_count,
-                        payload_len,
-                        begin_deadline,
-                        &mut timing,
-                    )
+                    match slot {
+                        Some(slot) => processor.begin_written(
+                            slot,
+                            &image,
+                            format,
+                            mipmap_count,
+                            payload_len,
+                            begin_deadline,
+                            &mut timing,
+                        ),
+                        None => processor.begin(
+                            &image,
+                            format,
+                            mipmap_count,
+                            payload_len,
+                            begin_deadline,
+                            &mut timing,
+                        ),
+                    }
                 }))
             });
             let tile = match begun {
@@ -3365,6 +3522,7 @@ mod tests {
     use crate::dds::gpu_bc1::{Bc1Encoder, Bc1Kernel};
     use crate::dds::gpu_health::{device_lost, GpuHealth, SharedGpuHealth};
     use crate::dds::gpu_stats::GpuEncodeStats;
+    use crate::dds::gpu_upload::test_slots::{Level0, SlottedProcessor};
     use crate::dds::{
         DdsEncoder, DdsError, DdsFormat, IspcCompressor, MipmapStream, SoftwareCompressor,
     };
@@ -9082,5 +9240,167 @@ mod tests {
         assert_eq!(report.runs.len(), 2);
         assert!(report.runs.iter().all(|run| run.median > Duration::ZERO));
         eprintln!("{report:?}");
+    }
+
+    // =========================================================================
+    // Level 0 from the caller (#486)
+    // =========================================================================
+
+    /// A slotted worker and a channel on its slots.
+    fn slotted(
+        clock: &FakeClock,
+    ) -> (
+        GpuEncoderChannel,
+        GpuWorkerHandle,
+        Arc<std::sync::Mutex<Vec<Level0>>>,
+        Arc<crate::dds::gpu_upload::UploadSlots>,
+        SharedGpuHealth,
+    ) {
+        let processor = SlottedProcessor::new();
+        let seen = processor.seen();
+        let slots = processor.upload_slots().expect("slotted");
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let health = SharedGpuHealth::new();
+        let shutdown = CancellationToken::new();
+        let worker = spawn_with(processor, rx, shutdown.clone(), health.clone(), clock);
+        let channel = GpuEncoderChannel::new(tx, health.clone(), shutdown)
+            .with_clock(clock.shared())
+            .with_upload_slots(Some(Arc::clone(&slots)));
+        (channel, worker, seen, slots, health)
+    }
+
+    async fn claimed(
+        channel: &GpuEncoderChannel,
+        lane: GpuLane,
+    ) -> crate::dds::gpu_upload::SlotClaim {
+        match tokio::time::timeout(GUARD, channel.claim_slot(lane, &CancellationToken::new()))
+            .await
+            .expect("a slot within the guard")
+        {
+            SlotOutcome::Claimed(slot) => slot,
+            other => panic!("expected a slot, got {other:?}"),
+        }
+    }
+
+    fn with_slot(slot: crate::dds::gpu_upload::SlotClaim) -> RequestExtras {
+        RequestExtras {
+            slot: Some(slot),
+            ..RequestExtras::default()
+        }
+    }
+
+    /// The caller's write reaches the processor, which only begins the tile.
+    /// Catches: the slot not carried by the request, or the worker writing
+    /// level 0 itself when a slot came with it.
+    #[tokio::test]
+    async fn a_caller_writes_level_0_and_the_worker_only_submits() {
+        let clock = FakeClock::new();
+        let (channel, worker, seen, _slots, _) = slotted(&clock);
+        let image = varied(8, 4);
+        let slot = claimed(&channel, GpuLane::Demand).await;
+        slot.write(&image).unwrap();
+        let outcome = channel
+            .submit_tile(
+                image,
+                DdsFormat::BC1,
+                1,
+                file(8, 4, 1),
+                CancellationToken::new(),
+                with_slot(slot),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, ChainOutcome::Compressed(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![Level0::Caller { matches: true }]
+        );
+        drop(channel);
+        loop_ends(worker).await;
+    }
+
+    #[tokio::test]
+    async fn a_channel_without_slots_says_so() {
+        let (tx, _rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let outcome = handle(tx)
+            .claim_slot(GpuLane::Demand, &CancellationToken::new())
+            .await;
+        assert!(matches!(outcome, SlotOutcome::NoSlots), "{outcome:?}");
+    }
+
+    /// The queue-age valve runs from the slot claim, and a tile handed back
+    /// frees its slot before its caller hears. Catches: the wait timed from
+    /// the send (the tile would be encoded), a slot kept by a handed-back
+    /// request.
+    #[tokio::test]
+    async fn a_tile_that_waited_out_frees_its_slot() {
+        let clock = FakeClock::new();
+        let (channel, worker, seen, slots, _) = slotted(&clock);
+        let image = varied(8, 4);
+        let slot = claimed(&channel, GpuLane::Demand).await;
+        slot.write(&image).unwrap();
+        clock.advance(LATE);
+        let outcome = channel
+            .submit_tile(
+                image,
+                DdsFormat::BC1,
+                1,
+                file(8, 4, 1),
+                CancellationToken::new(),
+                with_slot(slot),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, ChainOutcome::Returned { .. }),
+            "{outcome:?}"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "never begun");
+        assert_eq!(slots.states(), vec!["free", "free"]);
+        drop(channel);
+        loop_ends(worker).await;
+    }
+
+    /// A GPU that fails closes its slots: a caller waiting for one is
+    /// refused with the reason. Catches: the loop ending without closing its
+    /// slots (the caller would wait for good).
+    #[tokio::test]
+    async fn a_failed_gpu_refuses_the_callers_waiting_for_a_slot() {
+        let clock = FakeClock::new();
+        let (channel, worker, _, _slots, health) = slotted(&clock);
+        let _a = claimed(&channel, GpuLane::Demand).await;
+        let _b = claimed(&channel, GpuLane::Demand).await;
+        let cancel = CancellationToken::new();
+        let mut third = Box::pin(channel.claim_slot(GpuLane::Demand, &cancel));
+        assert!(futures::poll!(&mut third).is_pending());
+        health.fail("test: the device was lost");
+        let outcome = tokio::time::timeout(GUARD, third).await.expect("answered");
+        assert!(
+            matches!(&outcome, SlotOutcome::Refused(r) if r == "test: the device was lost"),
+            "{outcome:?}"
+        );
+        assert!(matches!(
+            channel.claim_slot(GpuLane::Demand, &cancel).await,
+            SlotOutcome::Refused(_)
+        ));
+        loop_ends(worker).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancel_while_waiting_for_a_slot_leaves() {
+        let clock = FakeClock::new();
+        let (channel, worker, _, _slots, _) = slotted(&clock);
+        let _a = claimed(&channel, GpuLane::Demand).await;
+        let _b = claimed(&channel, GpuLane::Demand).await;
+        let cancel = CancellationToken::new();
+        let mut third = Box::pin(channel.claim_slot(GpuLane::Demand, &cancel));
+        assert!(futures::poll!(&mut third).is_pending());
+        cancel.cancel();
+        assert!(matches!(third.await, SlotOutcome::Cancelled));
+        drop(channel);
+        loop_ends(worker).await;
     }
 }

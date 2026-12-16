@@ -611,3 +611,125 @@ mod tests {
         claim.take_over();
     }
 }
+
+/// A processor with two upload slots over `Vec`s, for the loop's and the
+/// encode port's tests (#486).
+#[cfg(test)]
+pub(crate) mod test_slots {
+    use super::*;
+    use crate::dds::gpu_channel::{GpuTileTiming, PipelinedProcessor};
+    use crate::dds::DdsFormat;
+
+    /// Level 0 kept in a `Vec`.
+    #[derive(Default)]
+    pub(crate) struct VecTarget(pub(crate) Mutex<Vec<u8>>);
+
+    impl UploadTarget for VecTarget {
+        fn write(&self, image: &RgbaImage) -> Result<(), DdsError> {
+            *self.0.lock().unwrap() = image.as_raw().clone();
+            Ok(())
+        }
+    }
+
+    /// How a tile's level 0 reached the processor.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Level0 {
+        /// Written by its caller into a slot; `matches`: the slot held the
+        /// tile's image.
+        Caller { matches: bool },
+        /// Given to the worker with the request.
+        Worker,
+    }
+
+    /// Depth two, a slot per tile in flight: records how each tile's level
+    /// 0 arrived, publishes a slot again when its tile is finished or
+    /// abandoned, and leaves the payload zeros.
+    pub(crate) struct SlottedProcessor {
+        slots: Arc<UploadSlots>,
+        targets: [Arc<VecTarget>; 2],
+        seen: Arc<Mutex<Vec<Level0>>>,
+    }
+
+    impl SlottedProcessor {
+        pub(crate) fn new() -> Self {
+            Self {
+                slots: UploadSlots::new(2),
+                targets: Default::default(),
+                seen: Arc::default(),
+            }
+        }
+
+        /// How each tile's level 0 arrived, in order.
+        pub(crate) fn seen(&self) -> Arc<Mutex<Vec<Level0>>> {
+            Arc::clone(&self.seen)
+        }
+
+        fn republish(&self, index: usize) {
+            self.slots.publish(index, self.targets[index].clone());
+        }
+    }
+
+    impl PipelinedProcessor for SlottedProcessor {
+        type InFlight = Option<usize>;
+        const DEPTH: usize = 2;
+
+        fn begin(
+            &mut self,
+            _image: &RgbaImage,
+            _format: DdsFormat,
+            _levels: usize,
+            _payload_len: usize,
+            _deadline: Instant,
+            _timing: &mut GpuTileTiming,
+        ) -> Result<Option<usize>, DdsError> {
+            self.seen.lock().unwrap().push(Level0::Worker);
+            Ok(None)
+        }
+
+        fn begin_written(
+            &mut self,
+            slot: SlotClaim,
+            image: &RgbaImage,
+            _format: DdsFormat,
+            _levels: usize,
+            _payload_len: usize,
+            _deadline: Instant,
+            _timing: &mut GpuTileTiming,
+        ) -> Result<Option<usize>, DdsError> {
+            let index = slot.take_over();
+            let matches = *self.targets[index].0.lock().unwrap() == *image.as_raw();
+            self.seen.lock().unwrap().push(Level0::Caller { matches });
+            Ok(Some(index))
+        }
+
+        fn finish(
+            &mut self,
+            tile: Option<usize>,
+            _image: RgbaImage,
+            _deadline: Instant,
+            _timing: &mut GpuTileTiming,
+            _payload: &mut [u8],
+        ) -> Result<(), DdsError> {
+            if let Some(index) = tile {
+                self.republish(index);
+            }
+            Ok(())
+        }
+
+        fn abandon(&mut self, tile: Option<usize>) {
+            if let Some(index) = tile {
+                self.republish(index);
+            }
+        }
+
+        fn upload_slots(&self) -> Option<Arc<UploadSlots>> {
+            Some(Arc::clone(&self.slots))
+        }
+
+        fn publish_slots(&mut self) -> Result<(), DdsError> {
+            self.republish(0);
+            self.republish(1);
+            Ok(())
+        }
+    }
+}
