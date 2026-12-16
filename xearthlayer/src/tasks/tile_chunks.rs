@@ -1,0 +1,262 @@
+//! A tile's downloaded chunks as the chunk rows the DDS build reads (#449).
+//!
+//! Each chunk row's chunk bodies are held until the build fills that row,
+//! then decoded through [`chunk_image::decode_into`] into place and dropped,
+//! so a tile's JPEG bytes are freed a chunk row at a time. A chunk that
+//! failed to download is magenta; one that arrived but is not a usable image
+//! is magenta and listed in [`TileChunks::rejected`] (#388).
+
+use super::chunk_image::{self, ChunkPixels, CHUNK_PIXEL_ROW_BYTES};
+use crate::coord::CHUNKS_PER_TILE_SIDE;
+use crate::dds::{ChunkRowSource, CHUNK_ROW_LEN, TILE_PIXELS};
+use crate::executor::ChunkResults;
+use bytes::Bytes;
+use std::sync::Mutex;
+use tracing::warn;
+
+const SIDE: usize = CHUNKS_PER_TILE_SIDE as usize;
+
+/// A chunk that failed to download or is not a usable image.
+pub(crate) const MAGENTA: [u8; 4] = [255, 0, 255, 255];
+
+/// One pixel row of a magenta chunk.
+const MAGENTA_ROW: [u8; CHUNK_PIXEL_ROW_BYTES] = {
+    let mut row = [0; CHUNK_PIXEL_ROW_BYTES];
+    let mut i = 0;
+    while i < CHUNK_PIXEL_ROW_BYTES {
+        row[i] = MAGENTA[i % 4];
+        i += 1;
+    }
+    row
+};
+
+/// A tile's chunks, a chunk row at a time.
+pub(crate) struct TileChunks {
+    /// Each chunk row's bodies by column, taken by the fill that decodes
+    /// them.
+    rows: Vec<Mutex<Option<Vec<Option<Bytes>>>>>,
+    /// Each chunk row's rejected columns, in column order.
+    rejected: Vec<Mutex<Vec<u8>>>,
+}
+
+impl TileChunks {
+    pub(crate) fn new(chunks: ChunkResults) -> Self {
+        let mut rows = vec![vec![None; SIDE]; SIDE];
+        for success in chunks.successes {
+            let (row, col) = (success.row as usize, success.col as usize);
+            if row < SIDE && col < SIDE && rows[row][col].is_none() {
+                // The first body for a position, as `ChunkResults::get`
+                // answers.
+                rows[row][col] = Some(success.data);
+            }
+        }
+        Self {
+            rows: rows.into_iter().map(|row| Mutex::new(Some(row))).collect(),
+            rejected: (0..SIDE).map(|_| Mutex::new(Vec::new())).collect(),
+        }
+    }
+
+    /// Chunks `(row, col)` that arrived but are not usable images, row-major:
+    /// the order a whole-tile assembly lists them in, whatever order the
+    /// chunk rows were filled in. Rows not filled yet list nothing.
+    pub(crate) fn rejected(&self) -> Vec<(u8, u8)> {
+        self.rejected
+            .iter()
+            .enumerate()
+            .flat_map(|(row, cols)| {
+                let cols = cols.lock().expect("rejects lock").clone();
+                cols.into_iter().map(move |col| (row as u8, col))
+            })
+            .collect()
+    }
+}
+
+impl ChunkRowSource for TileChunks {
+    fn fill(&self, chunk_row: u32, pixels: &mut [u8]) {
+        assert_eq!(pixels.len(), CHUNK_ROW_LEN, "one chunk row's pixels");
+        let row = chunk_row as usize;
+        let bodies = self.rows[row]
+            .lock()
+            .expect("chunk row lock")
+            .take()
+            .expect("each chunk row is filled once");
+        let stride = TILE_PIXELS as usize * 4;
+        let mut decoded = ChunkPixels::new();
+        let mut rejected = Vec::new();
+        for (col, body) in bodies.into_iter().enumerate() {
+            let usable = match body {
+                Some(data) => match chunk_image::decode_into(&data, &mut decoded) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warn!(
+                            chunk_row = row,
+                            chunk_col = col,
+                            error = %e,
+                            "Chunk is not a usable image, using magenta placeholder"
+                        );
+                        rejected.push(col as u8);
+                        false
+                    }
+                },
+                None => false,
+            };
+            let left = col * CHUNK_PIXEL_ROW_BYTES;
+            let lines = pixels
+                .chunks_exact_mut(stride)
+                .map(|line| &mut line[left..left + CHUNK_PIXEL_ROW_BYTES]);
+            if usable {
+                for (line, source) in lines.zip(decoded.rows()) {
+                    line.copy_from_slice(source);
+                }
+            } else {
+                for line in lines {
+                    line.copy_from_slice(&MAGENTA_ROW);
+                }
+            }
+        }
+        *self.rejected[row].lock().expect("rejects lock") = rejected;
+    }
+}
+
+/// The reference assembly and a corpus tile, for tests here and in the
+/// build task.
+#[cfg(test)]
+pub(crate) mod reference {
+    use super::*;
+    use crate::coord::CHUNK_PIXELS;
+    use crate::tasks::chunk_image::test_chunks::{self, jpeg};
+    use image::{Rgba, RgbaImage};
+
+    /// The assembly before #390: every chunk through [`chunk_image::decode`]
+    /// into its own image, then onto the canvas pixel by pixel, magenta
+    /// likewise. Returns the canvas and the rejected chunks, row-major.
+    pub(crate) fn reference_canvas(chunks: &ChunkResults) -> (RgbaImage, Vec<(u8, u8)>) {
+        let mut canvas = RgbaImage::new(TILE_PIXELS, TILE_PIXELS);
+        let mut rejected = Vec::new();
+        for row in 0..SIDE as u8 {
+            for col in 0..SIDE as u8 {
+                let (x0, y0) = (col as u32 * CHUNK_PIXELS, row as u32 * CHUNK_PIXELS);
+                let chunk = chunks.get(row, col).and_then(|data| {
+                    chunk_image::decode(data)
+                        .map_err(|_| rejected.push((row, col)))
+                        .ok()
+                });
+                for y in 0..CHUNK_PIXELS {
+                    for x in 0..CHUNK_PIXELS {
+                        let pixel = chunk.as_ref().map_or(Rgba(MAGENTA), |c| *c.get_pixel(x, y));
+                        canvas.put_pixel(x0 + x, y0 + y, pixel);
+                    }
+                }
+            }
+        }
+        (canvas, rejected)
+    }
+
+    /// Every kind of chunk body at its own position (JPEGs of every mode,
+    /// damaged JPEGs, PNGs, wrong sizes, non-images), failed downloads at
+    /// 200, 230 and 255, and flat JPEGs everywhere else.
+    pub(crate) fn corpus_chunks() -> ChunkResults {
+        let corpus = test_chunks::corpus();
+        assert!(corpus.len() + 3 <= 256, "{} bodies", corpus.len());
+        let mut chunks = ChunkResults::new();
+        for (index, (_, body)) in corpus.into_iter().enumerate() {
+            chunks.add_success(index as u8 / 16, index as u8 % 16, body);
+        }
+        for index in 0..256usize {
+            let (row, col) = (index as u8 / 16, index as u8 % 16);
+            if chunks.get(row, col).is_some() {
+                continue;
+            }
+            if [200, 230, 255].contains(&index) {
+                chunks.add_failure(row, col, 3, "network".to_string());
+            } else {
+                chunks.add_success(row, col, jpeg());
+            }
+        }
+        chunks
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reference::{corpus_chunks, reference_canvas};
+    use super::*;
+    use crate::dds::assemble_canvas;
+    use crate::tasks::chunk_image::test_chunks::{error_page, jpeg};
+
+    fn assert_fills_as_the_reference_does(chunks: ChunkResults) {
+        let (want, want_rejected) = reference_canvas(&chunks);
+        let tile = TileChunks::new(chunks);
+        let canvas = assemble_canvas(&tile);
+        let differing = canvas
+            .as_raw()
+            .iter()
+            .zip(want.as_raw())
+            .filter(|(got, want)| got != want)
+            .count();
+        assert_eq!(differing, 0, "canvas bytes differing from the reference");
+        assert_eq!(tile.rejected(), want_rejected);
+    }
+
+    #[test]
+    fn chunk_rows_are_byte_identical_to_the_reference_assembly() {
+        assert_fills_as_the_reference_does(corpus_chunks());
+    }
+
+    #[test]
+    fn a_tile_with_no_chunk_is_all_magenta() {
+        let mut chunks = ChunkResults::new();
+        for index in 0..256u32 {
+            chunks.add_failure((index / 16) as u8, (index % 16) as u8, 3, "network".into());
+        }
+        let tile = TileChunks::new(chunks);
+        let canvas = assemble_canvas(&tile);
+        assert!(canvas.pixels().all(|p| p.0 == MAGENTA));
+        assert!(tile.rejected().is_empty());
+    }
+
+    #[test]
+    fn rejects_are_listed_row_major_whatever_order_rows_are_filled_in() {
+        let mut chunks = ChunkResults::new();
+        for index in 0..256u32 {
+            let (row, col) = ((index / 16) as u8, (index % 16) as u8);
+            let body = if [(2, 5), (9, 1), (9, 3)].contains(&(row, col)) {
+                error_page()
+            } else {
+                jpeg()
+            };
+            chunks.add_success(row, col, body);
+        }
+        let tile = TileChunks::new(chunks);
+        let mut pixels = vec![0; CHUNK_ROW_LEN];
+        for chunk_row in (0..16).rev() {
+            tile.fill(chunk_row, &mut pixels);
+        }
+        assert_eq!(tile.rejected(), vec![(2, 5), (9, 1), (9, 3)]);
+    }
+
+    #[test]
+    fn a_chunk_rows_bodies_are_released_once_it_is_filled() {
+        let mut chunks = ChunkResults::new();
+        for index in 0..256u32 {
+            chunks.add_success((index / 16) as u8, (index % 16) as u8, jpeg());
+        }
+        let tile = TileChunks::new(chunks);
+        tile.fill(3, &mut vec![0; CHUNK_ROW_LEN]);
+        for (row, slot) in tile.rows.iter().enumerate() {
+            assert_eq!(slot.lock().unwrap().is_none(), row == 3, "chunk row {row}");
+        }
+    }
+
+    /// Two bodies for one position: the first is used, as
+    /// `ChunkResults::get` answers.
+    #[test]
+    fn a_duplicate_chunk_uses_the_first_body() {
+        let mut chunks = ChunkResults::new();
+        chunks.add_success(0, 0, jpeg());
+        chunks.add_success(0, 0, error_page());
+        let tile = TileChunks::new(chunks);
+        tile.fill(0, &mut vec![0; CHUNK_ROW_LEN]);
+        assert!(tile.rejected().is_empty());
+    }
+}

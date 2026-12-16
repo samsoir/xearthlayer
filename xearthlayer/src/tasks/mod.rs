@@ -37,6 +37,7 @@ mod cache_gc_batch;
 mod cached_tile_probe;
 pub(crate) mod chunk_image;
 mod download_chunks;
+mod tile_chunks;
 
 // Primary task types
 pub use build_and_cache_dds::BuildAndCacheDdsTask;
