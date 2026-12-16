@@ -466,6 +466,7 @@ mod tests {
         use crate::executor::TextureEncoderAsync;
 
         let (channels, mut queues) = gpu_lanes(
+            crate::dds::gpu_channel::DemandChannel::SCHEDULED,
             4,
             SharedGpuHealth::new(),
             tokio_util::sync::CancellationToken::new(),

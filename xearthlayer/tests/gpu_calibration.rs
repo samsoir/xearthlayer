@@ -10,12 +10,10 @@
 //!   to back (tiles/s), with the per-stage breakdown of each from the
 //!   channel's `GpuEncodeStats`, including `gpu_kernel`, the GPU's own time
 //!   from timestamp queries; then the same bursts on the prefetch lane,
-//!   which never has two tiles in flight (#425). The demand lane's channel
-//!   holds one request, so a burst on it overflows to ISPC: its rate is
-//!   the GPU and ISPC together, as the service's demand lane works, and
-//!   `busy` counts the tiles handed to ISPC (`tiles` and the stages are the
-//!   GPU's); the prefetch lane's bursts wait for the GPU, so with a healthy
-//!   worker they are the GPU alone.
+//!   which never has two tiles in flight (#425). Both lanes' channels wait
+//!   for the GPU, as `texture.compressor = gpu` does, so a burst's rate is
+//!   the GPU's alone; `auto` (#475) routes tiles before they reach the
+//!   channel.
 //! - **ISPC:** `DdsEncoder` with `IspcCompressor`: lone tiles on one thread,
 //!   and a burst on every thread, with the CPU chain and the BC1 of the
 //!   levels timed apart on one thread.

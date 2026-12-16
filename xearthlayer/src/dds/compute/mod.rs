@@ -19,4 +19,4 @@ pub use estimate::RunningEstimate;
 pub use route::{
     route, still_sooner, GpuView, Outcome, Route, RouteMode, RoutingRecord, ScheduleView, Unit,
 };
-pub use unit::{CpuUnitLoad, GpuUnitLoad, Reservation};
+pub use unit::{CpuUnitLoad, GpuUnit, GpuUnitLoad, Reservation};

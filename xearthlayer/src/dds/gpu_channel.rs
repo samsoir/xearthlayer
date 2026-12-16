@@ -106,21 +106,10 @@ mod inner {
     use crate::dds::layout;
     use crate::dds::{DdsError, DdsFormat};
 
-    /// A larger bounded capacity, for tests and for callers that want room
-    /// for a burst. The service's demand channel holds
-    /// [`DEMAND_CHANNEL_CAPACITY`] and the prefetch lane's is bounded by its
-    /// CPU pool ([`gpu_lanes`]).
+    /// What a GPU unit's demand channel holds (#475), and a larger bound
+    /// for tests. The prefetch lane's is bounded by its CPU pool
+    /// ([`gpu_lanes`]).
     pub const CHANNEL_CAPACITY: usize = 32;
-
-    /// What the demand channel holds: one request. A demand tile that finds
-    /// it full is handed back at once ([`GPU_BUSY`]) and encoded with the
-    /// caller's fallback compressor (ISPC), so at most one demand request
-    /// is buffered and two tiles are in the processor
-    /// ([`PipelinedProcessor::DEPTH`]); the prefetch lane has its own
-    /// channel and the CPU fallbacks run beside. Why one, and what was
-    /// measured: `docs/dev/gpu-encoding-design.md`, "Demand overflow to
-    /// ISPC".
-    pub const DEMAND_CHANNEL_CAPACITY: usize = 1;
 
     /// The reason a tile handed back by a full demand channel carries,
     /// apart from the reasons of a failed GPU.
@@ -128,11 +117,36 @@ mod inner {
 
     /// What a send does when the lane's channel is full.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum WhenFull {
+    pub enum WhenFull {
         /// The sender waits for room (the prefetch lane).
         Wait,
         /// The tile comes back at once as [`GPU_BUSY`] (the demand lane).
         HandBack,
+    }
+
+    /// How a unit's demand channel is built (#475).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct DemandChannel {
+        /// Requests it holds.
+        pub capacity: usize,
+        /// What a send does when it is full.
+        pub when_full: WhenFull,
+    }
+
+    impl DemandChannel {
+        /// `texture.compressor = gpu`: every demand tile waits for the GPU,
+        /// as before #502.
+        pub const FORCED: Self = Self {
+            capacity: CHANNEL_CAPACITY,
+            when_full: WhenFull::Wait,
+        };
+        /// `texture.compressor = auto`: the routing decides before the send,
+        /// so a send never waits; a full channel, which the routing makes
+        /// rare, hands the tile back for the CPU (`GPU busy`).
+        pub const SCHEDULED: Self = Self {
+            capacity: CHANNEL_CAPACITY,
+            when_full: WhenFull::HandBack,
+        };
     }
 
     /// Which executor lane a GPU channel serves (#421). The worker takes a
@@ -340,22 +354,22 @@ mod inner {
         pub prefetch: GpuEncoderChannel,
     }
 
-    /// Two channels for one worker (#421): the demand channel holds
-    /// [`DEMAND_CHANNEL_CAPACITY`] request and its handle hands a tile back
-    /// when the channel is full (`WhenFull::HandBack`), and the prefetch
-    /// channel `prefetch_capacity` (at least one), the prefetch lane's CPU pool in
-    /// the service, as no more of its tasks can be encoding at once. Returns
-    /// the handles and the worker's side.
+    /// Two channels for one worker (#421): the demand channel as `demand`
+    /// says (#475), the prefetch channel holding `prefetch_capacity` (at
+    /// least one), the prefetch lane's CPU pool in the service, as no more
+    /// of its tasks can be encoding at once. Returns the handles and the
+    /// worker's side.
     pub fn gpu_lanes(
+        demand: DemandChannel,
         prefetch_capacity: usize,
         health: SharedGpuHealth,
         shutdown: CancellationToken,
     ) -> (GpuEncoderChannels, WorkerQueues) {
-        let (demand_tx, demand_rx) = mpsc::channel(DEMAND_CHANNEL_CAPACITY);
+        let (demand_tx, demand_rx) = mpsc::channel(demand.capacity.max(1));
         let (prefetch_tx, prefetch_rx) = mpsc::channel(prefetch_capacity.max(1));
         let channels = GpuEncoderChannels {
             demand: GpuEncoderChannel::new(demand_tx, health.clone(), shutdown.clone())
-                .with_when_full(WhenFull::HandBack),
+                .with_when_full(demand.when_full),
             prefetch: GpuEncoderChannel::new(prefetch_tx, health, shutdown),
         };
         (channels, WorkerQueues::new(demand_rx, prefetch_rx))
@@ -1056,7 +1070,7 @@ mod inner {
         }
 
         /// The same handle with `when_full` as its rule for a full channel.
-        pub(super) fn with_when_full(mut self, when_full: WhenFull) -> Self {
+        pub fn with_when_full(mut self, when_full: WhenFull) -> Self {
             self.when_full = when_full;
             self
         }
@@ -3748,8 +3762,10 @@ mod inner {
     /// [`health`](GpuEncoderChannel::health) is the one the worker and the
     /// device's lost callback publish. The prefetch channel holds
     /// `prefetch_capacity` requests, the demand channel
-    /// [`DEMAND_CHANNEL_CAPACITY`] ([`gpu_lanes`]). Cancelling `shutdown`
-    /// stops the worker, as [`GpuWorkerHandle::stop`] does.
+    /// waits as `gpu` does ([`DemandChannel::FORCED`]); no start trial runs and
+    /// the worker writes level 0 itself: for tests and measurements that name
+    /// their kernel. Cancelling `shutdown` stops the worker, as
+    /// [`GpuWorkerHandle::stop`] does.
     ///
     /// Nothing else is started: the per-minute `GPU encode sample` lines of
     /// the channels' [`stats`](GpuEncoderChannel::stats) are started by the
@@ -3777,9 +3793,115 @@ mod inner {
 
         tracing::info!(adapter = %selection.adapter, "GPU pipeline worker starting");
 
-        let (channels, queues) = gpu_lanes(prefetch_capacity, health.clone(), shutdown.clone());
+        let (channels, queues) = gpu_lanes(
+            DemandChannel::FORCED,
+            prefetch_capacity,
+            health.clone(),
+            shutdown.clone(),
+        );
         let handle = spawn_gpu_worker(device, queue, kernel, queues, shutdown, health)?;
         Ok((channels, handle, selection))
+    }
+
+    /// What a GPU unit is started with (#475).
+    pub struct UnitSpec {
+        /// Its place among the GPUs `gpu.devices` selects, from 0.
+        pub index: usize,
+        pub adapter: crate::system::GpuAdapter,
+        pub demand: DemandChannel,
+        pub prefetch_capacity: usize,
+        /// Run before its first tile; `None`: ready at once.
+        pub trial: Option<StartTrial>,
+        pub rule: HangRule,
+        /// The worker's and its channels' clock.
+        pub clock: SharedClock,
+    }
+
+    impl UnitSpec {
+        /// No trial, the default rule, the system clock.
+        pub fn new(
+            index: usize,
+            adapter: crate::system::GpuAdapter,
+            demand: DemandChannel,
+            prefetch_capacity: usize,
+        ) -> Self {
+            Self {
+                index,
+                adapter,
+                demand,
+                prefetch_capacity,
+                trial: None,
+                rule: HangRule::default(),
+                clock: Arc::new(SystemClock),
+            }
+        }
+
+        /// With a start trial before the first tile.
+        pub fn with_trial(mut self, trial: StartTrial) -> Self {
+            self.trial = Some(trial);
+            self
+        }
+
+        /// On `clock`, the worker's and its channels'.
+        pub fn with_clock(mut self, clock: SharedClock) -> Self {
+            self.clock = clock;
+            self
+        }
+    }
+
+    /// Starts a GPU unit (#475): `processor`'s worker on two channels built
+    /// by `spec.demand`, both on the processor's upload slots (#486), with
+    /// the unit's load published as tiles begin and finish and, when
+    /// `spec.trial` is set, a start trial before the first tile.
+    ///
+    /// # Errors
+    ///
+    /// The OS refused a thread.
+    pub fn start_gpu_unit<P: PipelinedProcessor + 'static>(
+        processor: P,
+        spec: UnitSpec,
+        shutdown: CancellationToken,
+        health: SharedGpuHealth,
+    ) -> std::io::Result<(crate::dds::compute::GpuUnit, GpuWorkerHandle)> {
+        let load = Arc::new(GpuUnitLoad::new());
+        let slots = processor.upload_slots();
+        let (channels, queues) = gpu_lanes(
+            spec.demand,
+            spec.prefetch_capacity,
+            health.clone(),
+            shutdown.clone(),
+        );
+        let on = |channel: GpuEncoderChannel| {
+            channel
+                .with_clock(Arc::clone(&spec.clock))
+                .with_upload_slots(slots.clone())
+        };
+        let channels = GpuEncoderChannels {
+            demand: on(channels.demand),
+            prefetch: on(channels.prefetch),
+        };
+        let worker = try_spawn_unit_worker(
+            processor,
+            queues,
+            shutdown,
+            health,
+            spec.rule,
+            Arc::clone(&spec.clock),
+            UnitWorker {
+                load: Arc::clone(&load),
+                device: spec.adapter.short_name(),
+                trial: spec.trial,
+            },
+        )?;
+        Ok((
+            crate::dds::compute::GpuUnit {
+                index: spec.index,
+                adapter: spec.adapter,
+                channels,
+                load,
+            },
+            worker,
+        ))
     }
 }
 
@@ -3832,6 +3954,105 @@ mod tests {
     /// The generous guard on a reply or a loop's end: never the thing under
     /// test, and far from any expected time.
     const GUARD: Duration = Duration::from_secs(5);
+
+    /// The channel shape that tests of a full demand channel use: #502's
+    /// one slot, handing back when full.
+    const ONE_SLOT: DemandChannel = DemandChannel {
+        capacity: 1,
+        when_full: WhenFull::HandBack,
+    };
+
+    /// `gpu` waits as before #502; `auto` never waits, the routing keeping
+    /// the channel from filling (#475).
+    #[test]
+    fn the_demand_channel_follows_the_mode() {
+        assert_eq!(
+            DemandChannel::FORCED,
+            DemandChannel {
+                capacity: CHANNEL_CAPACITY,
+                when_full: WhenFull::Wait
+            }
+        );
+        assert_eq!(
+            DemandChannel::SCHEDULED,
+            DemandChannel {
+                capacity: CHANNEL_CAPACITY,
+                when_full: WhenFull::HandBack
+            }
+        );
+        let (_, queues) = gpu_lanes(
+            DemandChannel::FORCED,
+            4,
+            SharedGpuHealth::new(),
+            CancellationToken::new(),
+        );
+        assert_eq!(queues.demand.max_capacity(), CHANNEL_CAPACITY);
+    }
+
+    /// Catches: `gpu_lanes` ignoring the mode's rule for a full channel.
+    #[tokio::test]
+    async fn a_waiting_demand_channel_holds_the_tile_back_instead_of_returning_it() {
+        let waits = DemandChannel {
+            capacity: 1,
+            when_full: WhenFull::Wait,
+        };
+        let (channels, mut queues) =
+            gpu_lanes(waits, 1, SharedGpuHealth::new(), CancellationToken::new());
+        let mut first = submit(&channels.demand, 4);
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut second = submit(&channels.demand, 8);
+        assert!(
+            futures::poll!(&mut second).is_pending(),
+            "waits, not handed back"
+        );
+        assert_eq!(queues.demand.try_recv().unwrap().image.width(), 4);
+        assert!(futures::poll!(&mut second).is_pending());
+        assert_eq!(queues.demand.try_recv().unwrap().image.width(), 8);
+    }
+
+    /// A unit is a worker on its two channels, its health shared, its load
+    /// published, and its processor's slots on both channels.
+    #[tokio::test]
+    async fn a_started_unit_serves_its_channels_and_publishes_its_load() {
+        let processor = SlottedProcessor::new();
+        let seen = processor.seen();
+        let adapter = crate::system::GpuAdapter {
+            name: "Test GPU".to_string(),
+            kind: crate::system::GpuKind::Integrated,
+            backend: "vulkan".to_string(),
+        };
+        let health = SharedGpuHealth::new();
+        let spec = UnitSpec::new(1, adapter.clone(), DemandChannel::SCHEDULED, 4);
+        let (unit, worker) =
+            start_gpu_unit(processor, spec, CancellationToken::new(), health.clone()).unwrap();
+        assert_eq!((unit.index, &unit.adapter), (1, &adapter));
+        waits_for("the unit is ready", || unit.load.is_ready()).await;
+        for lane in GpuLane::ALL {
+            let channel = unit.channel(lane);
+            let slot = claimed(channel, lane).await;
+            let image = varied(8, 4);
+            slot.write(&image).unwrap();
+            let outcome = channel
+                .submit_tile(
+                    image,
+                    DdsFormat::BC1,
+                    1,
+                    file(8, 4, 1),
+                    CancellationToken::new(),
+                    with_slot(slot),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(outcome, ChainOutcome::Compressed(_)), "{lane:?}");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(unit.load.latency.get().is_some());
+        health.fail("test");
+        assert!(unit.health().is_failed());
+        drop(unit);
+        let mut worker = worker;
+        worker.wait(GUARD).await.expect("ended").unwrap();
+    }
 
     /// A clock that moves only when advanced. Clones share the time, so the
     /// test, its processors and the channel see one clock.
@@ -5037,18 +5258,23 @@ mod tests {
 
     /// The prefetch channel holds as many requests as the prefetch lane's
     /// CPU pool (#421), and at least one; the demand channel holds
-    /// [`DEMAND_CHANNEL_CAPACITY`]. Both handles share the worker's health.
+    /// one request (`ONE_SLOT`). Both handles share the worker's health.
     #[test]
     fn the_prefetch_channel_is_bounded_by_its_capacity() {
         let health = SharedGpuHealth::new();
-        let (channels, queues) = gpu_lanes(14, health.clone(), CancellationToken::new());
-        assert_eq!(queues.demand.max_capacity(), DEMAND_CHANNEL_CAPACITY);
+        let (channels, queues) = gpu_lanes(ONE_SLOT, 14, health.clone(), CancellationToken::new());
+        assert_eq!(queues.demand.max_capacity(), 1);
         assert_eq!(queues.prefetch.max_capacity(), 14);
         health.fail("test");
         assert!(channels.demand.health().is_failed());
         assert!(channels.prefetch.health().is_failed());
 
-        let (_, queues) = gpu_lanes(0, SharedGpuHealth::new(), CancellationToken::new());
+        let (_, queues) = gpu_lanes(
+            ONE_SLOT,
+            0,
+            SharedGpuHealth::new(),
+            CancellationToken::new(),
+        );
         assert_eq!(queues.prefetch.max_capacity(), 1);
     }
 
@@ -6746,12 +6972,16 @@ mod tests {
         }
     }
 
-    /// The service's two channels: the demand channel holds one request and
+    /// The service's two channels: the demand channel holds one request (`ONE_SLOT`) and
     /// hands a tile back when it is full, the prefetch channel waits.
     #[tokio::test]
     async fn the_demand_channel_hands_back_when_full_and_the_prefetch_channel_waits() {
-        let (channels, mut queues) = gpu_lanes(1, SharedGpuHealth::new(), CancellationToken::new());
-        assert_eq!(DEMAND_CHANNEL_CAPACITY, 1);
+        let (channels, mut queues) = gpu_lanes(
+            ONE_SLOT,
+            1,
+            SharedGpuHealth::new(),
+            CancellationToken::new(),
+        );
         assert_eq!(GPU_BUSY, "GPU busy", "the reason the docs and logs name");
         assert_eq!(queues.demand.max_capacity(), 1);
         assert_eq!(queues.prefetch.max_capacity(), 1);
@@ -6880,7 +7110,7 @@ mod tests {
         let clock = FakeClock::new();
         let health = SharedGpuHealth::new();
         let shutdown = CancellationToken::new();
-        let (channels, queues) = gpu_lanes(1, health.clone(), shutdown.clone());
+        let (channels, queues) = gpu_lanes(ONE_SLOT, 1, health.clone(), shutdown.clone());
         let (processor, open, mut starts) = gated_reporting(SoftwareProcessor);
         let worker = spawn_with(processor, queues, shutdown, health.clone(), &clock);
         let demand = channels.demand.with_clock(clock.shared());
@@ -6997,7 +7227,7 @@ mod tests {
         let health = SharedGpuHealth::new();
         let shutdown = CancellationToken::new();
         // A prefetch channel of one, so the second prefetch tile has to wait.
-        let (channels, queues) = gpu_lanes(1, health.clone(), shutdown.clone());
+        let (channels, queues) = gpu_lanes(ONE_SLOT, 1, health.clone(), shutdown.clone());
         let (processor, open, mut starts) = gated_reporting(SoftwareProcessor);
         let worker = spawn_with(processor, queues, shutdown, health.clone(), &clock);
         let demand = channels.demand.with_clock(clock.shared());
@@ -7071,7 +7301,7 @@ mod tests {
         let clock = FakeClock::new();
         let health = SharedGpuHealth::new();
         let shutdown = CancellationToken::new();
-        let (channels, queues) = gpu_lanes(1, health.clone(), shutdown.clone());
+        let (channels, queues) = gpu_lanes(ONE_SLOT, 1, health.clone(), shutdown.clone());
         // Tile 4's begin is held until tile 8 is queued, so the worker has
         // both when it looks for a second tile to begin.
         let (began_tx, began) = std::sync::mpsc::channel();

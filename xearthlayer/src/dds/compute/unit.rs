@@ -199,3 +199,28 @@ mod tests {
         assert!(load.is_ready());
     }
 }
+
+/// A GPU unit (#475): its adapter, its worker's two channels and its load.
+/// Started by `gpu_channel::start_gpu_unit`.
+pub struct GpuUnit {
+    /// Its place among the GPUs `gpu.devices` selects, from 0.
+    pub index: usize,
+    pub adapter: crate::system::GpuAdapter,
+    pub channels: crate::dds::gpu_channel::GpuEncoderChannels,
+    pub load: Arc<GpuUnitLoad>,
+}
+
+impl GpuUnit {
+    /// The channel of `lane`.
+    pub fn channel(&self, lane: GpuLane) -> &crate::dds::gpu_channel::GpuEncoderChannel {
+        match lane {
+            GpuLane::Demand => &self.channels.demand,
+            GpuLane::Prefetch => &self.channels.prefetch,
+        }
+    }
+
+    /// Its health, which both channels share with its worker (#420).
+    pub fn health(&self) -> &crate::dds::gpu_health::SharedGpuHealth {
+        self.channels.demand.health()
+    }
+}
