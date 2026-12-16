@@ -1,7 +1,7 @@
 # Compute Scheduling Design
 
 **Status**: Approved, being implemented for 0.5.2
-**Created**: 2026-12-15 (approved), written into the repository 2026-12-16
+**Created**: 2026-12-15 (approved and written into the repository)
 **Issues**: #475 (phases 3 to 5), #464 (part 2), #477 (the compute library), #484, #486, #487
 
 ## Summary
@@ -98,9 +98,13 @@ state.
   the expected finish is `L + P x ahead`. The soonest GPU takes the tile if
   its expected finish beats `C`; otherwise the CPU does, on the CPU permit the
   build task already holds. `C` is one thread's figure even though a CPU build
-  may borrow helpers (decided 2026-12-16): the GPU takes a tile whenever it is
+  may borrow helpers (decided 2026-12-15): the GPU takes a tile whenever it is
   comparable, and leaves X-Plane its cores, since XEarthLayer's idle permits
   are not necessarily idle cores while the simulator runs.
+  While `C` has no figure yet (the CPU's trial has not finished, or failed),
+  a demand tile goes to the soonest GPU only when nothing is ahead of it, and
+  to the CPU otherwise, which gives `C` its first figure: a scene load at the
+  start of a session never queues on one GPU.
 - **The decision is made before the tile is assembled**, and reserves its
   place (an atomic count per unit), so concurrent decisions see one another
   and a send never waits with `auto`. The CPU route is the chunk-row build,
@@ -153,11 +157,11 @@ the tile's resource set (#425's `free_set`), and #421's ordering is kept.
     comma-separated list of entries with the same matching rules. In a list,
     `integrated` and `discrete` never match X-Plane's GPU; naming it
     explicitly is allowed, for comparison, with #203's warning. Two entries
-    that resolve to one adapter are refused when XEarthLayer starts (the
-    adapters are known only by enumerating them); the same text twice is
-    refused when the file is read.
-  - At startup one log line names X-Plane's GPU and the GPUs XEarthLayer
-    encodes on.
+    that resolve to one adapter are refused by the `gpu-selection` preflight
+    check (the adapters are known only by enumerating them); the same text
+    twice is refused when the file is read.
+  - The `gpu-selection` check logs one line naming X-Plane's GPU and the GPUs
+    XEarthLayer encodes on.
 - **Migration:** `texture.gpu_device` is retired and its value moves to
   `gpu.devices` (a 0.5.1 file with `gpu_device = integrated` reads as
   `devices = integrated` and selects the same GPU). The upgrader's folds move
@@ -176,7 +180,7 @@ the tile's resource set (#425's `free_set`), and #421's ordering is kept.
   When `gpu.devices` selects no GPU but X-Plane's (a machine with one GPU, or a
   0.5.1 file whose `discrete` is the card X-Plane renders with), `gpu` encodes
   on X-Plane's GPU with #203's warning, as 0.5.1 does: it is an explicit
-  opt-in (decided 2026-12-16). `auto` never encodes on X-Plane's GPU unless
+  opt-in (decided 2026-12-15). `auto` never encodes on X-Plane's GPU unless
   `gpu.devices` names it.
 - `run --compressor=<auto|ispc|gpu|software>` for one session.
 - The setup wizard asks which GPU renders X-Plane and saves it as
@@ -188,6 +192,41 @@ the tile's resource set (#425's `free_set`), and #421's ordering is kept.
   GPU.
 - The new values are validated when the configuration is read and by
   `config set`; a configuration written by 0.5.1 loads unchanged.
+
+## Preflight
+
+The GPU checks are preflight checks, with XEarthLayer's other startup checks
+([Preflight Checks](preflight-design.md)), not code in the service (decided
+2026-12-15): one registry holds every check XEarthLayer makes before it runs.
+
+- **`gpu-detect`** enumerates the adapters once and contributes them to the
+  bootstrap context, which carries detected hardware. It applies to `run`
+  when the session's compressor (`texture.compressor`, or `run --compressor`)
+  is `gpu` or `auto` (on macOS only `gpu`: `auto` encodes on the CPU there),
+  to `setup` except on macOS (the wizard's GPU questions), and to
+  `diagnostics`. Nothing else enumerates: the service, the wizard and
+  `diagnostics` read the context.
+- **`gpu-selection`** applies to `run` with `gpu` or `auto`. From the
+  configuration and the adapters it plans X-Plane's GPU and the GPUs
+  XEarthLayer encodes on, contributes the plan, and logs the startup line.
+  The run stops on: under `gpu`, an entry that matches no adapter, or no GPU
+  at all; two entries that resolve to one adapter. It warns, and the run
+  continues, on: an entry left out because it selects X-Plane's GPU; several
+  discrete GPUs with `gpu.xplane_device` unset; #203's warning for a GPU
+  shared with the simulator; under `auto`, an entry that matches no adapter,
+  or no GPU left (it encodes on the CPU). Warnings take the preflight route:
+  stderr, the log at WARN with the check's name, and the Status pane's count
+  of startup warnings.
+- Both are registered last, after `no-running-instance`, so a refused second
+  instance never waits for an enumeration.
+- **The service builds what the plan names.** It receives the adapters and
+  the plan through `OrchestratorConfig` and never enumerates or selects.
+  Creating a GPU's device and starting its worker is construction, not a
+  check: when it fails, `gpu` stops the run, and `auto` leaves that GPU out
+  with a warning and carries on with the other units (the CPU when none is
+  left).
+- The start trial is not a preflight check: it is a measurement each worker
+  takes after the mount.
 
 ## Dashboard
 
@@ -237,6 +276,8 @@ failure takes the chunk-row build, not a 4096 x 4096 image.
   with fake processors (#419): no GPU and no timers.
 - Bytes: a tile is what its unit alone makes. Tiles from the CPU are
   identical to `ispc`'s; tiles from a GPU to that kernel's reference.
+- Preflight: when each GPU check applies (command, compressor, platform),
+  what stops the run and what warns, and the registry's order.
 - Configuration: the new values, lists of GPUs, and configurations written by
   0.5.1. The wizard's new steps. The dashboard's mapping: the units shown, a
   failed GPU's line, a GPU starting.

@@ -7,7 +7,7 @@
 //! tiles routed to it too. A demand tile waits for no prefetch tile but the
 //! one the worker may have in flight, which `in_flight` counts: the worker
 //! never preempts (#421). `C` is one ISPC thread's time for a tile; the
-//! helpers a CPU build may borrow are not counted (decided 2026-12-16), so
+//! helpers a CPU build may borrow are not counted (decided 2026-12-15), so
 //! a GPU takes a tile whenever it is comparable.
 
 use std::time::Duration;
