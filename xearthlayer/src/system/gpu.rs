@@ -1,10 +1,10 @@
 //! GPU adapter enumeration: the `gpu-detect` preflight check's [`GpuInventory`], read by the service, the setup wizard and the diagnostics report (#475).
 //!
 //! Wraps `wgpu::Instance::enumerate_adapters` so callers don't have to
-//! depend on wgpu types directly. Also provides the inverse mapping —
-//! adapter → `texture.gpu_device` config string — so the wizard's
-//! selection can round-trip back through the encoder's `select_adapter`
-//! at runtime.
+//! depend on wgpu types directly. Also provides the inverse mapping, from
+//! an adapter to the entry of `gpu.devices` that selects it, so the
+//! wizard's selection can round-trip back through `select_adapter` at
+//! runtime.
 //!
 //! # Cost
 //!
@@ -69,8 +69,8 @@ impl GpuAdapter {
         }
     }
 
-    /// Compute the `texture.gpu_device` config value that will reselect
-    /// this adapter via [`find_adapter`] at runtime.
+    /// Compute the `gpu.devices` entry that will reselect this adapter via
+    /// [`find_adapter`] at runtime.
     ///
     /// When the adapter's kind is unique within `all_adapters` and is
     /// either Integrated or Discrete, the kind keyword is preferred
@@ -187,7 +187,7 @@ const DISPLAY_VARIABLES: [&str; 2] = ["DISPLAY", "WAYLAND_DISPLAY"];
 /// library it loads tries to connect to one (#358).
 ///
 /// XEarthLayer never presents to a display: the GPU is a compute device and
-/// the adapter is chosen by `texture.gpu_device`, not by whichever GPU drives
+/// the adapters are chosen by `gpu.devices`, not by whichever GPU drives
 /// the desktop. Parts of the Vulkan stack still open the display inside
 /// `vkCreateInstance` and `vkEnumeratePhysicalDevices`, whatever backends
 /// wgpu asks for: Mesa's `VK_LAYER_MESA_device_select` asks the display
@@ -219,7 +219,7 @@ const LAYERS_DISABLE_VARIABLE: &str = "VK_LOADER_LAYERS_DISABLE";
 /// games (MangoHud, OBS vkcapture, gamescope's WSI layer, the Steam overlay)
 /// and the vendors' device-ordering layers (Mesa's device select, NVIDIA's
 /// Optimus). XEarthLayer is a headless compute process that selects its own
-/// adapter by `texture.gpu_device`, so it needs none of them, and MangoHud,
+/// adapters by `gpu.devices`, so it needs none of them, and MangoHud,
 /// enabled system-wide with `MANGOHUD=1`, aborted the process with a double
 /// free in its own thread. On a hybrid Radeon 890M and RTX 5070 laptop the
 /// adapters listed, and their order, are the same with implicit layers off.
@@ -339,7 +339,8 @@ impl GpuInventory {
     }
 }
 
-/// Find a live `wgpu::Adapter` matching the given `gpu_device` selector.
+/// Find a live `wgpu::Adapter` matching the given selector, one entry of
+/// `gpu.devices` or `gpu.xplane_device`.
 ///
 /// Selector semantics:
 /// - `"integrated"` or `"discrete"` (case-insensitive): match by [`GpuKind`]

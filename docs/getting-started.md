@@ -103,8 +103,12 @@ binary. Select it at runtime:
 
 ```ini
 [texture]
-compressor = gpu
+compressor = auto
 ```
+
+With `auto`, each tile goes to the CPU or to a GPU other than the one X-Plane
+renders with, whichever is expected to finish it first. On a machine with two GPUs or more,
+the setup wizard asks which one renders X-Plane.
 
 Then confirm your hardware is detected:
 
@@ -112,7 +116,8 @@ Then confirm your hardware is detected:
 xearthlayer diagnostics
 ```
 
-The output lists the detected GPU adapters. Any wgpu-compatible GPU works,
+The output lists the detected GPU adapters and, with `auto`, measures each GPU
+XEarthLayer would use. Any wgpu-compatible GPU works,
 which is most modern hardware from AMD, NVIDIA and Intel.
 
 GPU encoding helps most when you have an idle integrated GPU, such as AMD

@@ -6,8 +6,9 @@ XEarthLayer serves every ortho tile as a DDS (DirectDraw Surface) file: BC1 (DXT
 with the full mipmap chain, 11,184,952 bytes for a 4096×4096 tile with its 13
 levels. BC1 is the only format XEarthLayer encodes; see
 [Supported formats](#supported-formats). The default encoder is ISPC
-(`IspcCompressor`); `texture.compressor` selects `software` or `gpu` instead (see
-`docs/configuration.md`, and `gpu-encoding-design.md` for the GPU).
+(`IspcCompressor`); `texture.compressor` selects `software`, `gpu` or `auto` instead
+(see `docs/configuration.md`, `gpu-encoding-design.md` for the GPU and
+`compute-scheduling-design.md` for `auto`).
 
 ## Encoder layers
 
@@ -35,12 +36,20 @@ A tile goes from the build task to a kernel through three layers (#445, #446):
    (`GpuEncoderChannel`, see `gpu-encoding-design.md`).
 
 The service builds the encoders in `service/builder.rs` `create_encoder`. Its
-`EncoderComponents` holds the demand lane's encoder, the prefetch lane's (the same
-`Arc` on a CPU backend, the prefetch GPU channel on the GPU, #421), the
-`EncoderBackend` built (`Software`, `Ispc` or `Gpu { adapter, warning, health }`,
-which the dashboard's Status pane reads through
-`ServiceOrchestrator::encoder_backend()`, #447) and the GPU worker's handle, which
-the service stops at shutdown.
+`EncoderComponents` holds the demand lane's encoder and the prefetch lane's (one
+each, on one compute scheduler, #421, #475), the `EncoderBackend` built
+(`Software`, `Ispc` or `Scheduled { mode, gpus, note }`, which the dashboard's
+Status pane reads through `ServiceOrchestrator::encoder_backend()`, #447), the GPU
+workers' handles (`gpu_workers`, one per GPU unit), which the service stops at
+shutdown, and the scheduler.
+
+A `DdsEncoder` built by the service carries the compute scheduler and its lane
+(`with_scheduler`, #475). Its encode port decides each tile's unit before the
+tile is assembled (`Scheduler::decide`): the CPU route is the chunk-row build
+below, and the GPU route the assembled image, whose level 0 the caller writes
+into one of the GPU's upload slots (#486) before it is sent. A tile the GPU
+hands back, or that the check at the send moves to the CPU, is encoded with the
+encoder's CPU compressor, ISPC. See [Compute Scheduling](compute-scheduling-design.md).
 
 `dds::bc1` (#448) holds the BC1 primitives the crate shares: `endpoints` and
 `index` read a block, `unpack` and `pack` take a 565 endpoint to and from its three
@@ -234,7 +243,8 @@ Adding a format requires:
 ## CLI Integration
 
 The encoder has no command-line options. XEarthLayer always encodes BC1 with the full
-mipmap chain; `texture.compressor` chooses the backend (`software`, `ispc` or `gpu`).
+mipmap chain; `texture.compressor` chooses the backend (`software`, `ispc`, `gpu` or
+`auto`), and `run --compressor` for one session.
 See `docs/configuration.md`.
 
 ## Figures
@@ -379,9 +389,10 @@ Each backend has its own BC1 kernel; the file around the blocks is the same.
 - **ISPC** (`IspcCompressor`, the default): Intel's ISPC Texture Compressor
   kernel, through `intel_tex_2::bc1::compress_blocks_into`, writing straight into
   the level's slice.
-- **GPU** (`texture.compressor = gpu`): the worker's `Bc1Kernel`,
-  `block_compression`'s port of the ISPC kernel by default (see
-  `gpu-encoding-design.md`, "The BC1 kernel").
+- **GPU** (`texture.compressor = gpu` or `auto`): the worker's `Bc1Kernel`,
+  `block_compression`'s port of the ISPC kernel or XEarthLayer's own, whichever
+  the GPU's start trial found faster (see `gpu-encoding-design.md`, "The BC1
+  kernel").
 - **Software** (`SoftwareCompressor`, only with `texture.compressor = software`):
   `dds::bc1::Bc1Encoder`, one block at a time.
   - **Endpoint selection**: the bounding box of the block's colours (min and max

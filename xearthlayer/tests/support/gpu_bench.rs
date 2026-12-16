@@ -6,9 +6,9 @@
 //! Environment variables, read by these tests only, never by the library:
 //!
 //! - `XEL_BENCH_GPUS`: the adapters to measure, comma-separated, each as
-//!   `texture.gpu_device` takes it (`integrated`, `discrete`, or part of the
-//!   name). Default `integrated,discrete`; an adapter the host lacks is
-//!   skipped with a note.
+//!   an entry of `gpu.devices` takes it (`integrated`, `discrete`, or the
+//!   name or part of it). Default `integrated,discrete`; an adapter the host
+//!   lacks is skipped with a note.
 //! - `XEL_BENCH_CHUNKS` and `XEL_BENCH_TILE`: a real ortho tile to measure
 //!   on besides the synthetic one, from a chunk cache directory (a region
 //!   directory such as `.../Apple Maps/chunks/+37-123`) and the tile's
@@ -125,7 +125,7 @@ pub fn adapter_label(info: &wgpu::AdapterInfo) -> String {
     )
 }
 
-/// The adapter `selector` names, as `texture.gpu_device` would pick it.
+/// The adapter `selector` names, as an entry of `gpu.devices` would pick it.
 pub fn adapter_info(selector: &str) -> Option<wgpu::AdapterInfo> {
     let adapters = xearthlayer::system::enumerate_gpus_raw();
     xearthlayer::system::find_gpu(&adapters, selector)
@@ -428,7 +428,7 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    /// The adapter `selector` names (as `texture.gpu_device`), its device
+    /// The adapter `selector` names (as an entry of `gpu.devices`), its device
     /// requested with the features production requests: timestamp queries
     /// when the adapter has them. `None` when the host has no such adapter.
     pub fn open(selector: &str) -> Option<Self> {

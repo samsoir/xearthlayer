@@ -1,6 +1,6 @@
 # Compute Scheduling Design
 
-**Status**: Approved, being implemented for 0.5.2
+**Status**: Implemented (0.5.2)
 **Created**: 2026-12-15 (approved and written into the repository)
 **Issues**: #475 (phases 3 to 5), #464 (part 2), #477 (the compute library), #484, #486, #487
 
@@ -65,6 +65,15 @@ with its load split by lane. `texture.compressor = gpu` becomes a forced mode
   channels (#421) and its own `SharedGpuHealth` (#420). A GPU that fails
   leaves the schedule; the other units carry on.
 
+As implemented: in a list, `integrated` and `discrete` take the first GPU of
+that kind that is not, and may not be, X-Plane's, and `auto` never takes a
+software rasteriser. With `gpu`, when `gpu.devices` selects no GPU but
+X-Plane's (a 0.5.1 `gpu_device = discrete` on a PC whose one discrete GPU is
+assumed to be X-Plane's), the plan falls back on X-Plane's GPU with #203's
+warning, so a 0.5.1 file keeps encoding on the GPU it chose; `auto` never
+does. A started unit's index is its place among the units started, so a GPU
+`auto` left out leaves no gap.
+
 ## Measurement
 
 Figures come from the running session, so they include X-Plane's load,
@@ -88,6 +97,23 @@ calibration).
   `xearthlayer benchmark` command calls it later for its report. #477 is closed
   by this library; its command line, wizard and report parts belong with the
   benchmark work.
+
+As implemented: the estimates (`RunningEstimate`) move a fifth of the way to
+each sample, 89% of a step after ten tiles. `L` is taken from tiles begun
+with nothing in flight, `P` from a finish that followed another while the
+worker had more work (an idle worker has no backlog, so the wait for work is
+never a period), and `C` from each CPU tile's compress time, summed over its
+threads. While `C` has no figure, a demand tile goes to a GPU only when
+nothing is ahead of it (see Routing). The CPU trial (`xel-cpu-trial`) runs
+only with `auto` and a GPU; one that times nothing seeds nothing and logs a
+warning, and `C` then comes from the CPU's first tiles. A GPU's trial times
+each BC1 kernel; a kernel whose trial tile fails in time is left out with a
+warning and the GPU carries on with the others. The GPU fails only when every
+kernel fails, the trial panics or times no tile, or a tile runs past the
+deadline; after a panic or a late tile its device is leaked, never dropped. The start trial
+runs with `gpu` too, to choose the kernel; there, tiles that arrive during
+the trial wait for it (the queue-age valve bounds the wait), where `auto`
+sends them to the CPU.
 
 ## Routing
 
@@ -115,11 +141,24 @@ state.
   prefetch channel. The prefetch lane's CPU pool encodes only when no GPU is
   healthy.
 - **#420's queue-age valve stays** as the backstop for a GPU that stalls.
-- **One routing record per decision**: unit, lane, and outcome (GPU; CPU
-  because sooner; CPU after a failure or the valve). The Compute pane's
-  counters and the `GPU encode sample` line read these records.
+- **One routing record per encoded tile**: unit, lane, and outcome (GPU; CPU
+  because sooner; CPU after a failure or the valve). A tile whose job is
+  cancelled before any encode (during the slot wait, or queued and never
+  taken) records nothing. The Compute pane's counters and the `GPU encode
+  sample` line read these records.
 
 This replaces #502's one-slot demand channel in `auto` (#464's part 2).
+
+As implemented: the decision and the check at the send take one lock
+(`Scheduler::decide`), so each decision sees the reservations made before
+it. `ahead` for a demand tile is the demand tiles waiting plus the tiles in
+flight; for a prefetch tile, all tiles waiting plus those in flight. A tile
+the check at the send moves to the CPU is recorded as `(Gpu(n), lane,
+CpuSooner)` and counted as `rerouted` on that GPU's sample line. The channel
+send never waits with `auto` (a full channel hands the tile back as `GPU
+busy`); the claim of an upload slot may wait, and that wait is part of the
+tile's wait for the GPU. Under `gpu`, while no GPU has finished its trial,
+tiles go to the first healthy GPU and wait for its trial.
 
 ## Level 0 copied by the caller (#486)
 
@@ -127,6 +166,19 @@ The caller copies its level 0 into a free upload slot on its own thread,
 under the CPU permit it holds; the worker only records and submits. The
 caller keeps its image, for a hand-back. A slot is claimed and released with
 the tile's resource set (#425's `free_set`), and #421's ordering is kept.
+
+As implemented (`dds::gpu_upload`): a slot is one of the worker's two
+resource sets, and both sets are made, and published as slots, before the
+first tile. At most one slot is held for prefetch, and a freed slot goes to
+the oldest demand caller first. The wait for a slot is the tile's wait for
+the GPU, which the queue-age valve judges from the claim. The slot table
+enforces ownership: a slot is free, claimed by a caller, or taken over by
+the worker with the tile, and publishing one a caller holds is a debug
+assertion. A slot whose mapped buffer cannot be written fails that GPU (the
+tile goes to the CPU). Once the GPU has failed no set is published again,
+and republishing never waits: a set whose map has not answered is made
+again, and a set that cannot be made again fails the GPU. The slots close at
+every end of the worker, and a worker that unwinds fails its GPU.
 
 ## Configuration
 
@@ -193,6 +245,22 @@ the tile's resource set (#425's `free_set`), and #421's ordering is kept.
 - The new values are validated when the configuration is read and by
   `config set`; a configuration written by 0.5.1 loads unchanged.
 
+As implemented: the moved-key rule is `MOVED_KEYS` in `config/upgrade.rs`
+(a `MovedKey { from, to }`). An empty old value moves nothing (`gpu.devices`
+stays `auto`), and `config upgrade` reports each move as
+`texture.gpu_device = <value> is now gpu.devices = <value>`. On macOS the
+`[gpu]` keys do not apply (`ConfigKey::applies_on`), so `config list` omits
+them and `config set` refuses them with a message. `gpu.xplane_device` holds
+one GPU and is refused with a comma. A name selects the adapter named
+exactly (ignoring case) before the first whose name contains it, so
+`RTX 4070` is not taken for an `RTX 4070 Ti`. The wizard asks the X-Plane
+question only with two or more real GPUs (a software rasteriser is not one
+here); it saves `gpu.xplane_device` only when the name reads back to the
+GPU the user chose, is shared by no other real GPU and holds no comma, and
+otherwise leaves it empty and says why (several discrete GPUs then mean
+`auto` uses none of them). It writes a `gpu.devices` list only when the list
+reads back to exactly the GPUs chosen.
+
 ## Preflight
 
 The GPU checks are preflight checks, with XEarthLayer's other startup checks
@@ -228,6 +296,24 @@ The GPU checks are preflight checks, with XEarthLayer's other startup checks
 - The start trial is not a preflight check: it is a measurement each worker
   takes after the mount.
 
+As implemented: the checks live in `xearthlayer-cli/src/preflight/gpu.rs`
+(`GpuDetect`, `GpuSelect`), the rules in `xearthlayer::system`
+(`GpuInventory`, `plan_gpus`, `UnitPlan`). The adapters travel as a
+`GpuInventory` (each adapter described and openable) and the plan as a
+`UnitPlan`, both in the bootstrap context and then in `ServiceConfig`
+(`gpu_inventory`, `gpu_plan`). `gpu-selection` plans in `inspect` (the
+policy is pure) and contributes in `remediate`, which logs the startup line;
+everything the plan warns about is one preflight warning, a line each, so
+the Status pane counts it once. On macOS with `auto` neither check
+enumerates: the plan is the CPU alone, made with no adapters, and its
+startup line names no GPU. The builder needs the adapters only when the plan
+names a GPU. `run --compressor` reaches the checks through
+`BootstrapContext::compressor`, the one place the session's compressor is
+decided. `setup` (not on macOS) and `diagnostics` enumerate in preflight, so
+the detection spinner shows before the wizard's banner, even if the user
+then cancels. A run that `gpu-selection` refuses leaves its instance lock
+like any finished run, cleared as stale on the next start.
+
 ## Dashboard
 
 A **Compute** pane between Scenery System and Input/Output, as tall as the
@@ -260,6 +346,12 @@ session keeps its line, in red, with the reason.
   `ServiceOrchestrator`, read every tick. The `GPU encode sample` log line
   gains `device`.
 
+As implemented: the CPU's `wait` is always 0, as a CPU tile is built under
+the permit its task holds. The Status pane's Encoding line counts failed
+GPUs (`1 of 2 GPUs failed`, or `tiles on CPU` when none is left), whose
+reasons are on their Compute lines. The `GPU encode sample` line also gains
+`rerouted`.
+
 ## Failure
 
 A GPU that fails (#420's rules: a caught panic, a device lost, three misses
@@ -268,6 +360,10 @@ Compute line in red. Its queued tiles come back to their callers and are
 encoded on the CPU; later tiles are routed among the units still healthy.
 Because routing happens before assembly, a tile routed to the CPU after a
 failure takes the chunk-row build, not a 4096 x 4096 image.
+
+A planned GPU that cannot be started (its device or its worker) stops a `gpu`
+run, after the GPUs already started are stopped and their workers joined;
+under `auto` it is left out with a warning.
 
 ## Testing
 

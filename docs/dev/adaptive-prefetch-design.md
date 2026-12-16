@@ -221,11 +221,11 @@ disk cache and the chunk disk cache by `Arc`; writes are idempotent. Coalescing 
 per lane. The coordinator, the region state machine and the demand lane stay on
 the primary in every mode.
 
-**What the lanes share.** Besides the three caches, with the CPU backends
-(`software`, `ispc`) both lanes' job factories hold the same texture encoder, which
-is only shared code: each lane encodes on its own CPU pool. With
-`texture.compressor = gpu` the lanes share one GPU worker (`dds/gpu_channel.rs`)
-but not a queue (#421): each lane's factory has its own encoder on its own channel
+**What the lanes share.** Besides the three caches, each lane's job factory holds
+its own texture encoder on one compute scheduler (#475), which is only shared
+state: on the CPU each lane encodes on its own CPU pool. With
+`texture.compressor = gpu` or `auto` the lanes share each GPU unit's worker
+(`dds/gpu_channel.rs`) but not a queue (#421): each lane's factory has its own encoder on its own channel
 (`RuntimeBuilder::with_prefetch_encoder`), and the worker takes the demand channel
 first, the prefetch channel only when the demand channel is empty. Prefetch is not
 paused while demand jobs download, so the GPU keeps working for prefetch meanwhile;

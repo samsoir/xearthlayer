@@ -95,6 +95,7 @@ Press Ctrl+C to stop.
 | `--provider <TYPE>` | Override imagery provider: `bing`, `go2`, `google` |
 | `--timeout <SECS>` | Override `executor.request_timeout_secs`, the per-chunk HTTP timeout |
 | `--no-cache` | Do not read or write the disk caches this session; tiles are cached in memory only. Also turns prefetch off, and cannot be combined with `--airport` |
+| `--compressor <NAME>` | Encode with `auto`, `ispc`, `gpu` or `software` this session instead of `texture.compressor` |
 
 ### No Packages Installed
 

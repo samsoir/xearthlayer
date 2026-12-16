@@ -8778,7 +8778,7 @@ mod tests {
     // Full-tile GPU pipeline tests (require GPU hardware)
     // =========================================================================
 
-    /// The adapter the hardware tests use, as `texture.gpu_device`:
+    /// The adapter the hardware tests use, as an entry of `gpu.devices`:
     /// `XEL_TEST_GPU_DEVICE`, `integrated` by default.
     fn test_gpu_device() -> String {
         std::env::var("XEL_TEST_GPU_DEVICE").unwrap_or_else(|_| "integrated".to_string())

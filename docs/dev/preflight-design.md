@@ -86,6 +86,7 @@ xearthlayer-cli/src/preflight/
     paths.rs      PackagesInstalled, ResolveCustomScenery, CustomSceneryExists
     system.rs     LogStartup, FdLimit, AirportIcao, MacFuseAvailable,
                   MountVolumeOwnership, NoRunningInstance
+    gpu.rs        GpuDetect, GpuSelect (#475, #487)
 ```
 
 The trait is public and unsealed in the library crate. A trait declared in a
@@ -133,11 +134,19 @@ message string.
 pub struct BootstrapContext {
     command: Cow<'static, str>,
     airport: Option<String>,
+    requested_compressor: Option<CompressorKind>,
     config: Option<ConfigFile>,
     install_location: Option<PathBuf>,
     custom_scenery_path: Option<PathBuf>,
+    gpu_inventory: Option<GpuInventory>,
+    gpu_plan: Option<UnitPlan>,
+    // and the X-World Pro detection, the order answer, the startup warnings
 }
 ```
+
+`compressor()` is the session's compressor: `run --compressor` first, then
+`texture.compressor`. The GPU checks and `run` both read it, so the flag cannot
+select an encoder that preflight did not prepare.
 
 A concrete struct with accessors, not a type-keyed store. That choice is
 deliberate: a concrete struct states the pipeline's whole contract in one
@@ -287,6 +296,8 @@ constraints described above.
 | 12 | `macfuse-available` | Requires macFUSE, macOS only |
 | 13 | `mount-volume-ownership` | Refuses a Custom Scenery drive that ignores ownership, where fskitd cannot mount; macOS only (#369) |
 | 14 | `no-running-instance` | Refuses a second concurrent instance |
+| 15 | `gpu-detect` | Enumerates the GPU adapters once and contributes them (`GpuInventory`); `run` when the session's compressor is `gpu` or `auto` (on macOS only `gpu`), `setup` except on macOS, and `diagnostics` (#475) |
+| 16 | `gpu-selection` | `run` with `gpu` or `auto`: plans X-Plane's GPU and the GPUs XEarthLayer encodes on (`UnitPlan`), contributes it and logs the startup line; stops the run on what cannot run, warns on the rest (#475, #487) |
 
 Two positions are themselves load-bearing.
 
@@ -298,9 +309,12 @@ checks that can fail loses the banner from every failed run, which is what
 happened during development and was caught only by diffing against a binary
 built from the previous commit.
 
-**`no-running-instance` is last.** The lock is claimed only for a run that will
-actually proceed. Claiming it earlier would leave a lock file behind after a run
-that a later prerequisite rejected.
+**`no-running-instance` follows every check of the installation, and only the
+GPU checks follow it.** The lock is claimed only for a run whose installation is
+ready. The GPU checks come after it so that a second instance is refused before
+it waits for an enumeration (which can take 30 seconds on a host with several
+GPUs); a run they stop leaves its lock, as every run does, and the next start
+clears it as stale.
 
 ### X-World Pro checks (#213)
 
@@ -335,6 +349,44 @@ The CLI's reporter prints each warning to stderr, logs it at WARN with the
 check's name, and keeps it in `BootstrapContext::startup_warnings`. `run`'s
 dashboard replaces the screen the warnings were printed on, so the Status pane
 shows their count and points at the log.
+
+### GPU checks (#475, #487)
+
+The two checks live in `xearthlayer-cli/src/preflight/gpu.rs`; the rules
+behind them are in `xearthlayer::system` (`GpuInventory`, `plan_gpus`,
+`EncoderPolicy::plan_units`, `UnitPlan`). The design is in
+[Compute Scheduling](compute-scheduling-design.md#preflight).
+
+`gpu-detect`'s detector is injected through `RegistryEnv::detect_gpus`
+(`detect_with_spinner` for real: a spinner on stderr, only on a terminal, while
+wgpu enumerates), so no test enumerates. `inspect` never enumerates;
+`remediate` does, once, and contributes the `GpuInventory`. Because `setup`
+(not on macOS) and `diagnostics` enumerate in preflight, the spinner shows
+before the wizard's banner, even if the user then cancels.
+
+`gpu-selection` plans in `inspect` to judge the settings (the policy is pure).
+Under `gpu` it refuses, with a hint (`Unsatisfied`, not remediable), an entry
+of `gpu.devices` that matches no adapter or no GPU at all; under either
+compressor it refuses two entries that resolve to one adapter. Otherwise it is
+`Unsatisfied`, remediable, until the plan is contributed; `remediate`
+contributes it and logs the startup line at info, naming X-Plane's GPU and the
+GPUs XEarthLayer encodes on. Once contributed, everything the plan warns about
+(entries skipped as X-Plane's, several discrete GPUs with `gpu.xplane_device`
+unset, #203's warning per GPU, `auto` with no GPU left or with an entry that
+matches nothing) is one `Warning`, a line each, so `startup_warnings` counts the
+check once. A missing inventory is `Unsatisfied`, naming `gpu-detect`. On macOS
+with `auto` nothing is enumerated, and `gpu-selection` plans the CPU alone with
+no adapters.
+
+The readers: `run` passes the inventory and the plan to `ServiceConfig`
+(`gpu_inventory`, `gpu_plan`) inside `OrchestratorConfig`, and the service
+opens the planned GPUs and never enumerates or selects; the setup wizard's GPU
+step and `xearthlayer diagnostics` read the inventory. Creating a GPU's device
+and starting its worker is construction, not a check: a failure stops `gpu`,
+and `auto` warns and leaves that GPU out. The start trial is a measurement
+after the mount, not a check. A run that `gpu-selection` refuses leaves its
+instance lock like any finished run, cleared as stale (by its PID) on the next
+start.
 
 ### Execution
 

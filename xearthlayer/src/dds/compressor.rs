@@ -514,7 +514,8 @@ mod gpu {
 
     /// Create GPU resources for block compression.
     ///
-    /// Enumerates the adapters, selects one by `gpu_device` and opens a
+    /// Enumerates the adapters, selects one by `gpu_device` (a selector, as
+    /// one entry of `gpu.devices`) and opens a
     /// device on it ([`create_gpu_device`]). For tests and measurements
     /// only: the service opens the GPUs the `gpu-selection` preflight check
     /// planned, on the adapters `gpu-detect` found, and never enumerates
@@ -522,7 +523,8 @@ mod gpu {
     ///
     /// # Arguments
     ///
-    /// * `gpu_device` - Device selector: "integrated", "discrete", or adapter name substring
+    /// * `gpu_device` - Device selector: "integrated", "discrete", or an adapter name (exact
+    ///   first, else the first name that contains it)
     /// * `health` - The encoder's health, which the device's lost callback
     ///   fails when the device is lost
     ///   ([`device_lost`](crate::dds::gpu_health::device_lost))
@@ -1117,7 +1119,7 @@ mod gpu_tests {
 
     /// The device-lost callback is registered: destroying the device calls
     /// it with `Destroyed`, which is logged and leaves the GPU healthy (#420).
-    /// `XEL_TEST_GPU_DEVICE` picks the adapter as `texture.gpu_device` does
+    /// `XEL_TEST_GPU_DEVICE` picks the adapter as an entry of `gpu.devices` does
     /// (default `integrated`).
     #[test]
     #[ignore] // Requires GPU hardware

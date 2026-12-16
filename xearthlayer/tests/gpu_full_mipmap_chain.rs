@@ -10,7 +10,7 @@
 //! Requires a GPU. Run with:
 //!   cargo test -p xearthlayer --test gpu_full_mipmap_chain -- --ignored --nocapture
 //!
-//! `XEL_TEST_GPU_DEVICE` picks the adapter as `texture.gpu_device` does
+//! `XEL_TEST_GPU_DEVICE` picks the adapter as an entry of `gpu.devices` does
 //! (`integrated`, the default, `discrete`, or part of the adapter's name).
 
 use image::RgbaImage;

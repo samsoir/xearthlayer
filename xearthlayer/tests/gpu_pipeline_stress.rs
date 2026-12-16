@@ -13,14 +13,14 @@
 //!           --test gpu_pipeline_stress -- --ignored --nocapture --test-threads=1
 //!
 //! Environment variables (read by these tests, never by the library):
-//!   XEL_TEST_GPU_DEVICE       — adapter, as `texture.gpu_device`: `integrated`
+//!   XEL_TEST_GPU_DEVICE         adapter, as an entry of `gpu.devices`: `integrated`
 //!                               (default), `discrete`, or part of its name
-//!   GPU_STRESS_DURATION_SECS  — total burst phase duration (default: 120)
-//!   GPU_STRESS_BURST_SIZE     — requests per burst (default: 15)
-//!   GPU_STRESS_IDLE_MS        — idle gap between bursts in ms (default: 3000)
-//!   GPU_STRESS_IMAGE_SIZE     — image width/height (default: 4096)
-//!   GPU_STRESS_LEVELS         — mip levels (default: the full chain, 13 at 4096)
-//!   GPU_STRESS_SINGLES        — lone tiles timed before the bursts (default: 10)
+//!   GPU_STRESS_DURATION_SECS    total burst phase duration (default: 120)
+//!   GPU_STRESS_BURST_SIZE       requests per burst (default: 15)
+//!   GPU_STRESS_IDLE_MS          idle gap between bursts in ms (default: 3000)
+//!   GPU_STRESS_IMAGE_SIZE       image width/height (default: 4096)
+//!   GPU_STRESS_LEVELS           mip levels (default: the full chain, 13 at 4096)
+//!   GPU_STRESS_SINGLES          lone tiles timed before the bursts (default: 10)
 
 mod gpu_stress {
     use image::RgbaImage;
