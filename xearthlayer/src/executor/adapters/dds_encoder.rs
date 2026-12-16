@@ -39,11 +39,7 @@ impl TextureEncoderAsync for DdsEncoder {
         let image = match self.encode_awaiting(image, cancel).await {
             Ok(AwaitedEncode::Cpu(image)) => image,
             Ok(AwaitedEncode::Encoded(data)) => return Ok(Ok(data)),
-            Ok(AwaitedEncode::Cancelled) => {
-                return Ok(Err(TextureEncodeError::new(
-                    "encode skipped: the job was cancelled before it started",
-                )))
-            }
+            Ok(AwaitedEncode::Cancelled) => return Ok(Err(skipped())),
             Err(e) => return Ok(Err(e.into())),
         };
         let encoder = Arc::clone(self);
@@ -166,6 +162,17 @@ fn skipped() -> TextureEncodeError {
 /// records nothing: no encode was paid for, and its reservation is returned
 /// when the ticket drops.
 ///
+/// The cancel rule: a fallback after a GPU refused the tile or its slot
+/// could not be written encodes nothing for a job already cancelled (that
+/// CPU encode is not paid for yet, as for a hand-back), and records nothing.
+/// The check at the send keeps encoding (#385): that tile is being built for
+/// the cache.
+///
+/// A slot that cannot be written fails its GPU's health: a set whose mapped
+/// buffer is broken would go back to Free with the same target, and every
+/// tile routed there would detour through a canvas and an ISPC encode
+/// without ever tripping the health. The tile itself goes to ISPC.
+///
 /// Every request sent on a slotted channel carries its slot: `claim_slot`
 /// answers `NoSlots` only for a channel with no slots, and `Claimed` is the
 /// only other way to reach the send. A `Refused` or `Cancelled` claim, or a
@@ -220,6 +227,9 @@ async fn encode_on_its_gpu<X: BlockingExecutor>(
         }
         SlotOutcome::Refused(_) => {
             drop(ticket);
+            if cancel.is_cancelled() {
+                return Ok(Err(skipped()));
+            }
             return on_the_cpu_instead(
                 encoder,
                 &scheduler,
@@ -244,6 +254,12 @@ async fn encode_on_its_gpu<X: BlockingExecutor>(
                 warn!(error = %e, gpu, "Level 0 could not be written into the GPU's upload slot");
                 drop(slot);
                 drop(ticket);
+                scheduler.gpus()[gpu]
+                    .health()
+                    .fail(format!("an upload slot could not be written: {e}"));
+                if cancel.is_cancelled() {
+                    return Ok(Err(skipped()));
+                }
                 return on_the_cpu_instead(
                     encoder,
                     &scheduler,
@@ -293,11 +309,13 @@ async fn on_the_cpu_instead<X: BlockingExecutor>(
     blocking: &X,
 ) -> Result<Result<EncodedTile, TextureEncodeError>, ExecutorError> {
     let worker = Arc::clone(encoder);
-    let started = Instant::now();
-    let encoded = blocking
-        .execute_blocking(move || worker.encode_on_cpu(image))
+    let (encoded, encode) = blocking
+        .execute_blocking(move || {
+            let started = Instant::now();
+            let encoded = worker.encode_on_cpu(image);
+            (encoded, started.elapsed())
+        })
         .await?;
-    let encode = started.elapsed();
     Ok(match encoded {
         Ok(dds) => {
             scheduler.record_cpu_compress(encode);
@@ -683,7 +701,15 @@ mod tests {
         gpu: Duration,
         cpu: Duration,
     ) -> (Arc<Scheduler>, GpuWorkerHandle, Arc<Mutex<Vec<Level0>>>) {
-        let processor = SlottedProcessor::new();
+        scheduled_with(SlottedProcessor::new(), mode, gpu, cpu).await
+    }
+
+    async fn scheduled_with(
+        processor: SlottedProcessor,
+        mode: RouteMode,
+        gpu: Duration,
+        cpu: Duration,
+    ) -> (Arc<Scheduler>, GpuWorkerHandle, Arc<Mutex<Vec<Level0>>>) {
         let seen = processor.seen();
         let spec = UnitSpec::new(0, test_adapter(), DemandChannel::SCHEDULED, 4);
         let (unit, worker) = start_gpu_unit(
@@ -773,8 +799,17 @@ mod tests {
     /// record, permits held.
     #[tokio::test]
     async fn a_tile_the_gpu_finishes_first_goes_through_an_upload_slot() {
-        let (scheduler, mut worker, seen) = scheduled(RouteMode::Auto, FAST, SLOW).await;
-        let pools = ResourcePools::new(ResourcePoolConfig::new(1, 1, 8));
+        let pools = Arc::new(ResourcePools::new(ResourcePoolConfig::new(1, 1, 8)));
+        let held_while_working = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+        let (probe_pools, probe) = (Arc::clone(&pools), Arc::clone(&held_while_working));
+        let processor = SlottedProcessor::new().on_finish(move || {
+            probe.store(
+                probe_pools.in_flight(ResourceType::CPU),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        });
+        let (scheduler, mut worker, seen) =
+            scheduled_with(processor, RouteMode::Auto, FAST, SLOW).await;
         let permits = (0..2)
             .map(|_| pools.try_acquire(ResourceType::CPU).unwrap())
             .collect();
@@ -788,7 +823,120 @@ mod tests {
             scheduler.records(Unit::Gpu(0), GpuLane::Demand, Outcome::Gpu),
             1
         );
+        assert_eq!(
+            held_while_working.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "lent permits were back before the GPU finished"
+        );
         assert_eq!(pools.in_flight(ResourceType::CPU), 0);
+        drop(scheduler);
+        let _ = worker.stop(Duration::from_secs(5)).await;
+    }
+
+    /// A slot whose level 0 cannot be written fails its GPU, and the tile
+    /// is the ISPC encode, recorded once as a fallback. Catches: the GPU
+    /// left healthy, the tile sent without its slot, a lost or doubled
+    /// record, a reservation kept.
+    #[tokio::test]
+    async fn a_slot_that_cannot_be_written_fails_its_gpu() {
+        let (scheduler, mut worker, seen) = scheduled_with(
+            SlottedProcessor::new().failing_writes(),
+            RouteMode::Auto,
+            FAST,
+            SLOW,
+        )
+        .await;
+        let tile = encode_tile_of(
+            &on(&scheduler, GpuLane::Demand),
+            tile_build(475, Vec::new()),
+        )
+        .await;
+        assert_same_bytes(
+            &tile.dds,
+            &whole_image(&DdsEncoder::new(DdsFormat::BC1), 475),
+        );
+        assert!(seen.lock().unwrap().is_empty(), "the GPU saw no tile");
+        assert_eq!(
+            scheduler.records(Unit::Gpu(0), GpuLane::Demand, Outcome::CpuFallback),
+            1
+        );
+        assert_eq!(scheduler.gpus()[0].load.waiting(GpuLane::Demand), 0);
+        let reason = scheduler.gpus()[0].health().failure().map(str::to_string);
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|r| r.contains("could not be written")),
+            "{reason:?}"
+        );
+        drop(scheduler);
+        let _ = worker.stop(Duration::from_secs(5)).await;
+    }
+
+    /// The GPU fails while the tile is assembled: its slot claim is refused
+    /// and the tile is the ISPC encode, one `CpuFallback` record. Catches: a
+    /// refused claim sent anyway, a lost or doubled record.
+    #[tokio::test]
+    async fn a_gpu_failing_while_the_tile_is_assembled_is_the_ispc_encode() {
+        let (scheduler, mut worker, seen) = scheduled(RouteMode::Auto, FAST, SLOW).await;
+        let health = scheduler.gpus()[0].health().clone();
+        let source = crate::dds::chunk_row::test_sources::Hooked {
+            inner: NoiseSource::new(476),
+            at_row: 15,
+            hook: Box::new(move || {
+                health.fail("test: device lost");
+            }),
+        };
+        let tile = TileBuild {
+            source: Arc::new(source),
+            helpers: Vec::new(),
+            stop: CancellationToken::new(),
+        };
+        let tile = encode_tile_of(&on(&scheduler, GpuLane::Demand), tile).await;
+        assert_same_bytes(
+            &tile.dds,
+            &whole_image(&DdsEncoder::new(DdsFormat::BC1), 476),
+        );
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(
+            scheduler.records(Unit::Gpu(0), GpuLane::Demand, Outcome::CpuFallback),
+            1
+        );
+        assert_eq!(scheduler.gpus()[0].load.waiting(GpuLane::Demand), 0);
+        drop(scheduler);
+        let _ = worker.stop(Duration::from_secs(5)).await;
+    }
+
+    /// A job cancelled before its refused or unwritable slot's fallback
+    /// encodes nothing and records nothing.
+    #[tokio::test]
+    async fn a_cancelled_tile_is_not_encoded_by_a_refused_slots_fallback() {
+        let (scheduler, mut worker, _) = scheduled(RouteMode::Auto, FAST, SLOW).await;
+        let health = scheduler.gpus()[0].health().clone();
+        let cancel = CancellationToken::new();
+        let hook_cancel = cancel.clone();
+        let source = crate::dds::chunk_row::test_sources::Hooked {
+            inner: NoiseSource::new(477),
+            at_row: 15,
+            hook: Box::new(move || {
+                health.fail("test: device lost");
+                hook_cancel.cancel();
+            }),
+        };
+        let tile = TileBuild {
+            source: Arc::new(source),
+            helpers: Vec::new(),
+            stop: CancellationToken::new(),
+        };
+        let err = on(&scheduler, GpuLane::Demand)
+            .encode_tile(tile, &cancel, &TokioExecutor::new())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(err.message.contains("cancelled"), "{}", err.message);
+        assert_eq!(
+            scheduler.records(Unit::Gpu(0), GpuLane::Demand, Outcome::CpuFallback),
+            0
+        );
         drop(scheduler);
         let _ = worker.stop(Duration::from_secs(5)).await;
     }

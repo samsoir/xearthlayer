@@ -622,6 +622,17 @@ pub(crate) mod test_slots {
         }
     }
 
+    /// A target whose buffer cannot be written.
+    struct FailingTarget;
+
+    impl UploadTarget for FailingTarget {
+        fn write(&self, _image: &RgbaImage) -> Result<(), DdsError> {
+            Err(DdsError::CompressionFailed(
+                "test: the upload buffer is unavailable".to_string(),
+            ))
+        }
+    }
+
     /// How a tile's level 0 reached the processor.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Level0 {
@@ -641,6 +652,8 @@ pub(crate) mod test_slots {
         seen: Arc<Mutex<Vec<Level0>>>,
         publishing: Publishing,
         abandon_panics: bool,
+        /// Publishes targets whose `write` fails.
+        failing_writes: bool,
         /// Called at the start of each `finish`.
         on_finish: Option<Box<dyn Fn() + Send>>,
         /// For the first `begin`: told when it is entered, then held until
@@ -672,6 +685,7 @@ pub(crate) mod test_slots {
                 seen: Arc::default(),
                 publishing: Publishing::Works,
                 abandon_panics: false,
+                failing_writes: false,
                 on_finish: None,
                 begin_gate: None,
                 dropped: Arc::default(),
@@ -687,6 +701,12 @@ pub(crate) mod test_slots {
         /// `abandon` panics (outside every `catch_unwind` of the loop).
         pub(crate) fn abandon_panics(mut self) -> Self {
             self.abandon_panics = true;
+            self
+        }
+
+        /// Publishes targets whose `write` returns an error.
+        pub(crate) fn failing_writes(mut self) -> Self {
+            self.failing_writes = true;
             self
         }
 
@@ -729,7 +749,12 @@ pub(crate) mod test_slots {
         }
 
         fn republish(&self, index: usize) {
-            self.slots.publish(index, self.targets[index].clone());
+            let target: Arc<dyn UploadTarget> = if self.failing_writes {
+                Arc::new(FailingTarget)
+            } else {
+                self.targets[index].clone()
+            };
+            self.slots.publish(index, target);
         }
     }
 
