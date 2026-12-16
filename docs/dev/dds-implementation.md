@@ -72,7 +72,8 @@ The file is therefore byte for byte the whole-image encode's, for either
 compressor, any helper count and any order of rows (tests in `dds/chunk_row.rs`
 against `assemble_canvas` + `DdsEncoder::encode`, and in `tasks/tile_chunks.rs`
 against the chunk corpus of #390). A build holds about 16 MiB (measured peak
-16.33 MiB) against 75 MiB for the whole-image encode.
+16.33 MiB) against 74.70 MiB measured for the CPU whole-image encode (neither
+includes the tile's downloaded JPEG bytes).
 
 A demand tile's build may borrow idle CPU permits for helper threads
 (`ChunkRowHelper`). A helper builds rows into buffers of its own and sends each

@@ -236,12 +236,14 @@ rejected), and caches a complete tile, as before.
   In #450's measurement (Ryzen AI 9 HX 370), ISPC level 0 of a tile split
   into chunk rows took 21.4, 13.6, 8.7 and 6.8 ms on 1, 2, 4 and 8 threads:
   the gain flattens after four, and the copy of the helpers' rows and
-  levels 7 to 12 stay on the owner. Measured on the textured test corpus: 140.44
-  ms with no helper, 71.47, 54.25 and 37.30 ms with 1, 2 and 4, 3.8 times
-  faster than the owner alone and 3.8 times faster than the whole-image
-  encode's 143.00 ms; every thread building at once, 126.0 tiles/s against
-  114.5, so borrowing costs the throughput nothing (it lends only idle
-  permits). The prefetch lane's factory lends none: prefetch is
+  levels 7 to 12 stay on the owner. Measured on the textured test corpus:
+  140.44 ms with no helper, 71.47, 54.25 and 37.30 ms with 1, 2 and 4, 3.8
+  times faster than the owner alone and than the whole-image encode's
+  143.00 ms. With every thread building tiles at once and no helper,
+  the chunk-row build makes 126.0 tiles/s against the whole-image encode's
+  114.5: it is not slower with every thread busy. Borrowing costs a busy
+  lane nothing by design, because it lends only idle permits; the saturated
+  run does not measure that. The prefetch lane's factory lends none: prefetch is
   throughput work, and its tiles do not have X-Plane waiting.
 - **How.** At the start of the build the task calls
   `TaskContext::try_borrow_cpu(4)`, which takes idle permits from its lane's
@@ -313,9 +315,12 @@ build's elapsed time.
 
 Measured with a counting allocator on the build's thread
 (`tests/chunk_row_build_memory.rs`, 0 helpers): the chunk-row build peaks at
-16.33 MiB (the 10.67 MiB file, 5.33 MiB of chunk rows and the source's
-buffers), the whole-image encode at 74.70 MiB (the 64 MiB canvas and the
-file), in debug and release alike. Each helper adds its 5.33 MiB and a
+16.33 MiB (the 10.67 MiB file, 5.33 MiB of chunk rows and the 64 x 64
+level 6 image with scratch), the whole-image encode (`DdsEncoder::encode` of
+`assemble_canvas`) at 74.70 MiB (the 64 MiB canvas and the file), in debug
+and release alike. The test's source holds no JPEG bytes, so neither figure
+includes them: a real build also holds its tile's downloaded chunk bodies,
+freed a chunk row at a time (not measured here). Each helper adds its 5.33 MiB and a
 finished row while lent.
 
 On the GPU path the canvas is still built, as the GPU's input.
