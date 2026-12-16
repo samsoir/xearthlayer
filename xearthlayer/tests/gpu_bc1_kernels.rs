@@ -31,7 +31,7 @@ use std::time::Duration;
 use block_compression::{CompressionVariant, GpuBlockCompressor};
 use gpu_bench::*;
 use image::RgbaImage;
-use xearthlayer::dds::MipmapGenerator;
+use xearthlayer::dds::{layout, MipmapGenerator};
 
 /// The BC1 kernels measured on the GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +66,7 @@ impl Kernel {
 
 /// The 13 levels of a 4096 chain, each padded to whole blocks.
 fn chain(image: &RgbaImage) -> Vec<RgbaImage> {
-    let levels = MipmapGenerator::full_chain_count(image.width(), image.height());
+    let levels = layout::full_chain_levels(image.width(), image.height()) as usize;
     MipmapGenerator::generate_chain_with_count(image, levels)
         .iter()
         .map(pad_to_blocks)

@@ -125,16 +125,6 @@ impl MipmapGenerator {
         mipmaps
     }
 
-    /// Count the total number of mipmap levels from full size down to 1×1.
-    ///
-    /// `floor(log2(min(width, height))) + 1`, from
-    /// [`layout::full_chain_levels`](crate::dds::layout::full_chain_levels).
-    /// Matches [`generate_chain_with_count`](Self::generate_chain_with_count),
-    /// which stops when `width <= 1 || height <= 1`.
-    pub fn full_chain_count(width: u32, height: u32) -> usize {
-        crate::dds::layout::full_chain_levels(width, height) as usize
-    }
-
     /// Downsample image by 2× using a box filter in linear light.
     ///
     /// Each output pixel is the average of a 2×2 block of input pixels.
@@ -370,6 +360,7 @@ impl MipmapStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dds::layout;
 
     /// `sum / 4` rounded to the nearest whole step, a tie going to the even
     /// one: round half to even, by its definition, in exact arithmetic on the
@@ -732,7 +723,7 @@ mod tests {
     #[test]
     fn full_4096_chain_matches_reference_at_every_level() {
         let source = noise(4096, 4096, 389);
-        let count = MipmapGenerator::full_chain_count(4096, 4096);
+        let count = layout::full_chain_levels(4096, 4096) as usize;
 
         let mut expected = source.clone();
         let mut stream = MipmapStream::new(source, count);
@@ -795,7 +786,7 @@ mod tests {
     fn every_level_keeps_the_source_light_within_half_a_step() {
         let source = noise_with_whole_step_mean(4096, 4096, 394);
         let source_means = light_means(&source);
-        let count = MipmapGenerator::full_chain_count(4096, 4096);
+        let count = layout::full_chain_levels(4096, 4096) as usize;
 
         let mut stream = MipmapStream::new(source, count);
         let mut levels = 0;
@@ -1211,35 +1202,11 @@ mod tests {
     }
 
     #[test]
-    fn test_full_chain_count_square() {
-        // 4096×4096: 4096→2048→1024→512→256→128→64→32→16→8→4→2→1 = 13 levels
-        assert_eq!(MipmapGenerator::full_chain_count(4096, 4096), 13);
-    }
-
-    #[test]
-    fn test_full_chain_count_small() {
-        // 4×4: 4→2→1 = 3 levels
-        assert_eq!(MipmapGenerator::full_chain_count(4, 4), 3);
-    }
-
-    #[test]
-    fn test_full_chain_count_1x1() {
-        // Already at minimum
-        assert_eq!(MipmapGenerator::full_chain_count(1, 1), 1);
-    }
-
-    #[test]
-    fn test_full_chain_count_256() {
-        // 256→128→64→32→16→8→4→2→1 = 9 levels
-        assert_eq!(MipmapGenerator::full_chain_count(256, 256), 9);
-    }
-
-    #[test]
-    fn test_full_chain_count_matches_the_reference_chain() {
+    fn full_chain_levels_matches_the_reference_chain() {
         let source = RgbaImage::new(256, 256);
         // Asked for more levels than exist, the chain stops at 1x1.
         let chain = MipmapGenerator::generate_chain_with_count(&source, usize::MAX);
-        assert_eq!(MipmapGenerator::full_chain_count(256, 256), chain.len(),);
+        assert_eq!(layout::full_chain_levels(256, 256) as usize, chain.len());
     }
 
     #[test]

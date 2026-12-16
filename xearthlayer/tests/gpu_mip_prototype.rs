@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use gpu_bench::*;
 use image::RgbaImage;
-use xearthlayer::dds::{MipmapGenerator, MipmapStream};
+use xearthlayer::dds::{layout, MipmapGenerator, MipmapStream};
 
 // =============================================================================
 // The linear-light filter's tables and its CPU reference
@@ -146,7 +146,7 @@ struct GpuChain {
 
 impl GpuChain {
     fn new(gpu: &Gpu, width: u32, height: u32, tables: &Tables) -> Self {
-        let levels = MipmapGenerator::full_chain_count(width, height);
+        let levels = layout::full_chain_levels(width, height) as usize;
         let mut dims = vec![(width, height)];
         while dims.len() < levels {
             let (w, h) = *dims.last().unwrap();

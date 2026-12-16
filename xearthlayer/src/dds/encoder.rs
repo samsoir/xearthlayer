@@ -8,9 +8,9 @@
 //! - the GPU backend, optional: a [`MipmapCompressor`] (GPU channel) that owns
 //!   the full mipmap pipeline; the encoder only handles DDS header assembly.
 //!   The CPU compressor is its fallback: an image the backend hands back
-//!   ([`ChainOutcome::Returned`], a failed GPU, #420) is encoded with it
-//!   through the same in-place loop, so the file is byte for byte the
-//!   CPU compressor's.
+//!   ([`ChainOutcome::Returned`]: a failed GPU, #420, or a busy one) is
+//!   encoded with it through the same in-place loop, so the file is byte for
+//!   byte the CPU compressor's.
 //!
 //! # Waiting without a thread (#422)
 //!
@@ -125,7 +125,8 @@ impl DdsEncoder {
     /// The backend receives the source image and returns compressed data
     /// for all mipmap levels. This avoids per-level channel round-trips
     /// for GPU-based compression. An image the backend does not take
-    /// ([`ChainOutcome::Returned`]: the GPU worker failed or is gone, #420)
+    /// ([`ChainOutcome::Returned`]: the GPU worker failed, is gone (#420)
+    /// or is busy)
     /// is encoded with `fallback` as [`with_compressor`](Self::with_compressor)
     /// would encode it.
     pub fn with_mipmap_compressor(
@@ -1114,7 +1115,7 @@ mod tests {
             let levels = walk_payload(&dds, w, h, 8);
             assert_eq!(
                 levels.len(),
-                MipmapGenerator::full_chain_count(w, h),
+                layout::full_chain_levels(w, h) as usize,
                 "{}x{} chain length",
                 w,
                 h
@@ -1134,7 +1135,7 @@ mod tests {
 
         assert_eq!(
             u32::from_le_bytes(dds[28..32].try_into().unwrap()),
-            MipmapGenerator::full_chain_count(64, 64) as u32
+            layout::full_chain_levels(64, 64)
         );
         walk_payload(&dds, 64, 64, 8);
     }
