@@ -2,9 +2,9 @@
 //!
 //! Wraps `wgpu::Instance::enumerate_adapters` so callers don't have to
 //! depend on wgpu types directly. Also provides the inverse mapping, from
-//! an adapter to the entry of `gpu.devices` that selects it, so the
-//! wizard's selection can round-trip back through `select_adapter` at
-//! runtime.
+//! an adapter to the entry of `gpu.devices` that selects it
+//! ([`GpuAdapter::config_value`]), so the wizard's selection reads back to
+//! the GPUs chosen.
 //!
 //! # Cost
 //!
@@ -511,7 +511,10 @@ fn list_adapters(adapters: &[GpuAdapter]) -> String {
 /// The index of the adapter `selector` names by [`find_adapter`]'s rule,
 /// which 0.5.1's `texture.gpu_device` used (#487): the first of a kind for
 /// `integrated` and `discrete`, else the adapter named exactly, else the
-/// first whose name contains it.
+/// first whose name contains it. Production selects through
+/// [`matching_adapters`], [`xplane_gpu`] and [`resolve_gpus`]; this is
+/// 0.5.1's rule, kept for the migration tests that check a 0.5.1 file still
+/// selects the GPU it selected then.
 pub fn select_adapter(adapters: &[GpuAdapter], selector: &str) -> Option<usize> {
     select_index(adapters, selector)
 }

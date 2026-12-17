@@ -356,7 +356,7 @@ pub enum MetricEvent {
     },
 
     /// The prefetch governor's state (`waiting`, `open`, `limiting`,
-    /// `floor`) and limit, tiles a second, 0 while open (#475). Sent on
+    /// `maximum`) and limit, tiles a second, 0 while open (#475). Sent on
     /// each change.
     PrefetchGovernor { state: &'static str, limit: f64 },
 

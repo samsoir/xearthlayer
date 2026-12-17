@@ -311,10 +311,12 @@ pub struct MovedKey {
 pub const MOVED_KEYS: &[MovedKey] = &[
     // #487: the GPUs XEarthLayer encodes on, beside the GPU X-Plane renders
     // with in `[gpu]`. 0.5.1's default, `integrated`, becomes `auto`: on
-    // every PC it selects the same GPU (the integrated GPU beside a
-    // discrete one; with no discrete GPU, `gpu` falls back on the one
-    // integrated GPU), and it is the new default, which leaves X-Plane's
-    // GPU alone wherever it is.
+    // every PC with an integrated GPU it selects the same GPU (the
+    // integrated GPU beside a discrete one; with no discrete GPU, `gpu`
+    // falls back on the one integrated GPU), and it is the new default,
+    // which leaves X-Plane's GPU alone wherever it is. On a PC with only a
+    // discrete GPU, `gpu` with `integrated` refused to start in 0.5.1; it
+    // now falls back on the discrete GPU, with #203's warning.
     MovedKey {
         from: "texture.gpu_device",
         to: "gpu.devices",

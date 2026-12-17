@@ -100,8 +100,9 @@ pub struct GovernorStatus {
     pub active: bool,
     /// The limit, tiles a second, while it limits.
     pub limit: Option<f64>,
-    /// That limit as a share of the rate prefetch ran at before (0.25 for
-    /// 25%), while it limits.
+    /// That limit as a share of the governor's reference (0.25 for 25%),
+    /// while it limits: for [`FrameRateGovernor`], the session's high-water
+    /// mark of the rate prefetch ran at.
     pub share: Option<f64>,
     /// Anything else it has to say.
     pub note: Option<String>,

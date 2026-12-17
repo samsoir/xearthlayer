@@ -25,8 +25,8 @@ const EPSILON: f64 = 1e-9;
 /// A limit in force.
 #[derive(Debug, Clone, Copy)]
 struct Limiting {
-    /// Tiles a second admitted while open, over the window before the first
-    /// cut.
+    /// The session's high-water mark when it engaged: the highest rate,
+    /// tiles a second, admitted over a full window while open.
     reference: f64,
     /// Tiles a second admitted now at most.
     limit: f64,

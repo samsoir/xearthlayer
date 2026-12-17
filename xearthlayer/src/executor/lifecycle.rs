@@ -54,8 +54,10 @@ impl JobExecutor {
     }
 
     /// How long until a token is due for a tile job waiting for one; `None`
-    /// when none waits, or a token is there.
+    /// without a rate (checked first, so an open lane never scans the
+    /// waiting jobs), when none waits, or when a token is there.
     pub(crate) fn admission_token_due(&self) -> Option<Duration> {
+        self.admission_bucket.rate()?;
         self.tile_job_waiting()
             .then(|| self.admission_bucket.wait(tokio::time::Instant::now()))
             .flatten()
