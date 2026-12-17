@@ -3,8 +3,8 @@
 //! and those adapters, the GPU X-Plane renders with and the GPUs
 //! XEarthLayer encodes on, and contributes that plan. Nothing else
 //! enumerates or selects: the service opens the planned GPUs, and the setup
-//! wizard and `xearthlayer diagnostics` read the adapters, all from the
-//! context. The rules are the library's (`xearthlayer::system`:
+//! wizard, `xearthlayer config gpu` and `xearthlayer diagnostics` read the
+//! adapters, all from the context. The rules are the library's (`xearthlayer::system`:
 //! `GpuInventory`, `plan_gpus`).
 
 use std::borrow::Cow;
@@ -26,7 +26,7 @@ pub type DetectGpus = Box<dyn Fn() -> GpuInventory + Send + Sync>;
 pub const NOT_DETECTED: &str = "the GPUs have not been detected (preflight check gpu-detect)";
 
 /// What to do when the GPU settings cannot run.
-const SELECTION_HINT: &str = "Run 'xearthlayer setup' to choose the GPUs again, or set \
+const SELECTION_HINT: &str = "Run 'xearthlayer config gpu' to choose the GPUs again, or set \
 texture.compressor = ispc to encode on the CPU";
 
 /// The adapters, enumerated once (#475), with a spinner while it runs:
@@ -74,8 +74,9 @@ pub fn session_plan(
 }
 
 /// Enumerates the adapters once and contributes them (#475): for a `run`
-/// whose compressor needs them (`gpu`, and `auto` except on a Mac), for `setup`'s GPU questions
-/// (not on a Mac, which has none to ask), and for `diagnostics`.
+/// whose compressor needs them (`gpu`, and `auto` except on a Mac), for the
+/// GPU questions of `setup` and `config gpu` (not on a Mac, which has none
+/// to ask), and for `diagnostics`.
 pub struct GpuDetect {
     detect: DetectGpus,
     /// A Mac: its one GPU renders X-Plane.
@@ -98,13 +99,14 @@ impl Preflight<BootstrapContext> for GpuDetect {
     /// For `run` when the session's compressor needs the adapters (`gpu`,
     /// and `auto` except on a Mac), and also while it is unknown, so
     /// `inspect` names the missing configuration rather than the check
-    /// silently not running.
+    /// silently not running; for `setup` and `diagnostics`; and for `config
+    /// gpu`, except on a Mac, which has nothing to choose.
     fn applies(&self, ctx: &BootstrapContext) -> bool {
         match ctx.command() {
             "run" => ctx
                 .compressor()
                 .is_none_or(|kind| kind.needs_adapters(self.apple)),
-            "setup" => !self.apple,
+            "setup" | "config gpu" => !self.apple,
             "diagnostics" => true,
             _ => false,
         }
@@ -291,6 +293,7 @@ mod tests {
         assert!(pc.applies(&BootstrapContext::new("setup", None)));
         assert!(pc.applies(&BootstrapContext::new("diagnostics", None)));
         assert!(!pc.applies(&BootstrapContext::new("config", None)));
+        assert!(pc.applies(&BootstrapContext::new("config gpu", None)));
         let (detect, _) = counting(igpu_and_dgpu());
         let mac = GpuDetect::new(detect, true);
         assert!(
@@ -302,6 +305,10 @@ mod tests {
             "no GPU question on a Mac"
         );
         assert!(mac.applies(&BootstrapContext::new("diagnostics", None)));
+        assert!(
+            !mac.applies(&BootstrapContext::new("config gpu", None)),
+            "nothing to choose on a Mac"
+        );
     }
 
     /// The enumeration runs once, in `remediate`; `inspect` only reads.
@@ -390,7 +397,7 @@ mod tests {
                     reason.contains("Tesla") && reason.contains("AMD Radeon 780M"),
                     "{reason}"
                 );
-                assert!(hint.is_some_and(|h| h.contains("xearthlayer setup")));
+                assert!(hint.is_some_and(|h| h.contains("xearthlayer config gpu")));
             }
             other => panic!("{other:?}"),
         }
@@ -413,7 +420,7 @@ mod tests {
                         && reason.contains("AMD Radeon 780M"),
                     "{reason}"
                 );
-                assert!(hint.is_some_and(|h| h.contains("xearthlayer setup")));
+                assert!(hint.is_some_and(|h| h.contains("xearthlayer config gpu")));
             }
             other => panic!("{other:?}"),
         }

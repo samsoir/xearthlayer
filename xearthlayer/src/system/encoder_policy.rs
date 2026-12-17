@@ -144,7 +144,7 @@ fn shared_gpu_warning(gpu: &GpuAdapter, known: bool) -> String {
 }
 
 /// What every warning about an undecided X-Plane GPU ends with (#487).
-pub const XPLANE_GPU_HINT: &str = "set gpu.xplane_device, or run xearthlayer setup";
+pub const XPLANE_GPU_HINT: &str = "run xearthlayer config gpu to say which GPU renders X-Plane";
 
 /// One GPU `gpu` or `auto` encodes on (#475).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -711,7 +711,7 @@ mod tests {
         assert_eq!(indices(&undecided), vec![1]);
         assert_eq!(undecided.warnings.len(), 1);
         assert!(
-            undecided.warnings[0].contains("gpu.xplane_device"),
+            undecided.warnings[0].contains("xearthlayer config gpu"),
             "{:?}",
             undecided.warnings
         );
@@ -935,7 +935,7 @@ mod tests {
             undecided
                 .warnings
                 .iter()
-                .any(|w| w.contains("gpu.xplane_device")),
+                .any(|w| w.contains("xearthlayer config gpu")),
             "{:?}",
             undecided.warnings
         );

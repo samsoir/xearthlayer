@@ -1,13 +1,16 @@
 //! Configuration management CLI commands.
 //!
-//! Provides `config get`, `config set`, `config list`, `config path`, and
-//! `config upgrade` commands for viewing and modifying configuration settings
-//! from the command line.
+//! Provides `config get`, `config set`, `config list`, `config path`,
+//! `config upgrade` and `config gpu` (choose the GPU X-Plane renders with
+//! and XEarthLayer's, [`super::config_gpu`]) commands for viewing and
+//! modifying configuration settings from the command line.
 
 use clap::Subcommand;
 use xearthlayer::config::{
-    analyze_config, config_file_path, upgrade_config, ConfigKey, MOVED_KEYS, SENSITIVE_VALUE_MASK,
+    analyze_config, config_file_path, upgrade_config, ConfigKey, MovedValue, MOVED_KEYS,
+    SENSITIVE_VALUE_MASK,
 };
+use xearthlayer::preflight::BootstrapContext;
 
 use crate::error::CliError;
 
@@ -44,16 +47,25 @@ pub enum ConfigCommands {
         #[arg(long)]
         dry_run: bool,
     },
+
+    /// Choose the GPU X-Plane renders with and the GPUs XEarthLayer encodes on
+    ///
+    /// Lists the GPUs (name, kind, PCI address), asks which one X-Plane
+    /// renders with, offers the others, and saves gpu.xplane_device,
+    /// gpu.devices and, when GPUs are chosen, texture.compressor = auto.
+    /// Without a terminal it prints the GPUs and the settings.
+    Gpu,
 }
 
 /// Run a config subcommand.
-pub fn run(command: ConfigCommands) -> Result<(), CliError> {
+pub fn run(command: ConfigCommands, ctx: &BootstrapContext) -> Result<(), CliError> {
     match command {
         ConfigCommands::Get { key } => run_get(&key),
         ConfigCommands::Set { key, value } => run_set(&key, &value),
         ConfigCommands::List => run_list(),
         ConfigCommands::Path => run_path(),
         ConfigCommands::Upgrade { dry_run } => run_upgrade(dry_run),
+        ConfigCommands::Gpu => super::config_gpu::run(ctx),
     }
 }
 
@@ -159,6 +171,15 @@ fn run_path() -> Result<(), CliError> {
     Ok(())
 }
 
+/// What to do after a GPU setting moved (#487): say which GPU X-Plane
+/// renders with, which 0.5.1 never asked.
+fn moved_hint(moved: &[MovedValue]) -> Option<&'static str> {
+    moved
+        .iter()
+        .any(|m| m.to.starts_with("gpu."))
+        .then_some("Run 'xearthlayer config gpu' to say which GPU X-Plane renders with.")
+}
+
 /// Upgrade configuration file to current version.
 fn run_upgrade(dry_run: bool) -> Result<(), CliError> {
     let path = config_file_path();
@@ -223,6 +244,9 @@ fn run_upgrade(dry_run: bool) -> Result<(), CliError> {
         println!("Settings that moved ({}):", analysis.moved_values.len());
         for moved in &analysis.moved_values {
             println!("  ~ {}", moved.describe());
+        }
+        if let Some(hint) = moved_hint(&analysis.moved_values) {
+            println!("  {hint}");
         }
         println!();
     }
@@ -321,5 +345,21 @@ mod tests {
         let other = parse_key("texture.no_such_key").unwrap_err().to_string();
         assert!(!other.contains("moved"), "{other}");
         assert!(parse_key("gpu.devices").is_ok());
+    }
+
+    /// `config upgrade` suggests `config gpu` after a GPU setting moved, and
+    /// only then (#487).
+    #[test]
+    fn a_moved_gpu_setting_suggests_config_gpu() {
+        let moved = |to: &'static str| MovedValue {
+            from: "texture.gpu_device",
+            to,
+            value: "integrated".to_string(),
+            becomes: "auto".to_string(),
+        };
+        assert!(moved_hint(&[moved("gpu.devices")])
+            .is_some_and(|h| h.contains("xearthlayer config gpu")));
+        assert_eq!(moved_hint(&[]), None);
+        assert_eq!(moved_hint(&[moved("cache.directory")]), None);
     }
 }

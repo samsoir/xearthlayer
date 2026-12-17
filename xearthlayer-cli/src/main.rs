@@ -220,6 +220,9 @@ fn command_name(command: &Option<Commands>) -> &'static str {
         None | Some(Commands::Run { .. }) => "run",
         Some(Commands::Init) => "init",
         Some(Commands::Setup) => "setup",
+        Some(Commands::Config {
+            command: commands::config::ConfigCommands::Gpu,
+        }) => "config gpu",
         Some(Commands::Config { .. }) => "config",
         Some(Commands::Cache { .. }) => "cache",
         Some(Commands::Migrate { .. }) => "migrate",
@@ -341,7 +344,7 @@ fn main() -> ExitCode {
 
         Some(Commands::Init) => commands::init::run(),
         Some(Commands::Setup) => commands::setup::run(&ctx),
-        Some(Commands::Config { command }) => commands::config::run(command),
+        Some(Commands::Config { command }) => commands::config::run(command, &ctx),
         Some(Commands::Cache { action }) => commands::cache::run(action),
         Some(Commands::Migrate { action, dry_run }) => commands::migrate::run(action, dry_run),
         Some(Commands::SceneryIndex { action }) => commands::scenery_index::run(action),
@@ -388,7 +391,7 @@ fn main() -> ExitCode {
 mod tests {
     use clap::{CommandFactory, Parser};
 
-    use super::{log_target, requested_compressor, Cli, Commands, LogTarget};
+    use super::{command_name, log_target, requested_compressor, Cli, Commands, LogTarget};
 
     /// `--compressor` picks the encoder for one session, from the values
     /// `texture.compressor` takes (#487).
@@ -418,6 +421,19 @@ mod tests {
     fn target_of(argv: &[&str]) -> LogTarget {
         let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
         log_target(&cli.command)
+    }
+
+    /// `config gpu` is named apart from the other `config` commands: the
+    /// GPU detection applies to it alone (#487).
+    #[test]
+    fn config_gpu_is_named_apart() {
+        let name = |argv: &[&str]| command_name(&Cli::try_parse_from(argv).unwrap().command);
+        assert_eq!(name(&["xearthlayer", "config", "gpu"]), "config gpu");
+        assert_eq!(name(&["xearthlayer", "config", "path"]), "config");
+        assert_eq!(
+            target_of(&["xearthlayer", "config", "gpu"]),
+            LogTarget::None
+        );
     }
 
     #[test]

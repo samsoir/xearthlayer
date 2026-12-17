@@ -295,22 +295,30 @@ pub fn folded_value(key: &str, value: &str) -> Option<FoldedValue> {
 /// A retired setting whose value moves, whole, to a current one (#487):
 /// the parser reads `from` into `to` unless the file sets `to`, and `config
 /// upgrade` writes it so. A fold (`FOLDED_VALUES`) moves particular
-/// values; a move carries any.
+/// values; a move carries any, renaming those `renamed` lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MovedKey {
     /// The retired setting, in `DEPRECATED_KEYS`.
     pub from: &'static str,
     /// The current setting that holds its value now.
     pub to: &'static str,
+    /// Old values (matched ignoring case) that arrive as another, each a
+    /// value `to` accepts.
+    pub renamed: &'static [(&'static str, &'static str)],
 }
 
 /// Settings that moved.
 pub const MOVED_KEYS: &[MovedKey] = &[
     // #487: the GPUs XEarthLayer encodes on, beside the GPU X-Plane renders
-    // with in `[gpu]`.
+    // with in `[gpu]`. 0.5.1's default, `integrated`, becomes `auto`: on
+    // every PC it selects the same GPU (the integrated GPU beside a
+    // discrete one; with no discrete GPU, `gpu` falls back on the one
+    // integrated GPU), and it is the new default, which leaves X-Plane's
+    // GPU alone wherever it is.
     MovedKey {
         from: "texture.gpu_device",
         to: "gpu.devices",
+        renamed: &[("integrated", "auto")],
     },
 ];
 
@@ -319,7 +327,10 @@ pub const MOVED_KEYS: &[MovedKey] = &[
 pub struct MovedValue {
     pub from: &'static str,
     pub to: &'static str,
+    /// The value the file holds.
     pub value: String,
+    /// The value it arrives as: `value`, or its rename.
+    pub becomes: String,
 }
 
 impl MovedValue {
@@ -327,7 +338,7 @@ impl MovedValue {
     pub fn describe(&self) -> String {
         format!(
             "{} = {} is now {} = {}",
-            self.from, self.value, self.to, self.value
+            self.from, self.value, self.to, self.becomes
         )
     }
 }
@@ -353,6 +364,11 @@ pub(super) fn moved_values(ini: &Ini, apple: bool) -> Vec<MovedValue> {
                     from: moved.from,
                     to: moved.to,
                     value: value.to_string(),
+                    becomes: moved
+                        .renamed
+                        .iter()
+                        .find(|(old, _)| old.eq_ignore_ascii_case(value))
+                        .map_or_else(|| value.to_string(), |(_, new)| (*new).to_string()),
                 },
             )
         })
@@ -1327,7 +1343,42 @@ disk_io_concurrent = 64
             assert!(DEPRECATED_KEYS.contains(&moved.from), "{}", moved.from);
             assert!(moved.from.parse::<ConfigKey>().is_err(), "{}", moved.from);
             assert!(moved.to.parse::<ConfigKey>().is_ok(), "{}", moved.to);
+            let to: ConfigKey = moved.to.parse().unwrap();
+            for (_, becomes) in moved.renamed {
+                assert!(to.validate(becomes).is_ok(), "{} = {becomes}", moved.to);
+            }
         }
+    }
+
+    /// 0.5.1's default `integrated` (in almost every 0.5.1 file) moves to
+    /// `auto`, which selects the same GPU on every PC and leaves X-Plane's
+    /// alone; `config upgrade` says so (#487).
+    #[test]
+    fn integrated_moves_to_auto() {
+        let dir = TempDir::new().unwrap();
+        let path = file_0_5_1(&dir, "gpu_device = Integrated\n");
+        let moved = MovedValue {
+            from: "texture.gpu_device",
+            to: "gpu.devices",
+            value: "Integrated".to_string(),
+            becomes: "auto".to_string(),
+        };
+        assert_eq!(
+            analyze_config_on(&path, false).unwrap().moved_values,
+            vec![moved.clone()]
+        );
+        assert_eq!(
+            moved.describe(),
+            "texture.gpu_device = Integrated is now gpu.devices = auto"
+        );
+        assert_eq!(
+            ConfigFile::load_from_on(&path, false).unwrap().gpu.devices,
+            "auto",
+            "read so before the upgrade"
+        );
+        upgrade_config_on(&path, false, false).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("devices = auto\n"), "{written}");
     }
 
     /// A file as 0.5.1 wrote one, with a `gpu` encoder and `texture` lines.
@@ -1351,6 +1402,7 @@ disk_io_concurrent = 64
             from: "texture.gpu_device",
             to: "gpu.devices",
             value: "discrete".to_string(),
+            becomes: "discrete".to_string(),
         };
         let analysis = analyze_config_on(&path, false).unwrap();
         assert!(analysis

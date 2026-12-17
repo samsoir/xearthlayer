@@ -596,6 +596,24 @@ mod tests {
         assert_eq!(applying, vec![names::LAYOUT_MIGRATION, names::GPU_DETECT]);
     }
 
+    /// `config gpu` asks about the detected GPUs and runs nothing of `run`'s
+    /// (#487).
+    #[test]
+    fn config_gpu_inherits_the_gpu_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = build_registry_with(fabricate_empty_environment(&dir));
+        let applying: Vec<String> = registry
+            .report(&BootstrapContext::new("config gpu", None))
+            .into_iter()
+            .map(|(name, _)| name.to_string())
+            .collect();
+        let mut expected = vec![names::LAYOUT_MIGRATION];
+        if !cfg!(target_os = "macos") {
+            expected.push(names::GPU_DETECT);
+        }
+        assert_eq!(applying, expected);
+    }
+
     #[test]
     fn a_first_run_environment_still_reports_needs_setup() {
         let dir = tempfile::tempdir().unwrap();

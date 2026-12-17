@@ -472,7 +472,8 @@ fn checked(key: ConfigKey, value: &str) -> Result<String, ConfigFileError> {
 
 /// Settings whose value moved whole to another (`MOVED_KEYS`, #487), as
 /// `moved_values` finds them, the rule `config upgrade` reports: read into
-/// the new one unless the file sets it. An empty old value moves
+/// the new one unless the file sets it, renamed as `MovedKey::renamed` says
+/// (`integrated` arrives as `auto`). An empty old value moves
 /// nothing (an empty list is no `gpu.devices`; 0.5.1 took it to match the
 /// first adapter, which no file writes on purpose), and on a Mac a move into
 /// the `[gpu]` section is dropped with the section.
@@ -492,7 +493,7 @@ fn apply_moves(ini: &Ini, config: &mut ConfigFile, apple: bool) -> Result<(), Co
             .to
             .parse()
             .map_err(|e: ConfigKeyError| invalid(e.to_string()))?;
-        to.set_on(config, &moved.value, apple)
+        to.set_on(config, &moved.becomes, apple)
             .map_err(|e| invalid(e.to_string()))?;
     }
     Ok(())
@@ -1283,14 +1284,15 @@ max_retries = 5
     }
 
     /// Every `[texture]` section 0.5.1 could write loads, its
-    /// `gpu_device` now `gpu.devices` (#487).
+    /// `gpu_device` now `gpu.devices` (#487), 0.5.1's default `integrated`
+    /// as `auto`.
     #[test]
     fn a_texture_section_written_by_0_5_1_loads_with_its_gpu_moved() {
-        for (compressor, device) in [
-            ("ispc", "integrated"),
-            ("software", "discrete"),
-            ("gpu", "discrete"),
-            ("gpu", "NVIDIA GeForce RTX 4070"),
+        for (compressor, device, devices) in [
+            ("ispc", "integrated", "auto"),
+            ("software", "discrete", "discrete"),
+            ("gpu", "discrete", "discrete"),
+            ("gpu", "NVIDIA GeForce RTX 4070", "NVIDIA GeForce RTX 4070"),
         ] {
             let config = load_on(
                 &format!(
@@ -1308,7 +1310,7 @@ max_retries = 5
                     config.texture.compressor.as_str(),
                     config.gpu.devices.as_str()
                 ),
-                (compressor, device)
+                (compressor, devices)
             );
         }
         let without = load_on("[texture]\ncompressor = gpu\n", false).unwrap();
