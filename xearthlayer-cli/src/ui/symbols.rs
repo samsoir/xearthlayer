@@ -1,4 +1,4 @@
-//! Which symbols the Status pane draws: emoji, or plain marks for terminals
+//! Which symbols the dashboard draws: emoji, or plain marks for terminals
 //! that cannot show them.
 //!
 //! No terminal reports its font, so `auto` decides from what can be checked:
@@ -12,12 +12,27 @@
 use std::io::{self, Write};
 use std::process::Command;
 
-/// The four emoji the Status pane draws.
+/// The emoji the dashboard draws: the Status pane's four, and the
+/// governor's light.
 pub const ENGINE: &str = "🌐";
 pub const NIGHT_LIT: &str = "🌙";
 pub const NIGHT_DARK: &str = "🌑";
 pub const XWORLD_PRO: &str = "🌍";
-const ALL_EMOJI: [&str; 4] = [ENGINE, NIGHT_LIT, NIGHT_DARK, XWORLD_PRO];
+/// The prefetch governor's traffic light (#475), in the emoji set.
+pub const LIGHT_GREY: &str = "⚪";
+pub const LIGHT_GREEN: &str = "🟢";
+pub const LIGHT_YELLOW: &str = "🟡";
+pub const LIGHT_RED: &str = "🔴";
+const ALL_EMOJI: [&str; 8] = [
+    ENGINE,
+    NIGHT_LIT,
+    NIGHT_DARK,
+    XWORLD_PRO,
+    LIGHT_GREY,
+    LIGHT_GREEN,
+    LIGHT_YELLOW,
+    LIGHT_RED,
+];
 
 /// What `tui.symbols` asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -314,7 +329,7 @@ mod tests {
     fn the_fontconfig_pattern_names_every_emoji_and_asks_for_colour() {
         assert_eq!(
             fontconfig_pattern(),
-            ":color=true:charset=1f310 1f319 1f311 1f30d"
+            ":color=true:charset=1f310 1f319 1f311 1f30d 26aa 1f7e2 1f7e1 1f534"
         );
     }
 }

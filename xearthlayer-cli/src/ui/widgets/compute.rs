@@ -15,19 +15,27 @@
 //! GPU's is the share of the second with tiles in flight, split by lane by
 //! tile time. A CPU tile is built under the permit its task already holds,
 //! so the CPU's `wait` is always 0.
+//!
+//! With a prefetch governor (#475) a column at the right shows its traffic
+//! light, its name and what it is doing (`waiting for X-Plane`, `active,
+//! open`, `active, limiting prefetch to 25%`); never the frame rate, which
+//! the Status pane shows. A unit line wider than what is left is cut at the
+//! column.
 
 use std::time::{Duration, Instant};
 
 use ratatui::{
     buffer::Buffer,
-    layout::Rect,
+    layout::{Constraint, Layout, Rect},
     style::{Color, Style},
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
 use xearthlayer::dds::compute::{ComputeSnapshot, GpuUnitState};
+use xearthlayer::prefetch::governor::{GovernorLight, GovernorReading};
 
 use super::primitives::SparklineHistory;
+use crate::ui::symbols::{self, SymbolSet};
 
 const LABEL: Color = Color::DarkGray;
 /// The demand lane's part of a meter.
@@ -41,6 +49,11 @@ pub const SPARKLINE_WIDTH: usize = 12;
 const PERIOD: Duration = Duration::from_secs(1);
 /// Characters of a GPU's name on its line.
 const NAME_CHARS: usize = 11;
+/// The governor column's width (#475): `   active, limiting prefetch to
+/// 100%` and a space.
+pub const GOVERNOR_COLUMN: u16 = 38;
+/// The governor column's lines: its light and name, then what it does.
+pub const GOVERNOR_LINES: u16 = 2;
 
 /// What a line shows.
 #[derive(Debug, Clone, PartialEq)]
@@ -146,6 +159,8 @@ pub struct ComputeHistory {
     cpu_samples: u32,
     lines: Vec<UnitLine>,
     sparks: Vec<SparklineHistory>,
+    /// The prefetch governor, when the session runs one.
+    governor: Option<GovernorReading>,
 }
 
 impl ComputeHistory {
@@ -194,9 +209,34 @@ impl ComputeHistory {
         &self.lines
     }
 
-    /// Lines the pane draws: the CPU's before the first snapshot.
+    /// The prefetch governor now, read every tick (#475); `None` without
+    /// one, and then the pane draws no column.
+    pub fn set_governor(&mut self, reading: Option<GovernorReading>) {
+        self.governor = reading;
+    }
+
+    pub fn governor(&self) -> Option<&GovernorReading> {
+        self.governor.as_ref()
+    }
+
+    /// The governor's name while it limits prefetch: the Prefetch line's
+    /// `Throttled (frame rate)`.
+    pub fn throttled_by(&self) -> Option<&'static str> {
+        self.governor
+            .as_ref()
+            .filter(|reading| reading.status.limit.is_some())
+            .map(|reading| reading.name)
+    }
+
+    /// Lines the pane draws: the CPU's before the first snapshot, and the
+    /// governor column's two with a governor.
     pub fn line_count(&self) -> u16 {
-        u16::try_from(self.lines.len().max(1)).unwrap_or(u16::MAX)
+        let column = if self.governor.is_some() {
+            usize::from(GOVERNOR_LINES)
+        } else {
+            0
+        };
+        u16::try_from(self.lines.len().max(1).max(column)).unwrap_or(u16::MAX)
     }
 
     /// GPUs shown failed, for the Status pane's Encoding line.
@@ -263,19 +303,69 @@ fn unit_line(line: &UnitLine, spark: String) -> Line<'static> {
     }
 }
 
+/// The governor's light, two columns wide in either symbol set.
+fn light(light: GovernorLight, set: SymbolSet) -> Span<'static> {
+    let (emoji, colour) = match light {
+        GovernorLight::Grey => (symbols::LIGHT_GREY, LABEL),
+        GovernorLight::Green => (symbols::LIGHT_GREEN, Color::Green),
+        GovernorLight::Yellow => (symbols::LIGHT_YELLOW, Color::Yellow),
+        GovernorLight::Red => (symbols::LIGHT_RED, Color::Red),
+    };
+    match set {
+        SymbolSet::Emoji => Span::raw(emoji),
+        SymbolSet::Plain => Span::styled("● ", Style::default().fg(colour)),
+    }
+}
+
+/// The governor column: its light and name, then what it is doing. Never
+/// the frame rate, which the Status pane shows.
+fn governor_lines(reading: &GovernorReading, set: SymbolSet) -> Vec<Line<'static>> {
+    let label = Style::default().fg(LABEL);
+    vec![
+        Line::from(vec![
+            light(reading.status.light, set),
+            Span::styled(format!(" Governor  {}", reading.name), label),
+        ]),
+        Line::from(Span::styled(
+            format!("   {}", reading.status.summary()),
+            label,
+        )),
+    ]
+}
+
 /// The pane's lines.
 pub struct ComputeWidget<'a> {
     history: &'a ComputeHistory,
+    symbols: SymbolSet,
 }
 
 impl<'a> ComputeWidget<'a> {
     pub fn new(history: &'a ComputeHistory) -> Self {
-        Self { history }
+        Self {
+            history,
+            symbols: SymbolSet::default(),
+        }
+    }
+
+    /// Draw the governor's light as an emoji or a plain mark.
+    pub fn with_symbols(mut self, symbols: SymbolSet) -> Self {
+        self.symbols = symbols;
+        self
     }
 }
 
 impl Widget for ComputeWidget<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        let units = match self.history.governor() {
+            Some(reading) => {
+                let [units, column] =
+                    Layout::horizontal([Constraint::Min(0), Constraint::Length(GOVERNOR_COLUMN)])
+                        .areas(area);
+                Paragraph::new(governor_lines(reading, self.symbols)).render(column, buf);
+                units
+            }
+            None => area,
+        };
         let lines: Vec<Line<'static>> = self
             .history
             .lines()
@@ -283,7 +373,7 @@ impl Widget for ComputeWidget<'_> {
             .enumerate()
             .map(|(unit, line)| unit_line(line, self.history.sparkline(unit)))
             .collect();
-        Paragraph::new(lines).render(area, buf);
+        Paragraph::new(lines).render(units, buf);
     }
 }
 
@@ -347,6 +437,98 @@ mod tests {
             })
             .collect();
         (buf, rows)
+    }
+
+    use xearthlayer::prefetch::governor::{GovernorLight, GovernorReading, GovernorStatus};
+
+    fn reading(light: GovernorLight, share: Option<f64>) -> GovernorReading {
+        GovernorReading {
+            name: "frame rate",
+            status: GovernorStatus {
+                light,
+                active: light != GovernorLight::Grey,
+                limit: share.map(|s| s * 80.0),
+                share,
+                note: (light == GovernorLight::Grey).then(|| "waiting for X-Plane".to_string()),
+            },
+        }
+    }
+
+    fn rows_with(history: &ComputeHistory, symbols: SymbolSet) -> (Buffer, Vec<String>) {
+        let area = Rect::new(0, 0, 120, history.line_count());
+        let mut buf = Buffer::empty(area);
+        ComputeWidget::new(history)
+            .with_symbols(symbols)
+            .render(area, &mut buf);
+        let rows = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+        (buf, rows)
+    }
+
+    /// With a governor the pane draws its column at the right: the light,
+    /// its name, what it is doing; two lines even with the CPU alone. No
+    /// frame rate: the Status pane shows it (#475).
+    #[test]
+    fn a_governor_draws_its_column_beside_the_units() {
+        let mut history = ComputeHistory::new();
+        history.record(snapshot([0, 0], [0, 0], vec![]), Instant::now());
+        assert_eq!(history.line_count(), 1);
+        history.set_governor(Some(reading(GovernorLight::Yellow, Some(0.25))));
+        assert_eq!(history.line_count(), GOVERNOR_LINES);
+        let (buf, rows) = rows_with(&history, SymbolSet::Plain);
+        let column = 120 - GOVERNOR_COLUMN;
+        // The plain light is two columns, as an emoji is: "●" and a space.
+        assert!(rows[0].contains("●  Governor  frame rate"), "{}", rows[0]);
+        assert!(
+            rows[1].ends_with("active, limiting prefetch to 25%"),
+            "{}",
+            rows[1]
+        );
+        assert_eq!(buf[(column, 0)].fg, Color::Yellow, "the light, coloured");
+        assert!(!rows.iter().any(|r| r.contains("fps")));
+        assert!(rows[0].starts_with(" CPU"), "the units keep their place");
+        assert_eq!(history.throttled_by(), Some("frame rate"));
+    }
+
+    /// Each light in either symbol set: the plain mark coloured grey, green,
+    /// yellow, red; an emoji in its own colour.
+    #[test]
+    fn the_light_follows_the_symbol_set() {
+        let mut history = ComputeHistory::new();
+        for (light, colour, emoji) in [
+            (GovernorLight::Grey, Color::DarkGray, "⚪"),
+            (GovernorLight::Green, Color::Green, "🟢"),
+            (GovernorLight::Yellow, Color::Yellow, "🟡"),
+            (GovernorLight::Red, Color::Red, "🔴"),
+        ] {
+            let share = matches!(light, GovernorLight::Yellow | GovernorLight::Red).then_some(0.1);
+            history.set_governor(Some(reading(light, share)));
+            let (buf, _) = rows_with(&history, SymbolSet::Plain);
+            assert_eq!(buf[(120 - GOVERNOR_COLUMN, 0)].fg, colour, "{light:?}");
+            let (_, rows) = rows_with(&history, SymbolSet::Emoji);
+            assert!(rows[0].contains(emoji), "{light:?}: {}", rows[0]);
+        }
+        history.set_governor(Some(reading(GovernorLight::Grey, None)));
+        let (_, rows) = rows_with(&history, SymbolSet::Plain);
+        assert!(rows[1].ends_with("waiting for X-Plane"), "{}", rows[1]);
+        assert_eq!(history.throttled_by(), None, "waiting, not limiting");
+    }
+
+    /// Without a governor nothing is drawn for one.
+    #[test]
+    fn no_governor_no_column() {
+        let mut history = ComputeHistory::new();
+        history.record(snapshot([0, 0], [0, 0], vec![]), Instant::now());
+        let (_, rows) = rows_with(&history, SymbolSet::Plain);
+        assert!(!rows.iter().any(|r| r.contains("Governor")));
+        assert_eq!(history.throttled_by(), None);
     }
 
     /// With `ispc` the CPU is the only line.

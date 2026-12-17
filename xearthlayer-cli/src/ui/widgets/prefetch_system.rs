@@ -175,6 +175,7 @@ impl<'a> PrefetchSystemWidget<'a> {
         match self.state {
             PrefetchState::Disabled | PrefetchState::Idle => Color::DarkGray,
             PrefetchState::PausedForDemand => Color::Magenta,
+            PrefetchState::Throttled { .. } => Color::Yellow,
             PrefetchState::HoldingTakeoff | PrefetchState::DeferredLoad => Color::Yellow,
             PrefetchState::Ramping { .. } => Color::Cyan,
             PrefetchState::Active => Color::Green,

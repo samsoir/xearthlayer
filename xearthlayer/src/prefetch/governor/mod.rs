@@ -109,7 +109,7 @@ pub struct GovernorStatus {
 
 /// What a governor says while it has no signal to act on: X-Plane is not
 /// running, or is paused, in replay or loading scenery.
-pub const WAITING_NOTE: &str = "waiting: X-Plane not running, paused or loading";
+pub const WAITING_NOTE: &str = "waiting for X-Plane";
 
 impl GovernorStatus {
     /// No signal yet: the normal state until X-Plane reports a frame rate,
@@ -198,7 +198,10 @@ mod tests {
     /// it.
     #[test]
     fn a_status_reads_as_its_light_and_its_limit() {
-        assert_eq!(GovernorStatus::waiting().summary(), WAITING_NOTE);
+        // Short enough for the Compute pane's governor column, with its
+        // three-space indent (#475).
+        assert_eq!(GovernorStatus::waiting().summary(), "waiting for X-Plane");
+        assert_eq!(WAITING_NOTE, "waiting for X-Plane");
         let limiting = GovernorStatus {
             light: GovernorLight::Yellow,
             active: true,

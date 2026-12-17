@@ -123,6 +123,7 @@ pub fn render_ui(
         snapshot,
         prefetch_lane.group,
         lane_history,
+        compute.throttled_by(),
     );
 
     // 4. Scenery System (3-column: REQUESTS | QUEUE | PROCESSING, then latency)
@@ -150,7 +151,10 @@ pub fn render_ui(
         .border_style(Style::default().fg(Color::DarkGray))
         .title(Span::styled(" Compute ", Style::default().fg(Color::Blue)));
     frame.render_widget(compute_block, chunks[4]);
-    frame.render_widget(ComputeWidget::new(compute), inner_rect(chunks[4], 1, 1));
+    frame.render_widget(
+        ComputeWidget::new(compute).with_symbols(symbols),
+        inner_rect(chunks[4], 1, 1),
+    );
 
     // 6. Input/Output (replaces Network + Chunk Tasks)
     let io_block = Block::default()
@@ -238,6 +242,7 @@ fn render_prefetch_system(
     telemetry: &TelemetrySnapshot,
     lane_group: usize,
     lane_history: &LaneHistory,
+    throttled_by: Option<&'static str>,
 ) {
     let block = Block::default()
         .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
@@ -250,13 +255,15 @@ fn render_prefetch_system(
     frame.render_widget(block, area);
     let inner = inner_rect(area, 1, 1);
 
-    // The pause and the lane's occupancy are published by the metrics side;
-    // the coordinator cannot see either.
+    // The pause and the lane's occupancy are published by the metrics side,
+    // the governor's limit by the governor (#475); the coordinator sees none
+    // of them.
     let lane_busy = prefetch.state_inputs.lane_busy
         || telemetry.prefetch_lane_running > 0
         || telemetry.prefetch_lane_queued > 0;
     let state = resolve_state(StateInputs {
         demand_paused: telemetry.prefetch_paused,
+        throttled_by: throttled_by.or(prefetch.state_inputs.throttled_by),
         lane_busy,
         ..prefetch.state_inputs
     });
@@ -572,7 +579,10 @@ mod tests {
 
     /// The screen's text, one string per row, for a Compute pane of
     /// `gpus` GPU lines (the CPU's is always there).
-    fn screen(gpus: usize) -> Vec<String> {
+    fn screen(
+        gpus: usize,
+        governor: Option<xearthlayer::prefetch::governor::GovernorReading>,
+    ) -> Vec<String> {
         use ratatui::{backend::TestBackend, Terminal};
         use std::time::Instant;
         use xearthlayer::dds::compute::{
@@ -603,6 +613,7 @@ mod tests {
             },
             Instant::now(),
         );
+        compute.set_governor(governor);
         let mut terminal = Terminal::new(TestBackend::new(110, 70)).unwrap();
         terminal
             .draw(|frame| {
@@ -656,7 +667,7 @@ mod tests {
     #[test]
     fn the_compute_pane_is_its_units_plus_two_lines_between_scenery_and_io() {
         for gpus in 0..3 {
-            let rows = screen(gpus);
+            let rows = screen(gpus, None);
             let (scenery, compute, io) = (
                 row_of(&rows, "Scenery System"),
                 row_of(&rows, " Compute "),
@@ -668,5 +679,61 @@ mod tests {
             assert_eq!(scenery, 3 + 5 + 4, "panes above are unmoved");
             assert!(rows[compute + 1].contains("CPU"), "{}", rows[compute + 1]);
         }
+    }
+
+    /// With a governor and the CPU alone, the pane grows to the column's two
+    /// lines; the panes above stay put (#475).
+    #[test]
+    fn a_governor_makes_the_compute_pane_two_lines_tall() {
+        use xearthlayer::prefetch::governor::{GovernorReading, GovernorStatus};
+        let rows = screen(
+            0,
+            Some(GovernorReading {
+                name: "frame rate",
+                status: GovernorStatus::waiting(),
+            }),
+        );
+        let (scenery, compute, io) = (
+            row_of(&rows, "Scenery System"),
+            row_of(&rows, " Compute "),
+            row_of(&rows, "Input / Output"),
+        );
+        assert_eq!(io - compute, 2 + 2);
+        assert_eq!(compute - scenery, 9);
+        assert!(
+            rows[compute + 1].contains("Governor  frame rate"),
+            "{}",
+            rows[compute + 1]
+        );
+    }
+
+    /// While the governor limits prefetch the Prefetch line reads
+    /// `Throttled (frame rate)`; waiting, it does not (#475).
+    #[test]
+    fn a_limiting_governor_throttles_the_prefetch_line() {
+        use xearthlayer::prefetch::governor::{GovernorLight, GovernorReading, GovernorStatus};
+        let limiting = GovernorReading {
+            name: "frame rate",
+            status: GovernorStatus {
+                light: GovernorLight::Yellow,
+                active: true,
+                limit: Some(20.0),
+                share: Some(0.25),
+                note: None,
+            },
+        };
+        let rows = screen(0, Some(limiting));
+        let prefetch = row_of(&rows, "Prefetch:");
+        assert!(
+            rows[prefetch].contains("Throttled (frame rate)"),
+            "{}",
+            rows[prefetch]
+        );
+        let waiting = GovernorReading {
+            name: "frame rate",
+            status: GovernorStatus::waiting(),
+        };
+        let rows = screen(0, Some(waiting));
+        assert!(!rows[row_of(&rows, "Prefetch:")].contains("Throttled"));
     }
 }

@@ -32,6 +32,7 @@ use xearthlayer::aircraft_position::web_api::SharedSimState;
 use xearthlayer::aircraft_position::{AircraftPositionProvider, SharedAircraftPosition};
 use xearthlayer::dds::compute::ComputeSnapshot;
 use xearthlayer::metrics::TelemetrySnapshot;
+use xearthlayer::prefetch::governor::GovernorReading;
 use xearthlayer::prefetch::SharedPrefetchStatus;
 use xearthlayer::provider::ProtocolReader;
 use xearthlayer::runtime::{SharedRuntimeHealth, SharedTileProgressTracker};
@@ -347,6 +348,12 @@ impl Dashboard {
         })?;
 
         Ok(())
+    }
+
+    /// Records the prefetch governor, read from the service every tick
+    /// (#475).
+    pub fn record_governor(&mut self, reading: Option<GovernorReading>) {
+        self.compute.set_governor(reading);
     }
 
     /// Records the compute units, read from the service every tick (#475).
