@@ -274,6 +274,20 @@ fn requested_compressor(command: &Option<Commands>) -> Option<xearthlayer::syste
     }
 }
 
+/// `run`'s prefetch flags, `--no-prefetch` and `--no-cache` (#475), for the
+/// bootstrap context, where whether prefetch runs is decided for `run` and
+/// the `prefetch-governor` check alike.
+fn requested_prefetch_flags(command: &Option<Commands>) -> (bool, bool) {
+    match command {
+        Some(Commands::Run {
+            no_prefetch,
+            no_cache,
+            ..
+        }) => (*no_prefetch, *no_cache),
+        _ => (false, false),
+    }
+}
+
 fn main() -> ExitCode {
     // First, before anything allocates in earnest, and before any thread is
     // created — the arena ceiling only bounds arenas not yet made.
@@ -332,11 +346,13 @@ fn main() -> ExitCode {
     // setup wizard independently answer "does this installation exist" from the
     // same state, so a check that lived in `run` alone would leave `setup`
     // treating an existing user as new and discarding their settings.
+    let (no_prefetch, no_cache) = requested_prefetch_flags(&cli.command);
     let mut ctx = xearthlayer::preflight::BootstrapContext::new(
         command_name(&cli.command),
         requested_airport(&cli.command),
     )
-    .with_requested_compressor(requested_compressor(&cli.command));
+    .with_requested_compressor(requested_compressor(&cli.command))
+    .with_prefetch_flags(no_prefetch, no_cache);
 
     let result = preflight::enforce(&mut ctx).and_then(|()| match cli.command {
         // Default to 'run' when no subcommand is provided
@@ -357,7 +373,8 @@ fn main() -> ExitCode {
             mapbox_token,
             timeout,
             no_cache,
-            no_prefetch,
+            // `no_prefetch` reaches `run` through the context (#475).
+            no_prefetch: _,
             // `compressor` reaches `run` through the context (#487).
             compressor: _,
             airport,
@@ -368,7 +385,6 @@ fn main() -> ExitCode {
                 mapbox_token,
                 timeout,
                 no_cache,
-                no_prefetch,
                 airport,
             },
             &ctx,
@@ -391,7 +407,10 @@ fn main() -> ExitCode {
 mod tests {
     use clap::{CommandFactory, Parser};
 
-    use super::{command_name, log_target, requested_compressor, Cli, Commands, LogTarget};
+    use super::{
+        command_name, log_target, requested_compressor, requested_prefetch_flags, Cli, Commands,
+        LogTarget,
+    };
 
     /// `--compressor` picks the encoder for one session, from the values
     /// `texture.compressor` takes (#487).
@@ -416,6 +435,22 @@ mod tests {
             let cli = Cli::try_parse_from(argv).unwrap();
             assert_eq!(requested_compressor(&cli.command), None, "{argv:?}");
         }
+    }
+
+    /// `--no-prefetch` and `--no-cache` reach the context, where whether
+    /// prefetch runs is decided (#475).
+    #[test]
+    fn the_prefetch_flags_reach_the_context() {
+        let flags =
+            |argv: &[&str]| requested_prefetch_flags(&Cli::try_parse_from(argv).unwrap().command);
+        assert_eq!(
+            flags(&["xearthlayer", "run", "--no-prefetch"]),
+            (true, false)
+        );
+        assert_eq!(flags(&["xearthlayer", "run", "--no-cache"]), (false, true));
+        assert_eq!(flags(&["xearthlayer", "run"]), (false, false));
+        assert_eq!(flags(&["xearthlayer"]), (false, false));
+        assert_eq!(flags(&["xearthlayer", "diagnostics"]), (false, false));
     }
 
     fn target_of(argv: &[&str]) -> LogTarget {

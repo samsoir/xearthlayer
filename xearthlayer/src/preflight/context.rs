@@ -40,6 +40,9 @@ pub struct BootstrapContext {
     xworld_order_accepted: bool,
     gpu_inventory: Option<crate::system::GpuInventory>,
     gpu_plan: Option<crate::system::UnitPlan>,
+    /// `run --no-prefetch` and `--no-cache` (#475).
+    prefetch_flags: (bool, bool),
+    governor: Option<crate::prefetch::governor::GovernorChoice>,
     startup_warnings: Vec<String>,
 }
 
@@ -57,6 +60,8 @@ impl BootstrapContext {
             xworld_order_accepted: false,
             gpu_inventory: None,
             gpu_plan: None,
+            prefetch_flags: (false, false),
+            governor: None,
             startup_warnings: Vec::new(),
         }
     }
@@ -69,6 +74,13 @@ impl BootstrapContext {
         compressor: Option<crate::system::CompressorKind>,
     ) -> Self {
         self.requested_compressor = compressor;
+        self
+    }
+
+    /// With `run`'s prefetch flags, `--no-prefetch` and `--no-cache`
+    /// (#475): either keeps prefetch off this session.
+    pub fn with_prefetch_flags(mut self, no_prefetch: bool, no_cache: bool) -> Self {
+        self.prefetch_flags = (no_prefetch, no_cache);
         self
     }
 
@@ -166,6 +178,37 @@ impl BootstrapContext {
         self.gpu_plan = Some(plan);
     }
 
+    /// Why prefetch does not run this session, or `None` when it does
+    /// (#475, #400): `--no-prefetch`; `--no-cache`, because prefetch fills
+    /// the disk cache and with the disk tiers off its tiles would reach only
+    /// the memory tier, to be evicted long before they are flown over; then
+    /// `prefetch.enabled = false` once the configuration is contributed.
+    /// The one statement of it: `run` and the `prefetch-governor` check read
+    /// it.
+    pub fn prefetch_off(&self) -> Option<&'static str> {
+        match self.prefetch_flags {
+            (true, _) => Some("--no-prefetch"),
+            (_, true) => Some("--no-cache: prefetched tiles would reach only the memory cache"),
+            _ => self
+                .config
+                .as_ref()
+                .is_some_and(|config| !config.prefetch.enabled)
+                .then_some("prefetch.enabled = false"),
+        }
+    }
+
+    /// The prefetch governor the `prefetch-governor` check chose (#475), a
+    /// choice the session builds; `None` before it runs, or with prefetch
+    /// off.
+    pub fn governor(&self) -> Option<crate::prefetch::governor::GovernorChoice> {
+        self.governor
+    }
+
+    /// Contribute the governor chosen.
+    pub fn set_governor(&mut self, choice: crate::prefetch::governor::GovernorChoice) {
+        self.governor = Some(choice);
+    }
+
     /// The warnings the checks reported, in order, for a front end that
     /// replaces the screen they were printed on (#326).
     pub fn startup_warnings(&self) -> &[String] {
@@ -196,6 +239,59 @@ mod tests {
         assert!(ctx.gpu_inventory().is_none());
         assert!(ctx.gpu_plan().is_none());
         assert!(ctx.compressor().is_none());
+        assert!(ctx.governor().is_none());
+        assert_eq!(ctx.prefetch_off(), None);
+    }
+
+    fn with_prefetch(enabled: bool, no_prefetch: bool, no_cache: bool) -> BootstrapContext {
+        let mut ctx = BootstrapContext::new("run", None).with_prefetch_flags(no_prefetch, no_cache);
+        let mut config = ConfigFile::default();
+        config.prefetch.enabled = enabled;
+        ctx.set_config(config);
+        ctx
+    }
+
+    /// Prefetch runs only when the configuration enables it and no flag
+    /// stops it; the flags are known before the configuration (#475, the
+    /// rule `run` and the `prefetch-governor` check share).
+    #[test]
+    fn prefetch_runs_only_when_the_config_enables_it_and_no_flag_stops_it() {
+        assert_eq!(with_prefetch(true, false, false).prefetch_off(), None);
+        assert_eq!(
+            with_prefetch(false, false, false).prefetch_off(),
+            Some("prefetch.enabled = false")
+        );
+        // --no-prefetch once reached only the banner, so prefetch kept running.
+        assert_eq!(
+            with_prefetch(true, true, false).prefetch_off(),
+            Some("--no-prefetch")
+        );
+        assert_eq!(
+            BootstrapContext::new("run", None)
+                .with_prefetch_flags(true, false)
+                .prefetch_off(),
+            Some("--no-prefetch"),
+            "known before the configuration is loaded"
+        );
+    }
+
+    /// Prefetch fills the disk cache ahead of the aircraft. With the disk
+    /// tiers off (#400) its tiles reach only the memory tier, where they are
+    /// evicted long before they are flown over, and its regions are never
+    /// confirmed.
+    #[test]
+    fn no_cache_turns_prefetch_off() {
+        assert!(with_prefetch(true, false, true)
+            .prefetch_off()
+            .is_some_and(|reason| reason.contains("--no-cache")));
+    }
+
+    #[test]
+    fn the_governor_choice_is_contributed() {
+        use crate::prefetch::governor::GovernorChoice;
+        let mut ctx = BootstrapContext::new("run", None);
+        ctx.set_governor(GovernorChoice::FrameRate);
+        assert_eq!(ctx.governor(), Some(GovernorChoice::FrameRate));
     }
 
     #[test]

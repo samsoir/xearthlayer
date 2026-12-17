@@ -16,6 +16,7 @@ use xearthlayer::preflight::{BootstrapContext, PreflightError, RunOutcome, Runne
 /// dispatches on them: a typo would silently fall through to the generic arm
 /// and change what the user sees.
 pub mod config;
+pub mod governor;
 pub mod gpu;
 pub mod migrate;
 pub mod paths;
@@ -42,6 +43,7 @@ pub mod names {
     pub const NO_RUNNING_INSTANCE: &str = "no-running-instance";
     pub const GPU_DETECT: &str = "gpu-detect";
     pub const GPU_SELECTION: &str = "gpu-selection";
+    pub const PREFETCH_GOVERNOR: &str = "prefetch-governor";
 }
 
 /// The pre-0.5.0 installation directory.
@@ -175,6 +177,9 @@ pub fn build_registry_with(env: RegistryEnv) -> Runner<BootstrapContext> {
         cfg!(target_os = "macos"),
     )));
     runner.register(Box::new(gpu::GpuSelect::new(cfg!(target_os = "macos"))));
+    // Last, the prefetch governor (#475): a choice, made once the run is
+    // sure to go ahead; it waits for nothing.
+    runner.register(Box::new(governor::PrefetchGovernorCheck));
     runner
 }
 
@@ -418,6 +423,22 @@ mod tests {
         // With `ispc`, the default, nothing is enumerated or planned.
         assert!(ctx.gpu_inventory().is_none());
         assert!(ctx.gpu_plan().is_none());
+        // Prefetch is on by default: the frame-rate governor is chosen (#475).
+        assert_eq!(
+            ctx.governor(),
+            Some(xearthlayer::prefetch::governor::GovernorChoice::FrameRate)
+        );
+    }
+
+    /// With prefetch off for the session no governor is chosen (#475).
+    #[test]
+    fn with_no_prefetch_no_governor_is_chosen() {
+        let (_dir, env) = fabricate_complete_environment();
+        let mut registry = build_registry_with(env);
+        let mut ctx = BootstrapContext::new("run", None).with_prefetch_flags(true, false);
+        let outcome = registry.enforce(&mut ctx).expect("no remediation failure");
+        assert!(matches!(outcome, RunOutcome::AllSatisfied), "{outcome:?}");
+        assert!(ctx.governor().is_none());
     }
 
     #[test]
@@ -484,6 +505,7 @@ mod tests {
                 names::NO_RUNNING_INSTANCE,
                 names::GPU_DETECT,
                 names::GPU_SELECTION,
+                names::PREFETCH_GOVERNOR,
             ]
         );
     }
@@ -668,6 +690,7 @@ mod tests {
             names::NO_RUNNING_INSTANCE,
             names::GPU_DETECT,
             names::GPU_SELECTION,
+            names::PREFETCH_GOVERNOR,
         ];
         let mut seen: Vec<&str> = all.to_vec();
         seen.sort_unstable();

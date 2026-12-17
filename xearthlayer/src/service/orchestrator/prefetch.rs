@@ -45,6 +45,8 @@ impl ServiceOrchestrator {
 
         let dds_disk_checker = service.dds_disk_checker();
         let metrics_client = service.metrics_client();
+        let admission = service.prefetch_admission();
+        let governor_metrics = metrics_client.clone();
 
         if let Some(memory_cache) = service.memory_cache_bridge() {
             self.start_prefetch_with_cache(
@@ -55,12 +57,41 @@ impl ServiceOrchestrator {
                 dds_disk_checker,
                 metrics_client,
             )?;
+            if let (Some(choice), Some(admission)) = (self.config.governor, admission) {
+                self.start_governor(&runtime_handle, choice, admission, governor_metrics);
+            }
         } else {
             tracing::warn!("Memory cache not available, prefetch disabled");
             return Ok(());
         }
 
         Ok(())
+    }
+
+    /// Starts the prefetch governor preflight chose (#475): its driver reads
+    /// X-Plane's state every half second and sets the prefetch lane's
+    /// admission rate; the dashboard reads its status. It ends with the
+    /// session and leaves the lane open.
+    fn start_governor(
+        &mut self,
+        handle: &Handle,
+        choice: crate::prefetch::governor::GovernorChoice,
+        admission: crate::executor::AdmissionControl,
+        metrics: Option<crate::metrics::MetricsClient>,
+    ) {
+        use crate::aircraft_position::{AircraftPositionProvider, TelemetryStatus};
+        use crate::prefetch::governor::{Connected, GovernorDriver};
+        let position = self.aircraft_position.clone();
+        let connected: Connected =
+            Box::new(move || position.telemetry_status() == TelemetryStatus::Connected);
+        let (mut driver, view) =
+            GovernorDriver::new(choice.build(), self.sim_state.clone(), connected, admission);
+        if let Some(metrics) = metrics {
+            driver = driver.with_metrics(metrics);
+        }
+        handle.spawn(driver.run(self.cancellation.clone()));
+        info!(governor = view.read().name, "Prefetch governor started");
+        self.governor = Some(view);
     }
 
     /// Internal helper to start prefetch with a specific memory cache type.

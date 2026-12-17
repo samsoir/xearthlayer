@@ -75,6 +75,10 @@ pub struct ServiceOrchestrator {
 
     /// Configuration (retained for accessors).
     pub(super) config: OrchestratorConfig,
+
+    /// The prefetch governor's status, read by the dashboard every tick
+    /// (#475); `None` when the session runs none.
+    pub(super) governor: Option<crate::prefetch::governor::GovernorView>,
 }
 
 impl ServiceOrchestrator {
@@ -154,6 +158,7 @@ impl ServiceOrchestrator {
             sim_state,
             cancellation,
             config,
+            governor: None,
         })
     }
 
@@ -602,6 +607,14 @@ impl ServiceOrchestrator {
     /// one and reads it every tick.
     pub fn imagery_protocol(&self) -> Option<crate::provider::ProtocolReader> {
         self.service().map(|s| s.imagery_protocol().clone())
+    }
+
+    /// The prefetch governor's name and status now (#475), `None` when the
+    /// session runs none: the dashboard reads it every tick.
+    pub fn governor(&self) -> Option<crate::prefetch::governor::GovernorReading> {
+        self.governor
+            .as_ref()
+            .map(crate::prefetch::governor::GovernorView::read)
     }
 
     /// What night lighting is doing this session, decided when the ortho

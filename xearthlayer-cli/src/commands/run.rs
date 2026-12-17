@@ -33,7 +33,6 @@ pub struct RunArgs {
     pub mapbox_token: Option<String>,
     pub timeout: Option<u64>,
     pub no_cache: bool,
-    pub no_prefetch: bool,
     pub airport: Option<String>,
 }
 
@@ -167,8 +166,7 @@ pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
     }
 
     // Print prefetch status (details printed later after prefetcher starts)
-    let prefetch_off =
-        prefetch_off_reason(config.prefetch.enabled, args.no_prefetch, args.no_cache);
+    let prefetch_off = ctx.prefetch_off();
     if !use_tui {
         if let Some(line) = prefetch_banner(prefetch_off) {
             println!("{line}");
@@ -197,6 +195,9 @@ pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
     orch_config.xworld_pro = ctx
         .xworld_pro()
         .map(xearthlayer::xworld_pro::OverlayCoverage::from_detection);
+    // The governor the `prefetch-governor` check chose (#475): the
+    // orchestrator builds it when prefetch starts.
+    orch_config.governor = ctx.governor();
 
     // Start ServiceOrchestrator - this initializes:
     // - Cache services (CacheLayer with internal GC daemon)
@@ -357,28 +358,6 @@ fn outcome(received: Option<Signal>, front_end_error: Option<CliError>) -> Resul
     }
 }
 
-/// Why prefetch does not run this session, or `None` when it does.
-///
-/// `--no-cache` turns it off as well: prefetch fills the disk cache ahead of
-/// the aircraft, and with the disk tiers off (#400) its tiles would reach only
-/// the memory tier, to be evicted long before they are flown over, while its
-/// regions were never confirmed.
-fn prefetch_off_reason(
-    config_enabled: bool,
-    no_prefetch: bool,
-    no_cache: bool,
-) -> Option<&'static str> {
-    if no_prefetch {
-        Some("--no-prefetch")
-    } else if no_cache {
-        Some("--no-cache: prefetched tiles would reach only the memory cache")
-    } else if !config_enabled {
-        Some("prefetch.enabled = false")
-    } else {
-        None
-    }
-}
-
 /// The banner's prefetch line when prefetch is off; nothing when it runs
 /// (its details are printed once it starts).
 fn prefetch_banner(off_reason: Option<&str>) -> Option<String> {
@@ -477,30 +456,6 @@ mod tests {
             cache_banner(2 * gb, 40 * gb, false),
             "Cache: 2 GB memory, 40 GB disk"
         );
-    }
-
-    #[test]
-    fn prefetch_runs_only_when_the_config_enables_it_and_no_flag_stops_it() {
-        assert_eq!(prefetch_off_reason(true, false, false), None);
-        assert_eq!(
-            prefetch_off_reason(false, false, false),
-            Some("prefetch.enabled = false")
-        );
-        // --no-prefetch reached only the banner, so prefetch kept running.
-        assert_eq!(
-            prefetch_off_reason(true, true, false),
-            Some("--no-prefetch")
-        );
-    }
-
-    /// Prefetch fills the disk cache ahead of the aircraft. With the disk
-    /// tiers off (#400) its tiles reach only the memory tier, where they are
-    /// evicted long before they are flown over, and its regions are never
-    /// confirmed.
-    #[test]
-    fn no_cache_turns_prefetch_off() {
-        assert!(prefetch_off_reason(true, false, true)
-            .is_some_and(|reason| reason.contains("--no-cache")));
     }
 
     #[test]
