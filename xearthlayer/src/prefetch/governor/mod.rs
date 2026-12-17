@@ -1,0 +1,213 @@
+//! Prefetch governors (#475): limit the rate prefetch tiles enter the
+//! prefetch lane when the simulator shows that prefetch costs it, and only
+//! then. Demand tiles are never limited.
+//!
+//! A governor is an interface ([`PrefetchGovernor`]): it is shown an
+//! [`Observation`] and answers a [`Limit`], and reports a
+//! [`GovernorStatus`] with a traffic light for the dashboard. It sees
+//! nothing else and touches nothing else, so one can be chosen at startup
+//! ([`GovernorChoice`], by the `prefetch-governor` preflight check) and
+//! others brought later. [`FrameRateGovernor`] is the one this release
+//! ships. The driver that feeds a governor and applies its limit lives
+//! beside it.
+
+mod frame_rate;
+
+use std::time::Instant;
+
+pub use frame_rate::{
+    FrameRateGovernor, CUT_AFTER, FLOOR, FRAME_RATE_THRESHOLD, RAISE_EVERY, RAISE_STEP,
+    REFERENCE_WINDOW,
+};
+
+/// What a governor is shown, every half second.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct Observation {
+    /// When it was taken.
+    pub at: Instant,
+    /// X-Plane's frame rate, `None` when it has not arrived.
+    pub frame_rate: Option<u16>,
+    /// Whether the frame rate can be trusted: X-Plane connected and not
+    /// paused, in replay or loading scenery.
+    pub trusted: bool,
+    /// Prefetch tiles admitted since the last observation.
+    pub admitted: u64,
+}
+
+impl Observation {
+    /// At `at`, `admitted` prefetch tiles since the last, and no frame rate.
+    pub fn new(at: Instant, admitted: u64) -> Self {
+        Self {
+            at,
+            frame_rate: None,
+            trusted: false,
+            admitted,
+        }
+    }
+
+    /// With X-Plane's frame rate, trusted or not.
+    pub fn with_frame_rate(mut self, frame_rate: Option<u16>, trusted: bool) -> Self {
+        self.frame_rate = frame_rate;
+        self.trusted = trusted;
+        self
+    }
+}
+
+/// How fast prefetch tiles may enter the prefetch lane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Limit {
+    /// As fast as they come.
+    Open,
+    /// At most this many tiles a second.
+    TilesPerSecond(f64),
+}
+
+impl Limit {
+    /// The rate, `None` when open.
+    pub fn tiles_per_second(self) -> Option<f64> {
+        match self {
+            Self::Open => None,
+            Self::TilesPerSecond(rate) => Some(rate),
+        }
+    }
+}
+
+/// A governor's traffic light, as every governor reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GovernorLight {
+    /// No signal to act on: X-Plane not started, paused, in replay or
+    /// loading scenery, or the Web API off.
+    #[default]
+    Grey,
+    /// Active, not limiting.
+    Green,
+    /// Limiting.
+    Yellow,
+    /// Limiting at its maximum.
+    Red,
+}
+
+/// What a governor is doing, for the dashboard and the log.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GovernorStatus {
+    pub light: GovernorLight,
+    /// Reading a signal it trusts.
+    pub active: bool,
+    /// The limit, tiles a second, while it limits.
+    pub limit: Option<f64>,
+    /// That limit as a share of the rate prefetch ran at before (0.25 for
+    /// 25%), while it limits.
+    pub share: Option<f64>,
+    /// Anything else it has to say.
+    pub note: Option<String>,
+}
+
+impl GovernorStatus {
+    /// No signal yet: the normal state until X-Plane reports a frame rate.
+    pub fn waiting() -> Self {
+        Self {
+            note: Some("waiting for X-Plane".to_string()),
+            ..Self::default()
+        }
+    }
+
+    /// The column's text: `waiting for X-Plane`, `active, open`, `active,
+    /// limiting prefetch to 25%`, a note after a comma.
+    pub fn summary(&self) -> String {
+        if !self.active {
+            return self.note.clone().unwrap_or_else(|| "inactive".to_string());
+        }
+        let state = match self.share {
+            None => "active, open".to_string(),
+            Some(share) => format!(
+                "active, limiting prefetch to {}%",
+                (share * 100.0).round() as u32
+            ),
+        };
+        match &self.note {
+            Some(note) => format!("{state}, {note}"),
+            None => state,
+        }
+    }
+
+    /// One word for the `Prefetch sample` log line.
+    pub fn sample_state(&self) -> &'static str {
+        match self.light {
+            GovernorLight::Grey => "waiting",
+            GovernorLight::Green => "open",
+            GovernorLight::Yellow => "limiting",
+            GovernorLight::Red => "floor",
+        }
+    }
+}
+
+/// A prefetch governor. Object safe: the session holds a
+/// `Box<dyn PrefetchGovernor>` built from a [`GovernorChoice`].
+pub trait PrefetchGovernor: Send {
+    /// Its name on the dashboard and in the log: `frame rate`.
+    fn name(&self) -> &'static str;
+
+    /// The limit, given what is observed now.
+    fn observe(&mut self, observation: &Observation) -> Limit;
+
+    /// What it is doing now.
+    fn status(&self) -> GovernorStatus;
+}
+
+/// Which governor a session runs, as preflight chooses it: a choice, not a
+/// governor, so the bootstrap context carries no service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GovernorChoice {
+    /// [`FrameRateGovernor`].
+    FrameRate,
+}
+
+impl GovernorChoice {
+    /// The governor chosen.
+    pub fn build(self) -> Box<dyn PrefetchGovernor> {
+        match self {
+            Self::FrameRate => Box::new(FrameRateGovernor::new()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The status reads as the dashboard's column and the sample line show
+    /// it.
+    #[test]
+    fn a_status_reads_as_its_light_and_its_limit() {
+        assert_eq!(GovernorStatus::waiting().summary(), "waiting for X-Plane");
+        let limiting = GovernorStatus {
+            light: GovernorLight::Yellow,
+            active: true,
+            limit: Some(20.0),
+            share: Some(0.25),
+            note: None,
+        };
+        assert_eq!(limiting.summary(), "active, limiting prefetch to 25%");
+        assert_eq!(limiting.sample_state(), "limiting");
+        let noted = GovernorStatus {
+            note: Some("road lights pending".to_string()),
+            ..limiting
+        };
+        assert_eq!(
+            noted.summary(),
+            "active, limiting prefetch to 25%, road lights pending"
+        );
+        assert_eq!(Limit::TilesPerSecond(2.5).tiles_per_second(), Some(2.5));
+        assert_eq!(Limit::Open.tiles_per_second(), None);
+    }
+
+    /// A governor is chosen as a value and built as a trait object: the
+    /// interface is object safe, and the frame-rate governor starts waiting.
+    #[test]
+    fn the_choice_builds_its_governor() {
+        let governor: Box<dyn PrefetchGovernor> = GovernorChoice::FrameRate.build();
+        assert_eq!(governor.name(), "frame rate");
+        assert_eq!(governor.status(), GovernorStatus::waiting());
+    }
+}
