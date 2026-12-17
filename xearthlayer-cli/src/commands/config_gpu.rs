@@ -1,8 +1,9 @@
 //! `xearthlayer config gpu` (#487): which GPU X-Plane renders with, and
 //! which GPUs XEarthLayer encodes on, asked as the setup wizard asks it
 //! ([`super::gpu_choice`]) on the GPUs the `gpu-detect` preflight check
-//! found, and saved. Without a terminal it prints the GPUs and the
-//! settings. A Mac has one GPU, X-Plane's: nothing to choose. Refused while
+//! found, and saved. The X-Plane question starts on the GPU the file
+//! names, and "Not sure" changes nothing. Without a terminal it prints the
+//! GPUs and the settings. A Mac has one GPU, X-Plane's: nothing to choose. Refused while
 //! `run` is active, as the package commands are: the session holds the
 //! GPUs it planned.
 
@@ -43,13 +44,7 @@ fn run_at(
         println!("macOS: X-Plane renders with the Mac's one GPU; there is no GPU to choose.");
         return Ok(());
     }
-    if let Some(pid) = xearthlayer::system::process::running_instance(lock) {
-        let run = RunActive {
-            pid,
-            lock: lock.to_path_buf(),
-        };
-        return Err(CliError::Config(run.refusal("choosing the GPUs")));
-    }
+    refuse_while_running(lock)?;
     let hw = ctx
         .gpu_inventory()
         .ok_or_else(|| CliError::Config(crate::preflight::gpu::NOT_DETECTED.to_string()))?
@@ -69,10 +64,13 @@ fn run_at(
     };
     println!();
     let theme = ColorfulTheme::default();
-    let choice = ask_gpus(&theme, &hw, &real)?;
+    let answer = ask_gpus(&theme, &hw, &real, &config.gpu.xplane_device)?;
     let current = config.texture.compressor.as_str();
-    let switch_to_auto = choice.compressor == CompressorKind::Auto.config_value()
-        && current != CompressorKind::Auto.config_value()
+    let offered_auto = answer
+        .as_ref()
+        .is_some_and(|choice| choice.compressor == CompressorKind::Auto.config_value())
+        && current != CompressorKind::Auto.config_value();
+    let switch_to_auto = offered_auto
         && Confirm::with_theme(&theme)
             .with_prompt(format!(
                 "Encode with auto, on the CPU and the chosen GPUs? (no keeps texture.compressor = {current})"
@@ -80,12 +78,48 @@ fn run_at(
             .default(true)
             .interact()
             .map_err(|e| CliError::Config(format!("Selection error: {e}")))?;
-    let updates = settings_to_save(current, &choice, switch_to_auto);
-    save_on(config_path, &updates, false)?;
+    if offered_auto && !switch_to_auto {
+        println!("texture.compressor stays {current}.");
+    }
+    let updates = settings_to_save(current, answer.as_ref(), switch_to_auto);
+    save_answer(config_path, lock, &updates, apple)?;
     for (key, value) in &updates {
         println!("Set {} = {}", key.name(), value);
     }
     Ok(())
+}
+
+/// Refuses while `run` is active, as the package commands do: the running
+/// session holds the GPUs it planned.
+fn refuse_while_running(lock: &Path) -> Result<(), CliError> {
+    match xearthlayer::system::process::running_instance(lock) {
+        Some(pid) => {
+            let run = RunActive {
+                pid,
+                lock: lock.to_path_buf(),
+            };
+            Err(CliError::Config(run.refusal("choosing the GPUs")))
+        }
+        None => Ok(()),
+    }
+}
+
+/// Saves the answer's `updates` to the configuration at `path`, as on a Mac
+/// (`apple`) or not: "Nothing changed" when there are none ("Not sure"),
+/// and refused, the file untouched, when `run` started while the user
+/// answered.
+fn save_answer(
+    path: &Path,
+    lock: &Path,
+    updates: &[(ConfigKey, String)],
+    apple: bool,
+) -> Result<(), CliError> {
+    if updates.is_empty() {
+        println!("Nothing changed.");
+        return Ok(());
+    }
+    refuse_while_running(lock)?;
+    save_on(path, updates, apple)
 }
 
 /// The real GPUs (name, kind, PCI address), the three settings, and
@@ -126,17 +160,21 @@ fn listing(hw: &HardwareProfile, config: &ConfigFile) -> Vec<String> {
     lines
 }
 
-/// What `config gpu` saves for `choice`, the compressor being `current`:
-/// X-Plane's GPU and the GPUs to encode on; `texture.compressor = auto`
+/// What `config gpu` saves for `answer`, the compressor being `current`:
+/// nothing for "Not sure" (`None`), which keeps every earlier choice
+/// (Ruling 35); else X-Plane's GPU and the GPUs to encode on; `texture.compressor = auto`
 /// when GPUs were chosen and the user accepted it (`switch_to_auto`);
 /// `ispc` when none was chosen and `gpu` or `auto` would otherwise encode
 /// on GPUs the user did not choose (`gpu.devices` cannot say "none");
 /// else the compressor stays.
 fn settings_to_save(
     current: &str,
-    choice: &EncodingChoice,
+    answer: Option<&EncodingChoice>,
     switch_to_auto: bool,
 ) -> Vec<(ConfigKey, String)> {
+    let Some(choice) = answer else {
+        return Vec::new();
+    };
     let mut updates = vec![
         (ConfigKey::GpuXplaneDevice, choice.xplane_device.clone()),
         (ConfigKey::GpuDevices, choice.devices.clone()),
@@ -245,29 +283,29 @@ mod tests {
             all
         };
         assert_eq!(
-            keys(&settings_to_save("ispc", &choice("auto"), true)),
+            keys(&settings_to_save("ispc", Some(&choice("auto")), true)),
             with("auto")
         );
         assert_eq!(
-            keys(&settings_to_save("ispc", &choice("auto"), false)),
+            keys(&settings_to_save("ispc", Some(&choice("auto")), false)),
             base,
             "kept ispc"
         );
         assert_eq!(
-            keys(&settings_to_save("auto", &choice("auto"), false)),
+            keys(&settings_to_save("auto", Some(&choice("auto")), false)),
             base,
             "already auto"
         );
         assert_eq!(
-            keys(&settings_to_save("auto", &choice("ispc"), false)),
+            keys(&settings_to_save("auto", Some(&choice("ispc")), false)),
             with("ispc")
         );
         assert_eq!(
-            keys(&settings_to_save("gpu", &choice("ispc"), false)),
+            keys(&settings_to_save("gpu", Some(&choice("ispc")), false)),
             with("ispc")
         );
         assert_eq!(
-            keys(&settings_to_save("software", &choice("ispc"), false)),
+            keys(&settings_to_save("software", Some(&choice("ispc")), false)),
             base
         );
     }
@@ -360,5 +398,80 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("gpu-detect"), "{error}");
+    }
+
+    /// A file `config gpu` must leave alone: X-Plane's GPU by address, a
+    /// list of GPUs and `gpu`.
+    const CHOSEN_BEFORE: &str = "[texture]\ncompressor = gpu\n\n[gpu]\n\
+                                 xplane_device = pci:0000:01:00.0\n\
+                                 devices = pci:0000:02:00.0\n";
+
+    /// "Not sure" in `config gpu` saves nothing: what was chosen before
+    /// stays, X-Plane's GPU, the GPUs to encode on and the compressor
+    /// (#487, Ruling 35). Catches: Enter on the default erasing a correct
+    /// answer.
+    #[test]
+    fn not_sure_writes_nothing() {
+        for current in ["gpu", "auto", "ispc"] {
+            assert!(
+                settings_to_save(current, None, false).is_empty(),
+                "{current}"
+            );
+            assert!(
+                settings_to_save(current, None, true).is_empty(),
+                "{current}"
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.ini");
+        std::fs::write(&path, CHOSEN_BEFORE).unwrap();
+        save_answer(&path, &dir.path().join("lock"), &[], false).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), CHOSEN_BEFORE);
+    }
+
+    /// `run` started while the user answered: the save is refused as
+    /// `config gpu` itself is, and the file is left as it was (#487).
+    #[cfg(unix)]
+    #[test]
+    fn a_run_started_while_answering_is_refused_at_the_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("xearthlayer.lock");
+        std::fs::write(&lock, std::os::unix::process::parent_id().to_string()).unwrap();
+        let path = dir.path().join("config.ini");
+        std::fs::write(&path, CHOSEN_BEFORE).unwrap();
+        let error = save_answer(
+            &path,
+            &lock,
+            &[(ConfigKey::GpuDevices, "auto".to_string())],
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("XEarthLayer is running") && error.contains("choosing the GPUs"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), CHOSEN_BEFORE);
+    }
+
+    /// A configuration that does not load is reported and left as it is,
+    /// at a terminal too: nothing is asked or written (#401, #487).
+    #[test]
+    fn a_config_that_fails_to_load_is_left_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.ini");
+        let original = "[cache]\ndds_disk_ratio = 1.5\n";
+        std::fs::write(&path, original).unwrap();
+        let error = run_at(
+            &ctx_with(twins()),
+            false,
+            true,
+            &path,
+            &dir.path().join("lock"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("could not be read"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
 }

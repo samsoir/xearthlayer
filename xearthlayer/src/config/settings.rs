@@ -99,9 +99,10 @@ pub struct TextureSettings {
 /// one GPU renders X-Plane.
 #[derive(Debug, Clone)]
 pub struct GpuSettings {
-    /// The GPU X-Plane renders with: `integrated`, `discrete` or part of its
-    /// name; empty, assumed (the discrete GPU when there is one, else the
-    /// integrated GPU).
+    /// The GPU X-Plane renders with: `integrated`, `discrete`, part of its
+    /// name or `pci:<address>`; empty, assumed (the discrete GPUs, else the
+    /// integrated GPU; several discrete GPUs are all left alone). Written
+    /// by `xearthlayer config gpu`.
     pub xplane_device: String,
     /// The GPUs XEarthLayer encodes on with `gpu` and `auto`: `auto` (every
     /// GPU except X-Plane's) or a comma-separated list.

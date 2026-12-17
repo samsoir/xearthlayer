@@ -48,29 +48,42 @@ pub(crate) fn gpu_question(hw: &HardwareProfile) -> Option<Vec<usize>> {
     (real.len() >= 2).then_some(real)
 }
 
+/// The answer the X-Plane question starts on (#487, Ruling 35): the GPU
+/// `xplane_device` names, when it reads back as that one GPU alone (never
+/// assumed), as an index into `real`; else `real.len()`, "Not sure".
+fn default_answer(hw: &HardwareProfile, real: &[usize], xplane_device: &str) -> usize {
+    match xplane_gpu(&hw.adapters, xplane_device) {
+        XplaneGpu::Known {
+            index,
+            assumed: false,
+        } => real.iter().position(|&i| i == index).unwrap_or(real.len()),
+        _ => real.len(),
+    }
+}
+
 /// Asks which of the `real` GPUs (indices into `hw.adapters`, two or more)
-/// renders X-Plane, then which of the others XEarthLayer may encode on, and
-/// says what that writes (#487): the setup wizard's GPU step and `xearthlayer
-/// config gpu`. "Not sure" keeps ISPC and leaves X-Plane's GPU unnamed.
+/// renders X-Plane, starting on the one `xplane_device` names
+/// ([`default_answer`]), then which of the others XEarthLayer may encode
+/// on, and says what that writes (#487): the setup wizard's GPU step and
+/// `xearthlayer config gpu`. `None` is "Not sure", which each caller
+/// answers its own way: the wizard keeps ISPC, `config gpu` changes
+/// nothing.
 pub(crate) fn ask_gpus(
     theme: &ColorfulTheme,
     hw: &HardwareProfile,
     real: &[usize],
-) -> Result<EncodingChoice, CliError> {
+    xplane_device: &str,
+) -> Result<Option<EncodingChoice>, CliError> {
     let mut items: Vec<String> = real.iter().map(|&i| hw.adapters[i].to_string()).collect();
     items.push("Not sure".to_string());
     let asked = Select::with_theme(theme)
         .with_prompt("Which GPU does X-Plane render with?")
         .items(&items)
-        .default(real.len())
+        .default(default_answer(hw, real, xplane_device))
         .interact()
         .map_err(|e| CliError::Config(format!("Selection error: {}", e)))?;
     if asked == real.len() {
-        println!(
-            "  {} ISPC (CPU): XEarthLayer leaves the GPUs alone when it cannot tell which renders X-Plane",
-            style("✓").green()
-        );
-        return Ok(ispc_choice(String::new()));
+        return Ok(None);
     }
     let render = real[asked];
 
@@ -104,7 +117,7 @@ pub(crate) fn ask_gpus(
     } else {
         println!("  {} ISPC (CPU)", style("✓").green());
     }
-    Ok(choice)
+    Ok(Some(choice))
 }
 
 /// The GPUs offered to XEarthLayer (#487), as indices into `adapters`:
@@ -151,9 +164,9 @@ fn read_back(adapters: &[GpuAdapter], xplane: &XplaneGpu, devices: &str) -> Opti
 /// What the step writes once X-Plane renders with adapter `render` and
 /// `chosen` of `offered` are XEarthLayer's (#487), and a note when the
 /// answer could not be written as given. X-Plane's GPU is saved by its full
-/// name, or by its address when another GPU shares it; `auto` with `gpu.devices = auto` when every offered GPU is chosen,
-/// with their list (each entry its `config_value`) when some are; ISPC when
-/// none is.
+/// name, or by its address when another GPU shares it; `auto` with
+/// `gpu.devices = auto` when every offered GPU is chosen, with their list
+/// (each entry its `config_value`) when some are; ISPC when none is.
 ///
 /// A GPU whose name another GPU shares is written by its `pci:` address
 /// when the driver reports one ([`GpuAdapter::config_value`],
@@ -536,5 +549,31 @@ mod tests {
             assert_eq!(service_reads(&hw, &one).1, vec![other]);
             assert_never_on_xplane(&hw, render, &one);
         }
+    }
+
+    /// The X-Plane question starts on the GPU the configuration names, when
+    /// it names one alone, and on "Not sure" otherwise, so Enter keeps a
+    /// known answer (#487, Ruling 35).
+    #[test]
+    fn the_x_plane_question_starts_on_the_gpu_it_knows() {
+        let hw = twins();
+        let real = gpu_question(&hw).unwrap();
+        let not_sure = real.len();
+        assert_eq!(default_answer(&hw, &real, "pci:0000:02:00.0"), 2);
+        assert_eq!(default_answer(&hw, &real, "AMD Radeon 890M"), 0);
+        assert_eq!(default_answer(&hw, &real, ""), not_sure, "assumed");
+        assert_eq!(
+            default_answer(&hw, &real, "NVIDIA GeForce RTX 4090"),
+            not_sure,
+            "either 4090"
+        );
+        assert_eq!(default_answer(&hw, &real, "Matrox"), not_sure, "no match");
+        let mixed = three_gpus();
+        let real = gpu_question(&mixed).unwrap();
+        assert_eq!(
+            default_answer(&mixed, &real, "NVIDIA GeForce RTX 4090"),
+            2,
+            "an index into the question's GPUs"
+        );
     }
 }

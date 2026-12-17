@@ -1287,7 +1287,9 @@ max_retries = 5
 
     /// Every `[texture]` section 0.5.1 could write loads, its
     /// `gpu_device` now `gpu.devices` (#487), 0.5.1's default `integrated`
-    /// as `auto`.
+    /// as `auto`. Catches: the `discrete` and name rows a dropped move
+    /// (their value differs from the default `auto`), the `integrated` row
+    /// a broken rename (`integrated` kept, or renamed for other values).
     #[test]
     fn a_texture_section_written_by_0_5_1_loads_with_its_gpu_moved() {
         for (compressor, device, devices) in [

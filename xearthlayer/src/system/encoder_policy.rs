@@ -144,7 +144,8 @@ fn shared_gpu_warning(gpu: &GpuAdapter, known: bool) -> String {
 }
 
 /// What every warning about an undecided X-Plane GPU ends with (#487).
-pub const XPLANE_GPU_HINT: &str = "run xearthlayer config gpu to say which GPU renders X-Plane";
+pub const XPLANE_GPU_HINT: &str =
+    "run xearthlayer config gpu, or set gpu.xplane_device, to say which GPU renders X-Plane";
 
 /// One GPU `gpu` or `auto` encodes on (#475).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -276,7 +277,8 @@ fn xplane_warning(
     }
     (!setting.is_empty()).then(|| {
         format!(
-            "gpu.xplane_device '{setting}' matches no GPU: taking X-Plane's to be {}",
+            "gpu.xplane_device '{setting}' matches no GPU: taking X-Plane's to be {}; \
+             {XPLANE_GPU_HINT}",
             xplane.describe(adapters)
         )
     })
@@ -735,7 +737,8 @@ mod tests {
         assert_eq!(indices(&undecided), vec![1]);
         assert_eq!(undecided.warnings.len(), 1);
         assert!(
-            undecided.warnings[0].contains("xearthlayer config gpu"),
+            undecided.warnings[0].contains("xearthlayer config gpu")
+                && undecided.warnings[0].contains("gpu.xplane_device"),
             "{:?}",
             undecided.warnings
         );
@@ -959,7 +962,8 @@ mod tests {
             undecided
                 .warnings
                 .iter()
-                .any(|w| w.contains("xearthlayer config gpu")),
+                .any(|w| w.contains("xearthlayer config gpu")
+                    && w.ends_with("or set gpu.xplane_device, to say which GPU renders X-Plane")),
             "{:?}",
             undecided.warnings
         );
@@ -1176,11 +1180,10 @@ mod tests {
         assert_eq!(indices(&plan), vec![0]);
         assert_eq!(
             plan.warnings,
-            vec![
+            vec![format!(
                 "gpu.xplane_device 'llvmpipe' matches no GPU: taking X-Plane's to be NVIDIA \
-                 GeForce RTX 4070 (assumed)"
-                    .to_string()
-            ]
+                     GeForce RTX 4070 (assumed); {XPLANE_GPU_HINT}"
+            )]
         );
     }
 

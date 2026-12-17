@@ -938,7 +938,14 @@ fn step_encoding_on(
 
     println!("Multiple GPUs detected.");
     println!();
-    ask_gpus(theme, &hw, &real)
+    // The wizard writes a fresh answer: it starts on "Not sure".
+    Ok(ask_gpus(theme, &hw, &real, "")?.unwrap_or_else(|| {
+        println!(
+            "  {} ISPC (CPU): XEarthLayer leaves the GPUs alone when it cannot tell which renders X-Plane",
+            style("✓").green()
+        );
+        ispc_choice(String::new())
+    }))
 }
 
 /// Write the setup configuration to config.ini.

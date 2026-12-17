@@ -324,8 +324,10 @@ fn gpu_section(config: &ConfigFile, apple: bool) -> String {
     }
     format!(
         "[gpu]\n\
-         ; The GPU X-Plane renders with: integrated, discrete, or part of its name.\n\
-         ; Empty: the discrete GPU when there is one, else the integrated GPU.\n\
+         ; The GPU X-Plane renders with: integrated, discrete, part of its name,\n\
+         ; or pci:<address> (two GPUs of one name). Empty: XEarthLayer assumes\n\
+         ; the discrete GPU, else the integrated GPU; with several discrete GPUs,\n\
+         ; auto encodes on none of them. Run xearthlayer config gpu to choose.\n\
          ; XEarthLayer never encodes on it unless devices names it.\n\
          xplane_device = {}\n\
          ; The GPUs XEarthLayer encodes on with texture.compressor = gpu or auto:\n\
@@ -436,6 +438,23 @@ mod tests {
         for text in [&linux, &mac] {
             assert!(!text.contains("gpu_device"), "{text}");
         }
+    }
+
+    /// The `[gpu]` comment says what the file takes, `pci:` addresses
+    /// included, what empty means, and the command that writes it (#487).
+    #[test]
+    fn the_gpu_comment_names_addresses_the_assumption_and_config_gpu() {
+        let text = super::to_config_string(&ConfigFile::default(), false);
+        let section = &text[text.find("[gpu]").unwrap()..text.find("[generation]").unwrap()];
+        for said in [
+            "pci:<address>",
+            "Empty: XEarthLayer assumes",
+            "several discrete GPUs",
+            "xearthlayer config gpu",
+        ] {
+            assert!(section.contains(said), "{said}: {section}");
+        }
+        assert!(!section.contains('\u{2014}') && !section.contains('\u{2013}'));
     }
 
     #[test]
