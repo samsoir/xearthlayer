@@ -245,7 +245,11 @@ fn scheduled_components(
     )?;
 
     let note = cpu_alone_note(kind, plan, started.units.len());
-    let scheduler = Arc::new(Scheduler::new(mode, started.units));
+    let scheduler = Arc::new(Scheduler::with_adapters(
+        mode,
+        started.units,
+        inventory.adapters(),
+    ));
     start_cpu_trial_for_auto(&scheduler, tile);
     let (encoder, prefetch_encoder) = lane_encoders(
         Arc::new(IspcCompressor),

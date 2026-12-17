@@ -150,7 +150,7 @@ impl GpuAdapter {
         if rest.len() > 1 {
             rest.retain(|w| *w != "Graphics");
         }
-        let generic = rest.is_empty() || rest == ["Radeon"];
+        let generic = rest.is_empty() || rest == ["Radeon"] || rest == ["Graphics"];
         let names_a_cpu = rest.iter().any(|w| CPU_WORDS.contains(w));
         if self.kind == GpuKind::Integrated && (generic || names_a_cpu) {
             return if amd {
@@ -177,7 +177,7 @@ impl GpuAdapter {
     /// [`config_value`](Self::config_value) relies on.
     pub fn short_name(&self) -> String {
         // Trademark marks first, so `Graphics(TM)` is not taken for a tag.
-        let unmarked = ["(R)", "(TM)", "®", "™"]
+        let unmarked = ["(R)", "(TM)", "(tm)", "®", "™"]
             .iter()
             .fold(self.name.clone(), |name, mark| name.replace(mark, ""));
         let mut name = unmarked.trim();
@@ -619,26 +619,103 @@ pub fn matching_adapters(adapters: &[GpuAdapter], selector: &str) -> Vec<usize> 
     all(&|a: &GpuAdapter| a.name.to_lowercase().contains(&needle))
 }
 
-/// The Compute pane's names for `adapters` (final review): each
-/// [`GpuAdapter::pane_name`], and two alike told apart by their PCI address
-/// without the `0000:` domain, or by number when the driver gives none.
-pub fn pane_names(adapters: &[GpuAdapter]) -> Vec<String> {
-    let names: Vec<String> = adapters.iter().map(GpuAdapter::pane_name).collect();
-    (0..names.len())
-        .map(|i| {
-            let alike: Vec<usize> = (0..names.len()).filter(|&j| names[j] == names[i]).collect();
-            if alike.len() < 2 {
-                return names[i].clone();
-            }
-            let bus = &adapters[i].pci_bus;
-            if bus.is_empty() {
-                let nth = alike.iter().position(|&j| j == i).unwrap_or(0) + 1;
-                format!("{} #{nth}", names[i])
-            } else {
-                format!("{} {}", names[i], bus.strip_prefix("0000:").unwrap_or(bus))
-            }
-        })
-        .collect()
+/// Characters of a GPU's name on the dashboard's Compute pane (Ruling 42):
+/// the name column's greatest width, which [`pane_names`] fits names into.
+pub const PANE_NAME_CHARS: usize = 16;
+
+/// The Compute pane's names for `units` (final review, Ruling 43), at most
+/// `max_chars` characters each: each [`GpuAdapter::pane_name`], and a GPU
+/// whose model another real adapter of `machine` or another unit shares
+/// told apart by its PCI `bus:device` (`01:00`, no domain; `.f` when the
+/// function is not 0 or two share a bus and device), or, with no address,
+/// by number among the units of that model without one (`#1`, `#2`). A
+/// name too long is cut in its model, with `…`, never in what tells it
+/// apart; names that still come out alike are numbered by unit (`#3`).
+/// Against `machine`, as [`GpuAdapter::distinct_name`] names an adapter on
+/// the startup line: a unit whose twin is X-Plane's GPU shows its address.
+pub fn pane_names(units: &[GpuAdapter], machine: &[GpuAdapter], max_chars: usize) -> Vec<String> {
+    let models: Vec<String> = units.iter().map(GpuAdapter::pane_name).collect();
+    let machine: Vec<(String, &GpuAdapter)> = machine
+        .iter()
+        .filter(|a| is_real_gpu(a.kind))
+        .map(|a| (a.pane_name(), a))
+        .collect();
+    let suffix = |i: usize| -> String {
+        let model = &models[i];
+        let in_machine = machine.iter().filter(|(m, _)| m == model).count();
+        let in_units = models.iter().filter(|m| *m == model).count();
+        if in_machine < 2 && in_units < 2 {
+            return String::new();
+        }
+        let pci_bus = &units[i].pci_bus;
+        if pci_bus.is_empty() {
+            let unaddressed: Vec<usize> = (0..units.len())
+                .filter(|&j| models[j] == *model && units[j].pci_bus.is_empty())
+                .collect();
+            return match unaddressed.iter().position(|&j| j == i) {
+                Some(n) if unaddressed.len() > 1 => format!("#{}", n + 1),
+                _ => String::new(),
+            };
+        }
+        let (bus_device, function) = pci_parts(pci_bus);
+        let shares_bus_device = machine
+            .iter()
+            .map(|(m, a)| (m, *a))
+            .chain(models.iter().zip(units))
+            .any(|(m, a)| {
+                m == model && a.pci_bus != *pci_bus && pci_parts(&a.pci_bus).0 == bus_device
+            });
+        match function {
+            Some(f) if f != "0" || shares_bus_device => format!("{bus_device}.{f}"),
+            _ => bus_device.to_string(),
+        }
+    };
+    let mut names: Vec<String> = (0..units.len())
+        .map(|i| fit_pane_name(&models[i], &suffix(i), max_chars))
+        .collect();
+    let alike: Vec<usize> = (0..names.len())
+        .filter(|&i| (0..names.len()).any(|j| j != i && names[j] == names[i]))
+        .collect();
+    for i in alike {
+        names[i] = fit_pane_name(&models[i], &format!("#{}", i + 1), max_chars);
+    }
+    names
+}
+
+/// A PCI address's `bus:device`, without the domain, and its function.
+fn pci_parts(pci_bus: &str) -> (&str, Option<&str>) {
+    let (address, function) = match pci_bus.rsplit_once('.') {
+        Some((address, function)) => (address, Some(function)),
+        None => (pci_bus, None),
+    };
+    let bus_device = match address.split_once(':') {
+        Some((_, rest)) if rest.contains(':') => rest,
+        _ => address,
+    };
+    (bus_device, function)
+}
+
+/// `model` and `suffix` in `max_chars`: the model cut, with `…`, so the
+/// suffix is whole.
+fn fit_pane_name(model: &str, suffix: &str, max_chars: usize) -> String {
+    let tail = if suffix.is_empty() {
+        String::new()
+    } else {
+        format!(" {suffix}")
+    };
+    let whole = format!("{model}{tail}");
+    if whole.chars().count() <= max_chars {
+        return whole;
+    }
+    let room = max_chars.saturating_sub(tail.chars().count() + 1);
+    let cut: String = model.chars().take(room).collect();
+    let cut = cut.trim_end();
+    if cut.is_empty() {
+        // No room for the model: what tells it apart, as much as fits.
+        let skip = suffix.chars().count().saturating_sub(max_chars);
+        return suffix.chars().skip(skip).collect();
+    }
+    format!("{cut}…{tail}")
 }
 
 /// `gpu.devices`' value for every GPU but X-Plane's (#487).
@@ -957,6 +1034,10 @@ mod tests {
             ("Intel® Arc™ A770 Graphics", "Intel Arc A770 Graphics"),
             ("AMD Ryzen 7 5700G Processor", "AMD Ryzen 7 5700G"),
             ("llvmpipe (LLVM 17.0.6, 256 bits)", "llvmpipe"),
+            (
+                "Intel(R) Arc(tm) A770 Graphics (DG2)",
+                "Intel Arc A770 Graphics",
+            ),
             ("NVIDIA GeForce RTX 4080", "NVIDIA GeForce RTX 4080"),
             ("Apple M2 Max", "Apple M2 Max"),
         ] {
@@ -1541,6 +1622,16 @@ mod tests {
                 "Intel iGPU",
             ),
             ("Intel® Arc™ A770 Graphics", GpuKind::Discrete, "Arc A770"),
+            (
+                "Intel(R) Arc(tm) A770 Graphics (DG2)",
+                GpuKind::Discrete,
+                "Arc A770",
+            ),
+            (
+                "Intel(R) Graphics (RPL-S)",
+                GpuKind::Integrated,
+                "Intel iGPU",
+            ),
             ("Apple M2 Max", GpuKind::Integrated, "Apple M2 Max"),
             ("llvmpipe (LLVM 17.0.6, 256 bits)", GpuKind::Cpu, "llvmpipe"),
         ] {
@@ -1548,19 +1639,24 @@ mod tests {
         }
     }
 
-    /// Two GPUs of one model are told apart by address on the pane, or by
-    /// number without one; others keep their names.
+    /// The pane's names on a machine whose adapters are also the units.
+    fn shown(units: &[GpuAdapter]) -> Vec<String> {
+        pane_names(units, units, PANE_NAME_CHARS)
+    }
+
+    /// Two GPUs of one model are told apart by `bus:device` on the pane, or
+    /// by number without an address; others keep their names.
     #[test]
     fn the_pane_tells_two_gpus_of_one_model_apart() {
         assert_eq!(
-            pane_names(&twin_4090s()),
-            vec!["RTX 4090 01:00.0", "RTX 4090 02:00.0", "Radeon iGPU"]
+            shown(&twin_4090s()),
+            vec!["RTX 4090 01:00", "RTX 4090 02:00", "Radeon iGPU"]
         );
         let unaddressed = [
             adapter("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
             adapter("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
         ];
-        assert_eq!(pane_names(&unaddressed), vec!["RTX 4090 #1", "RTX 4090 #2"]);
+        assert_eq!(shown(&unaddressed), vec!["RTX 4090 #1", "RTX 4090 #2"]);
         let apu_and_5090 = [
             at(
                 "AMD Ryzen 9 9950X3D 16-Core Processor (RADV RAPHAEL_MENDOCINO)",
@@ -1569,12 +1665,146 @@ mod tests {
             ),
             at("NVIDIA GeForce RTX 5090", GpuKind::Discrete, "0000:01:00.0"),
         ];
-        assert_eq!(pane_names(&apu_and_5090), vec!["Radeon iGPU", "RTX 5090"]);
+        assert_eq!(shown(&apu_and_5090), vec!["Radeon iGPU", "RTX 5090"]);
         let arc_and_igpu = [
             adapter("Intel® Arc™ A770 Graphics", GpuKind::Discrete),
             adapter("Intel(R) UHD Graphics 770 (ADL-S GT1)", GpuKind::Integrated),
         ];
-        assert_eq!(pane_names(&arc_and_igpu), vec!["Arc A770", "UHD 770"]);
+        assert_eq!(shown(&arc_and_igpu), vec!["Arc A770", "UHD 770"]);
+    }
+
+    /// The PCI function is shown only when it is not 0 or when two GPUs
+    /// share a bus and device (Ruling 43).
+    #[test]
+    fn the_pane_shows_the_function_only_when_it_says_something() {
+        let functions = [
+            at("NVIDIA GeForce RTX 4090", GpuKind::Discrete, "0000:01:00.0"),
+            at("NVIDIA GeForce RTX 4090", GpuKind::Discrete, "0000:01:00.1"),
+            at("NVIDIA GeForce RTX 5090", GpuKind::Discrete, "0000:03:00.1"),
+            at("NVIDIA GeForce RTX 5090", GpuKind::Discrete, "0000:04:00.0"),
+        ];
+        assert_eq!(
+            shown(&functions),
+            vec![
+                "RTX 4090 01:00.0",
+                "RTX 4090 01:00.1",
+                "RTX 5090 03:00.1",
+                "RTX 5090 04:00"
+            ]
+        );
+    }
+
+    /// A long model is cut, never what tells two GPUs apart (Ruling 43):
+    /// twins of long names stay distinct within the pane's width, with and
+    /// without addresses. Catches: the suffix cut off by the width.
+    #[test]
+    fn long_twins_keep_what_tells_them_apart() {
+        for name in [
+            "NVIDIA GeForce RTX 4070 Ti SUPER",
+            "AMD Radeon PRO W7900",
+            "NVIDIA RTX 6000 Ada Generation",
+            "RTX 4080 SUPER",
+        ] {
+            let addressed = [
+                at(name, GpuKind::Discrete, "0000:01:00.0"),
+                at(name, GpuKind::Discrete, "0000:02:00.0"),
+            ];
+            let names = shown(&addressed);
+            assert!(names[0].ends_with(" 01:00"), "{names:?}");
+            assert!(names[1].ends_with(" 02:00"), "{names:?}");
+            let unaddressed = [
+                adapter(name, GpuKind::Discrete),
+                adapter(name, GpuKind::Discrete),
+            ];
+            let names = shown(&unaddressed);
+            assert!(names[0].ends_with(" #1"), "{names:?}");
+            assert!(names[1].ends_with(" #2"), "{names:?}");
+        }
+        assert_eq!(
+            shown(&[
+                at(
+                    "NVIDIA GeForce RTX 4070 Ti SUPER",
+                    GpuKind::Discrete,
+                    "0000:01:00.0"
+                ),
+                at(
+                    "NVIDIA GeForce RTX 4070 Ti SUPER",
+                    GpuKind::Discrete,
+                    "0000:02:00.0"
+                ),
+            ]),
+            vec!["RTX 4070… 01:00", "RTX 4070… 02:00"]
+        );
+        assert_eq!(
+            shown(&[adapter("NVIDIA RTX 6000 Ada Generation", GpuKind::Discrete)]),
+            vec!["RTX 6000 Ada Ge…"]
+        );
+    }
+
+    /// X-Plane on one RTX 4090 and XEarthLayer on the other: the unit is
+    /// shown with its address, as the startup line names it (Ruling 43).
+    /// Catches: names told apart among the units alone.
+    #[test]
+    fn a_twin_of_x_planes_gpu_is_shown_with_its_address() {
+        let machine = twin_4090s();
+        assert_eq!(
+            pane_names(&machine[1..2], &machine, PANE_NAME_CHARS),
+            vec!["RTX 4090 02:00"]
+        );
+        let llvmpipe = adapter("llvmpipe (LLVM 17.0.6, 256 bits)", GpuKind::Cpu);
+        assert_eq!(
+            pane_names(
+                &machine[2..3],
+                &[machine[2].clone(), llvmpipe],
+                PANE_NAME_CHARS
+            ),
+            vec!["Radeon iGPU"],
+            "a software rasteriser is not a GPU to tell apart"
+        );
+    }
+
+    /// Never two equal names, and never wider than the pane, over machines
+    /// of every shape here (Ruling 43).
+    #[test]
+    fn the_pane_never_shows_two_equal_names() {
+        let long = |pci: &str| at("NVIDIA GeForce RTX 4070 Ti SUPER", GpuKind::Discrete, pci);
+        let machines: Vec<Vec<GpuAdapter>> = vec![
+            twin_4090s(),
+            vec![long("0000:01:00.0"), long("0000:02:00.0"), long("")],
+            vec![long(""), long(""), long("")],
+            vec![long("0000:01:00.0"), long("0000:01:00.0")],
+            vec![
+                at(
+                    "NVIDIA RTX 6000 Ada Generation",
+                    GpuKind::Discrete,
+                    "0000:01:00.0",
+                ),
+                at(
+                    "NVIDIA RTX 6000 Ada Generation X",
+                    GpuKind::Discrete,
+                    "0000:02:00.0",
+                ),
+                at("NVIDIA RTX 6000 Ada Generation Y", GpuKind::Discrete, ""),
+            ],
+            vec![
+                at("AMD Radeon PRO W7900", GpuKind::Discrete, "0000:03:00.0"),
+                at("AMD Radeon PRO W7900", GpuKind::Discrete, "0000:83:00.0"),
+                at("RTX 4080 SUPER", GpuKind::Discrete, "0000:01:00.0"),
+                at("RTX 4080 SUPER", GpuKind::Discrete, ""),
+            ],
+        ];
+        for machine in &machines {
+            for width in [PANE_NAME_CHARS, 11, 20] {
+                let names = pane_names(machine, machine, width);
+                for (i, name) in names.iter().enumerate() {
+                    assert!(name.chars().count() <= width, "{name:?} at {width}");
+                    assert!(
+                        !names[..i].contains(name),
+                        "{name:?} twice at {width}: {names:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// X-Plane's GPU is every adapter the setting could mean (#487): a

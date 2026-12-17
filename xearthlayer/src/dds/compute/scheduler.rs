@@ -33,14 +33,29 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
-    /// A scheduler over the CPU and `gpus`, in `gpu.devices` order.
+    /// A scheduler over the CPU and `gpus`, in `gpu.devices` order, their
+    /// names told apart among themselves.
     pub fn new(mode: RouteMode, gpus: Vec<GpuUnit>) -> Self {
+        Self::with_adapters(mode, gpus, &[])
+    }
+
+    /// [`new`](Self::new), the GPUs' names on the Compute pane told apart
+    /// from every real adapter of `machine` too (Ruling 43): a unit whose
+    /// twin is X-Plane's GPU shows its address, as the startup line names
+    /// it.
+    pub fn with_adapters(
+        mode: RouteMode,
+        gpus: Vec<GpuUnit>,
+        machine: &[crate::system::GpuAdapter],
+    ) -> Self {
         let counts = (0..=gpus.len()).map(|_| Counts::default()).collect();
         let names = crate::system::pane_names(
             &gpus
                 .iter()
                 .map(|gpu| gpu.adapter.clone())
                 .collect::<Vec<_>>(),
+            machine,
+            crate::system::PANE_NAME_CHARS,
         );
         Self {
             mode,
@@ -322,7 +337,27 @@ mod tests {
             .into_iter()
             .map(|g| g.name)
             .collect();
-        assert_eq!(names, vec!["RTX 4090 01:00.0", "RTX 4090 02:00.0"]);
+        assert_eq!(names, vec!["RTX 4090 01:00", "RTX 4090 02:00"]);
+    }
+
+    /// With the machine's adapters, a unit whose twin is X-Plane's GPU is
+    /// named with its address, as the startup line names it (Ruling 43).
+    /// Catches: the names told apart among the units alone.
+    #[test]
+    fn a_unit_beside_x_planes_twin_is_named_with_its_address() {
+        let (mut unit, _queues) = unit(0, 10, 10);
+        unit.adapter.name = "NVIDIA GeForce RTX 4090".to_string();
+        unit.adapter.pci_bus = "0000:02:00.0".to_string();
+        let xplane = GpuAdapter {
+            pci_bus: "0000:01:00.0".to_string(),
+            ..unit.adapter.clone()
+        };
+        let machine = [xplane, unit.adapter.clone()];
+        let scheduler = Scheduler::with_adapters(RouteMode::Auto, vec![unit], &machine);
+        assert_eq!(
+            scheduler.snapshot(Instant::now()).gpus[0].name,
+            "RTX 4090 02:00"
+        );
     }
 
     /// Each decision's reservation counts in the next: L = P = 10 ms against

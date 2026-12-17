@@ -589,15 +589,32 @@ mod tests {
             ComputeSnapshot, CpuUnitSnapshot, GpuUnitSnapshot, GpuUnitState,
         };
 
+        // Names as the scheduler makes them, as wide as the name column
+        // gets (`RTX 4090 01:00.0`, 16), so every line is drawn at its
+        // widest (#475, Ruling 42).
+        let functions: Vec<xearthlayer::system::GpuAdapter> = (0..3)
+            .map(|f| xearthlayer::system::GpuAdapter {
+                name: "NVIDIA GeForce RTX 4090".to_string(),
+                kind: xearthlayer::system::GpuKind::Discrete,
+                backend: "vulkan".to_string(),
+                pci_bus: format!("0000:01:00.{f}"),
+            })
+            .collect();
+        let names = xearthlayer::system::pane_names(
+            &functions,
+            &functions,
+            xearthlayer::system::PANE_NAME_CHARS,
+        );
+        assert!(names.iter().all(|n| n.chars().count() == 16), "{names:?}");
         let gpu = |i: usize| GpuUnitSnapshot {
-            // Longer than the widest name column, so every line is drawn
-            // at its widest (#475).
-            name: format!("RTX 4070 Ti 0{}:00.0", i + 1),
+            name: names[i].clone(),
             state: GpuUnitState::Ready,
             busy: Duration::ZERO,
             tile_time: [Duration::ZERO; 2],
             encoded: [0, 0],
-            waiting: 0,
+            // Two digits, a channel's capacity: the widest `wait` a line
+            // draws (#475).
+            waiting: 32,
             latency: None,
             period: None,
         };
@@ -740,8 +757,9 @@ mod tests {
     }
 
     /// At 110 columns the governor column leaves every unit line whole,
-    /// `wait N` included, with three GPUs whose names fill the widest name
-    /// column and a governor at its maximum (#475).
+    /// a two-digit `wait N` included, with a space before the governor's
+    /// light, with three GPUs whose names fill the widest name column and a
+    /// governor at its maximum (#475, Ruling 42).
     #[test]
     fn at_110_columns_the_governor_column_leaves_the_unit_lines_whole() {
         use xearthlayer::prefetch::governor::{GovernorLight, GovernorReading, GovernorStatus};
@@ -757,8 +775,18 @@ mod tests {
         };
         let rows = screen(3, Some(at_maximum));
         let compute = row_of(&rows, " Compute ");
-        for row in &rows[compute + 1..=compute + 4] {
-            assert!(row.contains("wait 0"), "{row}");
+        // The governor's light opens its column: the units' area is the
+        // pane's inside (from column 1, 108 wide) less 25 columns.
+        let light = rows[compute + 1]
+            .chars()
+            .position(|c| c == '●')
+            .expect("the governor's light");
+        assert_eq!(light, 1 + 108 - 25, "{}", rows[compute + 1]);
+        for (i, row) in rows[compute + 1..=compute + 4].iter().enumerate() {
+            let units: String = row.chars().skip(1).take(light - 1).collect();
+            let wait = if i == 0 { "wait 0" } else { "wait 32" };
+            assert!(units.trim_end().ends_with(wait), "{row}");
+            assert_eq!(row.chars().nth(light - 1), Some(' '), "a gap: {row}");
         }
         assert!(
             rows[compute + 1].contains("Governor  frame rate"),

@@ -51,14 +51,15 @@ const PERIOD: Duration = Duration::from_secs(1);
 /// The name column's least width: the CPU's `32 thr` and most GPU names.
 const NAME_CHARS: usize = 11;
 /// Characters of a GPU's name on its line, and the name column's greatest
-/// width (final review): two GPUs of one model are told apart by address
-/// (`RTX 4090 01:00.0`, 16). 17 and not more: a unit line is then 82
-/// columns, all a 110-column dashboard leaves beside the governor column.
-const MAX_NAME_CHARS: usize = 17;
-/// The governor column's width (#475): its longest line, `   active,
-/// limiting 100%` (24), and a gap of two before it. The header, `<light>
-/// Governor  frame rate`, is 23.
-pub const GOVERNOR_COLUMN: u16 = 26;
+/// width (final review, Ruling 42): the width the scheduler fits names into
+/// (`system::pane_names`), so a name is never cut here. At 16 a unit line
+/// with a two-digit `wait` is 82 columns, one less than a 110-column
+/// dashboard leaves beside the governor column: a space before its light.
+const MAX_NAME_CHARS: usize = xearthlayer::system::PANE_NAME_CHARS;
+/// The governor column's width (#475, Ruling 42): its longest line,
+/// `   active, limiting 100%` (24), and one column to spare. The header,
+/// `<light> Governor  frame rate`, is 23.
+pub const GOVERNOR_COLUMN: u16 = 25;
 /// The governor column's lines: its light and name, then what it does.
 pub const GOVERNOR_LINES: u16 = 2;
 

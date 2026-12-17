@@ -53,7 +53,7 @@ pub enum GpuUnitState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuUnitSnapshot {
     /// The name the Compute pane shows (`system::pane_names`), made once
-    /// with the scheduler.
+    /// with the scheduler, at most `system::PANE_NAME_CHARS` characters.
     pub name: String,
     pub state: GpuUnitState,
     /// Time with tiles in flight.
