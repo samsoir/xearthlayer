@@ -107,27 +107,40 @@ pub struct GovernorStatus {
     pub note: Option<String>,
 }
 
+/// What a governor says while it has no signal to act on: X-Plane is not
+/// running, or is paused, in replay or loading scenery.
+pub const WAITING_NOTE: &str = "waiting: X-Plane not running, paused or loading";
+
 impl GovernorStatus {
-    /// No signal yet: the normal state until X-Plane reports a frame rate.
+    /// No signal yet: the normal state until X-Plane reports a frame rate,
+    /// and while it is paused or loading.
     pub fn waiting() -> Self {
         Self {
-            note: Some("waiting for X-Plane".to_string()),
+            note: Some(WAITING_NOTE.to_string()),
             ..Self::default()
         }
     }
 
-    /// The column's text: `waiting for X-Plane`, `active, open`, `active,
-    /// limiting prefetch to 25%`, a note after a comma.
+    /// The column's text, by the light: the note alone while grey,
+    /// `active, open` while green, `active, limiting prefetch to 25%` (or
+    /// to `2.5 tiles/s` when the governor gives no share) while yellow or
+    /// red, then a note after a comma.
     pub fn summary(&self) -> String {
-        if !self.active {
-            return self.note.clone().unwrap_or_else(|| "inactive".to_string());
-        }
-        let state = match self.share {
-            None => "active, open".to_string(),
-            Some(share) => format!(
-                "active, limiting prefetch to {}%",
-                (share * 100.0).round() as u32
-            ),
+        let state = match self.light {
+            GovernorLight::Grey => {
+                return self.note.clone().unwrap_or_else(|| "waiting".to_string());
+            }
+            GovernorLight::Green => "active, open".to_string(),
+            GovernorLight::Yellow | GovernorLight::Red => match (self.share, self.limit) {
+                (Some(share), _) => format!(
+                    "active, limiting prefetch to {}%",
+                    (share * 100.0).round() as u32
+                ),
+                (None, Some(limit)) => {
+                    format!("active, limiting prefetch to {limit} tiles/s")
+                }
+                (None, None) => "active, limiting prefetch".to_string(),
+            },
         };
         match &self.note {
             Some(note) => format!("{state}, {note}"),
@@ -135,13 +148,14 @@ impl GovernorStatus {
         }
     }
 
-    /// One word for the `Prefetch sample` log line.
+    /// One word for the `Prefetch sample` log line, by the light: red is
+    /// the governor's maximum, whatever that is for it.
     pub fn sample_state(&self) -> &'static str {
         match self.light {
             GovernorLight::Grey => "waiting",
             GovernorLight::Green => "open",
             GovernorLight::Yellow => "limiting",
-            GovernorLight::Red => "floor",
+            GovernorLight::Red => "maximum",
         }
     }
 }
@@ -184,7 +198,7 @@ mod tests {
     /// it.
     #[test]
     fn a_status_reads_as_its_light_and_its_limit() {
-        assert_eq!(GovernorStatus::waiting().summary(), "waiting for X-Plane");
+        assert_eq!(GovernorStatus::waiting().summary(), WAITING_NOTE);
         let limiting = GovernorStatus {
             light: GovernorLight::Yellow,
             active: true,
@@ -202,6 +216,20 @@ mod tests {
             noted.summary(),
             "active, limiting prefetch to 25%, road lights pending"
         );
+        // A governor with no share is read by its limit, and red is named
+        // for any governor.
+        let unshared = GovernorStatus {
+            light: GovernorLight::Red,
+            active: true,
+            limit: Some(2.5),
+            share: None,
+            note: None,
+        };
+        assert_eq!(
+            unshared.summary(),
+            "active, limiting prefetch to 2.5 tiles/s"
+        );
+        assert_eq!(unshared.sample_state(), "maximum");
         assert_eq!(Limit::TilesPerSecond(2.5).tiles_per_second(), Some(2.5));
         assert_eq!(Limit::Open.tiles_per_second(), None);
     }

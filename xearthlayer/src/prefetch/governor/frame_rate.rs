@@ -47,16 +47,26 @@ impl Limiting {
 }
 
 /// Limits prefetch while X-Plane runs below [`FRAME_RATE_THRESHOLD`]
-/// (spec, "Frame-rate governor"): below it for [`CUT_AFTER`], it halves the
-/// rate prefetch runs at, never below [`FLOOR`] of the reference, again
-/// every [`CUT_AFTER`] while below; at or above it, every [`RAISE_EVERY`] it
-/// raises by [`RAISE_STEP`] of the reference and opens on reaching it; an
-/// untrusted or missing frame rate opens it at once.
+/// (spec, "Frame-rate governor"). The reference is the session's high-water
+/// mark: the highest admission rate over any full [`REFERENCE_WINDOW`]
+/// measured while open, kept for the session (a pause, a scene load, an
+/// untrusted tick or a reopen does not forget it, and a higher window
+/// raises it; it never falls). Before one full window has been measured it
+/// does not cut. Below the threshold for [`CUT_AFTER`], it halves the
+/// reference, then every [`CUT_AFTER`] while below halves the rate prefetch
+/// ran at, never below [`FLOOR`] of the reference; at or above it, every
+/// [`RAISE_EVERY`] it raises by [`RAISE_STEP`] of the reference and opens
+/// on reaching or passing it; an untrusted or missing frame rate opens it
+/// at once.
 #[derive(Debug, Default)]
 pub struct FrameRateGovernor {
     /// While open: each observation's time and tiles admitted, the last
-    /// [`REFERENCE_WINDOW`].
+    /// [`REFERENCE_WINDOW`] (and the observation before it, so that a
+    /// window spans the whole of it).
     window: VecDeque<(Instant, u64)>,
+    /// The highest admission rate over a full window while open, tiles a
+    /// second, kept for the session.
+    high_water: Option<f64>,
     /// Since when the frame rate has been below the threshold.
     below_since: Option<Instant>,
     /// Since when it has been at or above the threshold.
@@ -72,36 +82,43 @@ impl FrameRateGovernor {
         Self::default()
     }
 
-    /// Tiles a second admitted over the window, `None` before it spans any
-    /// time. The first observation's tiles came before the window began.
-    fn window_rate(&self) -> Option<f64> {
+    /// Tiles a second admitted over the window, `None` until it spans a
+    /// full [`REFERENCE_WINDOW`]. The first observation's tiles came before
+    /// the window began.
+    fn full_window_rate(&self) -> Option<f64> {
         let (first, last) = (self.window.front()?, self.window.back()?);
-        let span = last.0.saturating_duration_since(first.0).as_secs_f64();
+        let span = last.0.saturating_duration_since(first.0);
         let admitted: u64 = self.window.iter().skip(1).map(|(_, n)| n).sum();
-        (span > 0.0).then(|| admitted as f64 / span)
+        (span >= REFERENCE_WINDOW).then(|| admitted as f64 / span.as_secs_f64())
     }
 
-    /// Open again, measuring afresh.
+    /// Open again. The measurement starts afresh; the high-water mark stays.
     fn open(&mut self) {
         self.limiting = None;
         self.window.clear();
     }
 
-    /// While open, below the threshold for [`CUT_AFTER`] with prefetch
-    /// running: the first cut, to half the reference.
-    fn engage(&mut self, now: Instant, fps: u16, admitted: u64) {
+    /// While open: measure the window, raise the high-water mark if it is
+    /// beaten, and, below the threshold for [`CUT_AFTER`] with a mark above
+    /// zero, make the first cut, to half the reference.
+    fn measure_and_engage(&mut self, now: Instant, fps: u16, admitted: u64) {
         self.window.push_back((now, admitted));
         while self
             .window
-            .front()
-            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > REFERENCE_WINDOW)
+            .get(1)
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= REFERENCE_WINDOW)
         {
             self.window.pop_front();
+        }
+        if let Some(rate) = self.full_window_rate() {
+            if self.high_water.is_none_or(|mark| rate > mark) {
+                self.high_water = Some(rate);
+            }
         }
         let long_enough = self
             .below_since
             .is_some_and(|since| now.saturating_duration_since(since) >= CUT_AFTER);
-        let Some(reference) = self.window_rate().filter(|r| *r > 0.0) else {
+        let Some(reference) = self.high_water.filter(|r| *r > 0.0) else {
             return;
         };
         if !long_enough {
@@ -112,7 +129,7 @@ impl FrameRateGovernor {
             frame_rate = fps,
             limit,
             reference,
-            "Prefetch governor engaged: X-Plane below 30 fps, prefetch limited"
+            "Prefetch governor engaged: X-Plane below {FRAME_RATE_THRESHOLD} fps, prefetch limited"
         );
         self.limiting = Some(Limiting {
             reference,
@@ -161,7 +178,7 @@ impl PrefetchGovernor for FrameRateGovernor {
             self.above_since.get_or_insert(now);
         }
         let Some(mut limiting) = self.limiting else {
-            self.engage(now, fps, observation.admitted);
+            self.measure_and_engage(now, fps, observation.admitted);
             return self.limit();
         };
         limiting.admitted += observation.admitted;
@@ -180,7 +197,7 @@ impl PrefetchGovernor for FrameRateGovernor {
                         frame_rate = fps,
                         limit,
                         reference = limiting.reference,
-                        "Prefetch governor: still below 30 fps, prefetch limited further"
+                        "Prefetch governor: still below {FRAME_RATE_THRESHOLD} fps, prefetch limited further"
                     );
                 }
                 limiting.limit = limit;
@@ -194,7 +211,7 @@ impl PrefetchGovernor for FrameRateGovernor {
                     tracing::info!(
                         frame_rate = fps,
                         reference = limiting.reference,
-                        "Prefetch governor: X-Plane at 30 fps or more, prefetch open again"
+                        "Prefetch governor: X-Plane at {FRAME_RATE_THRESHOLD} fps or more, prefetch open again"
                     );
                     self.open();
                     return Limit::Open;
@@ -242,6 +259,7 @@ impl PrefetchGovernor for FrameRateGovernor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prefetch::governor::WAITING_NOTE;
 
     const TICK: Duration = Duration::from_millis(500);
 
@@ -338,7 +356,7 @@ mod tests {
         let floor = run.status();
         assert_eq!(floor.light, GovernorLight::Red);
         assert_eq!(floor.summary(), "active, limiting prefetch to 10%");
-        assert_eq!(floor.sample_state(), "floor");
+        assert_eq!(floor.sample_state(), "maximum");
         assert_eq!(run.ticks(8, 25, 4), Limit::TilesPerSecond(8.0), "it stays");
     }
 
@@ -401,19 +419,29 @@ mod tests {
             let status = run.status();
             assert_eq!(status.light, GovernorLight::Grey);
             assert!(!status.active && status.limit.is_none());
-            assert_eq!(status.summary(), "waiting for X-Plane");
+            assert_eq!(status.summary(), WAITING_NOTE);
             assert_eq!(status.sample_state(), "waiting");
-            // Trusted again and below: a fresh 2 s and a fresh reference.
+            // Trusted again and below: a fresh 2 s, the reference kept (80).
             assert_eq!(run.ticks(4, 25, 30), Limit::Open);
-            assert_eq!(run.ticks(1, 25, 30), Limit::TilesPerSecond(30.0));
+            assert_eq!(run.ticks(1, 25, 30), Limit::TilesPerSecond(40.0));
         }
+    }
+
+    /// Below 30 fps from the start, it does not cut before one full 10 s
+    /// window of admissions has been measured: 20 ticks span 9.5 s, the
+    /// 21st completes the window. Catches: a cut from a part window.
+    #[test]
+    fn it_does_not_cut_before_a_full_window() {
+        let mut run = Run::new();
+        assert_eq!(run.ticks(20, 20, 40), Limit::Open);
+        assert_eq!(run.status().light, GovernorLight::Green);
+        assert_eq!(run.ticks(1, 20, 40), Limit::TilesPerSecond(40.0));
     }
 
     /// With no prefetch running there is nothing to limit: it does not
     /// engage, so a zero limit never stops prefetch for good. Once prefetch
-    /// runs below 30 fps it engages at once, from the window's rate: 40
-    /// tiles in 10 s, a reference of 4 a second, a limit of 2 (see the
-    /// addendum's decisions).
+    /// runs below 30 fps it cuts at once, from the window's rate: 40 tiles
+    /// in 10 s, a reference of 4 a second, a limit of 2.
     #[test]
     fn without_prefetch_running_it_does_not_engage() {
         let mut run = Run::new();
@@ -422,14 +450,75 @@ mod tests {
         assert_eq!(run.ticks(1, 20, 40), Limit::TilesPerSecond(2.0));
     }
 
-    /// The reference is the last 10 s before the cut, not the session.
-    /// Catches: a window never trimmed.
+    /// The reference is the highest full window seen while open, not the
+    /// last one. Catches: a reference taken from the latest trickle.
     #[test]
-    fn the_reference_is_the_last_ten_seconds() {
+    fn the_reference_is_the_highest_full_window_not_the_last() {
         let mut run = Run::new();
-        run.ticks(40, 60, 30);
-        run.ticks(20, 60, 10);
+        run.ticks(40, 60, 30); // 60 tiles a second
+        run.ticks(40, 60, 10); // then 20
         assert_eq!(run.ticks(4, 25, 10), Limit::Open);
-        assert_eq!(run.ticks(1, 25, 10), Limit::TilesPerSecond(10.0));
+        assert_eq!(run.ticks(1, 25, 10), Limit::TilesPerSecond(30.0));
+    }
+
+    /// A pause (an untrusted tick) does not forget the reference.
+    /// Catches: a window re-measured from a trickle after a pause.
+    #[test]
+    fn a_pause_keeps_the_reference() {
+        let mut run = Run::new();
+        run.ticks(22, 60, 40); // 80 a second
+        assert_eq!(run.tick_with(None, false), Limit::Open);
+        // Prefetch trickles after the pause: 4 a second for 15 s.
+        assert_eq!(run.ticks(30, 60, 2), Limit::Open);
+        assert_eq!(run.ticks(4, 25, 2), Limit::Open);
+        assert_eq!(run.ticks(1, 25, 2), Limit::TilesPerSecond(40.0));
+    }
+
+    /// Opening again after a raise reached the reference keeps it too.
+    #[test]
+    fn a_reopen_keeps_the_reference() {
+        let mut run = Run::engaged();
+        assert_eq!(run.ticks(21, 45, 20), Limit::TilesPerSecond(48.0));
+        for expected in [56.0, 64.0, 72.0] {
+            assert_eq!(run.ticks(20, 45, 20), Limit::TilesPerSecond(expected));
+        }
+        assert_eq!(run.ticks(20, 45, 20), Limit::Open);
+        // Trickle while open, then below 30 fps: cut from the mark, 80.
+        run.ticks(30, 45, 1);
+        assert_eq!(run.ticks(4, 25, 1), Limit::Open);
+        assert_eq!(run.ticks(1, 25, 1), Limit::TilesPerSecond(40.0));
+    }
+
+    /// A later window above the mark raises it; one below does not.
+    #[test]
+    fn a_higher_window_raises_the_reference_and_a_lower_one_does_not() {
+        let mut run = Run::new();
+        run.ticks(21, 60, 40); // 80
+        run.ticks(40, 60, 60); // 120
+        run.ticks(40, 60, 20); // 40, below the mark
+        assert_eq!(run.ticks(4, 25, 20), Limit::Open);
+        assert_eq!(run.ticks(1, 25, 20), Limit::TilesPerSecond(60.0));
+    }
+
+    /// A cut never raises the limit: engaged at 40, a lane running far
+    /// above it still gets at most 40. Catches: the `min` with the limit.
+    #[test]
+    fn a_cut_is_never_above_the_limit_in_force() {
+        let mut run = Run::engaged();
+        assert_eq!(run.ticks(4, 25, 200), Limit::TilesPerSecond(40.0));
+    }
+
+    /// A raise that passes the reference without landing on it opens.
+    #[test]
+    fn a_raise_past_the_reference_opens() {
+        let mut run = Run::engaged();
+        assert_eq!(run.ticks(4, 25, 15), Limit::TilesPerSecond(15.0));
+        assert_eq!(run.ticks(21, 45, 0), Limit::TilesPerSecond(23.0));
+        for expected in [31.0, 39.0, 47.0, 55.0, 63.0, 71.0, 79.0] {
+            assert_eq!(run.ticks(20, 45, 0), Limit::TilesPerSecond(expected));
+        }
+        // 79 + 8 = 87 is past 80.
+        assert_eq!(run.ticks(20, 45, 0), Limit::Open);
+        assert_eq!(run.status().light, GovernorLight::Green);
     }
 }
