@@ -78,7 +78,7 @@ pub enum UnitState {
 pub struct UnitLine {
     /// `CPU`, `GPU 1`, ...
     pub label: String,
-    /// The CPU's threads, a GPU's short name.
+    /// The CPU's threads, a GPU's name as the scheduler made it.
     pub detail: String,
     pub state: UnitState,
     /// Share of the unit's capacity in use, by lane: demand, prefetch.
@@ -146,7 +146,7 @@ pub fn unit_lines(
             .map_or(1.0, |t| t[0] / (t[0] + t[1]));
         lines.push(UnitLine {
             label: format!("GPU {}", i + 1),
-            detail: now.name.chars().take(MAX_NAME_CHARS).collect(),
+            detail: now.name.clone(),
             state: state_of(&now.state),
             load: [total * demand_share, total * (1.0 - demand_share)],
             rates: [0, 1].map(|lane| rate(now.encoded[lane], then.map_or(0, |t| t.encoded[lane]))),

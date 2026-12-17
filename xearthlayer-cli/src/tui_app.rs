@@ -203,7 +203,10 @@ pub fn run_tui(config: TuiAppConfig) -> Result<CancellationToken, CliError> {
     // Key features' state for the Status pane: what the service actually
     // selected and resolved, not what the configuration asked for.
     dashboard.set_feature_status(FeatureStatus {
-        encoder: encoder_backend.as_ref().map(EncoderStatus::from),
+        // GPUs named from the Compute pane's snapshot, read once (#475).
+        encoder: encoder_backend
+            .as_ref()
+            .map(|backend| EncoderStatus::of(backend, orchestrator.compute_snapshot().as_ref())),
         night: orchestrator.night_lighting(),
         xworld_pro,
         startup_warnings,

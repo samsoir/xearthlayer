@@ -15,9 +15,10 @@ use ratatui::{
     widgets::{Paragraph, Widget},
 };
 use std::borrow::Cow;
+use xearthlayer::dds::compute::ComputeSnapshot;
 use xearthlayer::night::NightLighting;
 use xearthlayer::service::EncoderBackend;
-use xearthlayer::system::{CompressorKind, GpuAdapter, GpuKind};
+use xearthlayer::system::{pane_names, CompressorKind, GpuAdapter, GpuKind, PANE_NAME_CHARS};
 use xearthlayer::xworld_pro::Detection;
 
 use crate::ui::symbols::{self, SymbolSet};
@@ -33,7 +34,7 @@ pub enum EncoderStatus {
     /// GPU X-Plane renders with (#203), and how many failed this session.
     Scheduled {
         auto: bool,
-        /// The GPUs' short names, made once.
+        /// The GPUs' names, the Compute pane's, made once.
         names: Vec<String>,
         /// The first GPU's kind, which colours the `gpu` summary.
         first_kind: Option<GpuKind>,
@@ -85,39 +86,35 @@ impl XworldProStatus {
 }
 
 impl EncoderStatus {
-    /// `gpu` (`auto` false) or `auto` on `gpus`, their names shortened once
-    /// (final review: the Status pane draws them every tick), no GPU failed.
-    pub fn scheduled(
-        auto: bool,
-        gpus: &[GpuAdapter],
-        shared_with_sim: bool,
-        note: Option<String>,
-    ) -> Self {
-        Self::Scheduled {
-            auto,
-            names: gpus.iter().map(GpuAdapter::short_name).collect(),
-            first_kind: gpus.first().map(|gpu| gpu.kind),
-            shared_with_sim,
-            failed: 0,
-            note,
-        }
-    }
-}
-
-impl From<&EncoderBackend> for EncoderStatus {
-    fn from(backend: &EncoderBackend) -> Self {
+    /// What `backend` selected, read once when the dashboard starts. The
+    /// GPUs are named as the Compute pane names them, from `compute`, the
+    /// scheduler's snapshot (Ruling 44: one source for GPU names on the
+    /// dashboard, told apart from every GPU of the machine); without one,
+    /// by [`pane_names`] among the GPUs started.
+    pub fn of(backend: &EncoderBackend, compute: Option<&ComputeSnapshot>) -> Self {
         match backend {
             EncoderBackend::Software => Self::Software,
             EncoderBackend::Ispc => Self::Ispc,
-            EncoderBackend::Scheduled { mode, gpus, note } => Self::scheduled(
-                *mode == CompressorKind::Auto,
-                &gpus
-                    .iter()
-                    .map(|gpu| gpu.adapter.clone())
-                    .collect::<Vec<_>>(),
-                gpus.iter().any(|gpu| gpu.warning.is_some()),
-                note.clone(),
-            ),
+            EncoderBackend::Scheduled { mode, gpus, note } => {
+                let names = match compute {
+                    Some(snapshot) if snapshot.gpus.len() == gpus.len() => {
+                        snapshot.gpus.iter().map(|gpu| gpu.name.clone()).collect()
+                    }
+                    _ => {
+                        let adapters: Vec<GpuAdapter> =
+                            gpus.iter().map(|gpu| gpu.adapter.clone()).collect();
+                        pane_names(&adapters, &adapters, PANE_NAME_CHARS)
+                    }
+                };
+                Self::Scheduled {
+                    auto: *mode == CompressorKind::Auto,
+                    names,
+                    first_kind: gpus.first().map(|gpu| gpu.adapter.kind),
+                    shared_with_sim: gpus.iter().any(|gpu| gpu.warning.is_some()),
+                    failed: 0,
+                    note: note.clone(),
+                }
+            }
         }
     }
 }
@@ -468,7 +465,7 @@ mod tests {
 
     fn all_on() -> FeatureStatus {
         FeatureStatus {
-            encoder: Some(EncoderStatus::scheduled(false, &[radeon()], false, None)),
+            encoder: Some(scheduled_on(false, &[radeon()], false, None)),
             night: NightLighting::Lit,
             xworld_pro: XworldProStatus::Active(vec!["America", "Europe"]),
             startup_warnings: 0,
@@ -669,7 +666,46 @@ mod tests {
     }
 
     fn scheduled(auto: bool, gpus: Vec<GpuAdapter>) -> EncoderStatus {
-        EncoderStatus::scheduled(auto, &gpus, false, None)
+        scheduled_on(auto, &gpus, false, None)
+    }
+
+    /// `gpu` (`auto` false) or `auto` started on `gpus`, each with a
+    /// warning when `shared`.
+    fn backend_on(
+        auto: bool,
+        gpus: &[GpuAdapter],
+        shared: bool,
+        note: Option<String>,
+    ) -> EncoderBackend {
+        use xearthlayer::dds::gpu_health::SharedGpuHealth;
+        use xearthlayer::service::GpuUnitInfo;
+        EncoderBackend::Scheduled {
+            mode: if auto {
+                CompressorKind::Auto
+            } else {
+                CompressorKind::Gpu
+            },
+            gpus: gpus
+                .iter()
+                .map(|adapter| GpuUnitInfo {
+                    adapter: adapter.clone(),
+                    warning: shared.then(|| "shared".to_string()),
+                    health: SharedGpuHealth::new(),
+                })
+                .collect(),
+            note,
+        }
+    }
+
+    /// [`backend_on`]'s status with no snapshot: the GPUs named by
+    /// `pane_names` among themselves.
+    fn scheduled_on(
+        auto: bool,
+        gpus: &[GpuAdapter],
+        shared: bool,
+        note: Option<String>,
+    ) -> EncoderStatus {
+        EncoderStatus::of(&backend_on(auto, gpus, shared, note), None)
     }
 
     #[test]
@@ -678,11 +714,11 @@ mod tests {
         use xearthlayer::service::{EncoderBackend, GpuUnitInfo};
         use xearthlayer::system::CompressorKind;
         assert_eq!(
-            EncoderStatus::from(&EncoderBackend::Software),
+            EncoderStatus::of(&EncoderBackend::Software, None),
             EncoderStatus::Software
         );
         assert_eq!(
-            EncoderStatus::from(&EncoderBackend::Ispc),
+            EncoderStatus::of(&EncoderBackend::Ispc, None),
             EncoderStatus::Ispc
         );
         let backend = |mode, warning: Option<&str>| EncoderBackend::Scheduled {
@@ -695,12 +731,12 @@ mod tests {
             note: None,
         };
         assert_eq!(
-            EncoderStatus::from(&backend(CompressorKind::Gpu, None)),
+            EncoderStatus::of(&backend(CompressorKind::Gpu, None), None),
             scheduled(false, vec![radeon()])
         );
         assert_eq!(
-            EncoderStatus::from(&backend(CompressorKind::Auto, Some("shared"))),
-            EncoderStatus::scheduled(true, &[radeon()], true, None)
+            EncoderStatus::of(&backend(CompressorKind::Auto, Some("shared")), None),
+            scheduled_on(true, &[radeon()], true, None)
         );
         let cpu_alone = EncoderBackend::Scheduled {
             mode: CompressorKind::Auto,
@@ -708,8 +744,8 @@ mod tests {
             note: Some("no GPU".to_string()),
         };
         assert_eq!(
-            EncoderStatus::from(&cpu_alone),
-            EncoderStatus::scheduled(true, &[], false, Some("no GPU".to_string()))
+            EncoderStatus::of(&cpu_alone, None),
+            scheduled_on(true, &[], false, Some("no GPU".to_string()))
         );
     }
 
@@ -733,7 +769,7 @@ mod tests {
             names,
             shared_with_sim,
             ..
-        } = EncoderStatus::from(&backend)
+        } = EncoderStatus::of(&backend, None)
         else {
             panic!("scheduled");
         };
@@ -741,53 +777,94 @@ mod tests {
         assert!(shared_with_sim);
     }
 
-    /// The names are shortened once, when the status is built, not at
-    /// every draw (final review).
+    /// Two GPUs of one model under `gpu` are two names on the Encoding
+    /// line, the Compute pane's (Ruling 44). Catches: the line naming
+    /// GPUs its own way.
     #[test]
-    fn the_names_are_made_once() {
-        let status = EncoderStatus::scheduled(
-            false,
-            &[adapter(
-                "AMD Radeon 780M (RADV PHOENIX)",
-                GpuKind::Integrated,
-            )],
-            false,
-            None,
-        );
-        let EncoderStatus::Scheduled {
-            names, first_kind, ..
-        } = status
-        else {
-            panic!("scheduled");
+    fn twins_are_two_names_on_the_encoding_line() {
+        use xearthlayer::dds::gpu_health::SharedGpuHealth;
+        use xearthlayer::service::{EncoderBackend, GpuUnitInfo};
+        use xearthlayer::system::CompressorKind;
+        let unit = |pci_bus: &str| GpuUnitInfo {
+            adapter: GpuAdapter {
+                pci_bus: pci_bus.to_string(),
+                ..adapter("NVIDIA GeForce RTX 4090", GpuKind::Discrete)
+            },
+            warning: None,
+            health: SharedGpuHealth::new(),
         };
-        assert_eq!(names, vec!["AMD Radeon 780M"]);
-        assert_eq!(first_kind, Some(GpuKind::Integrated));
+        let backend = EncoderBackend::Scheduled {
+            mode: CompressorKind::Gpu,
+            gpus: vec![unit("0000:01:00.0"), unit("0000:02:00.0")],
+            note: None,
+        };
+        let status = FeatureStatus {
+            encoder: Some(EncoderStatus::of(&backend, None)),
+            ..all_on()
+        };
+        assert_eq!(
+            render(&status, SymbolSet::Plain).1[1],
+            "  ✓  Encoding  gpu: RTX 4090 01:00 + RTX 4090 02:00"
+        );
     }
 
-    /// `auto` with no GPU says it encodes on the CPU, and why when there is
-    /// a note, cut short.
+    /// The Encoding line names the GPUs from the scheduler's snapshot,
+    /// the Compute pane's names (Ruling 44): XEarthLayer on the RTX 4090
+    /// beside X-Plane's twin reads with its address, an APU and an RTX 5090
+    /// as the pane reads them. Catches: names made apart from the pane's.
     #[test]
-    fn auto_with_no_gpu_says_cpu_and_the_note() {
-        let line = |note: Option<&str>| {
+    fn the_encoding_line_reads_the_compute_panes_names() {
+        use xearthlayer::dds::compute::{GpuUnitSnapshot, GpuUnitState};
+        let at = |name: &str, kind, pci_bus: &str| GpuAdapter {
+            pci_bus: pci_bus.to_string(),
+            ..adapter(name, kind)
+        };
+        let line = |units: &[GpuAdapter], machine: &[GpuAdapter]| {
+            let snapshot = ComputeSnapshot {
+                gpus: pane_names(units, machine, PANE_NAME_CHARS)
+                    .into_iter()
+                    .map(|name| GpuUnitSnapshot {
+                        name,
+                        state: GpuUnitState::Ready,
+                        busy: Default::default(),
+                        tile_time: Default::default(),
+                        encoded: [0, 0],
+                        waiting: 0,
+                        latency: None,
+                        period: None,
+                    })
+                    .collect(),
+                ..ComputeSnapshot::default()
+            };
             let status = FeatureStatus {
-                encoder: Some(EncoderStatus::scheduled(
-                    true,
-                    &[],
-                    false,
-                    note.map(str::to_string),
+                encoder: Some(EncoderStatus::of(
+                    &backend_on(false, units, false, None),
+                    Some(&snapshot),
                 )),
                 ..all_on()
             };
-            render(&status, SymbolSet::Emoji).1[1].clone()
+            render(&status, SymbolSet::Plain).1[1].clone()
         };
-        assert_eq!(line(None), "  🌐 Encoding  auto: CPU");
+        let twins = [
+            at("NVIDIA GeForce RTX 4090", GpuKind::Discrete, "0000:01:00.0"),
+            at("NVIDIA GeForce RTX 4090", GpuKind::Discrete, "0000:02:00.0"),
+        ];
         assert_eq!(
-            line(Some("no GPU found")),
-            "  🌐 Encoding  auto: CPU (no GPU found)"
+            line(&twins[1..], &twins),
+            "  ✓  Encoding  gpu: RTX 4090 02:00"
         );
-        let long = line(Some(&"x".repeat(100)));
-        assert!(long.chars().count() < 80, "{long}");
-        assert!(long.ends_with("…)"), "{long}");
+        let apu_and_5090 = [
+            at(
+                "AMD Ryzen 9 9950X3D 16-Core Processor (RADV RAPHAEL_MENDOCINO)",
+                GpuKind::Integrated,
+                "0000:7c:00.0",
+            ),
+            at("NVIDIA GeForce RTX 5090", GpuKind::Discrete, "0000:01:00.0"),
+        ];
+        assert_eq!(
+            line(&apu_and_5090, &apu_and_5090),
+            "  ✓  Encoding  gpu: Radeon iGPU + RTX 5090"
+        );
     }
 
     #[test]
@@ -797,7 +874,7 @@ mod tests {
             rows,
             vec![
                 "  ✓  X-Plane frame rate: 45 fps",
-                "  🌐 Encoding  gpu: AMD Radeon 780M",
+                "  🌐 Encoding  gpu: Radeon 780M",
                 "  🌙 Night lighting enabled",
                 "  🌍 X-World Pro detected: America, Europe",
             ]
@@ -811,7 +888,7 @@ mod tests {
             rows,
             vec![
                 "  ✓  X-Plane frame rate: 45 fps",
-                "  ✓  Encoding  gpu: AMD Radeon 780M",
+                "  ✓  Encoding  gpu: Radeon 780M",
                 "  ✓  Night lighting enabled",
                 "  ✓  X-World Pro detected: America, Europe",
             ]
@@ -845,7 +922,7 @@ mod tests {
             (EncoderStatus::Ispc, "Encoding  ispc", Color::LightBlue),
             (
                 scheduled(false, vec![radeon()]),
-                "Encoding  gpu: AMD Radeon 780M",
+                "Encoding  gpu: Radeon 780M",
                 Color::Green,
             ),
             (
@@ -853,7 +930,7 @@ mod tests {
                     false,
                     vec![adapter("NVIDIA GeForce RTX 4080", GpuKind::Discrete)],
                 ),
-                "Encoding  gpu: NVIDIA GeForce RTX 4080",
+                "Encoding  gpu: RTX 4080",
                 Color::Yellow,
             ),
             (
@@ -874,7 +951,7 @@ mod tests {
                         adapter("NVIDIA GeForce RTX 5070", GpuKind::Discrete),
                     ],
                 ),
-                "Encoding  gpu: AMD Radeon 780M + NVIDIA GeForce RTX 5070",
+                "Encoding  gpu: Radeon 780M + RTX 5070",
                 Color::Green,
             ),
             (scheduled(true, vec![]), "Encoding  auto: CPU", Color::Green),
@@ -900,6 +977,8 @@ mod tests {
         }
     }
 
+    /// Named as the Compute pane names it: an APU named after its CPU is
+    /// its integrated GPU.
     #[test]
     fn the_adapter_is_named_without_the_drivers_additions() {
         let status = FeatureStatus {
@@ -913,13 +992,13 @@ mod tests {
             ..all_on()
         };
         let (_, rows) = render(&status, SymbolSet::Plain);
-        assert_eq!(rows[1], "  ✓  Encoding  gpu: AMD Ryzen 9 9950X3D");
+        assert_eq!(rows[1], "  ✓  Encoding  gpu: Radeon iGPU");
     }
 
     #[test]
     fn gpu_encoding_on_the_sims_own_gpu_is_a_warning_with_either_symbol_set() {
         let status = FeatureStatus {
-            encoder: Some(EncoderStatus::scheduled(
+            encoder: Some(scheduled_on(
                 false,
                 &[GpuAdapter {
                     name: "Apple M2 Max".to_string(),
@@ -983,7 +1062,7 @@ mod tests {
         let two = vec![radeon(), adapter("RTX 5070", GpuKind::Discrete)];
         let row = |auto: bool, gpus: Vec<GpuAdapter>, shared: bool, failed: usize| {
             let status = FeatureStatus {
-                encoder: Some(EncoderStatus::scheduled(auto, &gpus, shared, None)),
+                encoder: Some(scheduled_on(auto, &gpus, shared, None)),
                 ..all_on()
             };
             let status = status.with_failed_gpus(failed).into_owned();
@@ -994,14 +1073,14 @@ mod tests {
         assert_eq!(
             row(false, two.clone(), false, 1),
             (
-                "  !  Encoding  gpu: AMD Radeon 780M + RTX 5070, 1 of 2 GPUs failed".to_string(),
+                "  !  Encoding  gpu: Radeon 780M + RTX 5070, 1 of 2 GPUs failed".to_string(),
                 amber
             )
         );
         assert_eq!(
             row(false, vec![radeon()], false, 1),
             (
-                "  !  Encoding  gpu: AMD Radeon 780M, GPU failed, tiles on CPU".to_string(),
+                "  !  Encoding  gpu: Radeon 780M, GPU failed, tiles on CPU".to_string(),
                 amber
             )
         );
@@ -1025,12 +1104,7 @@ mod tests {
     fn gpu_mode_with_no_gpu_says_none_or_the_note() {
         let line = |note: Option<&str>| {
             let status = FeatureStatus {
-                encoder: Some(EncoderStatus::scheduled(
-                    false,
-                    &[],
-                    false,
-                    note.map(str::to_string),
-                )),
+                encoder: Some(scheduled_on(false, &[], false, note.map(str::to_string))),
                 ..all_on()
             };
             render(&status, SymbolSet::Emoji).1[1].clone()
