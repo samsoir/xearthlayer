@@ -1,0 +1,224 @@
+//! The prefetch lane's admission rate (#475): the executor takes a token
+//! from a [`TokenBucket`] for each tile job it admits, refilled at the rate
+//! a prefetch governor sets through [`AdmissionControl`]. Cache GC jobs
+//! need no token. Without a rate the bucket admits every job at once.
+
+use tokio::sync::watch;
+use tokio::time::{Duration, Instant};
+
+use super::JobCounts;
+
+/// Seconds of the rate a bucket holds at most.
+const BURST_SECONDS: f64 = 1.0;
+/// Token counts this close to a whole one count as it: refills are sums of
+/// fractions.
+const EPSILON: f64 = 1e-9;
+
+/// A rate that admits: a positive, finite number of tokens a second; any
+/// other admits everything (a governor never sets one, and a zero rate
+/// would hold the lane for good).
+fn usable(rate: Option<f64>) -> Option<f64> {
+    rate.filter(|r| r.is_finite() && *r > 0.0)
+}
+
+/// Tokens refilled at a rate, at most one second's worth (and at least
+/// one token), taken one per admitted tile job.
+#[derive(Debug, Clone)]
+pub struct TokenBucket {
+    rate: Option<f64>,
+    tokens: f64,
+    at: Instant,
+}
+
+impl TokenBucket {
+    /// At `rate` from `now`, with no token yet; `None` admits everything.
+    pub fn new(rate: Option<f64>, now: Instant) -> Self {
+        Self {
+            rate: usable(rate),
+            tokens: 0.0,
+            at: now,
+        }
+    }
+
+    fn capacity(rate: f64) -> f64 {
+        (rate * BURST_SECONDS).max(1.0)
+    }
+
+    fn refill(&mut self, now: Instant) {
+        if let Some(rate) = self.rate {
+            let earned = now.saturating_duration_since(self.at).as_secs_f64() * rate;
+            self.tokens = (self.tokens + earned).min(Self::capacity(rate));
+        }
+        self.at = now;
+    }
+
+    /// The rate from `now` on: what the old rate earned is kept (up to the
+    /// new capacity); from open, there is no token yet, so a cut holds at
+    /// once.
+    pub fn set_rate(&mut self, rate: Option<f64>, now: Instant) {
+        if self.rate.is_some() {
+            self.refill(now);
+        } else {
+            self.tokens = 0.0;
+            self.at = now;
+        }
+        let rate = usable(rate);
+        if let Some(rate) = rate {
+            self.tokens = self.tokens.min(Self::capacity(rate));
+        }
+        self.rate = rate;
+    }
+
+    /// Takes a token at `now` if there is one; always `true` without a rate.
+    pub fn try_take(&mut self, now: Instant) -> bool {
+        if self.rate.is_none() {
+            return true;
+        }
+        self.refill(now);
+        if self.tokens >= 1.0 - EPSILON {
+            self.tokens = (self.tokens - 1.0).max(0.0);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// How long from `now` until a token is there; `None` when one is, or
+    /// there is no rate.
+    pub fn wait(&self, now: Instant) -> Option<Duration> {
+        let rate = self.rate?;
+        let earned = now.saturating_duration_since(self.at).as_secs_f64() * rate;
+        let missing = 1.0 - (self.tokens + earned);
+        (missing > EPSILON).then(|| Duration::from_secs_f64(missing / rate))
+    }
+
+    /// The rate, tokens a second; `None` when it admits everything.
+    pub fn rate(&self) -> Option<f64> {
+        self.rate
+    }
+}
+
+/// The prefetch lane's admission, as a governor's driver sees it (#475):
+/// the rate it admits tile jobs at, and how many it has admitted.
+#[derive(Clone, Debug)]
+pub struct AdmissionControl {
+    rate: watch::Sender<Option<f64>>,
+    counts: JobCounts,
+}
+
+impl AdmissionControl {
+    /// Sets the rate through `rate`, the sender of the lane executor's
+    /// `admission_rate`, and counts through the executor's `counts`.
+    pub fn new(rate: watch::Sender<Option<f64>>, counts: JobCounts) -> Self {
+        Self { rate, counts }
+    }
+
+    /// Tile jobs a second the lane admits from now; `None` as fast as they
+    /// come. Only a change is sent, so the executor wakes for a new rate
+    /// alone.
+    pub fn set_rate(&self, tiles_per_second: Option<f64>) {
+        self.rate.send_if_modified(|rate| {
+            let changed = *rate != tiles_per_second;
+            *rate = tiles_per_second;
+            changed
+        });
+    }
+
+    /// The rate set.
+    pub fn rate(&self) -> Option<f64> {
+        *self.rate.borrow()
+    }
+
+    /// Tile jobs the lane has admitted since it started.
+    pub fn admitted_tiles(&self) -> u64 {
+        self.counts.admitted_tiles()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn an_open_bucket_admits_everything() {
+        let t0 = Instant::now();
+        let mut bucket = TokenBucket::new(None, t0);
+        assert!((0..1000).all(|_| bucket.try_take(t0)));
+        assert_eq!(bucket.wait(t0), None);
+    }
+
+    /// A rate admits one job per token and says when the next is due; a
+    /// rate set from open starts with none, so a cut takes hold at once.
+    #[test]
+    fn a_rate_admits_one_job_a_token() {
+        let t0 = Instant::now();
+        let mut bucket = TokenBucket::new(Some(2.0), t0);
+        assert!(!bucket.try_take(t0));
+        assert_eq!(bucket.wait(t0), Some(ms(500)));
+        assert!(!bucket.try_take(t0 + ms(499)));
+        assert!(bucket.try_take(t0 + ms(500)));
+        assert!(!bucket.try_take(t0 + ms(500)));
+        assert!(bucket.try_take(t0 + ms(1000)));
+        let mut cut = TokenBucket::new(None, t0);
+        cut.set_rate(Some(1.0), t0 + ms(5000));
+        assert!(!cut.try_take(t0 + ms(5000)), "no token saved while open");
+    }
+
+    /// Tokens pile up for one second of the rate at most, and a slow rate
+    /// still holds one.
+    #[test]
+    fn tokens_pile_up_one_second_at_most() {
+        let t0 = Instant::now();
+        let mut fast = TokenBucket::new(Some(4.0), t0);
+        let later = t0 + ms(60_000);
+        assert_eq!((0..5).filter(|_| fast.try_take(later)).count(), 4);
+        let mut slow = TokenBucket::new(Some(0.5), t0);
+        assert_eq!((0..3).filter(|_| slow.try_take(later)).count(), 1);
+        assert_eq!(slow.wait(later), Some(ms(2000)));
+    }
+
+    /// A new rate keeps what the old one earned.
+    #[test]
+    fn a_new_rate_keeps_the_tokens_earned() {
+        let t0 = Instant::now();
+        let mut bucket = TokenBucket::new(Some(1.0), t0);
+        bucket.set_rate(Some(10.0), t0 + ms(500));
+        assert!(
+            bucket.try_take(t0 + ms(550)),
+            "0.5 earned at 1/s, 0.5 at 10/s"
+        );
+        assert_eq!(bucket.rate(), Some(10.0));
+        bucket.set_rate(None, t0 + ms(600));
+        assert!(bucket.try_take(t0 + ms(600)));
+    }
+
+    /// A rate that is not a positive number admits everything: a governor
+    /// never sets one, and a zero rate would hold the lane for good.
+    #[test]
+    fn a_rate_that_is_not_positive_admits_everything() {
+        let t0 = Instant::now();
+        for rate in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut bucket = TokenBucket::new(Some(rate), t0);
+            assert!(bucket.try_take(t0), "{rate}");
+        }
+    }
+
+    /// Only a change is sent: the executor is woken by a new rate, not by
+    /// every tick of the driver.
+    #[test]
+    fn the_control_sends_only_a_change() {
+        let (tx, mut rx) = watch::channel(None);
+        let control = AdmissionControl::new(tx, JobCounts::default());
+        control.set_rate(Some(4.0));
+        assert!(rx.has_changed().unwrap());
+        let _ = rx.borrow_and_update();
+        control.set_rate(Some(4.0));
+        assert!(!rx.has_changed().unwrap());
+        assert_eq!(control.rate(), Some(4.0));
+        assert_eq!(control.admitted_tiles(), 0);
+    }
+}

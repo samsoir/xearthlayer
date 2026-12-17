@@ -8,13 +8,17 @@
 //! nothing else and touches nothing else, so one can be chosen at startup
 //! ([`GovernorChoice`], by the `prefetch-governor` preflight check) and
 //! others brought later. [`FrameRateGovernor`] is the one this release
-//! ships. The driver that feeds a governor and applies its limit lives
-//! beside it.
+//! ships. [`GovernorDriver`] feeds a governor and applies its limit to the
+//! prefetch lane's admission.
 
+mod driver;
 mod frame_rate;
 
 use std::time::Instant;
 
+pub use driver::{
+    observation, Connected, GovernorDriver, GovernorReading, GovernorView, DRIVER_PERIOD,
+};
 pub use frame_rate::{
     FrameRateGovernor, CUT_AFTER, FLOOR, FRAME_RATE_THRESHOLD, RAISE_EVERY, RAISE_STEP,
     REFERENCE_WINDOW,

@@ -7,10 +7,11 @@
 //! - Waiting queue management for concurrency limits
 
 use super::active_job::{ActiveJob, TaskCompletion};
+use super::concurrency::TILE_GENERATION_GROUP;
 use super::config::DEFAULT_SIGNAL_CHANNEL_CAPACITY;
 use super::core::JobExecutor;
 use super::handle::JobStatus;
-use super::job::JobId;
+use super::job::{Job, JobId};
 use super::queue::QueuedTask;
 use super::submitter::{SubmittedJob, WaitingJob};
 use super::task::TaskResult;
@@ -20,7 +21,43 @@ use tokio::sync::{mpsc, watch, OwnedSemaphorePermit};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
+/// Whether `job` is held by the admission rate (#475): the tile jobs, which
+/// declare the tile-generation group; cache GC jobs declare none.
+fn rate_limited(job: &dyn Job) -> bool {
+    job.concurrency_group() == Some(TILE_GENERATION_GROUP)
+}
+
 impl JobExecutor {
+    /// Takes the admission rate's token a tile job needs (#475); any other
+    /// job needs none.
+    pub(crate) fn takes_admission_token(&mut self, submitted: &SubmittedJob) -> bool {
+        !rate_limited(submitted.job.as_ref())
+            || self.admission_bucket.try_take(tokio::time::Instant::now())
+    }
+
+    /// How long until a token is due for a tile job waiting for one; `None`
+    /// when none waits, or a token is there.
+    pub(crate) fn admission_token_due(&self) -> Option<Duration> {
+        let waiting = self
+            .waiting_for_permit
+            .iter()
+            .any(|w| rate_limited(w.submitted.job.as_ref()));
+        waiting
+            .then(|| self.admission_bucket.wait(tokio::time::Instant::now()))
+            .flatten()
+    }
+
+    /// Reads the admission rate after it changed.
+    pub(crate) fn refresh_admission_rate(&mut self) {
+        let rate = self
+            .config
+            .admission_rate
+            .as_ref()
+            .and_then(|rate| *rate.borrow());
+        self.admission_bucket
+            .set_rate(rate, tokio::time::Instant::now());
+    }
+
     /// Whether the admission gate currently holds new jobs back.
     pub(crate) fn admission_paused(&self) -> bool {
         self.config
@@ -90,6 +127,20 @@ impl JobExecutor {
         } else {
             None
         };
+
+        // A tile job needs the admission rate's token too (#475): without
+        // one it waits with the others, and the executor wakes when the
+        // next is due or the rate changes. GC jobs need none.
+        if !self.takes_admission_token(&submitted) {
+            drop(concurrency_permit);
+            let seq = self.waiting_sequence;
+            self.waiting_sequence += 1;
+            self.waiting_for_permit.push(WaitingJob {
+                submitted,
+                sequence: seq,
+            });
+            return;
+        }
 
         self.start_job_with_permit(submitted, concurrency_permit)
             .await;
@@ -408,6 +459,11 @@ impl JobExecutor {
 
             match self.config.job_concurrency_limits.try_acquire(&group) {
                 Some(permit) => {
+                    if !self.takes_admission_token(&waiting.submitted) {
+                        drop(permit);
+                        blocked.push(waiting);
+                        continue;
+                    }
                     let job_id = waiting.submitted.job_id.clone();
                     debug!(
                         job_id = %job_id,
@@ -437,6 +493,9 @@ impl JobExecutor {
         submitted: SubmittedJob,
         permit: Option<OwnedSemaphorePermit>,
     ) {
+        if rate_limited(submitted.job.as_ref()) {
+            self.job_counts.tile_admitted();
+        }
         let job_id = submitted.job_id.clone();
 
         let mut active = ActiveJob::new(submitted);
