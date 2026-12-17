@@ -490,6 +490,14 @@ impl XEarthLayerService {
             .map(|r| r.prefetch_lane() as Arc<dyn PrefetchLane>)
     }
 
+    /// The prefetch lane's admission, for a prefetch governor (#475);
+    /// `None` before the runtime starts.
+    pub fn prefetch_admission(&self) -> Option<crate::executor::AdmissionControl> {
+        self.xearthlayer_runtime
+            .as_ref()
+            .map(XEarthLayerRuntime::prefetch_admission)
+    }
+
     /// Get the pinned-tile budget the FUSE mount accounts against (#246).
     ///
     /// Returns `None` if the runtime has not been started yet.

@@ -105,6 +105,7 @@
 
 // Module declarations
 pub mod adapters;
+mod admission_rate;
 mod chunk_results;
 mod client;
 mod concurrency;
@@ -176,6 +177,7 @@ pub use concurrency::{
 };
 
 // Executor (split into focused modules)
+pub use admission_rate::{AdmissionControl, TokenBucket};
 pub use config::{
     ExecutorConfig, DEFAULT_JOB_CHANNEL_CAPACITY, DEFAULT_MAX_CONCURRENT_TASKS,
     DEFAULT_SIGNAL_CHANNEL_CAPACITY,

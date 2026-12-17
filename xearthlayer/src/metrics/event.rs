@@ -355,6 +355,11 @@ pub enum MetricEvent {
         queued: usize,
     },
 
+    /// The prefetch governor's state (`waiting`, `open`, `limiting`,
+    /// `floor`) and limit, tiles a second, 0 while open (#475). Sent on
+    /// each change.
+    PrefetchGovernor { state: &'static str, limit: f64 },
+
     /// Regions promoted from `InProgress` to `Prefetched` via the normal
     /// completion path (all tiles in the region confirmed present).
     ///
@@ -421,6 +426,7 @@ impl MetricEvent {
             Self::DemandInFlight { .. } => "demand_in_flight",
             Self::PrefetchPaused { .. } => "prefetch_paused",
             Self::PrefetchLaneLoad { .. } => "prefetch_lane_load",
+            Self::PrefetchGovernor { .. } => "prefetch_governor",
             Self::PrefetchRegionsPromotedNormal { .. } => "prefetch_regions_promoted_normal",
             Self::PrefetchRegionPromotedRescue => "prefetch_region_promoted_rescue",
         }

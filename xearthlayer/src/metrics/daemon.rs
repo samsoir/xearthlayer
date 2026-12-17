@@ -452,6 +452,10 @@ impl MetricsDaemon {
                 self.state.prefetch_lane_running = running;
                 self.state.prefetch_lane_queued = queued;
             }
+            MetricEvent::PrefetchGovernor { state, limit } => {
+                self.state.prefetch_governor = state;
+                self.state.prefetch_governor_limit = limit;
+            }
             MetricEvent::PrefetchSkippedCached => {
                 self.state.prefetch_skipped_cached += 1;
             }
@@ -634,6 +638,10 @@ impl MetricsDaemon {
             lane_load = state.prefetch_lane_load,
             lane_running = state.prefetch_lane_running,
             lane_queued = state.prefetch_lane_queued,
+            // #475: the frame-rate governor, `none` when the session has none.
+            // Display, not Debug: the word, unquoted, in the line.
+            governor = %state.prefetch_governor,
+            governor_limit = state.prefetch_governor_limit,
             "Prefetch sample"
         );
     }
@@ -1925,6 +1933,22 @@ mod tests {
         assert_eq!(sample_field(&events, "lane_load"), Some("0.5"));
         assert_eq!(sample_field(&events, "lane_running"), Some("30"));
         assert_eq!(sample_field(&events, "lane_queued"), Some("12"));
+    }
+
+    /// The governor's state and limit reach the 60 s sample (#475); before
+    /// any governor reports, `none` and 0.
+    #[test]
+    fn test_prefetch_sample_reports_the_governor() {
+        let (mut daemon, _tx) = create_daemon();
+        let events = capture_events(|| daemon.log_prefetch_sample());
+        assert_eq!(sample_field(&events, "governor"), Some("none"));
+        daemon.process_event(MetricEvent::PrefetchGovernor {
+            state: "limiting",
+            limit: 12.5,
+        });
+        let events = capture_events(|| daemon.log_prefetch_sample());
+        assert_eq!(sample_field(&events, "governor"), Some("limiting"));
+        assert_eq!(sample_field(&events, "governor_limit"), Some("12.5"));
     }
 
     #[test]

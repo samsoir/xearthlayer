@@ -7,10 +7,11 @@
 //! - Waiting queue management for concurrency limits
 
 use super::active_job::{ActiveJob, TaskCompletion};
+use super::concurrency::TILE_GENERATION_GROUP;
 use super::config::DEFAULT_SIGNAL_CHANNEL_CAPACITY;
 use super::core::JobExecutor;
 use super::handle::JobStatus;
-use super::job::JobId;
+use super::job::{Job, JobId};
 use super::queue::QueuedTask;
 use super::submitter::{SubmittedJob, WaitingJob};
 use super::task::TaskResult;
@@ -20,7 +21,67 @@ use tokio::sync::{mpsc, watch, OwnedSemaphorePermit};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
+/// Whether `job` is held by the admission rate (#475): the tile jobs, which
+/// declare the tile-generation group; cache GC jobs declare none.
+fn rate_limited(job: &dyn Job) -> bool {
+    job.concurrency_group() == Some(TILE_GENERATION_GROUP)
+}
+
 impl JobExecutor {
+    /// Takes the admission rate's token a tile job needs (#475); any other
+    /// job needs none.
+    pub(crate) fn takes_admission_token(&mut self, submitted: &SubmittedJob) -> bool {
+        !rate_limited(submitted.job.as_ref())
+            || self.admission_bucket.try_take(tokio::time::Instant::now())
+    }
+
+    /// Whether a tile job waits in the heap: for a token, a group permit or
+    /// the gate.
+    fn tile_job_waiting(&self) -> bool {
+        self.waiting_for_permit
+            .iter()
+            .any(|w| rate_limited(w.submitted.job.as_ref()))
+    }
+
+    /// Whether a new tile job must queue behind the tile jobs already
+    /// waiting (#475): under a rate, a token that comes due goes to the
+    /// oldest, not to a job submitted in the same turn. Without a rate the
+    /// submission path is as before.
+    fn queues_behind_waiting_tiles(&self, submitted: &SubmittedJob) -> bool {
+        self.admission_bucket.rate().is_some()
+            && rate_limited(submitted.job.as_ref())
+            && self.tile_job_waiting()
+    }
+
+    /// How long until a token is due for a tile job waiting for one; `None`
+    /// when none waits, or a token is there.
+    pub(crate) fn admission_token_due(&self) -> Option<Duration> {
+        self.tile_job_waiting()
+            .then(|| self.admission_bucket.wait(tokio::time::Instant::now()))
+            .flatten()
+    }
+
+    /// Whether the admission rate has changed since it was last read: an
+    /// atomic load, checked at the top of every loop so a new rate is not
+    /// left behind a burst of submissions by the biased select.
+    pub(crate) fn admission_rate_changed(&self) -> bool {
+        self.config
+            .admission_rate
+            .as_ref()
+            .is_some_and(|rate| rate.has_changed().unwrap_or(false))
+    }
+
+    /// Reads the admission rate after it changed, marking it seen.
+    pub(crate) fn refresh_admission_rate(&mut self) {
+        let rate = self
+            .config
+            .admission_rate
+            .as_mut()
+            .and_then(|rate| *rate.borrow_and_update());
+        self.admission_bucket
+            .set_rate(rate, tokio::time::Instant::now());
+    }
+
     /// Whether the admission gate currently holds new jobs back.
     pub(crate) fn admission_paused(&self) -> bool {
         self.config
@@ -51,8 +112,9 @@ impl JobExecutor {
         });
 
         // A paused gate holds every job, grouped or not, in the waiting heap;
-        // start_waiting_jobs admits it once the gate clears.
-        if self.admission_paused() {
+        // start_waiting_jobs admits it once the gate clears. Under a rate a
+        // tile job queues there behind the tile jobs already waiting (#475).
+        if self.admission_paused() || self.queues_behind_waiting_tiles(&submitted) {
             let seq = self.waiting_sequence;
             self.waiting_sequence += 1;
             self.waiting_for_permit.push(WaitingJob {
@@ -90,6 +152,20 @@ impl JobExecutor {
         } else {
             None
         };
+
+        // A tile job needs the admission rate's token too (#475): without
+        // one it waits with the others, and the executor wakes when the
+        // next is due or the rate changes. GC jobs need none.
+        if !self.takes_admission_token(&submitted) {
+            drop(concurrency_permit);
+            let seq = self.waiting_sequence;
+            self.waiting_sequence += 1;
+            self.waiting_for_permit.push(WaitingJob {
+                submitted,
+                sequence: seq,
+            });
+            return;
+        }
 
         self.start_job_with_permit(submitted, concurrency_permit)
             .await;
@@ -406,8 +482,25 @@ impl JobExecutor {
                 continue;
             };
 
+            // Out of tokens, a tile job is set aside before its group permit
+            // is taken, so a pass with none acquires and drops no permit.
+            if rate_limited(waiting.submitted.job.as_ref())
+                && self
+                    .admission_bucket
+                    .wait(tokio::time::Instant::now())
+                    .is_some()
+            {
+                blocked.push(waiting);
+                continue;
+            }
+
             match self.config.job_concurrency_limits.try_acquire(&group) {
                 Some(permit) => {
+                    if !self.takes_admission_token(&waiting.submitted) {
+                        drop(permit);
+                        blocked.push(waiting);
+                        continue;
+                    }
                     let job_id = waiting.submitted.job_id.clone();
                     debug!(
                         job_id = %job_id,
@@ -437,6 +530,9 @@ impl JobExecutor {
         submitted: SubmittedJob,
         permit: Option<OwnedSemaphorePermit>,
     ) {
+        if rate_limited(submitted.job.as_ref()) {
+            self.job_counts.tile_admitted();
+        }
         let job_id = submitted.job_id.clone();
 
         let mut active = ActiveJob::new(submitted);
