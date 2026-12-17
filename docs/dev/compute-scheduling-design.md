@@ -441,8 +441,12 @@ below 30 fps.
   with a token from a bucket refilled at the limit; cache GC jobs pass; a new
   limit wakes the executor.
 - **`FrameRateGovernor`**, the one implementation:
-  - Its reference is the prefetch admission rate measured while open, over the
-    last 10 s before it first cuts.
+  - Its reference is the session's high-water mark: the highest prefetch
+    admission rate over any full 10 s window measured while open, kept for the
+    session (a pause, a scene load or a reopen does not forget it). Before one
+    full window has been measured it does not cut (decided 2026-12-16: a
+    reference taken from a trickle, after cached cruise or a pause, would put
+    the floor near zero while the aircraft flies into uncached terrain).
   - Below 30 fps for 2 s: halve the limit from the rate prefetch is actually
     running at, never below 10% of the reference; again every 2 s while below.
   - At 30 fps or more: every 10 s raise the limit by 10% of the reference;
