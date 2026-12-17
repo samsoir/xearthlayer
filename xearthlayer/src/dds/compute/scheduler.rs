@@ -24,6 +24,8 @@ pub struct Scheduler {
     mode: RouteMode,
     cpu: CpuUnitLoad,
     gpus: Vec<GpuUnit>,
+    /// The Compute pane's name of each GPU, made once (final review).
+    names: Vec<String>,
     /// Index 0 the CPU, `n + 1` GPU `n`.
     counts: Vec<Counts>,
     /// Held by a decision and by a check at the send.
@@ -34,10 +36,17 @@ impl Scheduler {
     /// A scheduler over the CPU and `gpus`, in `gpu.devices` order.
     pub fn new(mode: RouteMode, gpus: Vec<GpuUnit>) -> Self {
         let counts = (0..=gpus.len()).map(|_| Counts::default()).collect();
+        let names = crate::system::pane_names(
+            &gpus
+                .iter()
+                .map(|gpu| gpu.adapter.clone())
+                .collect::<Vec<_>>(),
+        );
         Self {
             mode,
             cpu: CpuUnitLoad::default(),
             gpus,
+            names,
             counts,
             turn: Mutex::new(()),
         }
@@ -164,7 +173,7 @@ impl Scheduler {
                 .iter()
                 .enumerate()
                 .map(|(i, gpu)| GpuUnitSnapshot {
-                    name: gpu.adapter.short_name(),
+                    name: self.names.get(i).cloned().unwrap_or_default(),
                     state: match gpu.health().failure() {
                         Some(reason) => GpuUnitState::Failed(reason.to_string()),
                         None if gpu.load.is_ready() => GpuUnitState::Ready,
@@ -294,6 +303,26 @@ mod tests {
         let scheduler = Scheduler::new(RouteMode::Auto, units);
         scheduler.record_cpu_compress(ms(cpu));
         Arc::new(scheduler)
+    }
+
+    /// The pane's names are made once, with the scheduler, from its units'
+    /// adapters (final review: not every tick).
+    #[test]
+    fn the_snapshot_names_each_gpu_as_the_pane_shows_it() {
+        let (mut first, _q1) = unit(0, 10, 10);
+        let (mut second, _q2) = unit(1, 10, 10);
+        first.adapter.name = "NVIDIA GeForce RTX 4090".to_string();
+        first.adapter.pci_bus = "0000:01:00.0".to_string();
+        second.adapter.name = "NVIDIA GeForce RTX 4090".to_string();
+        second.adapter.pci_bus = "0000:02:00.0".to_string();
+        let scheduler = auto(vec![first, second], 30);
+        let names: Vec<String> = scheduler
+            .snapshot(Instant::now())
+            .gpus
+            .into_iter()
+            .map(|g| g.name)
+            .collect();
+        assert_eq!(names, vec!["RTX 4090 01:00.0", "RTX 4090 02:00.0"]);
     }
 
     /// Each decision's reservation counts in the next: L = P = 10 ms against

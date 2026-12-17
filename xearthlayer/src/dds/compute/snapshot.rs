@@ -52,7 +52,8 @@ pub enum GpuUnitState {
 /// A GPU unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuUnitSnapshot {
-    /// The adapter's short name.
+    /// The name the Compute pane shows (`system::pane_names`), made once
+    /// with the scheduler.
     pub name: String,
     pub state: GpuUnitState,
     /// Time with tiles in flight.

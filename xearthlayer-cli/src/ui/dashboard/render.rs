@@ -590,7 +590,9 @@ mod tests {
         };
 
         let gpu = |i: usize| GpuUnitSnapshot {
-            name: format!("GPU name {i}"),
+            // Longer than the widest name column, so every line is drawn
+            // at its widest (#475).
+            name: format!("RTX 4070 Ti 0{}:00.0", i + 1),
             state: GpuUnitState::Ready,
             busy: Duration::ZERO,
             tile_time: [Duration::ZERO; 2],
@@ -738,8 +740,8 @@ mod tests {
     }
 
     /// At 110 columns the governor column leaves every unit line whole,
-    /// `wait N` included, with three GPUs and a governor at its maximum
-    /// (#475).
+    /// `wait N` included, with three GPUs whose names fill the widest name
+    /// column and a governor at its maximum (#475).
     #[test]
     fn at_110_columns_the_governor_column_leaves_the_unit_lines_whole() {
         use xearthlayer::prefetch::governor::{GovernorLight, GovernorReading, GovernorStatus};

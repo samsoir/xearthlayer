@@ -601,7 +601,7 @@ at a time, so a failure or a hang is attributable to one mount.
 
 ```bash
 make build          # Debug build
-make release        # Release build (runs verify first)
+make release        # Release build (does not run verify: run make verify first)
 ```
 
 ### Before Pushing

@@ -123,6 +123,52 @@ impl GpuAdapter {
         }
     }
 
+    /// The name the dashboard's Compute pane shows (final review): the
+    /// short name without vendor words (`NVIDIA`, `GeForce`, `AMD`,
+    /// `Intel`), without `Radeon` before `RX` (the RX names it) and without
+    /// `Graphics` when other words remain. An integrated adapter named
+    /// after its CPU (Mesa names an APU's GPU after the processor), or only
+    /// `Radeon`, is shown as the integrated GPU it is: `Radeon iGPU`,
+    /// `Intel iGPU`, else `iGPU`. Display only.
+    pub fn pane_name(&self) -> String {
+        const VENDOR_WORDS: [&str; 4] = ["NVIDIA", "GeForce", "AMD", "Intel"];
+        const CPU_WORDS: [&str; 5] = ["Ryzen", "Core", "Xeon", "EPYC", "Processor"];
+        let short = self.short_name();
+        let words: Vec<&str> = short.split_whitespace().collect();
+        let amd = words
+            .iter()
+            .any(|w| matches!(*w, "AMD" | "Ryzen" | "Radeon"));
+        let intel = words.contains(&"Intel");
+        let mut rest: Vec<&str> = words
+            .iter()
+            .copied()
+            .skip_while(|w| VENDOR_WORDS.contains(w))
+            .collect();
+        if rest.first() == Some(&"Radeon") && rest.get(1) == Some(&"RX") {
+            rest.remove(0);
+        }
+        if rest.len() > 1 {
+            rest.retain(|w| *w != "Graphics");
+        }
+        let generic = rest.is_empty() || rest == ["Radeon"];
+        let names_a_cpu = rest.iter().any(|w| CPU_WORDS.contains(w));
+        if self.kind == GpuKind::Integrated && (generic || names_a_cpu) {
+            return if amd {
+                "Radeon iGPU"
+            } else if intel {
+                "Intel iGPU"
+            } else {
+                "iGPU"
+            }
+            .to_string();
+        }
+        if rest.is_empty() {
+            short
+        } else {
+            rest.join(" ")
+        }
+    }
+
     /// The name for display, without what drivers add to it: a trailing
     /// driver tag in brackets (Mesa's `(RADV NAVI31)`, llvmpipe's LLVM
     /// version), trademark marks, and the processor boilerplate Mesa reports
@@ -573,6 +619,28 @@ pub fn matching_adapters(adapters: &[GpuAdapter], selector: &str) -> Vec<usize> 
     all(&|a: &GpuAdapter| a.name.to_lowercase().contains(&needle))
 }
 
+/// The Compute pane's names for `adapters` (final review): each
+/// [`GpuAdapter::pane_name`], and two alike told apart by their PCI address
+/// without the `0000:` domain, or by number when the driver gives none.
+pub fn pane_names(adapters: &[GpuAdapter]) -> Vec<String> {
+    let names: Vec<String> = adapters.iter().map(GpuAdapter::pane_name).collect();
+    (0..names.len())
+        .map(|i| {
+            let alike: Vec<usize> = (0..names.len()).filter(|&j| names[j] == names[i]).collect();
+            if alike.len() < 2 {
+                return names[i].clone();
+            }
+            let bus = &adapters[i].pci_bus;
+            if bus.is_empty() {
+                let nth = alike.iter().position(|&j| j == i).unwrap_or(0) + 1;
+                format!("{} #{nth}", names[i])
+            } else {
+                format!("{} {}", names[i], bus.strip_prefix("0000:").unwrap_or(bus))
+            }
+        })
+        .collect()
+}
+
 /// `gpu.devices`' value for every GPU but X-Plane's (#487).
 pub const GPU_DEVICES_AUTO: &str = "auto";
 
@@ -715,10 +783,10 @@ fn is_real_gpu(kind: GpuKind) -> bool {
 
 /// The GPU X-Plane renders with (#487): every real GPU `xplane_device`
 /// matches ([`matching_adapters`]; never a software rasteriser); left
-/// empty, or matching none (the policy warns), assumed: the discrete GPUs, else the integrated GPUs,
-/// else every real adapter. Assuming the whole set rather than one of it
-/// keeps `auto` off every GPU that may be X-Plane's, a lone virtual GPU
-/// included.
+/// empty, or matching none (the policy warns), assumed: the discrete GPUs,
+/// else the integrated GPUs, else every real adapter. Assuming the whole
+/// set rather than one of it keeps `auto` off every GPU that may be
+/// X-Plane's, a lone virtual GPU included.
 pub fn xplane_gpu(adapters: &[GpuAdapter], xplane_device: &str) -> XplaneGpu {
     let setting = xplane_device.trim();
     if !setting.is_empty() {
@@ -1430,6 +1498,83 @@ mod tests {
             at("NVIDIA GeForce RTX 4090", GpuKind::Discrete, "0000:02:00.0"),
             at("AMD Radeon Graphics", GpuKind::Integrated, "0000:7c:00.0"),
         ]
+    }
+
+    /// Names short enough for the Compute pane and readable: no vendor
+    /// prefix, and an APU named after its CPU shown as its integrated GPU
+    /// (final review), from names drivers report.
+    #[test]
+    fn the_pane_names_a_gpu_by_its_model() {
+        for (reported, kind, shown) in [
+            ("NVIDIA GeForce RTX 5090", GpuKind::Discrete, "RTX 5090"),
+            (
+                "NVIDIA GeForce RTX 4070 Ti",
+                GpuKind::Discrete,
+                "RTX 4070 Ti",
+            ),
+            ("AMD Radeon RX 7900 XTX", GpuKind::Discrete, "RX 7900 XTX"),
+            (
+                "AMD Radeon RX 7900 XTX (RADV NAVI31)",
+                GpuKind::Discrete,
+                "RX 7900 XTX",
+            ),
+            ("AMD Ryzen 9 9950X3D", GpuKind::Integrated, "Radeon iGPU"),
+            (
+                "AMD Ryzen 9 9950X3D 16-Core Processor (RADV RAPHAEL_MENDOCINO)",
+                GpuKind::Integrated,
+                "Radeon iGPU",
+            ),
+            ("AMD Radeon Graphics", GpuKind::Integrated, "Radeon iGPU"),
+            (
+                "AMD Radeon 890M (RADV STRIX1)",
+                GpuKind::Integrated,
+                "Radeon 890M",
+            ),
+            (
+                "Intel(R) UHD Graphics 770 (ADL-S GT1)",
+                GpuKind::Integrated,
+                "UHD 770",
+            ),
+            (
+                "Intel(R) Core(TM) Ultra 7 155H",
+                GpuKind::Integrated,
+                "Intel iGPU",
+            ),
+            ("Intel® Arc™ A770 Graphics", GpuKind::Discrete, "Arc A770"),
+            ("Apple M2 Max", GpuKind::Integrated, "Apple M2 Max"),
+            ("llvmpipe (LLVM 17.0.6, 256 bits)", GpuKind::Cpu, "llvmpipe"),
+        ] {
+            assert_eq!(adapter(reported, kind).pane_name(), shown, "{reported}");
+        }
+    }
+
+    /// Two GPUs of one model are told apart by address on the pane, or by
+    /// number without one; others keep their names.
+    #[test]
+    fn the_pane_tells_two_gpus_of_one_model_apart() {
+        assert_eq!(
+            pane_names(&twin_4090s()),
+            vec!["RTX 4090 01:00.0", "RTX 4090 02:00.0", "Radeon iGPU"]
+        );
+        let unaddressed = [
+            adapter("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+            adapter("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+        ];
+        assert_eq!(pane_names(&unaddressed), vec!["RTX 4090 #1", "RTX 4090 #2"]);
+        let apu_and_5090 = [
+            at(
+                "AMD Ryzen 9 9950X3D 16-Core Processor (RADV RAPHAEL_MENDOCINO)",
+                GpuKind::Integrated,
+                "0000:7c:00.0",
+            ),
+            at("NVIDIA GeForce RTX 5090", GpuKind::Discrete, "0000:01:00.0"),
+        ];
+        assert_eq!(pane_names(&apu_and_5090), vec!["Radeon iGPU", "RTX 5090"]);
+        let arc_and_igpu = [
+            adapter("Intel® Arc™ A770 Graphics", GpuKind::Discrete),
+            adapter("Intel(R) UHD Graphics 770 (ADL-S GT1)", GpuKind::Integrated),
+        ];
+        assert_eq!(pane_names(&arc_and_igpu), vec!["Arc A770", "UHD 770"]);
     }
 
     /// X-Plane's GPU is every adapter the setting could mean (#487): a

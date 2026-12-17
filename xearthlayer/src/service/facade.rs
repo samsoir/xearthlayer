@@ -85,6 +85,9 @@ pub struct XEarthLayerService {
     /// One worker per GPU unit (#475), stopped at shutdown so the GPUs'
     /// resources are released cleanly (#423).
     gpu_workers: Vec<crate::dds::gpu_channel::GpuWorkerHandle>,
+    /// The machine's threads, read once at start with the fallback the CPU
+    /// pools use (final review).
+    threads: usize,
     /// Which protocol the imagery hosts speak (HTTP/2, 0.5.2), read by the
     /// dashboard's Provider line.
     imagery_protocol: crate::provider::ProtocolReader,
@@ -300,6 +303,7 @@ impl XEarthLayerService {
             cache_layer: Some(cache_layer),
             encoder_backend,
             gpu_workers,
+            threads: crate::system::detect_cpu_cores(),
             imagery_protocol,
         })
     }
@@ -554,7 +558,7 @@ impl XEarthLayerService {
         with_cpu_pools(
             self.scheduler.snapshot(std::time::Instant::now()),
             pools.as_ref(),
-            std::thread::available_parallelism().map_or(1, |n| n.get()),
+            self.threads,
         )
     }
 }
@@ -809,6 +813,11 @@ impl Drop for XEarthLayerService {
             crate::service::EncoderBackend::Scheduled { gpus, .. } => gpus.as_slice(),
             _ => &[],
         };
+        debug_assert_eq!(
+            gpus.len(),
+            self.gpu_workers.len(),
+            "one worker per GPU unit, in the units' order: the zip below names each by its GPU"
+        );
         for (gpu, mut handle) in gpus.iter().zip(self.gpu_workers.drain(..)) {
             builder::stop_gpu_worker(&gpu.adapter, &mut handle);
         }

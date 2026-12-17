@@ -4,8 +4,8 @@
 //! `gpu.devices` order; never the GPU X-Plane renders with
 //! (`gpu.xplane_device`, or the one assumed) unless `gpu.devices` names it,
 //! nor any other adapter. A GPU that failed keeps its line, in red, with the
-//! reason;
-//! a GPU whose start trial runs says so.
+//! reason, and says the CPU takes its tiles only when no GPU is left; a GPU
+//! whose start trial runs says so.
 //!
 //! Each working line: a meter split by lane (demand, prefetch), its
 //! percentage, a sparkline of twelve one-second cells, tiles encoded per
@@ -48,8 +48,13 @@ const METER_WIDTH: usize = 10;
 pub const SPARKLINE_WIDTH: usize = 12;
 /// What one cell, and one rate, covers.
 const PERIOD: Duration = Duration::from_secs(1);
-/// Characters of a GPU's name on its line.
+/// The name column's least width: the CPU's `32 thr` and most GPU names.
 const NAME_CHARS: usize = 11;
+/// Characters of a GPU's name on its line, and the name column's greatest
+/// width (final review): two GPUs of one model are told apart by address
+/// (`RTX 4090 01:00.0`, 16). 17 and not more: a unit line is then 82
+/// columns, all a 110-column dashboard leaves beside the governor column.
+const MAX_NAME_CHARS: usize = 17;
 /// The governor column's width (#475): its longest line, `   active,
 /// limiting 100%` (24), and a gap of two before it. The header, `<light>
 /// Governor  frame rate`, is 23.
@@ -140,7 +145,7 @@ pub fn unit_lines(
             .map_or(1.0, |t| t[0] / (t[0] + t[1]));
         lines.push(UnitLine {
             label: format!("GPU {}", i + 1),
-            detail: now.name.chars().take(NAME_CHARS).collect(),
+            detail: now.name.chars().take(MAX_NAME_CHARS).collect(),
             state: state_of(&now.state),
             load: [total * demand_share, total * (1.0 - demand_share)],
             rates: [0, 1].map(|lane| rate(now.encoded[lane], then.map_or(0, |t| t.encoded[lane]))),
@@ -270,19 +275,31 @@ impl ComputeHistory {
     }
 }
 
-/// One unit's line, `spark` its sparkline.
-fn unit_line(line: &UnitLine, spark: String) -> Line<'static> {
-    let head = format!(" {:<6} {:<12}", line.label, line.detail);
+/// One unit's line, `spark` its sparkline, its name in a column
+/// `name_width` wide; `gpus_left` while any GPU works or starts.
+fn unit_line(line: &UnitLine, spark: String, name_width: usize, gpus_left: bool) -> Line<'static> {
+    let head = format!(
+        " {:<6} {:<width$}",
+        line.label,
+        line.detail,
+        width = name_width + 1
+    );
     let styled = |text: String, colour: Color| Span::styled(text, Style::default().fg(colour));
     match &line.state {
         UnitState::Starting => Line::from(vec![
             styled(head, LABEL),
             styled("starting: measuring this GPU".to_string(), LABEL),
         ]),
-        UnitState::Failed(reason) => Line::from(vec![
-            styled(head, Color::Red),
-            styled(format!("failed: {reason}, tiles on CPU"), Color::Red),
-        ]),
+        UnitState::Failed(reason) => {
+            // Ruling 29: the CPU takes this GPU's tiles only when no other
+            // GPU works; while one does, the line says no more than why.
+            let text = if gpus_left {
+                format!("failed: {reason}")
+            } else {
+                format!("failed: {reason}, tiles on CPU")
+            };
+            Line::from(vec![styled(head, Color::Red), styled(text, Color::Red)])
+        }
         UnitState::Working => {
             let total = (line.load[0] + line.load[1]).clamp(0.0, 1.0);
             let cells = (total * METER_WIDTH as f64).round() as usize;
@@ -378,12 +395,23 @@ impl Widget for ComputeWidget<'_> {
             }
             None => area,
         };
-        let lines: Vec<Line<'static>> = self
-            .history
-            .lines()
+        let lines = self.history.lines();
+        let name_width = lines
+            .iter()
+            .map(|line| line.detail.chars().count())
+            .max()
+            .unwrap_or(0)
+            .clamp(NAME_CHARS, MAX_NAME_CHARS);
+        let gpus_left = lines
+            .iter()
+            .skip(1)
+            .any(|line| !matches!(line.state, UnitState::Failed(_)));
+        let lines: Vec<Line<'static>> = lines
             .iter()
             .enumerate()
-            .map(|(unit, line)| unit_line(line, self.history.sparkline(unit)))
+            .map(|(unit, line)| {
+                unit_line(line, self.history.sparkline(unit), name_width, gpus_left)
+            })
             .collect();
         Paragraph::new(lines).render(units, buf);
     }
@@ -636,13 +664,45 @@ mod tests {
         let (buf, rows) = rows(&history);
         assert_eq!(rows.len(), 3);
         assert!(rows[0].starts_with(" CPU    32 thr"), "{}", rows[0]);
-        assert_eq!(
-            rows[1],
-            " GPU 1  RTX 5070    failed: device lost (Unknown), tiles on CPU"
-        );
+        assert_eq!(rows[1], " GPU 1  RTX 5070    failed: device lost (Unknown)");
         assert_eq!(buf[(1, 1)].fg, Color::Red);
         assert_eq!(rows[2], " GPU 2  Radeon 890M starting: measuring this GPU");
         assert_eq!(history.failed_gpus(), 1);
+    }
+
+    /// With no GPU left the failed lines say the CPU encodes; the name
+    /// column widens for a long name (final review).
+    #[test]
+    fn with_every_gpu_failed_the_lines_say_the_cpu_encodes() {
+        let mut history = ComputeHistory::new();
+        let failed = |name: &str| {
+            gpu(
+                name,
+                GpuUnitState::Failed("device lost (Unknown)".to_string()),
+                0,
+                [0, 0],
+                [0, 0],
+                0,
+            )
+        };
+        history.record(
+            snapshot(
+                [0, 0],
+                [0, 0],
+                vec![failed("RTX 4090 01:00.0"), failed("RTX 4090 02:00.0")],
+            ),
+            Instant::now(),
+        );
+        let (_, rows) = rows(&history);
+        assert_eq!(
+            rows[1],
+            " GPU 1  RTX 4090 01:00.0 failed: device lost (Unknown), tiles on CPU"
+        );
+        assert!(
+            rows[0].starts_with(&format!(" CPU    {:<17}░", "32 thr")),
+            "the CPU's line in the wider column: {}",
+            rows[0]
+        );
     }
 
     #[test]

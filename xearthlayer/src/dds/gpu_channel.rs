@@ -2611,15 +2611,17 @@ mod inner {
     /// then the unit is ready. `Err` ends the loop before any tile.
     fn prepare<P: PipelinedProcessor>(
         processor: &mut P,
-        unit: &UnitWorker,
+        unit: &mut UnitWorker,
         shutdown: &CancellationToken,
         health: &SharedGpuHealth,
         rule: HangRule,
         clock: &dyn Clock,
     ) -> Result<(), LoopEnd> {
-        if let Some(trial) = &unit.trial {
+        // Taken, so the trial's tile is dropped with `trial` at the end of
+        // the block: the worker does not keep it for the session.
+        if let Some(trial) = unit.trial.take() {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_start_trial(processor, trial, rule, clock, shutdown)
+                run_start_trial(processor, &trial, rule, clock, shutdown)
             }));
             let report = match outcome {
                 Ok(Ok(report)) => report,
@@ -2714,14 +2716,14 @@ mod inner {
         health: SharedGpuHealth,
         rule: HangRule,
         clock: SharedClock,
-        unit: UnitWorker,
+        mut unit: UnitWorker,
     ) {
         // Closes the slots on every way out of the loop, an unwind included.
         let closing = CloseSlots {
             slots: processor.upload_slots(),
             health: health.clone(),
         };
-        let end = match prepare(&mut processor, &unit, &shutdown, &health, rule, &*clock) {
+        let end = match prepare(&mut processor, &mut unit, &shutdown, &health, rule, &*clock) {
             Ok(()) => serve(
                 &mut processor,
                 &mut queues,
@@ -3653,7 +3655,8 @@ mod inner {
         /// The unit's name in the log.
         pub device: String,
         /// The start trial to run before the first tile (#475), `None` for
-        /// a worker that is ready at once.
+        /// a worker that is ready at once; taken by the worker for the
+        /// trial, so its tile is freed once the trial ends.
         pub trial: Option<StartTrial>,
     }
 
@@ -9681,6 +9684,38 @@ mod tests {
             Some(&Bc1Kernel::BlockCompression),
             "the first real tile runs on the kernel kept"
         );
+        drop(tx);
+        loop_ends(worker).await;
+    }
+
+    /// The worker lets go of the trial tile once its trial ends: 64 MiB at
+    /// 4096 are not kept for the session (final review). Catches: the trial
+    /// left in the worker's `UnitWorker`.
+    #[tokio::test]
+    async fn the_trial_tile_is_released_when_the_trial_ends() {
+        let clock = FakeClock::new();
+        let load = Arc::new(GpuUnitLoad::new());
+        let tile = TrialTile::new(8);
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let worker = try_spawn_unit_worker(
+            KernelClock::new(&clock),
+            rx,
+            CancellationToken::new(),
+            SharedGpuHealth::new(),
+            RULE,
+            clock.shared(),
+            UnitWorker {
+                load: Arc::clone(&load),
+                trial: Some(StartTrial {
+                    tile: tile.clone(),
+                    runs: 1,
+                }),
+                ..UnitWorker::detached()
+            },
+        )
+        .expect("the OS starts the GPU worker's thread");
+        waits_for("the trial ends", || load.is_ready()).await;
+        waits_for("the worker lets go of the tile", || tile.holders() == 1).await;
         drop(tx);
         loop_ends(worker).await;
     }

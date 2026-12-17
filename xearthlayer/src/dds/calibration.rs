@@ -54,6 +54,14 @@ impl TrialTile {
     }
 }
 
+#[cfg(test)]
+impl TrialTile {
+    /// How many trials hold the tile: the test of its release.
+    pub(crate) fn holders(&self) -> usize {
+        Arc::strong_count(&self.image)
+    }
+}
+
 impl std::fmt::Debug for TrialTile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TrialTile")

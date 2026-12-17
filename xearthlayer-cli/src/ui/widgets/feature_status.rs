@@ -33,7 +33,10 @@ pub enum EncoderStatus {
     /// GPU X-Plane renders with (#203), and how many failed this session.
     Scheduled {
         auto: bool,
-        gpus: Vec<GpuAdapter>,
+        /// The GPUs' short names, made once.
+        names: Vec<String>,
+        /// The first GPU's kind, which colours the `gpu` summary.
+        first_kind: Option<GpuKind>,
         shared_with_sim: bool,
         failed: usize,
         /// Why `auto` found no GPU, when it did not.
@@ -81,18 +84,40 @@ impl XworldProStatus {
     }
 }
 
+impl EncoderStatus {
+    /// `gpu` (`auto` false) or `auto` on `gpus`, their names shortened once
+    /// (final review: the Status pane draws them every tick), no GPU failed.
+    pub fn scheduled(
+        auto: bool,
+        gpus: &[GpuAdapter],
+        shared_with_sim: bool,
+        note: Option<String>,
+    ) -> Self {
+        Self::Scheduled {
+            auto,
+            names: gpus.iter().map(GpuAdapter::short_name).collect(),
+            first_kind: gpus.first().map(|gpu| gpu.kind),
+            shared_with_sim,
+            failed: 0,
+            note,
+        }
+    }
+}
+
 impl From<&EncoderBackend> for EncoderStatus {
     fn from(backend: &EncoderBackend) -> Self {
         match backend {
             EncoderBackend::Software => Self::Software,
             EncoderBackend::Ispc => Self::Ispc,
-            EncoderBackend::Scheduled { mode, gpus, note } => Self::Scheduled {
-                auto: *mode == CompressorKind::Auto,
-                gpus: gpus.iter().map(|gpu| gpu.adapter.clone()).collect(),
-                shared_with_sim: gpus.iter().any(|gpu| gpu.warning.is_some()),
-                failed: 0,
-                note: note.clone(),
-            },
+            EncoderBackend::Scheduled { mode, gpus, note } => Self::scheduled(
+                *mode == CompressorKind::Auto,
+                &gpus
+                    .iter()
+                    .map(|gpu| gpu.adapter.clone())
+                    .collect::<Vec<_>>(),
+                gpus.iter().any(|gpu| gpu.warning.is_some()),
+                note.clone(),
+            ),
         }
     }
 }
@@ -217,26 +242,24 @@ impl<'a> FeatureStatusWidget<'a> {
             }
             Some(EncoderStatus::Scheduled {
                 auto,
-                gpus,
+                names,
+                first_kind,
                 shared_with_sim,
                 failed,
                 note,
             }) => {
                 let (summary, colour) = if *auto {
-                    let mut summary = match gpus.len() {
+                    let mut summary = match names.len() {
                         0 => "auto: CPU".to_string(),
                         1 => "auto: CPU + 1 GPU".to_string(),
                         n => format!("auto: CPU + {n} GPUs"),
                     };
-                    if let (true, Some(note)) = (gpus.is_empty(), note) {
+                    if let (true, Some(note)) = (names.is_empty(), note) {
                         summary.push_str(&format!(" ({})", shortened(note)));
                     }
                     (summary, Color::Green)
                 } else {
-                    let names: Vec<String> = gpus.iter().map(GpuAdapter::short_name).collect();
-                    let colour = gpus
-                        .first()
-                        .map_or(Color::Green, |gpu| gpu_colour(gpu.kind));
+                    let colour = first_kind.map_or(Color::Green, gpu_colour);
                     let summary = match (names.is_empty(), note) {
                         (false, _) => format!("gpu: {}", names.join(" + ")),
                         (true, Some(note)) => format!("gpu: {}", shortened(note)),
@@ -249,8 +272,8 @@ impl<'a> FeatureStatusWidget<'a> {
                     spans.push(styled(", ", TEXT));
                     spans.push(styled("shared with X-Plane", WARN));
                 }
-                let failed = (*failed).min(gpus.len());
-                if let Some(text) = failure_text(failed, gpus.len()) {
+                let failed = (*failed).min(names.len());
+                if let Some(text) = failure_text(failed, names.len()) {
                     spans.push(styled(", ", TEXT));
                     spans.push(styled(text, WARN));
                 }
@@ -445,13 +468,7 @@ mod tests {
 
     fn all_on() -> FeatureStatus {
         FeatureStatus {
-            encoder: Some(EncoderStatus::Scheduled {
-                auto: false,
-                gpus: vec![radeon()],
-                shared_with_sim: false,
-                failed: 0,
-                note: None,
-            }),
+            encoder: Some(EncoderStatus::scheduled(false, &[radeon()], false, None)),
             night: NightLighting::Lit,
             xworld_pro: XworldProStatus::Active(vec!["America", "Europe"]),
             startup_warnings: 0,
@@ -652,13 +669,7 @@ mod tests {
     }
 
     fn scheduled(auto: bool, gpus: Vec<GpuAdapter>) -> EncoderStatus {
-        EncoderStatus::Scheduled {
-            auto,
-            gpus,
-            shared_with_sim: false,
-            failed: 0,
-            note: None,
-        }
+        EncoderStatus::scheduled(auto, &gpus, false, None)
     }
 
     #[test]
@@ -689,13 +700,7 @@ mod tests {
         );
         assert_eq!(
             EncoderStatus::from(&backend(CompressorKind::Auto, Some("shared"))),
-            EncoderStatus::Scheduled {
-                auto: true,
-                gpus: vec![radeon()],
-                shared_with_sim: true,
-                failed: 0,
-                note: None,
-            }
+            EncoderStatus::scheduled(true, &[radeon()], true, None)
         );
         let cpu_alone = EncoderBackend::Scheduled {
             mode: CompressorKind::Auto,
@@ -704,13 +709,7 @@ mod tests {
         };
         assert_eq!(
             EncoderStatus::from(&cpu_alone),
-            EncoderStatus::Scheduled {
-                auto: true,
-                gpus: vec![],
-                shared_with_sim: false,
-                failed: 0,
-                note: Some("no GPU".to_string()),
-            }
+            EncoderStatus::scheduled(true, &[], false, Some("no GPU".to_string()))
         );
     }
 
@@ -731,15 +730,38 @@ mod tests {
             note: None,
         };
         let EncoderStatus::Scheduled {
-            gpus,
+            names,
             shared_with_sim,
             ..
         } = EncoderStatus::from(&backend)
         else {
             panic!("scheduled");
         };
-        assert_eq!(gpus.len(), 2);
+        assert_eq!(names.len(), 2);
         assert!(shared_with_sim);
+    }
+
+    /// The names are shortened once, when the status is built, not at
+    /// every draw (final review).
+    #[test]
+    fn the_names_are_made_once() {
+        let status = EncoderStatus::scheduled(
+            false,
+            &[adapter(
+                "AMD Radeon 780M (RADV PHOENIX)",
+                GpuKind::Integrated,
+            )],
+            false,
+            None,
+        );
+        let EncoderStatus::Scheduled {
+            names, first_kind, ..
+        } = status
+        else {
+            panic!("scheduled");
+        };
+        assert_eq!(names, vec!["AMD Radeon 780M"]);
+        assert_eq!(first_kind, Some(GpuKind::Integrated));
     }
 
     /// `auto` with no GPU says it encodes on the CPU, and why when there is
@@ -748,13 +770,12 @@ mod tests {
     fn auto_with_no_gpu_says_cpu_and_the_note() {
         let line = |note: Option<&str>| {
             let status = FeatureStatus {
-                encoder: Some(EncoderStatus::Scheduled {
-                    auto: true,
-                    gpus: vec![],
-                    shared_with_sim: false,
-                    failed: 0,
-                    note: note.map(str::to_string),
-                }),
+                encoder: Some(EncoderStatus::scheduled(
+                    true,
+                    &[],
+                    false,
+                    note.map(str::to_string),
+                )),
                 ..all_on()
             };
             render(&status, SymbolSet::Emoji).1[1].clone()
@@ -898,18 +919,17 @@ mod tests {
     #[test]
     fn gpu_encoding_on_the_sims_own_gpu_is_a_warning_with_either_symbol_set() {
         let status = FeatureStatus {
-            encoder: Some(EncoderStatus::Scheduled {
-                auto: false,
-                gpus: vec![GpuAdapter {
+            encoder: Some(EncoderStatus::scheduled(
+                false,
+                &[GpuAdapter {
                     name: "Apple M2 Max".to_string(),
                     kind: GpuKind::Integrated,
                     backend: "metal".to_string(),
                     pci_bus: String::new(),
                 }],
-                shared_with_sim: true,
-                failed: 0,
-                note: None,
-            }),
+                true,
+                None,
+            )),
             ..all_on()
         };
         for symbols in [SymbolSet::Emoji, SymbolSet::Plain] {
@@ -963,15 +983,10 @@ mod tests {
         let two = vec![radeon(), adapter("RTX 5070", GpuKind::Discrete)];
         let row = |auto: bool, gpus: Vec<GpuAdapter>, shared: bool, failed: usize| {
             let status = FeatureStatus {
-                encoder: Some(EncoderStatus::Scheduled {
-                    auto,
-                    gpus,
-                    shared_with_sim: shared,
-                    failed,
-                    note: None,
-                }),
+                encoder: Some(EncoderStatus::scheduled(auto, &gpus, shared, None)),
                 ..all_on()
             };
+            let status = status.with_failed_gpus(failed).into_owned();
             let (buf, rows) = render(&status, SymbolSet::Emoji);
             (rows[1].clone(), marker(&buf, 1))
         };
@@ -1010,13 +1025,12 @@ mod tests {
     fn gpu_mode_with_no_gpu_says_none_or_the_note() {
         let line = |note: Option<&str>| {
             let status = FeatureStatus {
-                encoder: Some(EncoderStatus::Scheduled {
-                    auto: false,
-                    gpus: vec![],
-                    shared_with_sim: false,
-                    failed: 0,
-                    note: note.map(str::to_string),
-                }),
+                encoder: Some(EncoderStatus::scheduled(
+                    false,
+                    &[],
+                    false,
+                    note.map(str::to_string),
+                )),
                 ..all_on()
             };
             render(&status, SymbolSet::Emoji).1[1].clone()
