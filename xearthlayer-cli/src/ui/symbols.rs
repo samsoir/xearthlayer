@@ -7,7 +7,9 @@
 //! Linux terminal falls back through), and finally how far the terminal
 //! moves the cursor for one emoji. Each check that can only say "no" runs
 //! before the ones that cost something, and any doubt picks plain marks:
-//! a plain mark is always legible, a missing emoji is a box.
+//! a plain mark is always legible, a missing emoji is a box. The colour
+//! emoji font must cover the governor's four lights too (U+26AA, U+1F7E2,
+//! U+1F7E1, U+1F534), else the whole dashboard uses plain marks.
 
 use std::io::{self, Write};
 use std::process::Command;

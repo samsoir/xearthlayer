@@ -345,7 +345,7 @@ mod tests {
             (status.light, status.share, status.limit),
             (GovernorLight::Yellow, Some(0.5), Some(40.0))
         );
-        assert_eq!(status.summary(), "active, limiting prefetch to 50%");
+        assert_eq!(status.summary(), "active, limiting 50%");
         // Running at the limit, 40 a second: halved to 20 after 2 s.
         assert_eq!(run.ticks(3, 25, 20), Limit::TilesPerSecond(40.0));
         assert_eq!(run.ticks(1, 25, 20), Limit::TilesPerSecond(20.0));
@@ -355,7 +355,7 @@ mod tests {
         assert_eq!(run.ticks(4, 25, 5), Limit::TilesPerSecond(8.0));
         let floor = run.status();
         assert_eq!(floor.light, GovernorLight::Red);
-        assert_eq!(floor.summary(), "active, limiting prefetch to 10%");
+        assert_eq!(floor.summary(), "active, limiting 10%");
         assert_eq!(floor.sample_state(), "maximum");
         assert_eq!(run.ticks(8, 25, 4), Limit::TilesPerSecond(8.0), "it stays");
     }

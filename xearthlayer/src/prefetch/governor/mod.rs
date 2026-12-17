@@ -122,9 +122,10 @@ impl GovernorStatus {
     }
 
     /// The column's text, by the light: the note alone while grey,
-    /// `active, open` while green, `active, limiting prefetch to 25%` (or
-    /// to `2.5 tiles/s` when the governor gives no share) while yellow or
-    /// red, then a note after a comma.
+    /// `active, open` while green, `active, limiting 25%` (or `active,
+    /// limiting 2.5 tiles/s`, to one decimal, when the governor gives no
+    /// share) while yellow or red, then a note after a comma. Short, to fit
+    /// the dashboard's governor column beside the unit lines.
     pub fn summary(&self) -> String {
         let state = match self.light {
             GovernorLight::Grey => {
@@ -132,14 +133,11 @@ impl GovernorStatus {
             }
             GovernorLight::Green => "active, open".to_string(),
             GovernorLight::Yellow | GovernorLight::Red => match (self.share, self.limit) {
-                (Some(share), _) => format!(
-                    "active, limiting prefetch to {}%",
-                    (share * 100.0).round() as u32
-                ),
-                (None, Some(limit)) => {
-                    format!("active, limiting prefetch to {limit} tiles/s")
+                (Some(share), _) => {
+                    format!("active, limiting {}%", (share * 100.0).round() as u32)
                 }
-                (None, None) => "active, limiting prefetch".to_string(),
+                (None, Some(limit)) => format!("active, limiting {limit:.1} tiles/s"),
+                (None, None) => "active, limiting".to_string(),
             },
         };
         match &self.note {
@@ -209,16 +207,13 @@ mod tests {
             share: Some(0.25),
             note: None,
         };
-        assert_eq!(limiting.summary(), "active, limiting prefetch to 25%");
+        assert_eq!(limiting.summary(), "active, limiting 25%");
         assert_eq!(limiting.sample_state(), "limiting");
         let noted = GovernorStatus {
             note: Some("road lights pending".to_string()),
             ..limiting
         };
-        assert_eq!(
-            noted.summary(),
-            "active, limiting prefetch to 25%, road lights pending"
-        );
+        assert_eq!(noted.summary(), "active, limiting 25%, road lights pending");
         // A governor with no share is read by its limit, and red is named
         // for any governor.
         let unshared = GovernorStatus {
@@ -228,11 +223,14 @@ mod tests {
             share: None,
             note: None,
         };
-        assert_eq!(
-            unshared.summary(),
-            "active, limiting prefetch to 2.5 tiles/s"
-        );
+        assert_eq!(unshared.summary(), "active, limiting 2.5 tiles/s");
         assert_eq!(unshared.sample_state(), "maximum");
+        // The figure is rounded to one decimal, to fit the column.
+        let unrounded = GovernorStatus {
+            limit: Some(2.4567),
+            ..unshared.clone()
+        };
+        assert_eq!(unrounded.summary(), "active, limiting 2.5 tiles/s");
         assert_eq!(Limit::TilesPerSecond(2.5).tiles_per_second(), Some(2.5));
         assert_eq!(Limit::Open.tiles_per_second(), None);
     }

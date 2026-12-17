@@ -18,9 +18,10 @@
 //!
 //! With a prefetch governor (#475) a column at the right shows its traffic
 //! light, its name and what it is doing (`waiting for X-Plane`, `active,
-//! open`, `active, limiting prefetch to 25%`); never the frame rate, which
-//! the Status pane shows. A unit line wider than what is left is cut at the
-//! column.
+//! open`, `active, limiting 25%`, the last in the default colour); never
+//! the frame rate, which the Status pane shows. The column is narrow enough
+//! that a unit line stays whole at 110 columns; a line wider than what is
+//! left is cut at the column.
 
 use std::time::{Duration, Instant};
 
@@ -49,9 +50,10 @@ pub const SPARKLINE_WIDTH: usize = 12;
 const PERIOD: Duration = Duration::from_secs(1);
 /// Characters of a GPU's name on its line.
 const NAME_CHARS: usize = 11;
-/// The governor column's width (#475): `   active, limiting prefetch to
-/// 100%` and a space.
-pub const GOVERNOR_COLUMN: u16 = 38;
+/// The governor column's width (#475): its longest line, `   active,
+/// limiting 100%` (24), and a gap of two before it. The header, `<light>
+/// Governor  frame rate`, is 23.
+pub const GOVERNOR_COLUMN: u16 = 26;
 /// The governor column's lines: its light and name, then what it does.
 pub const GOVERNOR_LINES: u16 = 2;
 
@@ -219,12 +221,17 @@ impl ComputeHistory {
         self.governor.as_ref()
     }
 
-    /// The governor's name while it limits prefetch: the Prefetch line's
-    /// `Throttled (frame rate)`.
+    /// The governor's name while it limits prefetch (its light yellow or
+    /// red): the Prefetch line's `Throttled (frame rate)`.
     pub fn throttled_by(&self) -> Option<&'static str> {
         self.governor
             .as_ref()
-            .filter(|reading| reading.status.limit.is_some())
+            .filter(|reading| {
+                matches!(
+                    reading.status.light,
+                    GovernorLight::Yellow | GovernorLight::Red
+                )
+            })
             .map(|reading| reading.name)
     }
 
@@ -317,10 +324,15 @@ fn light(light: GovernorLight, set: SymbolSet) -> Span<'static> {
     }
 }
 
-/// The governor column: its light and name, then what it is doing. Never
-/// the frame rate, which the Status pane shows.
+/// The governor column: its light and name, then what it is doing, in the
+/// default colour while it limits (the one figure that matters then).
+/// Never the frame rate, which the Status pane shows.
 fn governor_lines(reading: &GovernorReading, set: SymbolSet) -> Vec<Line<'static>> {
     let label = Style::default().fg(LABEL);
+    let summary = match reading.status.light {
+        GovernorLight::Yellow | GovernorLight::Red => Style::default(),
+        GovernorLight::Grey | GovernorLight::Green => label,
+    };
     vec![
         Line::from(vec![
             light(reading.status.light, set),
@@ -328,7 +340,7 @@ fn governor_lines(reading: &GovernorReading, set: SymbolSet) -> Vec<Line<'static
         ]),
         Line::from(Span::styled(
             format!("   {}", reading.status.summary()),
-            label,
+            summary,
         )),
     ]
 }
@@ -486,11 +498,7 @@ mod tests {
         let column = 120 - GOVERNOR_COLUMN;
         // The plain light is two columns, as an emoji is: "●" and a space.
         assert!(rows[0].contains("●  Governor  frame rate"), "{}", rows[0]);
-        assert!(
-            rows[1].ends_with("active, limiting prefetch to 25%"),
-            "{}",
-            rows[1]
-        );
+        assert!(rows[1].ends_with("active, limiting 25%"), "{}", rows[1]);
         assert_eq!(buf[(column, 0)].fg, Color::Yellow, "the light, coloured");
         assert!(!rows.iter().any(|r| r.contains("fps")));
         assert!(rows[0].starts_with(" CPU"), "the units keep their place");
@@ -512,8 +520,20 @@ mod tests {
             history.set_governor(Some(reading(light, share)));
             let (buf, _) = rows_with(&history, SymbolSet::Plain);
             assert_eq!(buf[(120 - GOVERNOR_COLUMN, 0)].fg, colour, "{light:?}");
+            // The summary stands out only while it limits.
+            let summary = if share.is_some() {
+                Color::Reset
+            } else {
+                Color::DarkGray
+            };
+            assert_eq!(buf[(120 - GOVERNOR_COLUMN + 3, 1)].fg, summary, "{light:?}");
             let (_, rows) = rows_with(&history, SymbolSet::Emoji);
             assert!(rows[0].contains(emoji), "{light:?}: {}", rows[0]);
+            // The light alone says whether prefetch is throttled: green is
+            // active and never throttles.
+            let throttled =
+                matches!(light, GovernorLight::Yellow | GovernorLight::Red).then_some("frame rate");
+            assert_eq!(history.throttled_by(), throttled, "{light:?}");
         }
         history.set_governor(Some(reading(GovernorLight::Grey, None)));
         let (_, rows) = rows_with(&history, SymbolSet::Plain);

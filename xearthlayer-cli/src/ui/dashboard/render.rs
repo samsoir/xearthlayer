@@ -736,4 +736,37 @@ mod tests {
         let rows = screen(0, Some(waiting));
         assert!(!rows[row_of(&rows, "Prefetch:")].contains("Throttled"));
     }
+
+    /// At 110 columns the governor column leaves every unit line whole,
+    /// `wait N` included, with three GPUs and a governor at its maximum
+    /// (#475).
+    #[test]
+    fn at_110_columns_the_governor_column_leaves_the_unit_lines_whole() {
+        use xearthlayer::prefetch::governor::{GovernorLight, GovernorReading, GovernorStatus};
+        let at_maximum = GovernorReading {
+            name: "frame rate",
+            status: GovernorStatus {
+                light: GovernorLight::Red,
+                active: true,
+                limit: Some(8.0),
+                share: Some(0.10),
+                note: None,
+            },
+        };
+        let rows = screen(3, Some(at_maximum));
+        let compute = row_of(&rows, " Compute ");
+        for row in &rows[compute + 1..=compute + 4] {
+            assert!(row.contains("wait 0"), "{row}");
+        }
+        assert!(
+            rows[compute + 1].contains("Governor  frame rate"),
+            "{}",
+            rows[compute + 1]
+        );
+        assert!(
+            rows[compute + 2].contains("active, limiting 10%"),
+            "{}",
+            rows[compute + 2]
+        );
+    }
 }
