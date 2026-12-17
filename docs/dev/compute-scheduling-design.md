@@ -458,7 +458,7 @@ below 30 fps.
   column beside its unit lines, from `GovernorStatus`: whether it is active
   (reading a frame rate) and how much it limits, plus its notes, for example
   `Governor  frame rate  waiting for X-Plane`, `active, open`, `active,
-  limiting prefetch to 25%`. It does not repeat the frame rate, which the
+  limiting 25%`. It does not repeat the frame rate, which the
   Status pane shows. The column leads with a traffic light,
   `GovernorStatus`'s light, which every governor reports and the column
   draws with the dashboard's symbol set:
