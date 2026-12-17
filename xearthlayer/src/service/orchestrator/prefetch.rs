@@ -37,6 +37,11 @@ impl ServiceOrchestrator {
         let prefetch_lane = service
             .prefetch_lane()
             .ok_or_else(|| ServiceError::NotStarted("Prefetch lane not available".into()))?;
+        // From the same runtime as the lane, so never absent beside it: a
+        // governor that silently never started would hide that (#475).
+        let admission = service.prefetch_admission().ok_or_else(|| {
+            ServiceError::NotStarted("Prefetch admission control not available".into())
+        })?;
         let pinned_budget = service
             .pinned_budget()
             .ok_or_else(|| ServiceError::NotStarted("Pinned-tile budget not available".into()))?;
@@ -45,7 +50,6 @@ impl ServiceOrchestrator {
 
         let dds_disk_checker = service.dds_disk_checker();
         let metrics_client = service.metrics_client();
-        let admission = service.prefetch_admission();
         let governor_metrics = metrics_client.clone();
 
         if let Some(memory_cache) = service.memory_cache_bridge() {
@@ -57,7 +61,7 @@ impl ServiceOrchestrator {
                 dds_disk_checker,
                 metrics_client,
             )?;
-            if let (Some(choice), Some(admission)) = (self.config.governor, admission) {
+            if let Some(choice) = self.config.governor {
                 self.start_governor(&runtime_handle, choice, admission, governor_metrics);
             }
         } else {

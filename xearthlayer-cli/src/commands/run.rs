@@ -186,18 +186,7 @@ pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
         install_location.clone(),
         use_tui,
     );
-    // X-World Pro (#213): preflight contributed the detection when
-    // packages.xworld_pro is on; overlay consolidation leaves those continents out.
-    // The session's decision, not the file's: `--no-prefetch` and
-    // `--no-cache` turn prefetch off (before this, `--no-prefetch` reached
-    // only the banner and prefetch ran anyway).
-    orch_config.prefetch.enabled = prefetch_off.is_none();
-    orch_config.xworld_pro = ctx
-        .xworld_pro()
-        .map(xearthlayer::xworld_pro::OverlayCoverage::from_detection);
-    // The governor the `prefetch-governor` check chose (#475): the
-    // orchestrator builds it when prefetch starts.
-    orch_config.governor = ctx.governor();
+    apply_session(&mut orch_config, ctx);
 
     // Start ServiceOrchestrator - this initializes:
     // - Cache services (CacheLayer with internal GC daemon)
@@ -358,6 +347,23 @@ fn outcome(received: Option<Signal>, front_end_error: Option<CliError>) -> Resul
     }
 }
 
+/// The session's decisions, from preflight, over what the configuration
+/// file says (#475).
+fn apply_session(orch_config: &mut OrchestratorConfig, ctx: &BootstrapContext) {
+    // The session's decision, not the file's: `--no-prefetch` and
+    // `--no-cache` turn prefetch off (before this, `--no-prefetch` reached
+    // only the banner and prefetch ran anyway).
+    orch_config.prefetch.enabled = ctx.prefetch_off().is_none();
+    // X-World Pro (#213): preflight contributed the detection when
+    // packages.xworld_pro is on; overlay consolidation leaves those continents out.
+    orch_config.xworld_pro = ctx
+        .xworld_pro()
+        .map(xearthlayer::xworld_pro::OverlayCoverage::from_detection);
+    // The governor the `prefetch-governor` check chose (#475): the
+    // orchestrator builds it when prefetch starts.
+    orch_config.governor = ctx.governor();
+}
+
 /// The banner's prefetch line when prefetch is off; nothing when it runs
 /// (its details are printed once it starts).
 fn prefetch_banner(off_reason: Option<&str>) -> Option<String> {
@@ -405,6 +411,45 @@ fn resolve_chunk_timeout_secs(flag: Option<u64>, configured: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The run's orchestrator configuration with the session's decisions
+    /// from `ctx`, as `run` builds it.
+    fn session_config(ctx: &BootstrapContext) -> OrchestratorConfig {
+        let mut orch_config = OrchestratorConfig::from_config_file(
+            ctx.config().expect("the test contributes a configuration"),
+            xearthlayer::provider::ProviderConfig::bing(),
+            ServiceConfig::default(),
+            std::path::PathBuf::from("/nonexistent/Custom Scenery"),
+            std::path::PathBuf::from("/nonexistent/packages"),
+            false,
+        );
+        apply_session(&mut orch_config, ctx);
+        orch_config
+    }
+
+    /// What preflight decided reaches the orchestrator (#475): prefetch on
+    /// with the governor the `prefetch-governor` check chose, or, with
+    /// `--no-prefetch`, prefetch off and no governor, whatever the file says.
+    #[test]
+    fn the_sessions_prefetch_and_governor_reach_the_orchestrator() {
+        use xearthlayer::config::ConfigFile;
+        use xearthlayer::prefetch::governor::GovernorChoice;
+
+        let mut ctx = BootstrapContext::new("run", None);
+        ctx.set_config(ConfigFile::default());
+        ctx.set_governor(GovernorChoice::FrameRate);
+        let on = session_config(&ctx);
+        assert!(on.prefetch.enabled);
+        assert_eq!(on.governor, Some(GovernorChoice::FrameRate));
+        assert!(on.xworld_pro.is_none(), "no detection contributed");
+
+        let mut ctx = BootstrapContext::new("run", None).with_prefetch_flags(true, false);
+        ctx.set_config(ConfigFile::default());
+        assert!(ConfigFile::default().prefetch.enabled, "the file says on");
+        let off = session_config(&ctx);
+        assert!(!off.prefetch.enabled, "--no-prefetch wins over the file");
+        assert_eq!(off.governor, None);
+    }
 
     /// The session's texture configuration is BC1 on the session's
     /// compressor, whatever it is (#487).
