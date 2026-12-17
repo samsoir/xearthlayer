@@ -235,7 +235,7 @@ when one is named, to ask which GPU drives the desktop, and XEarthLayer chooses
 its adapters from these settings instead. Nothing else in the process uses a
 display. The shell that launched XEarthLayer is not affected.
 
-**Moved in 0.5.2:** `texture.gpu_device` is now `gpu.devices`. XEarthLayer reads the old setting as the new one, so a 0.5.1 configuration selects the same GPU, and `xearthlayer config upgrade` moves it (on macOS it is dropped). 0.5.1's default, `texture.gpu_device = integrated`, becomes `gpu.devices = auto`, which selects the same GPU; `config upgrade` then suggests `xearthlayer config gpu` to say which GPU X-Plane renders with.
+**Moved in 0.5.2:** `texture.gpu_device` is now `gpu.devices`. XEarthLayer reads the old setting as the new one, so a 0.5.1 configuration selects the same GPU, and `xearthlayer config upgrade` moves it (on macOS it is dropped). 0.5.1's default, `texture.gpu_device = integrated`, becomes `gpu.devices = auto`, which selects the same GPU on any PC with an integrated GPU (on a PC whose only GPU is discrete, `gpu` refused to start with `integrated` in 0.5.1 and now encodes on the discrete GPU, with a warning); `config upgrade` then suggests `xearthlayer config gpu` to say which GPU X-Plane renders with.
 
 ### [generation]
 
@@ -371,7 +371,7 @@ The transition hold releases when the aircraft climbs `takeoff_climb_ft` feet ab
 **X-Plane Setup:**
 XEarthLayer connects to X-Plane automatically via its built-in Web API (port 8086). No configuration needed. The Web API provides position, heading, speed, and altitude telemetry at high update rates.
 
-**Note:** If X-Plane uses a non-default Web API port, set `web_api_port` to match. The system remains functional without the Web API by using FUSE file access patterns to infer aircraft position.
+**Note:** If X-Plane uses a non-default Web API port, set `web_api_port` to match. Without the Web API XEarthLayer still serves every tile X-Plane asks for, but prefetch has no aircraft position to work from, and the frame-rate governor has no frame rate.
 
 ### [prewarm]
 

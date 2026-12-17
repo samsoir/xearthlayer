@@ -200,11 +200,13 @@ every end of the worker, and a worker that unwinds fails its GPU.
 
   - `gpu.xplane_device` takes the matching rules of the old
     `texture.gpu_device` (`integrated`, `discrete`, or part of the adapter's
-    name); the wizard writes the full name. Left empty (the default),
+    name); the wizard writes the full name, or a `pci:` address for a name
+    another GPU shares. Left empty (the default),
     XEarthLayer assumes X-Plane renders on the discrete GPU when there is
     exactly one, and on the integrated GPU when there is no discrete GPU.
     With several discrete GPUs it cannot tell, so `auto` uses none of them and
-    logs one line saying to set `xplane_device` or run the wizard.
+    logs one line saying to run `xearthlayer config gpu` or set
+    `xplane_device`.
   - `gpu.devices` is `auto` (the default: every GPU except X-Plane's) or a
     comma-separated list of entries with the same matching rules. In a list,
     `integrated` and `discrete` never match X-Plane's GPU; naming it
@@ -215,8 +217,8 @@ every end of the worker, and a worker that unwinds fails its GPU.
   - The `gpu-selection` check logs one line naming X-Plane's GPU and the GPUs
     XEarthLayer encodes on.
 - **Migration:** `texture.gpu_device` is retired and its value moves to
-  `gpu.devices` (a 0.5.1 file with `gpu_device = integrated` reads as
-  `devices = integrated` and selects the same GPU). The upgrader's folds move
+  `gpu.devices`; 0.5.1's default, `integrated`, arrives as `auto` (see GPU
+  identity below), and any other value arrives unchanged. The upgrader's folds move
   only particular values, so a moved-key rule is added: the parser reads the
   old key into the new one unless the new one is set, and `config upgrade`
   writes it so.
@@ -246,19 +248,24 @@ every end of the worker, and a worker that unwinds fails its GPU.
   `config set`; a configuration written by 0.5.1 loads unchanged.
 
 As implemented: the moved-key rule is `MOVED_KEYS` in `config/upgrade.rs`
-(a `MovedKey { from, to }`). An empty old value moves nothing (`gpu.devices`
-stays `auto`), and `config upgrade` reports each move as
-`texture.gpu_device = <value> is now gpu.devices = <value>`. On macOS the
+(a `MovedKey { from, to, renamed }`, `renamed` listing the old values that
+arrive as another: `integrated` as `auto`). An empty old value moves nothing
+(`gpu.devices` stays `auto`), and `config upgrade` reports each move as
+`texture.gpu_device = <old value> is now gpu.devices = <new value>`, for
+example `texture.gpu_device = Integrated is now gpu.devices = auto`, and
+suggests `xearthlayer config gpu`. On macOS the
 `[gpu]` keys do not apply (`ConfigKey::applies_on`), so `config list` omits
 them and `config set` refuses them with a message. `gpu.xplane_device` holds
-one GPU and is refused with a comma. A name selects the adapter named
-exactly (ignoring case) before the first whose name contains it, so
-`RTX 4070` is not taken for an `RTX 4070 Ti`. The wizard asks the X-Plane
+one GPU and is refused with a comma. A name matches the adapters named
+exactly (ignoring case) before those whose name contains it, so `RTX 4070`
+is not taken for an `RTX 4070 Ti`. The wizard asks the X-Plane
 question only with two or more real GPUs (a software rasteriser is not one
-here); it saves `gpu.xplane_device` only when the name reads back to the
-GPU the user chose, is shared by no other real GPU and holds no comma, and
-otherwise leaves it empty and says why (several discrete GPUs then mean
-`auto` uses none of them). It writes a `gpu.devices` list only when the list
+here); it saves `gpu.xplane_device` by the GPU's full name when that reads
+back to the GPU the user chose alone and holds no comma, else by its `pci:`
+address when the driver reports one, and otherwise (two GPUs of one name
+and no address) leaves it empty and says why (several discrete GPUs then
+mean `auto` uses none of them). `xearthlayer config gpu` asks the same
+question. It writes a `gpu.devices` list only when the list
 reads back to exactly the GPUs chosen.
 
 ## Preflight
