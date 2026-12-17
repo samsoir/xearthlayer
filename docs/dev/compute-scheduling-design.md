@@ -1,6 +1,6 @@
 # Compute Scheduling Design
 
-**Status**: Implemented (0.5.2); extended 2026-12-16 (GPU identity, frame-rate governor), being implemented
+**Status**: Implemented (0.5.2), with the GPU identity and frame-rate governor extensions
 **Created**: 2026-12-15 (approved and written into the repository)
 **Issues**: #475 (phases 3 to 5), #464 (part 2), #477 (the compute library), #484, #486, #487
 
@@ -406,6 +406,43 @@ at one adapter, and identical GPUs are common.
   every 0.5.1 file) moves to `gpu.devices = auto`; any other value moves
   unchanged. `config upgrade` says so and suggests `xearthlayer config gpu`.
 
+As implemented: X-Plane's GPU is `XplaneGpu` (`Known`, one adapter;
+`OneOf`, several; `NotFound`, none), with `may_be` as membership, built by
+`xplane_gpu` from `matching_adapters`, which gives every adapter a selector
+matches: the adapter at a `pci:` address, every adapter of a keyword's kind,
+every adapter named exactly so (ignoring case), else every adapter whose name
+contains the text. A `gpu.xplane_device` that matches only a software
+rasteriser matches nothing. Assumed with neither a discrete nor an integrated
+GPU, the set is every real adapter, so with two virtual GPUs `auto` uses
+neither. Two integrated GPUs and no discrete one are both X-Plane's until one
+is named (0.5.1's `integrated` took the first). A `gpu.devices` entry that
+matches several adapters (`resolve_gpus`) takes the first match outside
+X-Plane's set, and X-Plane's GPU, warned, only when every match is in it.
+`gpu` still falls back on X-Plane's GPU, warned, when `gpu.devices` selects no
+other (`XplaneGpu::fallback`). `GpuInventory::from_adapters` keeps one adapter
+per vendor, device and PCI address, logging each one dropped at debug.
+`pci:` selectors are checked by `check_gpu_selector` when the configuration is
+read and by `config set`. A name another adapter shares is written as
+`pci:<address>` by `GpuAdapter::config_value`, and so is a name holding a
+comma. `distinct_name` adds the full address to the startup line (`NVIDIA
+GeForce RTX 4090 (0000:01:00.0)`); `pane_names` names each unit on the
+Compute pane against every real adapter of the machine, in at most
+`PANE_NAME_CHARS` (16) characters: the bus and device (`RTX 4090 01:00`), the
+function only when it is not 0 or is needed, `#1`, `#2` without an address,
+and the model cut so the suffix survives (`RTX 4070… 01:00`). The names are
+made once, in `Scheduler::new` (`with_adapters`), and the Status pane's
+Encoding line reads them from the Compute snapshot (`EncoderStatus::of`, for
+example `gpu: Radeon iGPU + RTX 5090`). `xearthlayer config gpu`
+(`xearthlayer-cli/src/commands/config_gpu.rs`) shares the wizard's question
+(`commands::gpu_choice`), which starts on the GPU the configuration already
+names; it saves through the configuration keys, sets `auto` only when the user
+accepts it, and sets `ispc` when no GPU is chosen while the compressor was
+`gpu` or `auto` (`gpu.devices` cannot say "none"). "Not sure" saves nothing
+(`Nothing changed.`). `gpu-detect` applies to it except on macOS, so a refusal
+for a running `run` comes after the enumeration, and `running_instance` is
+checked again just before the save. The migration's rename is
+`MovedKey::renamed` (`integrated` arrives as `auto`).
+
 ## Frame-rate governor (extension, decided 2026-12-16)
 
 Prefetch costs X-Plane frames whatever encodes the tiles: every prefetch tile
@@ -472,6 +509,25 @@ below 30 fps.
 - **Log.** INFO when it engages, at each step down and when it opens again
   (frame rate, limit, reference); DEBUG at each step up; the 60 s prefetch
   sample carries its state and limit.
+
+As implemented: the rate applies to jobs of the tile-generation group
+(`TokenBucket` in `executor::admission_rate`); the bucket holds at most one
+second of the rate (at least one token), starts with none when a rate is set
+from open, so a cut takes hold at once, and only a positive, finite rate
+limits. The executor wakes on a rate change or when the next token is due.
+`AdmissionControl` sends only a change, and counts admitted tile jobs
+(`JobCounts::admitted_tiles`), which the driver reads each tick. The
+reference is the session's high-water mark, as above; untrusted ticks clear
+the measuring window, so a prewarm before X-Plane starts and the bursts of a
+scene load do not set it. Prewarm (`run --airport`) goes through the prefetch
+lane, so it is governed like prefetch. The driver opens the lane when it ends.
+Whether prefetch runs is `BootstrapContext::prefetch_off`, read by `run`
+(through `apply_session`) and by the `prefetch-governor` check; the service
+orchestrator builds the governor and its driver in `start_prefetch`, only when
+prefetch starts. `PrefetchState::Throttled` is decided by the governor's
+light (yellow or red) and comes before `Holding (takeoff)`. The `Prefetch
+sample` carries `governor` (`none`, `waiting`, `open`, `limiting` or
+`maximum`) and `governor_limit` (0 while open).
 
 ## Testing
 

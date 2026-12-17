@@ -33,21 +33,36 @@ devices = auto       # or a comma-separated list
   to a GPU, the CPU taking one only after a GPU failure or the queue-age
   valve. Each GPU `gpu.devices` selects is a unit with its own worker,
   channels and health.
-- `xplane_device` (default: empty) is the GPU X-Plane renders with, by the
-  matching rules `gpu_device` had: `integrated` or `discrete`
-  (`wgpu::AdapterInfo::device_type`), or a name, matched case-insensitively
-  against `AdapterInfo::name`, the exact name before the first name that
-  contains it. Empty, it is assumed: the discrete GPU when there is exactly
-  one, else the integrated GPU; with several discrete GPUs it is undecided.
+- `xplane_device` (default: empty) is the GPU X-Plane renders with:
+  `integrated` or `discrete` (`wgpu::AdapterInfo::device_type`), a `pci:`
+  address, or a name, matched case-insensitively against
+  `AdapterInfo::name`, the exact name before every name that contains it.
+  Empty, it is assumed: the discrete GPUs, else the integrated GPUs, else
+  every real adapter.
 - `devices` (default: `auto`) is every GPU but X-Plane's, or a
   comma-separated list with the same matching rules. A list never selects
   X-Plane's GPU through `integrated` or `discrete`; naming it selects it,
-  with #203's warning.
+  with #203's warning. `gpu` falls back on X-Plane's GPU, warned, when the
+  list selects no other.
 - `texture.gpu_device` moved to `gpu.devices` in 0.5.2 (`MOVED_KEYS`): the
   parser reads the old setting as the new one, and `config upgrade` moves
   it.
 - A Mac has no `[gpu]` section: its one GPU renders X-Plane. `auto` encodes
   on the CPU there, and `gpu` on that one GPU, with #203's warning.
+
+**GPU identity (#487).** X-Plane's GPU is the set of adapters
+`xplane_device` could mean (`XplaneGpu`), never a guess at one: a keyword
+with two GPUs of its kind, or a name two GPUs share, means both, and `auto`
+leaves each alone. A `gpu.devices` entry that matches several adapters takes
+the first outside that set. A `pci:` selector names one adapter by its PCI
+address, `pci:0000:01:00.0` as wgpu reports it or `pci:01:00.0` as `lspci`
+prints it; both forms are checked when the configuration is read and by
+`config set`. `gpu-detect` keeps one adapter per card (vendor, device and PCI
+address), so a card two Vulkan drivers report (amdvlk and RADV) is one
+adapter. `xearthlayer config gpu` asks the wizard's GPU question and saves the
+answer; the wizard and `config gpu` write `pci:` for a GPU whose name another
+GPU shares. See
+[Compute Scheduling](compute-scheduling-design.md#gpu-identity-extension-decided-2026-12-16).
 
 ### Error Behaviour
 
@@ -614,14 +629,17 @@ trial itself (`gpu_channel::trial_gpu`, by adapter) on the GPUs planned from
 
 ```
 ## GPU Compute Adapters
-  [0] NVIDIA GeForce RTX 5090 (Discrete, vulkan)
-  [1] AMD Radeon Graphics (Integrated, vulkan)
+  [0] NVIDIA GeForce RTX 5090 (Discrete, vulkan, pci 0000:01:00.0)
+  [1] AMD Radeon Graphics (Integrated, vulkan, pci 0000:7a:00.0)
 
 ## Compute Start Trial
   X-Plane renders with NVIDIA GeForce RTX 5090 (assumed); XEarthLayer encodes on AMD Radeon Graphics
   CPU, one ISPC thread: 31.0 ms
   GPU 1 AMD Radeon Graphics: block_compression 16.0 ms, fit_refine 22.0 ms; kept block_compression
 ```
+
+Each adapter shows its PCI address where the driver reports one (the address a
+`pci:` selector names), and a card two drivers report is listed once.
 
 Nothing is stored between sessions, so it measures again rather than reading
 a running session's trial. The units a running session encodes on are on the
@@ -635,7 +653,7 @@ dashboard's Compute pane and in the log (the `gpu-selection` startup line and
 - `"software"` and `"ispc"` -> `Scheduler::cpu_only()` with `SoftwareCompressor` or `IspcCompressor` (default), `EncoderBackend::Software` or `EncoderBackend::Ispc`, no GPU worker
 - `"gpu"` and `"auto"` -> one unit per GPU of the plan the `gpu-selection` preflight check made on the adapters `gpu-detect` found (`ServiceConfig::gpu_plan` and `gpu_inventory`; the check logs the line naming X-Plane's GPU and XEarthLayer's, and the service never enumerates or selects). Each is opened with `create_gpu_device` on its `GpuInventory::handle`, given a `WgpuTileProcessor` `with_upload_slots`, and started by `start_gpu_unit` with its own health, channels (`DemandChannel::FORCED` for `gpu`, `SCHEDULED` for `auto`), start trial and `GPU encode sample` logger per lane. A GPU that cannot be started stops `gpu` (the units already started are stopped and joined first) and is left out, warned, by `auto`. The scheduler routes `RouteMode::Forced` for `gpu` and `Auto` for `auto`; with `auto` and a GPU, a thread of its own (`xel-cpu-trial`) seeds the CPU's `C`. The CPU compressor is `IspcCompressor`, so a tile a GPU hands back is ISPC's bytes. `EncoderBackend::Scheduled { mode, gpus, note }` holds one `GpuUnitInfo { adapter, warning, health }` per GPU started and, when `auto` encodes on the CPU alone, why; `gpu_workers` holds the workers, which the service stops at shutdown
 
-The dashboard's Status pane reads the `EncoderBackend` through `ServiceOrchestrator::encoder_backend()`, each GPU's health inside it every tick, and the Compute pane reads `ServiceOrchestrator::compute_snapshot()` (a `ComputeSnapshot`). No task, executor or job code knows the backend: the build task encodes through the encode port on `DdsEncoder`.
+The dashboard's Status pane reads the `EncoderBackend` through `ServiceOrchestrator::encoder_backend()`, each GPU's health inside it every tick, and the Compute pane reads `ServiceOrchestrator::compute_snapshot()` (a `ComputeSnapshot`). The Compute pane's GPU names come from `system::pane_names`, made once in `Scheduler::new` (`with_adapters`, against every real adapter of the machine), and the Status pane's Encoding line reads the same names from the snapshot. No task, executor or job code knows the backend: the build task encodes through the encode port on `DdsEncoder`.
 
 ## Key Files
 

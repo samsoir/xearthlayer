@@ -1022,6 +1022,22 @@ lane is gated by demand. The executor sees only a boolean and knows nothing abou
 FUSE. The gate's sender must outlive the executor, because a sender dropped
 while paused leaves the gate paused for good.
 
+**Admission rate.** `ExecutorConfig::admission_rate` (#475) is an optional
+`watch::Receiver<Option<f64>>`, tile jobs a second, set by a prefetch
+governor's driver through `AdmissionControl` (`executor/admission_rate.rs`).
+While it reads `Some`, a job of the tile-generation group
+(`TILE_GENERATION_GROUP`, from `Job::concurrency_group()`) is admitted only
+with a token from a `TokenBucket` refilled at that rate; other jobs (cache GC)
+pass. The bucket holds at most one second of the rate (at least one token),
+starts with none when a rate is set from open, so a cut takes hold at once, and
+treats a rate that is not a positive, finite number as open. The executor wakes
+on a rate change and when the next token is due, with no polling.
+`AdmissionControl` sends only a change, and reads `JobCounts::admitted_tiles`,
+the tile jobs the executor has admitted, which is the governor's measure of
+the rate prefetch runs at. The prefetch lane has one; the demand lane has none,
+so demand is never limited. See
+[Adaptive Prefetch Design](adaptive-prefetch-design.md#frame-rate-governor-475).
+
 **Demand count.** `DemandTracker` (`executor/demand.rs`) counts demand jobs in
 flight. The demand lane takes a `DemandGuard` for each job and the guard is
 released on every exit (success, failure, cancellation by the FUSE timeout, a

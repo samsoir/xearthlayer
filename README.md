@@ -130,7 +130,7 @@ XEarthLayer reduces scenery loading stutters by prefetching tiles ahead of your 
 
 ### How It Works
 
-A prefetch box moves with your aircraft and queues the scenery inside it before X-Plane asks for it. On the ground the box is centred on you (GS < 40kt); in cruise it grows with ground speed and shifts ahead in your direction of travel. Prefetch pauses during takeoff and ramps back up once you are climbing, and it yields whenever XEarthLayer or X-Plane is busy.
+A prefetch box moves with your aircraft and queues the scenery inside it before X-Plane asks for it. On the ground the box is centred on you (GS < 40kt); in cruise it grows with ground speed and shifts ahead in your direction of travel. Prefetch pauses during takeoff and ramps back up once you are climbing, and it yields whenever XEarthLayer or X-Plane is busy. When X-Plane drops below 30 fps, prefetch slows down until the frame rate recovers; the tiles X-Plane is waiting for are never slowed.
 
 ### Switching Prefetch Off
 
@@ -167,6 +167,7 @@ xearthlayer setup                     # Interactive setup wizard (recommended fo
 xearthlayer init                      # Create config file with defaults
 xearthlayer config list               # View all settings
 xearthlayer config set <key> <value>  # Change a setting
+xearthlayer config gpu                # Choose X-Plane's GPU and XEarthLayer's
 
 # Package Management
 xearthlayer packages                  # Package Manager TUI

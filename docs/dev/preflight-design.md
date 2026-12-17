@@ -140,6 +140,8 @@ pub struct BootstrapContext {
     custom_scenery_path: Option<PathBuf>,
     gpu_inventory: Option<GpuInventory>,
     gpu_plan: Option<UnitPlan>,
+    prefetch_flags: (bool, bool),
+    governor: Option<GovernorChoice>,
     // and the X-World Pro detection, the order answer, the startup warnings
 }
 ```
@@ -147,6 +149,11 @@ pub struct BootstrapContext {
 `compressor()` is the session's compressor: `run --compressor` first, then
 `texture.compressor`. The GPU checks and `run` both read it, so the flag cannot
 select an encoder that preflight did not prepare.
+
+`prefetch_off()` says why prefetch does not run this session (`--no-prefetch`,
+`--no-cache`, then `prefetch.enabled`), which `run` and the `prefetch-governor`
+check both read; `governor()` is a choice, never a governor: the orchestrator
+builds it.
 
 A concrete struct with accessors, not a type-keyed store. That choice is
 deliberate: a concrete struct states the pipeline's whole contract in one
@@ -296,8 +303,9 @@ constraints described above.
 | 12 | `macfuse-available` | Requires macFUSE, macOS only |
 | 13 | `mount-volume-ownership` | Refuses a Custom Scenery drive that ignores ownership, where fskitd cannot mount; macOS only (#369) |
 | 14 | `no-running-instance` | Refuses a second concurrent instance |
-| 15 | `gpu-detect` | Enumerates the GPU adapters once and contributes them (`GpuInventory`); `run` when the session's compressor is `gpu` or `auto` (on macOS only `gpu`), `setup` except on macOS, and `diagnostics` (#475) |
+| 15 | `gpu-detect` | Enumerates the GPU adapters once and contributes them (`GpuInventory`); `run` when the session's compressor is `gpu` or `auto` (on macOS only `gpu`), `setup` and `config gpu` except on macOS, and `diagnostics` (#475) |
 | 16 | `gpu-selection` | `run` with `gpu` or `auto`: plans X-Plane's GPU and the GPUs XEarthLayer encodes on (`UnitPlan`), contributes it and logs the startup line; stops the run on what cannot run, warns on the rest (#475, #487) |
+| 17 | `prefetch-governor` | `run` while prefetch runs: chooses the prefetch governor (`GovernorChoice::FrameRate`) and contributes it; never warns, a frame rate not yet arrived being the governor's normal state (#475) |
 
 Two positions are themselves load-bearing.
 
@@ -310,11 +318,12 @@ happened during development and was caught only by diffing against a binary
 built from the previous commit.
 
 **`no-running-instance` follows every check of the installation, and only the
-GPU checks follow it.** The lock is claimed only for a run whose installation is
-ready. The GPU checks come after it so that a second instance is refused before
-it waits for an enumeration (which can take 30 seconds on a host with several
-GPUs); a run they stop leaves its lock, as every run does, and the next start
-clears it as stale.
+GPU checks and the governor's choice follow it.** The lock is claimed only for a
+run whose installation is ready. The GPU checks come after it so that a second
+instance is refused before it waits for an enumeration (which can take 30
+seconds on a host with several GPUs); a run they stop leaves its lock, as every
+run does, and the next start clears it as stale. The governor's choice comes
+last: it waits for nothing and matters only to a run that goes ahead.
 
 ### X-World Pro checks (#213)
 
@@ -362,12 +371,16 @@ behind them are in `xearthlayer::system` (`GpuInventory`, `plan_gpus`,
 wgpu enumerates), so no test enumerates. `inspect` never enumerates;
 `remediate` does, once, and contributes the `GpuInventory`. Because `setup`
 (not on macOS) and `diagnostics` enumerate in preflight, the spinner shows
-before the wizard's banner, even if the user then cancels.
+before the wizard's banner, even if the user then cancels. `gpu-detect` also
+applies to `xearthlayer config gpu` (not on macOS), whose questions read the
+inventory; `config gpu` refuses a running `run` after it, and checks again
+just before it saves.
 
 `gpu-selection` plans in `inspect` to judge the settings (the policy is pure).
-Under `gpu` it refuses, with a hint (`Unsatisfied`, not remediable), an entry
-of `gpu.devices` that matches no adapter or no GPU at all; under either
-compressor it refuses two entries that resolve to one adapter. Otherwise it is
+Under `gpu` it refuses (`Unsatisfied`, not remediable) an entry of
+`gpu.devices` that matches no adapter or no GPU at all; under either
+compressor it refuses two entries that resolve to one adapter. A refusal's
+hint names `xearthlayer config gpu` (`SELECTION_HINT`). Otherwise it is
 `Unsatisfied`, remediable, until the plan is contributed; `remediate`
 contributes it and logs the startup line at info, naming X-Plane's GPU and the
 GPUs XEarthLayer encodes on. Once contributed, everything the plan warns about
@@ -387,6 +400,22 @@ and `auto` warns and leaves that GPU out. The start trial is a measurement
 after the mount, not a check. A run that `gpu-selection` refuses leaves its
 instance lock like any finished run, cleared as stale (by its PID) on the next
 start.
+
+### Prefetch governor check (#475)
+
+The check lives in `xearthlayer-cli/src/preflight/governor.rs`, the governors
+in `xearthlayer::prefetch::governor`. `applies` reads `prefetch_off()`, so
+`--no-prefetch`, `--no-cache` and `prefetch.enabled = false` all skip it, and
+it applies to a `run` whose configuration is not yet loaded so that `inspect`
+can name it. `inspect` names a missing configuration (not remediable), else is
+`Unsatisfied`, remediable, until a governor is chosen; `remediate` contributes
+`GovernorChoice::FrameRate`. `run` passes the choice in
+`OrchestratorConfig::governor` (`apply_session`), and
+`ServiceOrchestrator::start_prefetch` builds the governor and its driver only
+when prefetch starts. A frame rate that has not arrived (X-Plane not started,
+the Web API off) is the governor's waiting state, so the check never warns.
+The design is in
+[Compute Scheduling](compute-scheduling-design.md#frame-rate-governor-extension-decided-2026-12-16).
 
 ### Execution
 
