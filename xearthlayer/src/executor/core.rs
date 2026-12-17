@@ -182,7 +182,12 @@ impl JobExecutor {
         loop {
             self.update_activity_timestamp();
             if self.admission_rate_changed() {
+                // Read here, the change is marked seen and its select arm
+                // will not fire: admit what the new rate allows now, or an
+                // open lane (no timer armed) would wait for an unrelated
+                // event.
                 self.refresh_admission_rate();
+                self.start_waiting_jobs().await;
             }
             let token_due = self.admission_token_due();
 
@@ -570,6 +575,36 @@ mod tests {
         }
         assert_eq!(counts.admitted_tiles(), 1, "one second's worth at most");
         assert_eq!(counts.waiting(), 2);
+
+        shutdown.cancel();
+        let _ = run.await;
+    }
+
+    /// A rate change read at the top of the loop admits what it allows at
+    /// once. Here the change arrives with a submission: the biased select
+    /// takes the submission (a tile job, which queues behind the others and
+    /// wakes nothing), the tail admits nothing under the old rate, and the
+    /// next turn's top reads the open rate. Nothing else happens after: no
+    /// submission, completion, gate change or timer (the open bucket arms
+    /// none). Catches: a consumed change leaving the lane idle with tiles
+    /// waiting.
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_change_read_at_the_top_of_the_loop_admits_at_once() {
+        let (rate_tx, rate_rx) = tokio::sync::watch::channel(Some(0.001));
+        let (executor, submitter) = rated_executor(rate_rx);
+        let counts = executor.job_counts.clone();
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(executor.run(shutdown.clone()));
+
+        let _waiting: Vec<_> = (0..2).map(|i| submitter.submit(TileJob(i))).collect();
+        settle("the tiles wait for tokens", || counts.waiting() == 2).await;
+
+        // One turn: the submission and the open rate, before the executor
+        // runs again.
+        let _last = submitter.submit(TileJob(2));
+        rate_tx.send_replace(None);
+        settle("open: every tile admitted", || counts.admitted_tiles() == 3).await;
+        assert_eq!(counts.waiting(), 0);
 
         shutdown.cancel();
         let _ = run.await;
