@@ -181,6 +181,9 @@ impl JobExecutor {
 
         loop {
             self.update_activity_timestamp();
+            if self.admission_rate_changed() {
+                self.refresh_admission_rate();
+            }
             let token_due = self.admission_token_due();
 
             tokio::select! {
@@ -281,8 +284,8 @@ impl JobCounts {
         self.running.load(Ordering::Relaxed)
     }
 
-    /// Jobs held before admission, by a full concurrency group or a paused
-    /// admission gate.
+    /// Jobs held before admission, by a full concurrency group, a paused
+    /// admission gate or the admission rate.
     pub fn waiting(&self) -> usize {
         self.waiting.load(Ordering::Relaxed)
     }
@@ -489,6 +492,84 @@ mod tests {
         rate_tx.send_replace(None);
         settle("open: the rest at once", || counts.admitted_tiles() == 4).await;
         assert_eq!(counts.waiting(), 0);
+
+        shutdown.cancel();
+        let _ = run.await;
+    }
+
+    /// A token that comes due goes to the oldest waiting tile job, not to one
+    /// submitted in the same turn: the new job joins the queue behind it.
+    /// Catches: a submission taking the token ahead of the heap.
+    #[tokio::test(start_paused = true)]
+    async fn a_token_goes_to_the_oldest_waiting_tile_job() {
+        let (_rate_tx, rate_rx) = tokio::sync::watch::channel(Some(1.0));
+        let (executor, submitter) = rated_executor(rate_rx);
+        let counts = executor.job_counts.clone();
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(executor.run(shutdown.clone()));
+
+        let oldest = submitter.submit(TileJob(0));
+        settle("the first tile waits", || counts.waiting() == 1).await;
+        // Submitted with the token coming due: the executor's biased loop
+        // takes the submission before the timer.
+        let newest = submitter.submit(TileJob(1));
+        tokio::time::advance(std::time::Duration::from_millis(1000)).await;
+        settle("one token at 1 a second", || counts.admitted_tiles() == 1).await;
+        settle("the oldest runs", || {
+            oldest.status() == crate::executor::JobStatus::Succeeded
+        })
+        .await;
+        assert_ne!(newest.status(), crate::executor::JobStatus::Succeeded);
+        assert_eq!(counts.waiting(), 1, "the newest waits its turn");
+
+        shutdown.cancel();
+        let _ = run.await;
+    }
+
+    /// A paused gate holds tile jobs without taking a token, and a GC job
+    /// held with them starts when the gate opens while the tiles still wait
+    /// for the rate. Catches: the gate burning tokens, GC held by the rate
+    /// from the waiting heap.
+    #[tokio::test(start_paused = true)]
+    async fn a_paused_gate_burns_no_token_and_gc_passes_the_rate() {
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);
+        let (_rate_tx, rate_rx) = tokio::sync::watch::channel(Some(1.0));
+        let (executor, submitter) = JobExecutor::new(
+            ExecutorConfig {
+                job_concurrency_limits: crate::executor::JobConcurrencyLimits::empty()
+                    .with_group(crate::executor::TILE_GENERATION_GROUP, 16),
+                ..ExecutorConfig::default()
+            }
+            .with_admission_gate(gate_rx)
+            .with_admission_rate(rate_rx),
+        );
+        let counts = executor.job_counts.clone();
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(executor.run(shutdown.clone()));
+
+        let _tiles: Vec<_> = (0..3).map(|i| submitter.submit(TileJob(i))).collect();
+        let gc = submitter.submit(GcJob);
+        settle("all held by the gate", || counts.waiting() == 4).await;
+        tokio::time::advance(std::time::Duration::from_millis(5000)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(counts.admitted_tiles(), 0, "the gate holds tiles");
+
+        gate_tx.send_replace(false);
+        settle("the GC job runs", || {
+            gc.status() == crate::executor::JobStatus::Succeeded
+        })
+        .await;
+        settle("the token kept while paused admits one", || {
+            counts.admitted_tiles() == 1
+        })
+        .await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(counts.admitted_tiles(), 1, "one second's worth at most");
+        assert_eq!(counts.waiting(), 2);
 
         shutdown.cancel();
         let _ = run.await;

@@ -31,6 +31,12 @@ pub fn observation(at: Instant, sim: &SimState, connected: bool, admitted: u64) 
     Observation::new(at, admitted).with_frame_rate(sim.frame_rate, trusted)
 }
 
+/// `status` as the `Prefetch sample` reads it: its state word and its
+/// limit, 0 while open.
+fn report(metrics: &MetricsClient, status: &GovernorStatus) {
+    metrics.prefetch_governor(status.sample_state(), status.limit.unwrap_or(0.0));
+}
+
 /// A governor's name and status now, as the dashboard reads them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GovernorReading {
@@ -94,9 +100,12 @@ impl GovernorDriver {
         (driver, view)
     }
 
-    /// Reports each change of state and limit to the metrics, for the 60 s
-    /// `Prefetch sample`.
+    /// Reports the state and limit to the metrics, for the 60 s `Prefetch
+    /// sample`: the status now, at once, so a governor that never changes
+    /// from its first status is still heard (`none` means no governor),
+    /// then each change.
     pub fn with_metrics(mut self, metrics: MetricsClient) -> Self {
+        report(&metrics, &self.status.borrow());
         self.metrics = Some(metrics);
         self
     }
@@ -125,7 +134,7 @@ impl GovernorDriver {
             changed
         });
         if let (true, Some(metrics)) = (changed, &self.metrics) {
-            metrics.prefetch_governor(status.sample_state(), status.limit.unwrap_or(0.0));
+            report(metrics, &status);
         }
         limit
     }
@@ -334,6 +343,35 @@ mod tests {
         assert_eq!(shown.lock().unwrap().last().unwrap().admitted, 3);
         shutdown.cancel();
         let _ = run.await;
+    }
+
+    /// The 60 s sample hears from the governor from the start, not only on a
+    /// change: a governor that keeps its first status (X-Plane never
+    /// connected) still reports, so `governor=none` means no governor.
+    /// Then each change is reported, and a tick with no change is not.
+    #[test]
+    fn the_metrics_hear_the_first_status_then_each_change() {
+        use crate::metrics::{MetricEvent, MetricsClient};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (rate_tx, _rate_rx) = tokio::sync::watch::channel(None);
+        let admission = AdmissionControl::new(rate_tx, JobCounts::default());
+        let (governor, (_shown, answer)) = scripted(Limit::Open);
+        let (driver, _view) =
+            GovernorDriver::new(governor, shared_sim_state(), Box::new(|| true), admission);
+        let mut driver = driver.with_metrics(MetricsClient::new(tx));
+        let mut reported = || match rx.try_recv() {
+            Ok(MetricEvent::PrefetchGovernor { state, limit }) => Some((state, limit)),
+            Ok(other) => panic!("unexpected {other:?}"),
+            Err(_) => None,
+        };
+        assert_eq!(reported(), Some(("open", 0.0)), "the first status");
+        let t0 = Instant::now();
+        driver.tick(t0);
+        assert_eq!(reported(), None, "no change, no report");
+        *answer.lock().unwrap() = Limit::TilesPerSecond(12.0);
+        driver.tick(t0 + DRIVER_PERIOD);
+        assert_eq!(reported(), Some(("limiting", 12.0)), "a change");
+        assert_eq!(reported(), None);
     }
 
     /// The driver ticks every half second until shut down, and leaves the

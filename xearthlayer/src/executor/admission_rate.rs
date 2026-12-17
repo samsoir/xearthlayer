@@ -31,6 +31,11 @@ pub struct TokenBucket {
 }
 
 impl TokenBucket {
+    /// The longest a bucket says to wait for a token: a tiny positive rate
+    /// would otherwise ask for more than a `Duration` holds, and a panic in
+    /// the executor's loop. Waking after it finds no token and waits again.
+    pub const MAX_WAIT: Duration = Duration::from_secs(3600);
+
     /// At `rate` from `now`, with no token yet; `None` admits everything.
     pub fn new(rate: Option<f64>, now: Instant) -> Self {
         Self {
@@ -83,13 +88,16 @@ impl TokenBucket {
         }
     }
 
-    /// How long from `now` until a token is there; `None` when one is, or
-    /// there is no rate.
+    /// How long from `now` until a token is there, at most
+    /// [`Self::MAX_WAIT`]; `None` when one is, or there is no rate.
     pub fn wait(&self, now: Instant) -> Option<Duration> {
         let rate = self.rate?;
         let earned = now.saturating_duration_since(self.at).as_secs_f64() * rate;
         let missing = 1.0 - (self.tokens + earned);
-        (missing > EPSILON).then(|| Duration::from_secs_f64(missing / rate))
+        (missing > EPSILON).then(|| {
+            Duration::try_from_secs_f64(missing / rate)
+                .map_or(Self::MAX_WAIT, |wait| wait.min(Self::MAX_WAIT))
+        })
     }
 
     /// The rate, tokens a second; `None` when it admits everything.
@@ -205,6 +213,20 @@ mod tests {
             let mut bucket = TokenBucket::new(Some(rate), t0);
             assert!(bucket.try_take(t0), "{rate}");
         }
+    }
+
+    /// A tiny positive rate is a long wait, never a panic in the executor's
+    /// loop: the wait is capped at [`TokenBucket::MAX_WAIT`].
+    #[test]
+    fn a_tiny_rate_waits_at_most_the_cap() {
+        let t0 = Instant::now();
+        for rate in [1e-20, 1e-300, f64::MIN_POSITIVE, 1e-6] {
+            let mut bucket = TokenBucket::new(Some(rate), t0);
+            assert!(!bucket.try_take(t0), "{rate}");
+            assert_eq!(bucket.wait(t0), Some(TokenBucket::MAX_WAIT), "{rate}");
+        }
+        let bucket = TokenBucket::new(Some(1.0), t0);
+        assert_eq!(bucket.wait(t0), Some(ms(1000)), "under the cap: exact");
     }
 
     /// Only a change is sent: the executor is woken by a new rate, not by

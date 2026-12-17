@@ -35,25 +35,49 @@ impl JobExecutor {
             || self.admission_bucket.try_take(tokio::time::Instant::now())
     }
 
+    /// Whether a tile job waits in the heap: for a token, a group permit or
+    /// the gate.
+    fn tile_job_waiting(&self) -> bool {
+        self.waiting_for_permit
+            .iter()
+            .any(|w| rate_limited(w.submitted.job.as_ref()))
+    }
+
+    /// Whether a new tile job must queue behind the tile jobs already
+    /// waiting (#475): under a rate, a token that comes due goes to the
+    /// oldest, not to a job submitted in the same turn. Without a rate the
+    /// submission path is as before.
+    fn queues_behind_waiting_tiles(&self, submitted: &SubmittedJob) -> bool {
+        self.admission_bucket.rate().is_some()
+            && rate_limited(submitted.job.as_ref())
+            && self.tile_job_waiting()
+    }
+
     /// How long until a token is due for a tile job waiting for one; `None`
     /// when none waits, or a token is there.
     pub(crate) fn admission_token_due(&self) -> Option<Duration> {
-        let waiting = self
-            .waiting_for_permit
-            .iter()
-            .any(|w| rate_limited(w.submitted.job.as_ref()));
-        waiting
+        self.tile_job_waiting()
             .then(|| self.admission_bucket.wait(tokio::time::Instant::now()))
             .flatten()
     }
 
-    /// Reads the admission rate after it changed.
+    /// Whether the admission rate has changed since it was last read: an
+    /// atomic load, checked at the top of every loop so a new rate is not
+    /// left behind a burst of submissions by the biased select.
+    pub(crate) fn admission_rate_changed(&self) -> bool {
+        self.config
+            .admission_rate
+            .as_ref()
+            .is_some_and(|rate| rate.has_changed().unwrap_or(false))
+    }
+
+    /// Reads the admission rate after it changed, marking it seen.
     pub(crate) fn refresh_admission_rate(&mut self) {
         let rate = self
             .config
             .admission_rate
-            .as_ref()
-            .and_then(|rate| *rate.borrow());
+            .as_mut()
+            .and_then(|rate| *rate.borrow_and_update());
         self.admission_bucket
             .set_rate(rate, tokio::time::Instant::now());
     }
@@ -88,8 +112,9 @@ impl JobExecutor {
         });
 
         // A paused gate holds every job, grouped or not, in the waiting heap;
-        // start_waiting_jobs admits it once the gate clears.
-        if self.admission_paused() {
+        // start_waiting_jobs admits it once the gate clears. Under a rate a
+        // tile job queues there behind the tile jobs already waiting (#475).
+        if self.admission_paused() || self.queues_behind_waiting_tiles(&submitted) {
             let seq = self.waiting_sequence;
             self.waiting_sequence += 1;
             self.waiting_for_permit.push(WaitingJob {
@@ -456,6 +481,18 @@ impl JobExecutor {
                 self.start_job_with_permit(waiting.submitted, None).await;
                 continue;
             };
+
+            // Out of tokens, a tile job is set aside before its group permit
+            // is taken, so a pass with none acquires and drops no permit.
+            if rate_limited(waiting.submitted.job.as_ref())
+                && self
+                    .admission_bucket
+                    .wait(tokio::time::Instant::now())
+                    .is_some()
+            {
+                blocked.push(waiting);
+                continue;
+            }
 
             match self.config.job_concurrency_limits.try_acquire(&group) {
                 Some(permit) => {
