@@ -16,6 +16,8 @@
 //! │ TILE REQUESTS   │   QUEUE (3/12)   │  TILE PROCESSING   │
 //! │ Latency: p50 │ p95 │ max │ cached │ timeouts            │
 //! ├─────────────────────────────────────────────────────────┤
+//! │ Compute (units + 2 lines) - CPU and GPU lines           │
+//! ├─────────────────────────────────────────────────────────┤
 //! │ Input/Output (8 lines) - 2-column                       │
 //! │ NETWORK              │ DISK                             │
 //! ├─────────────────────────────────────────────────────────┤
@@ -44,9 +46,10 @@ use super::state::{PrefetchLaneConfig, PrewarmProgress};
 use super::utils::format_duration;
 use crate::ui::symbols::SymbolSet;
 use crate::ui::widgets::{
-    AircraftPositionWidget, CacheConfig, CacheWidgetCompact, DiskHistory, FeatureStatus,
-    FeatureStatusWidget, FuseLatencyWidget, InputOutputWidget, LaneHistory, LaneView,
-    NetworkHistory, PrefetchSystemWidget, SceneryHistory, ScenerySystemWidget,
+    AircraftPositionWidget, CacheConfig, CacheWidgetCompact, ComputeHistory, ComputeWidget,
+    DiskHistory, FeatureStatus, FeatureStatusWidget, FuseLatencyWidget, InputOutputWidget,
+    LaneHistory, LaneView, NetworkHistory, PrefetchSystemWidget, SceneryHistory,
+    ScenerySystemWidget,
 };
 use xearthlayer::aircraft_position::AircraftPositionStatus;
 
@@ -79,17 +82,19 @@ pub fn render_ui(
     feature_status: Option<&FeatureStatus>,
     symbols: SymbolSet,
     frame_rate: Option<u16>,
+    compute: &ComputeHistory,
 ) {
     let size = frame.area();
 
     // Build constraints dynamically — add a 1-line footer when an update is available
     let mut constraints = vec![
-        Constraint::Length(3), // Header
+        Constraint::Length(3),                        // Header
         Constraint::Length(5), // Aircraft Position (3 content lines + border + padding)
         Constraint::Length(4), // Prefetch System (2 content lines + border + padding)
         Constraint::Length(9), // Scenery System (3 columns + latency row + border + padding)
-        Constraint::Length(8), // Input/Output (2-column)
-        Constraint::Length(4), // Caches (2 content lines + border + padding)
+        Constraint::Length(compute.line_count() + 2), // Compute: a line per unit, border and padding
+        Constraint::Length(8),                        // Input/Output (2-column)
+        Constraint::Length(4),                        // Caches (2 content lines + border + padding)
         // Status: its lines, plus padding above and below and the borders
         Constraint::Length(feature_status.map_or(4, FeatureStatus::line_count) + 4),
     ];
@@ -118,6 +123,7 @@ pub fn render_ui(
         snapshot,
         prefetch_lane.group,
         lane_history,
+        compute.throttled_by(),
     );
 
     // 4. Scenery System (3-column: REQUESTS | QUEUE | PROCESSING, then latency)
@@ -139,7 +145,18 @@ pub fn render_ui(
         scenery_inner,
     );
 
-    // 5. Input/Output (replaces Network + Chunk Tasks)
+    // 5. Compute (#475): a line per unit, between the tiles and the I/O
+    let compute_block = Block::default()
+        .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(Span::styled(" Compute ", Style::default().fg(Color::Blue)));
+    frame.render_widget(compute_block, chunks[4]);
+    frame.render_widget(
+        ComputeWidget::new(compute).with_symbols(symbols),
+        inner_rect(chunks[4], 1, 1),
+    );
+
+    // 6. Input/Output (replaces Network + Chunk Tasks)
     let io_block = Block::default()
         .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
         .border_style(Style::default().fg(Color::DarkGray))
@@ -147,44 +164,44 @@ pub fn render_ui(
             " Input / Output ",
             Style::default().fg(Color::Blue),
         ));
-    frame.render_widget(io_block, chunks[4]);
-    let io_inner = inner_rect(chunks[4], 1, 1);
+    frame.render_widget(io_block, chunks[5]);
+    let io_inner = inner_rect(chunks[5], 1, 1);
     frame.render_widget(
         InputOutputWidget::new(snapshot, network_history, provider_name)
             .with_disk_history(disk_history),
         io_inner,
     );
 
-    // 6. Caches (compact format)
+    // 7. Caches (compact format)
     let cache_block = Block::default()
         .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
         .border_style(Style::default().fg(Color::DarkGray))
         .title(Span::styled(" Caches ", Style::default().fg(Color::Blue)));
-    frame.render_widget(cache_block, chunks[5]);
-    let cache_inner = inner_rect(chunks[5], 1, 1);
+    frame.render_widget(cache_block, chunks[6]);
+    let cache_inner = inner_rect(chunks[6], 1, 1);
     frame.render_widget(
         CacheWidgetCompact::new(snapshot).with_config(cache_config.clone()),
         cache_inner,
     );
 
-    // 7. Status (key features' state; closes the dashboard's frame)
+    // 8. Status (key features' state; closes the dashboard's frame)
     let status_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::DarkGray))
         .title(Span::styled(" Status ", Style::default().fg(Color::Blue)));
-    frame.render_widget(status_block, chunks[6]);
+    frame.render_widget(status_block, chunks[7]);
     if let Some(status) = feature_status {
         frame.render_widget(
             FeatureStatusWidget::new(status)
                 .with_symbols(symbols)
                 .with_frame_rate(frame_rate),
-            inner_rect(chunks[6], 1, 2),
+            inner_rect(chunks[7], 1, 2),
         );
     }
 
-    // 8. Update available footer (conditional)
+    // 9. Update available footer (conditional)
     if let Some(info) = update_info {
-        render_update_footer(frame, chunks[7], info);
+        render_update_footer(frame, chunks[8], info);
     }
 
     // Quit confirmation overlay (if active)
@@ -225,6 +242,7 @@ fn render_prefetch_system(
     telemetry: &TelemetrySnapshot,
     lane_group: usize,
     lane_history: &LaneHistory,
+    throttled_by: Option<&'static str>,
 ) {
     let block = Block::default()
         .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
@@ -237,13 +255,15 @@ fn render_prefetch_system(
     frame.render_widget(block, area);
     let inner = inner_rect(area, 1, 1);
 
-    // The pause and the lane's occupancy are published by the metrics side;
-    // the coordinator cannot see either.
+    // The pause and the lane's occupancy are published by the metrics side,
+    // the governor's limit by the governor (#475); the coordinator sees none
+    // of them.
     let lane_busy = prefetch.state_inputs.lane_busy
         || telemetry.prefetch_lane_running > 0
         || telemetry.prefetch_lane_queued > 0;
     let state = resolve_state(StateInputs {
         demand_paused: telemetry.prefetch_paused,
+        throttled_by: throttled_by.or(prefetch.state_inputs.throttled_by),
         lane_busy,
         ..prefetch.state_inputs
     });
@@ -555,5 +575,228 @@ mod tests {
         };
         let lane = lane_view(&telemetry, 70);
         assert_eq!((lane.running, lane.group, lane.queued), (28, 70, 1_904));
+    }
+
+    /// The screen's text, one string per row, for a Compute pane of
+    /// `gpus` GPU lines (the CPU's is always there).
+    fn screen(
+        gpus: usize,
+        governor: Option<xearthlayer::prefetch::governor::GovernorReading>,
+    ) -> Vec<String> {
+        use ratatui::{backend::TestBackend, Terminal};
+        use std::time::Instant;
+        use xearthlayer::dds::compute::{
+            ComputeSnapshot, CpuUnitSnapshot, GpuUnitSnapshot, GpuUnitState,
+        };
+
+        // Names as the scheduler makes them, as wide as the name column
+        // gets (`RTX 4090 01:00.0`, 16), so every line is drawn at its
+        // widest (#475, Ruling 42).
+        let functions: Vec<xearthlayer::system::GpuAdapter> = (0..3)
+            .map(|f| xearthlayer::system::GpuAdapter {
+                name: "NVIDIA GeForce RTX 4090".to_string(),
+                kind: xearthlayer::system::GpuKind::Discrete,
+                backend: "vulkan".to_string(),
+                pci_bus: format!("0000:01:00.{f}"),
+            })
+            .collect();
+        let names = xearthlayer::system::pane_names(
+            &functions,
+            &functions,
+            xearthlayer::system::PANE_NAME_CHARS,
+        );
+        assert!(names.iter().all(|n| n.chars().count() == 16), "{names:?}");
+        let gpu = |i: usize| GpuUnitSnapshot {
+            name: names[i].clone(),
+            state: GpuUnitState::Ready,
+            busy: Duration::ZERO,
+            tile_time: [Duration::ZERO; 2],
+            encoded: [0, 0],
+            // Two digits, a channel's capacity: the widest `wait` a line
+            // draws (#475).
+            waiting: 32,
+            latency: None,
+            period: None,
+        };
+        let mut compute = ComputeHistory::new();
+        compute.record(
+            ComputeSnapshot {
+                cpu: CpuUnitSnapshot {
+                    threads: 8,
+                    in_use: [0, 0],
+                    capacity: 10,
+                    encoded: [0, 0],
+                    compress: None,
+                },
+                gpus: (0..gpus).map(gpu).collect(),
+            },
+            Instant::now(),
+        );
+        compute.set_governor(governor);
+        let mut terminal = Terminal::new(TestBackend::new(110, 70)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_ui(
+                    frame,
+                    &TelemetrySnapshot::default(),
+                    &NetworkHistory::new(12),
+                    &SceneryHistory::new(12),
+                    &DiskHistory::new(12),
+                    &LaneHistory::new(),
+                    "bing",
+                    Duration::ZERO,
+                    &CacheConfig::default(),
+                    &PrefetchStatusSnapshot::default(),
+                    &AircraftPositionStatus::default(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    PrefetchLaneConfig {
+                        group: 1,
+                        generation_timeout: Duration::from_secs(10),
+                    },
+                    None,
+                    SymbolSet::Plain,
+                    None,
+                    &compute,
+                );
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn row_of(rows: &[String], title: &str) -> usize {
+        rows.iter()
+            .position(|r| r.contains(title))
+            .unwrap_or_else(|| panic!("no {title} row"))
+    }
+
+    /// The pane sits between Scenery System and Input / Output, its height
+    /// the units' lines plus two; the panes above it do not move.
+    #[test]
+    fn the_compute_pane_is_its_units_plus_two_lines_between_scenery_and_io() {
+        for gpus in 0..3 {
+            let rows = screen(gpus, None);
+            let (scenery, compute, io) = (
+                row_of(&rows, "Scenery System"),
+                row_of(&rows, " Compute "),
+                row_of(&rows, "Input / Output"),
+            );
+            assert!(scenery < compute, "{gpus} gpus");
+            assert_eq!(io - compute, gpus + 1 + 2, "{gpus} gpus");
+            assert_eq!(compute - scenery, 9, "Scenery System keeps its height");
+            assert_eq!(scenery, 3 + 5 + 4, "panes above are unmoved");
+            assert!(rows[compute + 1].contains("CPU"), "{}", rows[compute + 1]);
+        }
+    }
+
+    /// With a governor and the CPU alone, the pane grows to the column's two
+    /// lines; the panes above stay put (#475).
+    #[test]
+    fn a_governor_makes_the_compute_pane_two_lines_tall() {
+        use xearthlayer::prefetch::governor::{GovernorReading, GovernorStatus};
+        let rows = screen(
+            0,
+            Some(GovernorReading {
+                name: "frame rate",
+                status: GovernorStatus::waiting(),
+            }),
+        );
+        let (scenery, compute, io) = (
+            row_of(&rows, "Scenery System"),
+            row_of(&rows, " Compute "),
+            row_of(&rows, "Input / Output"),
+        );
+        assert_eq!(io - compute, 2 + 2);
+        assert_eq!(compute - scenery, 9);
+        assert!(
+            rows[compute + 1].contains("Governor  frame rate"),
+            "{}",
+            rows[compute + 1]
+        );
+    }
+
+    /// While the governor limits prefetch the Prefetch line reads
+    /// `Throttled (frame rate)`; waiting, it does not (#475).
+    #[test]
+    fn a_limiting_governor_throttles_the_prefetch_line() {
+        use xearthlayer::prefetch::governor::{GovernorLight, GovernorReading, GovernorStatus};
+        let limiting = GovernorReading {
+            name: "frame rate",
+            status: GovernorStatus {
+                light: GovernorLight::Yellow,
+                active: true,
+                limit: Some(20.0),
+                share: Some(0.25),
+                note: None,
+            },
+        };
+        let rows = screen(0, Some(limiting));
+        let prefetch = row_of(&rows, "Prefetch:");
+        assert!(
+            rows[prefetch].contains("Throttled (frame rate)"),
+            "{}",
+            rows[prefetch]
+        );
+        let waiting = GovernorReading {
+            name: "frame rate",
+            status: GovernorStatus::waiting(),
+        };
+        let rows = screen(0, Some(waiting));
+        assert!(!rows[row_of(&rows, "Prefetch:")].contains("Throttled"));
+    }
+
+    /// At 110 columns the governor column leaves every unit line whole,
+    /// a two-digit `wait N` included, with a space before the governor's
+    /// light, with three GPUs whose names fill the widest name column and a
+    /// governor at its maximum (#475, Ruling 42).
+    #[test]
+    fn at_110_columns_the_governor_column_leaves_the_unit_lines_whole() {
+        use xearthlayer::prefetch::governor::{GovernorLight, GovernorReading, GovernorStatus};
+        let at_maximum = GovernorReading {
+            name: "frame rate",
+            status: GovernorStatus {
+                light: GovernorLight::Red,
+                active: true,
+                limit: Some(8.0),
+                share: Some(0.10),
+                note: None,
+            },
+        };
+        let rows = screen(3, Some(at_maximum));
+        let compute = row_of(&rows, " Compute ");
+        // The governor's light opens its column: the units' area is the
+        // pane's inside (from column 1, 108 wide) less 25 columns.
+        let light = rows[compute + 1]
+            .chars()
+            .position(|c| c == '●')
+            .expect("the governor's light");
+        assert_eq!(light, 1 + 108 - 25, "{}", rows[compute + 1]);
+        for (i, row) in rows[compute + 1..=compute + 4].iter().enumerate() {
+            let units: String = row.chars().skip(1).take(light - 1).collect();
+            let wait = if i == 0 { "wait 0" } else { "wait 32" };
+            assert!(units.trim_end().ends_with(wait), "{row}");
+            assert_eq!(row.chars().nth(light - 1), Some(' '), "a gap: {row}");
+        }
+        assert!(
+            rows[compute + 1].contains("Governor  frame rate"),
+            "{}",
+            rows[compute + 1]
+        );
+        assert!(
+            rows[compute + 2].contains("active, limiting 10%"),
+            "{}",
+            rows[compute + 2]
+        );
     }
 }

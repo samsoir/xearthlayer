@@ -75,6 +75,10 @@ pub struct ServiceOrchestrator {
 
     /// Configuration (retained for accessors).
     pub(super) config: OrchestratorConfig,
+
+    /// The prefetch governor's status, read by the dashboard every tick
+    /// (#475); `None` when the session runs none.
+    pub(super) governor: Option<crate::prefetch::governor::GovernorView>,
 }
 
 impl ServiceOrchestrator {
@@ -154,6 +158,7 @@ impl ServiceOrchestrator {
             sim_state,
             cancellation,
             config,
+            governor: None,
         })
     }
 
@@ -591,11 +596,25 @@ impl ServiceOrchestrator {
         self.service().map(|s| s.encoder_backend().clone())
     }
 
+    /// The compute units now (#475), or `None` before the service starts:
+    /// the dashboard's Compute pane reads it every tick.
+    pub fn compute_snapshot(&self) -> Option<crate::dds::compute::ComputeSnapshot> {
+        self.service().map(XEarthLayerService::compute_snapshot)
+    }
+
     /// Which protocol the imagery hosts speak, or `None` when services are
     /// not initialized yet. A clone shares the state: the dashboard keeps
     /// one and reads it every tick.
     pub fn imagery_protocol(&self) -> Option<crate::provider::ProtocolReader> {
         self.service().map(|s| s.imagery_protocol().clone())
+    }
+
+    /// The prefetch governor's name and status now (#475), `None` when the
+    /// session runs none: the dashboard reads it every tick.
+    pub fn governor(&self) -> Option<crate::prefetch::governor::GovernorReading> {
+        self.governor
+            .as_ref()
+            .map(crate::prefetch::governor::GovernorView::read)
     }
 
     /// What night lighting is doing this session, decided when the ortho

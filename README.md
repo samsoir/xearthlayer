@@ -130,7 +130,7 @@ XEarthLayer reduces scenery loading stutters by prefetching tiles ahead of your 
 
 ### How It Works
 
-A prefetch box moves with your aircraft and queues the scenery inside it before X-Plane asks for it. On the ground the box is centred on you (GS < 40kt); in cruise it grows with ground speed and shifts ahead in your direction of travel. Prefetch pauses during takeoff and ramps back up once you are climbing, and it yields whenever XEarthLayer or X-Plane is busy.
+A prefetch box moves with your aircraft and queues the scenery inside it before X-Plane asks for it. On the ground the box is centred on you (GS < 40kt); in cruise it grows with ground speed and shifts ahead in your direction of travel. Prefetch pauses during takeoff and ramps back up once you are climbing, and it yields whenever XEarthLayer or X-Plane is busy. When X-Plane drops below 30 fps, prefetch slows down until the frame rate recovers; the tiles X-Plane is waiting for are never slowed.
 
 ### Switching Prefetch Off
 
@@ -167,6 +167,7 @@ xearthlayer setup                     # Interactive setup wizard (recommended fo
 xearthlayer init                      # Create config file with defaults
 xearthlayer config list               # View all settings
 xearthlayer config set <key> <value>  # Change a setting
+xearthlayer config gpu                # Choose X-Plane's GPU and XEarthLayer's
 
 # Package Management
 xearthlayer packages                  # Package Manager TUI
@@ -180,6 +181,7 @@ xearthlayer packages remove <region>  # Remove a package
 xearthlayer                           # Start streaming (defaults to 'run')
 xearthlayer run                       # Mount all packages with real-time dashboard
 xearthlayer run --airport KJFK        # Pre-warm cache around an airport
+xearthlayer run --compressor auto     # Encoder for this session (auto, ispc, gpu, software)
 
 # Cache Management
 xearthlayer cache stats               # View cache usage
@@ -201,7 +203,7 @@ Run `xearthlayer --help` for all options.
 - **Modern GPU** with 8GB VRAM or higher, 16GB+ recommended (for X-Plane rendering), 24GB+ for all sliders right flying
 - **Fast Internet connection** for streaming imagery, recommended 800Mbps downstream or better
 
-> **GPU Encoding:** XEarthLayer includes built-in GPU-accelerated DDS encoding via wgpu compute shaders. This works with any wgpu-compatible GPU and is separate from the X-Plane GPU requirement above. Select it at runtime via `texture.compressor = gpu` in your config.
+> **GPU Encoding:** XEarthLayer includes built-in GPU-accelerated DDS encoding via wgpu compute shaders. This works with any wgpu-compatible GPU and is separate from the X-Plane GPU requirement above. Select it at runtime via `texture.compressor = auto` in your config: each tile then goes to the CPU or to a GPU other than X-Plane's, whichever is expected to finish it first.
 
 XEarthLayer is not tested with X-Plane 11, but should work in principle. The scenery packages that are provided by this project are designed for X-Plane 12 only. XEarthLayer using regional scenery packages published for X-Plane 11 should work without issue, your mileage may vary.
 

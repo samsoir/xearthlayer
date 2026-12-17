@@ -221,11 +221,11 @@ disk cache and the chunk disk cache by `Arc`; writes are idempotent. Coalescing 
 per lane. The coordinator, the region state machine and the demand lane stay on
 the primary in every mode.
 
-**What the lanes share.** Besides the three caches, with the CPU backends
-(`software`, `ispc`) both lanes' job factories hold the same texture encoder, which
-is only shared code: each lane encodes on its own CPU pool. With
-`texture.compressor = gpu` the lanes share one GPU worker (`dds/gpu_channel.rs`)
-but not a queue (#421): each lane's factory has its own encoder on its own channel
+**What the lanes share.** Besides the three caches, each lane's job factory holds
+its own texture encoder on one compute scheduler (#475), which is only shared
+state: on the CPU each lane encodes on its own CPU pool. With
+`texture.compressor = gpu` or `auto` the lanes share each GPU unit's worker
+(`dds/gpu_channel.rs`) but not a queue (#421): each lane's factory has its own encoder on its own channel
 (`RuntimeBuilder::with_prefetch_encoder`), and the worker takes the demand channel
 first, the prefetch channel only when the demand channel is empty. Prefetch is not
 paused while demand jobs download, so the GPU keeps working for prefetch meanwhile;
@@ -1138,6 +1138,83 @@ means knowing which pressure caused a given cycle to yield:
 Backpressure, deferring prefetch cycle, tiles stored as pending
   load=85.0% executor_load=12.0% fuse_pressure=85.0% source=fuse tiles_planned=1425
 ```
+
+### Frame-Rate Governor (#475)
+
+Prefetch costs X-Plane frames whatever encodes its tiles: each one is
+downloaded, decoded and assembled on the CPU, and with a GPU its level 0 is
+copied to the GPU, which on an integrated GPU competes with X-Plane for memory
+bandwidth. With the admission gate open, prefetch has cost up to 10 fps with
+every tile on the integrated GPU. The backpressure above reacts to load on
+XEarthLayer; the governor reacts to the simulator's frame rate.
+
+**Interface** (`prefetch::governor`): a `PrefetchGovernor` (`name()`,
+`observe(&mut self, &Observation) -> Limit`, `status() -> GovernorStatus`)
+is shown an `Observation` every 500 ms (the time, X-Plane's frame rate and
+whether it is trusted, and the prefetch tiles admitted since the last one) and
+answers a `Limit`, `Open` or `TilesPerSecond`. Its `GovernorStatus` carries a
+traffic light (`GovernorLight`: grey, no signal to act on; green, active and
+open; yellow, limiting; red, limiting at its maximum), the limit and its share
+of the reference. The trait is object safe, so the session holds a
+`Box<dyn PrefetchGovernor>` built from a `GovernorChoice`.
+
+**`FrameRateGovernor`**, the one governor, with fixed constants and no
+settings:
+
+- Its reference is the session's high-water mark: the highest prefetch
+  admission rate over any full 10 s window (`REFERENCE_WINDOW`) measured while
+  open and trusted, kept for the session (a pause, a scene load or a reopen
+  does not forget it) and never falling. Before one full window has been
+  measured it does not cut, whatever the frame rate. Untrusted ticks clear the
+  measuring window, so a prewarm before X-Plane starts and the bursts of a
+  scene load do not set the mark.
+- Below 30 fps (`FRAME_RATE_THRESHOLD`) for 2 s (`CUT_AFTER`) it engages at
+  half the reference, then every 2 s while below halves the rate prefetch
+  actually ran at since the last change, never above the limit in force and
+  never below 10% of the reference (`FLOOR`).
+- At 30 fps or more, every 10 s (`RAISE_EVERY`) it raises the limit by 10% of
+  the reference (`RAISE_STEP`), and opens on reaching it.
+- An untrusted or missing frame rate opens it at once.
+
+**The driver** (`GovernorDriver`, every `DRIVER_PERIOD`, 500 ms) trusts the
+frame rate only while X-Plane's telemetry is connected
+(`TelemetryStatus::Connected`: the sim state keeps its last values after
+X-Plane goes away) and X-Plane is not paused, in replay or loading scenery. It
+sets the prefetch lane's admission rate through `AdmissionControl` and
+publishes the status. When the session ends it opens the lane.
+
+**Where the limit applies**: the prefetch executor admits a job of the
+tile-generation group only with a token from a bucket refilled at the limit
+(see [Job Executor Design](job-executor-design.md), "Admission rate"). Cache GC
+jobs pass. Demand is never limited: the demand lane has no rate. Prewarm
+(`run --airport`) goes through the prefetch lane, so it is governed like
+prefetch.
+
+**How it is chosen**: the `prefetch-governor` preflight check, for a `run`
+whose prefetch runs, contributes `GovernorChoice::FrameRate`;
+`ServiceOrchestrator::start_prefetch` builds the governor and its driver
+(`Prefetch governor started` at info). See
+[Preflight Checks](preflight-design.md#prefetch-governor-check-475).
+
+**Dashboard**: the Compute pane draws a governor column beside its unit lines,
+the light and `Governor  frame rate`, then a summary: `waiting for X-Plane`,
+`active, open` or `active, limiting 25%`. While the light is yellow or red the
+Prefetch line reads `Throttled (frame rate)`; in `PrefetchState`'s precedence
+it comes after `Paused (demand)` and before `Holding (takeoff)` (Disabled,
+Paused (demand), Throttled, Holding (takeoff), Deferred (load), Ramping,
+Active, Idle).
+
+**Log**: INFO when it engages (`Prefetch governor engaged: X-Plane below 30
+fps, prefetch limited`), at each step down (`Prefetch governor: still below 30
+fps, prefetch limited further`) and when it opens again (`Prefetch governor:
+X-Plane at 30 fps or more, prefetch open again`, or `Prefetch governor: no
+frame rate to trust, prefetch open again`), with the frame rate, limit and
+reference where they apply; DEBUG at each step up (`Prefetch governor: raised`). The 60 s
+`Prefetch sample` carries `governor` (`none`, `waiting`, `open`, `limiting` or
+`maximum`) and `governor_limit` (tiles a second, 0 while open).
+
+The design is in
+[Compute Scheduling](compute-scheduling-design.md#frame-rate-governor-extension-decided-2026-12-16).
 
 ### TransitionThrottle
 

@@ -11,10 +11,12 @@
 //! - `FuseLatencyWidget` - FUSE generation latency line (inside Scenery System)
 //! - `InputOutputWidget` - 2-column network/disk I/O
 //! - `CacheWidgetCompact` - Cache display with hit rates and sizes
+//! - `ComputeWidget` - one line per compute unit (#475)
 //! - `FeatureStatusWidget` - GPU encoding, night lighting and X-World Pro state
 
 mod aircraft_position;
 mod cache;
+mod compute;
 mod feature_status;
 mod fuse_latency;
 mod input_output;
@@ -25,6 +27,7 @@ mod scenery_system;
 
 // Core widget exports
 pub use cache::{CacheConfig, CacheWidgetCompact};
+pub use compute::{ComputeHistory, ComputeWidget};
 pub use network::NetworkHistory;
 
 // v0.3.0 widgets

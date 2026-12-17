@@ -8,8 +8,9 @@ use xearthlayer::dds::DdsFormat;
 use xearthlayer::manager::LocalPackageStore;
 use xearthlayer::panic as panic_handler;
 use xearthlayer::service::{
-    OrchestratorConfig, ServiceConfig, ServiceOrchestrator, StartupProgress,
+    OrchestratorConfig, ServiceConfig, ServiceConfigBuilder, ServiceOrchestrator, StartupProgress,
 };
+use xearthlayer::system::CompressorKind;
 use xearthlayer::xplane::XPlaneEnvironment;
 use xearthlayer_package::PackageType;
 
@@ -32,8 +33,19 @@ pub struct RunArgs {
     pub mapbox_token: Option<String>,
     pub timeout: Option<u64>,
     pub no_cache: bool,
-    pub no_prefetch: bool,
     pub airport: Option<String>,
+}
+
+/// The GPUs preflight detected and the plan it chose (#475, #487), for the
+/// service, which opens the planned GPUs and never enumerates or selects
+/// again. Neither is set unless the session's compressor needs them.
+fn with_session_gpus(
+    builder: ServiceConfigBuilder,
+    ctx: &BootstrapContext,
+) -> ServiceConfigBuilder {
+    builder
+        .gpu_inventory(ctx.gpu_inventory().cloned())
+        .gpu_plan(ctx.gpu_plan().cloned())
 }
 
 /// Run the run command.
@@ -91,9 +103,10 @@ pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
     // texture size — a truncated chain makes X-Plane clamp sampling and band
     // sloped terrain at grazing angles.
     // BC1 is the only format XEarthLayer encodes (#395).
-    let texture_config = TextureConfig::new(DdsFormat::BC1)
-        .with_compressor(config.texture.compressor.clone())
-        .with_gpu_device(config.texture.gpu_device.clone());
+    let compressor = ctx.compressor().expect(
+        "preflight check 'load-config' contributes the configuration, which names the compressor",
+    );
+    let texture_config = session_texture(compressor);
     let dds_format = texture_config.format();
 
     // Check if we'll use TUI (need to know before creating services)
@@ -105,7 +118,7 @@ pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
         semaphore_timeout_secs: config.control_plane.semaphore_timeout_secs,
     };
 
-    let service_config = ServiceConfig::builder()
+    let service_config = with_session_gpus(ServiceConfig::builder(), ctx)
         .texture(texture_config)
         .chunk_request_timeout_secs(chunk_request_timeout_secs)
         .chunk_max_retries(config.executor.max_retries)
@@ -130,6 +143,7 @@ pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
         println!("Packages:       {}", install_location.display());
         println!("Custom Scenery: {}", custom_scenery_path.display());
         println!("DDS Format:     {:?}", dds_format);
+        println!("Encoding:       {}", compressor);
         println!("Provider:       {}", provider_config.name());
         println!("FUSE Backend:   fuse3 (async multi-threaded)");
         println!();
@@ -152,8 +166,7 @@ pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
     }
 
     // Print prefetch status (details printed later after prefetcher starts)
-    let prefetch_off =
-        prefetch_off_reason(config.prefetch.enabled, args.no_prefetch, args.no_cache);
+    let prefetch_off = ctx.prefetch_off();
     if !use_tui {
         if let Some(line) = prefetch_banner(prefetch_off) {
             println!("{line}");
@@ -173,15 +186,7 @@ pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
         install_location.clone(),
         use_tui,
     );
-    // X-World Pro (#213): preflight contributed the detection when
-    // packages.xworld_pro is on; overlay consolidation leaves those continents out.
-    // The session's decision, not the file's: `--no-prefetch` and
-    // `--no-cache` turn prefetch off (before this, `--no-prefetch` reached
-    // only the banner and prefetch ran anyway).
-    orch_config.prefetch.enabled = prefetch_off.is_none();
-    orch_config.xworld_pro = ctx
-        .xworld_pro()
-        .map(xearthlayer::xworld_pro::OverlayCoverage::from_detection);
+    apply_session(&mut orch_config, ctx);
 
     // Start ServiceOrchestrator - this initializes:
     // - Cache services (CacheLayer with internal GC daemon)
@@ -342,26 +347,21 @@ fn outcome(received: Option<Signal>, front_end_error: Option<CliError>) -> Resul
     }
 }
 
-/// Why prefetch does not run this session, or `None` when it does.
-///
-/// `--no-cache` turns it off as well: prefetch fills the disk cache ahead of
-/// the aircraft, and with the disk tiers off (#400) its tiles would reach only
-/// the memory tier, to be evicted long before they are flown over, while its
-/// regions were never confirmed.
-fn prefetch_off_reason(
-    config_enabled: bool,
-    no_prefetch: bool,
-    no_cache: bool,
-) -> Option<&'static str> {
-    if no_prefetch {
-        Some("--no-prefetch")
-    } else if no_cache {
-        Some("--no-cache: prefetched tiles would reach only the memory cache")
-    } else if !config_enabled {
-        Some("prefetch.enabled = false")
-    } else {
-        None
-    }
+/// The session's decisions, from preflight, over what the configuration
+/// file says (#475).
+fn apply_session(orch_config: &mut OrchestratorConfig, ctx: &BootstrapContext) {
+    // The session's decision, not the file's: `--no-prefetch` and
+    // `--no-cache` turn prefetch off (before this, `--no-prefetch` reached
+    // only the banner and prefetch ran anyway).
+    orch_config.prefetch.enabled = ctx.prefetch_off().is_none();
+    // X-World Pro (#213): preflight contributed the detection when
+    // packages.xworld_pro is on; overlay consolidation leaves those continents out.
+    orch_config.xworld_pro = ctx
+        .xworld_pro()
+        .map(xearthlayer::xworld_pro::OverlayCoverage::from_detection);
+    // The governor the `prefetch-governor` check chose (#475): the
+    // orchestrator builds it when prefetch starts.
+    orch_config.governor = ctx.governor();
 }
 
 /// The banner's prefetch line when prefetch is off; nothing when it runs
@@ -388,6 +388,14 @@ fn cache_banner(memory_size: usize, disk_size: usize, no_cache: bool) -> String 
     }
 }
 
+/// The session's texture configuration (#487): BC1, encoded with the
+/// session's compressor (`run --compressor`, else `texture.compressor`, as
+/// the bootstrap context resolves it). Mipmap levels are left unset so the
+/// encoder emits the full chain for the texture size.
+fn session_texture(compressor: CompressorKind) -> TextureConfig {
+    TextureConfig::new(DdsFormat::BC1).with_compressor(compressor.config_value().to_string())
+}
+
 /// Resolve the per-chunk HTTP timeout from the `--timeout` flag and config.
 ///
 /// The flag wins when given, otherwise `executor.request_timeout_secs` applies.
@@ -404,6 +412,88 @@ fn resolve_chunk_timeout_secs(flag: Option<u64>, configured: u64) -> u64 {
 mod tests {
     use super::*;
 
+    /// The run's orchestrator configuration with the session's decisions
+    /// from `ctx`, as `run` builds it.
+    fn session_config(ctx: &BootstrapContext) -> OrchestratorConfig {
+        let mut orch_config = OrchestratorConfig::from_config_file(
+            ctx.config().expect("the test contributes a configuration"),
+            xearthlayer::provider::ProviderConfig::bing(),
+            ServiceConfig::default(),
+            std::path::PathBuf::from("/nonexistent/Custom Scenery"),
+            std::path::PathBuf::from("/nonexistent/packages"),
+            false,
+        );
+        apply_session(&mut orch_config, ctx);
+        orch_config
+    }
+
+    /// What preflight decided reaches the orchestrator (#475): prefetch on
+    /// with the governor the `prefetch-governor` check chose, or, with
+    /// `--no-prefetch`, prefetch off and no governor, whatever the file says.
+    #[test]
+    fn the_sessions_prefetch_and_governor_reach_the_orchestrator() {
+        use xearthlayer::config::ConfigFile;
+        use xearthlayer::prefetch::governor::GovernorChoice;
+
+        let mut ctx = BootstrapContext::new("run", None);
+        ctx.set_config(ConfigFile::default());
+        ctx.set_governor(GovernorChoice::FrameRate);
+        let on = session_config(&ctx);
+        assert!(on.prefetch.enabled);
+        assert_eq!(on.governor, Some(GovernorChoice::FrameRate));
+        assert!(on.xworld_pro.is_none(), "no detection contributed");
+
+        let mut ctx = BootstrapContext::new("run", None).with_prefetch_flags(true, false);
+        ctx.set_config(ConfigFile::default());
+        assert!(ConfigFile::default().prefetch.enabled, "the file says on");
+        let off = session_config(&ctx);
+        assert!(!off.prefetch.enabled, "--no-prefetch wins over the file");
+        assert_eq!(off.governor, None);
+    }
+
+    /// The session's texture configuration is BC1 on the session's
+    /// compressor, whatever it is (#487).
+    #[test]
+    fn the_sessions_texture_is_bc1_on_the_sessions_compressor() {
+        use xearthlayer::system::CompressorKind;
+        for kind in [
+            CompressorKind::Auto,
+            CompressorKind::Ispc,
+            CompressorKind::Gpu,
+            CompressorKind::Software,
+        ] {
+            let texture = session_texture(kind);
+            assert_eq!(texture.compressor(), kind.config_value());
+            assert_eq!(texture.format(), DdsFormat::BC1);
+        }
+    }
+
+    /// The GPUs preflight detected and the plan it chose reach the
+    /// service's configuration (#475); with neither contributed, neither
+    /// is set.
+    #[test]
+    fn the_gpus_preflight_chose_reach_the_service() {
+        use xearthlayer::system::{GpuInventory, UnitPlan, XplaneGpu};
+        let plan = UnitPlan {
+            xplane: XplaneGpu::NotFound,
+            gpus: Vec::new(),
+            note: Some("why".to_string()),
+            warnings: Vec::new(),
+        };
+        let mut ctx = BootstrapContext::new("run", None);
+        ctx.set_gpu_inventory(GpuInventory::default());
+        ctx.set_gpu_plan(plan.clone());
+        let config = with_session_gpus(ServiceConfig::builder(), &ctx).build();
+        assert_eq!(config.gpu_plan(), Some(&plan));
+        assert!(config.gpu_inventory().is_some());
+        let none = with_session_gpus(
+            ServiceConfig::builder(),
+            &BootstrapContext::new("run", None),
+        )
+        .build();
+        assert!(none.gpu_plan().is_none() && none.gpu_inventory().is_none());
+    }
+
     #[test]
     fn the_cache_line_names_both_tiers() {
         let gb = 1024 * 1024 * 1024;
@@ -411,30 +501,6 @@ mod tests {
             cache_banner(2 * gb, 40 * gb, false),
             "Cache: 2 GB memory, 40 GB disk"
         );
-    }
-
-    #[test]
-    fn prefetch_runs_only_when_the_config_enables_it_and_no_flag_stops_it() {
-        assert_eq!(prefetch_off_reason(true, false, false), None);
-        assert_eq!(
-            prefetch_off_reason(false, false, false),
-            Some("prefetch.enabled = false")
-        );
-        // --no-prefetch reached only the banner, so prefetch kept running.
-        assert_eq!(
-            prefetch_off_reason(true, true, false),
-            Some("--no-prefetch")
-        );
-    }
-
-    /// Prefetch fills the disk cache ahead of the aircraft. With the disk
-    /// tiers off (#400) its tiles reach only the memory tier, where they are
-    /// evicted long before they are flown over, and its regions are never
-    /// confirmed.
-    #[test]
-    fn no_cache_turns_prefetch_off() {
-        assert!(prefetch_off_reason(true, false, true)
-            .is_some_and(|reason| reason.contains("--no-cache")));
     }
 
     #[test]

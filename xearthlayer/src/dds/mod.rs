@@ -87,8 +87,10 @@
 //! - Most DDS viewing/editing tools
 
 pub(crate) mod bc1;
+pub mod calibration;
 pub(crate) mod chunk_row;
 mod compressor;
+pub mod compute;
 mod conversion;
 mod encoder;
 mod gpu_bc1;
@@ -97,6 +99,7 @@ pub mod gpu_health;
 mod gpu_mips;
 pub mod gpu_stats;
 pub mod gpu_timestamps;
+pub mod gpu_upload;
 mod header;
 pub mod layout;
 mod mipmap;
@@ -108,8 +111,9 @@ pub use chunk_row::{
     CHUNK_ROWS, CHUNK_ROW_LEN, CHUNK_ROW_LEVELS, TILE_PIXELS,
 };
 pub use compressor::{
-    compress_level, compress_level_into, create_gpu_resources, default_compressor, ChainOutcome,
-    ImageCompressor, IspcCompressor, MipmapCompressor, SoftwareCompressor,
+    compress_level, compress_level_into, create_gpu_device, create_gpu_resources,
+    default_compressor, ChainOutcome, ImageCompressor, IspcCompressor, MipmapCompressor,
+    SoftwareCompressor,
 };
 pub use encoder::{AwaitedEncode, DdsEncoder};
 pub use gpu_bc1::Bc1Kernel;

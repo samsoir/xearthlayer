@@ -102,6 +102,9 @@ pub struct JobExecutor {
     /// shutdown from a kill or an error policy, which cancel the same job
     /// token (#385).
     pub(crate) shutting_down: CancellationToken,
+
+    /// The admission rate's tokens (#475).
+    pub(crate) admission_bucket: super::TokenBucket,
 }
 
 impl JobExecutor {
@@ -132,6 +135,14 @@ impl JobExecutor {
             .unwrap_or_default()
             .as_millis() as u64;
 
+        let admission_bucket = super::TokenBucket::new(
+            config
+                .admission_rate
+                .as_ref()
+                .and_then(|rate| *rate.borrow()),
+            tokio::time::Instant::now(),
+        );
+
         let executor = Self {
             resource_pools: Arc::new(ResourcePools::new(config.resource_pools.clone())),
             task_queue: Arc::new(Mutex::new(PriorityQueue::new())),
@@ -151,6 +162,7 @@ impl JobExecutor {
             waiting_for_permit: BinaryHeap::new(),
             waiting_sequence: 0,
             shutting_down: CancellationToken::new(),
+            admission_bucket,
         };
 
         let submitter = JobSubmitter::new(job_tx);
@@ -169,6 +181,15 @@ impl JobExecutor {
 
         loop {
             self.update_activity_timestamp();
+            if self.admission_rate_changed() {
+                // Read here, the change is marked seen and its select arm
+                // will not fire: admit what the new rate allows now, or an
+                // open lane (no timer armed) would wait for an unrelated
+                // event.
+                self.refresh_admission_rate();
+                self.start_waiting_jobs().await;
+            }
+            let token_due = self.admission_token_due();
 
             tokio::select! {
                 biased;
@@ -193,6 +214,15 @@ impl JobExecutor {
                 Ok(()) = gate_changed(&mut self.config.admission_gate) => {
                     // The loop tail runs complete_finished_jobs, which calls
                     // start_waiting_jobs: a resume is admitted there.
+                }
+
+                Ok(()) = rate_changed(&mut self.config.admission_rate) => {
+                    self.refresh_admission_rate();
+                }
+
+                _ = sleep_for(token_due) => {
+                    // A token is due for a waiting tile job: the loop tail
+                    // admits it.
                 }
             }
 
@@ -250,6 +280,7 @@ impl JobExecutor {
 pub struct JobCounts {
     running: Arc<AtomicUsize>,
     waiting: Arc<AtomicUsize>,
+    admitted_tiles: Arc<AtomicU64>,
 }
 
 impl JobCounts {
@@ -258,8 +289,8 @@ impl JobCounts {
         self.running.load(Ordering::Relaxed)
     }
 
-    /// Jobs held before admission, by a full concurrency group or a paused
-    /// admission gate.
+    /// Jobs held before admission, by a full concurrency group, a paused
+    /// admission gate or the admission rate.
     pub fn waiting(&self) -> usize {
         self.waiting.load(Ordering::Relaxed)
     }
@@ -267,6 +298,17 @@ impl JobCounts {
     pub(crate) fn store(&self, running: usize, waiting: usize) {
         self.running.store(running, Ordering::Relaxed);
         self.waiting.store(waiting, Ordering::Relaxed);
+    }
+
+    /// Jobs of the tile-generation group admitted since the executor
+    /// started (#475): the prefetch governor's measure of the rate prefetch
+    /// runs at.
+    pub fn admitted_tiles(&self) -> u64 {
+        self.admitted_tiles.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn tile_admitted(&self) {
+        self.admitted_tiles.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -286,6 +328,24 @@ async fn gate_changed(
 ) -> Result<(), tokio::sync::watch::error::RecvError> {
     match gate {
         Some(rx) => rx.changed().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Resolves when the admission rate changes; never resolves without one.
+async fn rate_changed(
+    rate: &mut Option<tokio::sync::watch::Receiver<Option<f64>>>,
+) -> Result<(), tokio::sync::watch::error::RecvError> {
+    match rate {
+        Some(rx) => rx.changed().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Resolves after `due`; never without one.
+async fn sleep_for(due: Option<std::time::Duration>) {
+    match due {
+        Some(due) => tokio::time::sleep(due).await,
         None => std::future::pending().await,
     }
 }
@@ -325,6 +385,246 @@ mod tests {
         fn on_complete(&self, _result: &crate::executor::JobResult) -> crate::executor::JobStatus {
             crate::executor::JobStatus::Succeeded
         }
+    }
+
+    /// A job of the tile-generation group with no task: admitted, it is done.
+    struct TileJob(u32);
+
+    impl crate::executor::Job for TileJob {
+        fn id(&self) -> crate::executor::JobId {
+            crate::executor::JobId::new(format!("tile-{}", self.0))
+        }
+        fn name(&self) -> &str {
+            "TileJob"
+        }
+        fn error_policy(&self) -> crate::executor::ErrorPolicy {
+            crate::executor::ErrorPolicy::FailFast
+        }
+        fn priority(&self) -> crate::executor::Priority {
+            crate::executor::Priority::PREFETCH
+        }
+        fn concurrency_group(&self) -> Option<&str> {
+            Some(crate::executor::TILE_GENERATION_GROUP)
+        }
+        fn create_tasks(&self) -> Vec<Box<dyn crate::executor::Task>> {
+            Vec::new()
+        }
+        fn on_complete(&self, _result: &crate::executor::JobResult) -> crate::executor::JobStatus {
+            crate::executor::JobStatus::Succeeded
+        }
+    }
+
+    /// A cache GC job: no group, housekeeping.
+    struct GcJob;
+
+    impl crate::executor::Job for GcJob {
+        fn id(&self) -> crate::executor::JobId {
+            crate::executor::JobId::new("gc")
+        }
+        fn name(&self) -> &str {
+            "CacheGc"
+        }
+        fn error_policy(&self) -> crate::executor::ErrorPolicy {
+            crate::executor::ErrorPolicy::ContinueOnError
+        }
+        fn priority(&self) -> crate::executor::Priority {
+            crate::executor::Priority::HOUSEKEEPING
+        }
+        fn create_tasks(&self) -> Vec<Box<dyn crate::executor::Task>> {
+            Vec::new()
+        }
+        fn on_complete(&self, _result: &crate::executor::JobResult) -> crate::executor::JobStatus {
+            crate::executor::JobStatus::Succeeded
+        }
+    }
+
+    /// Yields until `done` holds: the executor runs on this thread between
+    /// yields, and with the clock paused nothing advances it but the test.
+    async fn settle(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..10_000 {
+            if done() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("{what}: never");
+    }
+
+    /// An executor whose tile-generation group holds 16, admitting at `rate`.
+    fn rated_executor(
+        rate: tokio::sync::watch::Receiver<Option<f64>>,
+    ) -> (JobExecutor, crate::executor::JobSubmitter) {
+        JobExecutor::new(
+            ExecutorConfig {
+                job_concurrency_limits: crate::executor::JobConcurrencyLimits::empty()
+                    .with_group(crate::executor::TILE_GENERATION_GROUP, 16),
+                ..ExecutorConfig::default()
+            }
+            .with_admission_rate(rate),
+        )
+    }
+
+    /// At 2 tiles a second, tile jobs wait for their tokens while a GC job
+    /// passes; the first token admits one; a new rate (open) wakes the
+    /// executor and admits the rest. No sleep: the clock is tokio's, paused.
+    /// Catches: GC held by the rate, a token taken early, a new rate not
+    /// waking the loop, the count not kept.
+    #[tokio::test(start_paused = true)]
+    async fn the_admission_rate_holds_tile_jobs_and_lets_gc_pass() {
+        let (rate_tx, rate_rx) = tokio::sync::watch::channel(Some(2.0));
+        let (executor, submitter) = rated_executor(rate_rx);
+        let counts = executor.job_counts.clone();
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(executor.run(shutdown.clone()));
+
+        let _tiles: Vec<_> = (0..4).map(|i| submitter.submit(TileJob(i))).collect();
+        let gc = submitter.submit(GcJob);
+        settle("the GC job runs", || {
+            gc.status() == crate::executor::JobStatus::Succeeded
+        })
+        .await;
+        settle("the tiles wait", || counts.waiting() == 4).await;
+        assert_eq!(counts.admitted_tiles(), 0, "no token before one is earned");
+
+        tokio::time::advance(std::time::Duration::from_millis(499)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(counts.admitted_tiles(), 0, "not yet due");
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        settle("one token at 2 a second", || counts.admitted_tiles() == 1).await;
+
+        rate_tx.send_replace(None);
+        settle("open: the rest at once", || counts.admitted_tiles() == 4).await;
+        assert_eq!(counts.waiting(), 0);
+
+        shutdown.cancel();
+        let _ = run.await;
+    }
+
+    /// A token that comes due goes to the oldest waiting tile job, not to one
+    /// submitted in the same turn: the new job joins the queue behind it.
+    /// Catches: a submission taking the token ahead of the heap.
+    #[tokio::test(start_paused = true)]
+    async fn a_token_goes_to_the_oldest_waiting_tile_job() {
+        let (_rate_tx, rate_rx) = tokio::sync::watch::channel(Some(1.0));
+        let (executor, submitter) = rated_executor(rate_rx);
+        let counts = executor.job_counts.clone();
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(executor.run(shutdown.clone()));
+
+        let oldest = submitter.submit(TileJob(0));
+        settle("the first tile waits", || counts.waiting() == 1).await;
+        // Submitted with the token coming due: the executor's biased loop
+        // takes the submission before the timer.
+        let newest = submitter.submit(TileJob(1));
+        tokio::time::advance(std::time::Duration::from_millis(1000)).await;
+        settle("one token at 1 a second", || counts.admitted_tiles() == 1).await;
+        settle("the oldest runs", || {
+            oldest.status() == crate::executor::JobStatus::Succeeded
+        })
+        .await;
+        assert_ne!(newest.status(), crate::executor::JobStatus::Succeeded);
+        assert_eq!(counts.waiting(), 1, "the newest waits its turn");
+
+        shutdown.cancel();
+        let _ = run.await;
+    }
+
+    /// A paused gate holds tile jobs without taking a token, and a GC job
+    /// held with them starts when the gate opens while the tiles still wait
+    /// for the rate. Catches: the gate burning tokens, GC held by the rate
+    /// from the waiting heap.
+    #[tokio::test(start_paused = true)]
+    async fn a_paused_gate_burns_no_token_and_gc_passes_the_rate() {
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);
+        let (_rate_tx, rate_rx) = tokio::sync::watch::channel(Some(1.0));
+        let (executor, submitter) = JobExecutor::new(
+            ExecutorConfig {
+                job_concurrency_limits: crate::executor::JobConcurrencyLimits::empty()
+                    .with_group(crate::executor::TILE_GENERATION_GROUP, 16),
+                ..ExecutorConfig::default()
+            }
+            .with_admission_gate(gate_rx)
+            .with_admission_rate(rate_rx),
+        );
+        let counts = executor.job_counts.clone();
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(executor.run(shutdown.clone()));
+
+        let _tiles: Vec<_> = (0..3).map(|i| submitter.submit(TileJob(i))).collect();
+        let gc = submitter.submit(GcJob);
+        settle("all held by the gate", || counts.waiting() == 4).await;
+        tokio::time::advance(std::time::Duration::from_millis(5000)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(counts.admitted_tiles(), 0, "the gate holds tiles");
+
+        gate_tx.send_replace(false);
+        settle("the GC job runs", || {
+            gc.status() == crate::executor::JobStatus::Succeeded
+        })
+        .await;
+        settle("the token kept while paused admits one", || {
+            counts.admitted_tiles() == 1
+        })
+        .await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(counts.admitted_tiles(), 1, "one second's worth at most");
+        assert_eq!(counts.waiting(), 2);
+
+        shutdown.cancel();
+        let _ = run.await;
+    }
+
+    /// A rate change read at the top of the loop admits what it allows at
+    /// once. Here the change arrives with a submission: the biased select
+    /// takes the submission (a tile job, which queues behind the others and
+    /// wakes nothing), the tail admits nothing under the old rate, and the
+    /// next turn's top reads the open rate. Nothing else happens after: no
+    /// submission, completion, gate change or timer (the open bucket arms
+    /// none). Catches: a consumed change leaving the lane idle with tiles
+    /// waiting.
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_change_read_at_the_top_of_the_loop_admits_at_once() {
+        let (rate_tx, rate_rx) = tokio::sync::watch::channel(Some(0.001));
+        let (executor, submitter) = rated_executor(rate_rx);
+        let counts = executor.job_counts.clone();
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(executor.run(shutdown.clone()));
+
+        let _waiting: Vec<_> = (0..2).map(|i| submitter.submit(TileJob(i))).collect();
+        settle("the tiles wait for tokens", || counts.waiting() == 2).await;
+
+        // One turn: the submission and the open rate, before the executor
+        // runs again.
+        let _last = submitter.submit(TileJob(2));
+        rate_tx.send_replace(None);
+        settle("open: every tile admitted", || counts.admitted_tiles() == 3).await;
+        assert_eq!(counts.waiting(), 0);
+
+        shutdown.cancel();
+        let _ = run.await;
+    }
+
+    /// Without a rate every tile job is admitted at once and counted.
+    #[tokio::test(start_paused = true)]
+    async fn without_a_rate_tiles_are_admitted_and_counted() {
+        let (executor, submitter) = JobExecutor::new(ExecutorConfig {
+            job_concurrency_limits: crate::executor::JobConcurrencyLimits::empty()
+                .with_group(crate::executor::TILE_GENERATION_GROUP, 16),
+            ..ExecutorConfig::default()
+        });
+        let counts = executor.job_counts.clone();
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(executor.run(shutdown.clone()));
+        let _tiles: Vec<_> = (0..3).map(|i| submitter.submit(TileJob(i))).collect();
+        settle("all admitted", || counts.admitted_tiles() == 3).await;
+        shutdown.cancel();
+        let _ = run.await;
     }
 
     #[tokio::test]

@@ -50,6 +50,9 @@ pub struct GpuInfo {
     pub gpus: Vec<String>,
     pub vram_mb: Option<u64>,
     pub vram_source: Option<String>,
+    /// The wgpu adapters the `gpu-detect` preflight check found (#475):
+    /// the report lists them and never enumerates.
+    pub adapters: Vec<crate::system::GpuAdapter>,
 }
 
 /// Disk space information.
@@ -183,13 +186,18 @@ pub struct ConfigInfo {
 }
 
 impl SystemReport {
-    /// Collect system diagnostics.
-    pub fn collect() -> Self {
+    /// Collect system diagnostics. `gpu_adapters` are the GPUs the
+    /// `gpu-detect` preflight check detected (#475): collecting a report
+    /// never enumerates them again.
+    pub fn collect(gpu_adapters: Vec<crate::system::GpuAdapter>) -> Self {
         Self {
             xearthlayer_version: crate::VERSION.to_string(),
             os: OsInfo::collect(),
             hardware: HardwareInfo::collect(),
-            gpu: GpuInfo::collect(),
+            gpu: GpuInfo {
+                adapters: gpu_adapters,
+                ..GpuInfo::collect()
+            },
             disk: DiskInfo::collect(),
             network: NetworkInfo::collect(),
             config: ConfigInfo::collect(),
@@ -720,11 +728,12 @@ impl fmt::Display for SystemReport {
         }
         writeln!(f)?;
 
-        // GPU Compute Adapters (wgpu) — uses the shared enumerate to
-        // keep this surface in lockstep with the wizard's GPU step.
+        // GPU Compute Adapters (wgpu): the ones the gpu-detect preflight
+        // check found, which the setup wizard and the service read too
+        // (#475). Displaying a report never enumerates.
         {
             writeln!(f, "## GPU Compute Adapters")?;
-            let adapters = crate::system::enumerate_gpus();
+            let adapters = &self.gpu.adapters;
             if adapters.is_empty() {
                 writeln!(f, "  (none found)")?;
             } else {
@@ -1230,6 +1239,48 @@ google_api_key = THIS_IS_NOT_A_REAL_KEY_AND_NOT_SENSITIVE
         let mut cmd = Command::new("false");
         cmd.arg("");
         assert!(run_bounded(cmd, Duration::from_secs(5)).is_none());
+    }
+
+    /// The compute adapters are the ones the `gpu-detect` preflight check
+    /// detected (#475): the report lists what it was given, and says so
+    /// when that is nothing.
+    #[test]
+    fn the_compute_adapters_section_lists_the_detected_gpus() {
+        let mut report = SystemReport {
+            xearthlayer_version: "test".to_string(),
+            os: OsInfo::default(),
+            hardware: HardwareInfo::default(),
+            gpu: GpuInfo {
+                adapters: vec![crate::system::GpuAdapter {
+                    name: "AMD Radeon 780M".to_string(),
+                    kind: crate::system::GpuKind::Integrated,
+                    backend: "vulkan".to_string(),
+                    pci_bus: String::new(),
+                }],
+                ..GpuInfo::default()
+            },
+            disk: DiskInfo::default(),
+            network: NetworkInfo::default(),
+            config: ConfigInfo::default(),
+            macfuse: None,
+        };
+        let text = report.to_string();
+        assert!(
+            text.contains("## GPU Compute Adapters\n  [0] AMD Radeon 780M (Integrated, vulkan)\n"),
+            "{text}"
+        );
+        report.gpu.adapters[0].pci_bus = "0000:7a:00.0".to_string();
+        let text = report.to_string();
+        assert!(
+            text.contains("  [0] AMD Radeon 780M (Integrated, vulkan, pci 0000:7a:00.0)\n"),
+            "the address, when the driver gives one (#487): {text}"
+        );
+        report.gpu.adapters.clear();
+        let text = report.to_string();
+        assert!(
+            text.contains("## GPU Compute Adapters\n  (none found)\n"),
+            "{text}"
+        );
     }
 
     /// Render a report carrying only the given disk section.

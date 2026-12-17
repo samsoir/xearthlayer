@@ -25,6 +25,9 @@ use crate::dds::chunk_row::{ChunkRowBuild, ChunkRowSource, TILE_PIXELS};
 use crate::dds::compressor::{
     compress_level_into, default_compressor, ChainOutcome, ImageCompressor, MipmapCompressor,
 };
+use crate::dds::compute::{GpuTicket, Scheduler};
+use crate::dds::gpu_channel::{GpuLane, RequestExtras};
+use crate::dds::gpu_upload::SlotClaim;
 use crate::dds::layout;
 use crate::dds::mipmap::MipmapStream;
 use crate::dds::types::{DdsError, DdsFormat, DdsHeader};
@@ -71,6 +74,10 @@ impl std::fmt::Debug for DdsEncoder {
             .field("mipmap_count", &self.mipmap_count)
             .field("cpu", &self.cpu.name())
             .field("gpu", &self.gpu.as_ref().map(|gpu| gpu.name()))
+            .field(
+                "scheduled",
+                &self.scheduled.as_ref().map(|(_, lane)| lane.name()),
+            )
             .finish()
     }
 }
@@ -83,6 +90,9 @@ pub struct DdsEncoder {
     cpu: Arc<dyn ImageCompressor>,
     /// The GPU backend, when there is one.
     gpu: Option<Arc<dyn MipmapCompressor>>,
+    /// The compute scheduler and this encoder's lane (#475): when set, the
+    /// encode port routes each tile to the CPU or a GPU.
+    scheduled: Option<(Arc<Scheduler>, GpuLane)>,
 }
 
 impl DdsEncoder {
@@ -96,6 +106,7 @@ impl DdsEncoder {
             mipmap_count: None,
             cpu: default_compressor(),
             gpu: None,
+            scheduled: None,
         }
     }
 
@@ -302,6 +313,63 @@ impl DdsEncoder {
             file,
             stop,
         ))
+    }
+
+    /// The same encoder, routing each tile of `lane` through `scheduler`
+    /// (#475). Its CPU compressor is the CPU unit's, and the fallback for
+    /// anything a GPU hands back.
+    pub fn with_scheduler(mut self, scheduler: Arc<Scheduler>, lane: GpuLane) -> Self {
+        self.scheduled = Some((scheduler, lane));
+        self
+    }
+
+    /// The scheduler and lane, when the encoder routes its tiles.
+    pub fn scheduled(&self) -> Option<(&Arc<Scheduler>, GpuLane)> {
+        self.scheduled
+            .as_ref()
+            .map(|(scheduler, lane)| (scheduler, *lane))
+    }
+
+    /// Sends `image` to the GPU `ticket` names (#475), with its place there
+    /// and, when its caller wrote level 0 into it, its upload `slot`
+    /// (#486), and awaits it: the file, the image back for the CPU, or
+    /// `Cancelled`, as [`encode_awaiting`](Self::encode_awaiting) answers.
+    pub async fn encode_on_gpu(
+        &self,
+        mut ticket: GpuTicket,
+        image: RgbaImage,
+        slot: Option<SlotClaim>,
+        cancel: &CancellationToken,
+    ) -> Result<AwaitedEncode, DdsError> {
+        let (width, height) = image.dimensions();
+        let count = self.levels_for(width, height)?;
+        let output = self.file_buffer(width, height, count);
+        let extras = RequestExtras {
+            reservation: ticket.take_reservation(),
+            slot,
+        };
+        let channel = ticket.channel();
+        match channel
+            .submit_tile(image, self.format, count, output, cancel.clone(), extras)
+            .await?
+        {
+            ChainOutcome::Compressed(file) => Ok(AwaitedEncode::Encoded(self.backend_file(
+                channel.name(),
+                width,
+                height,
+                count,
+                file,
+            )?)),
+            ChainOutcome::Returned { image, reason } => {
+                debug!(gpu = ticket.gpu(), reason = %reason, "GPU unit handed the tile back");
+                Ok(if cancel.is_cancelled() {
+                    AwaitedEncode::Cancelled
+                } else {
+                    AwaitedEncode::Cpu(image)
+                })
+            }
+            ChainOutcome::Cancelled => Ok(AwaitedEncode::Cancelled),
+        }
     }
 
     /// The level count of a `width` x `height` encode, after the checks

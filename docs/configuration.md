@@ -19,10 +19,10 @@ The wizard auto-detects your X-Plane installation, system hardware (CPU, memory,
 3. **Imagery Provider**: which satellite imagery to stream. Options that need no account are offered first, and the currently configured provider is preselected so re-running setup does not move a working installation. A key or token is requested only for Google Maps and Mapbox, entered without echoing to the terminal, and pressing Enter keeps a credential that is already configured.
 4. **Network Connections**: how many connections XEarthLayer opens at once (`network.connections`). High, the default, is optimized for capable home routers (TP-Link, Netgear, Asus, Eero, Google, Wyze and the like); Max needs prosumer or enterprise hardware (Ubiquiti, Cisco, Juniper, QNAP and the like) and the wizard warns when it is chosen; Low is for older or low spec home routers with limited bandwidth. The configured level is preselected.
 5. **Cache Configuration**: cache directory, disk cache size (defaults to 25% of free space, floored to 10 GB), DDS-to-chunk disk ratio, and memory cache size (defaults to RAM divided by 12, rounded to the nearest whole GB, clamped between 500 MB and a quarter of RAM).
-6. **DDS Encoding**: picks ISPC (CPU) by default, or offers to offload encoding to a secondary GPU when **two or more GPU adapters** are detected. The wizard warns against picking the GPU X-Plane renders on. Single-GPU systems skip the choice and stay on ISPC.
+6. **DDS Encoding**: with **two or more GPUs**, asks which GPU renders X-Plane (saved as `gpu.xplane_device`) and offers the others to XEarthLayer; choosing any sets `texture.compressor = auto`, and choosing none keeps ISPC (CPU). Single-GPU systems skip the question and stay on ISPC, and so does a Mac. `xearthlayer config gpu` asks the same question at any time. See [[gpu]](#gpu).
 7. **Third-party Scenery**: when SimHeaven X-World Pro is detected, whether to give it priority over XEarthLayer's overlays (`packages.xworld_pro`, see [X-World Pro](x-world-pro.md)).
 
-GPU enumeration can take 10–30 seconds on multi-adapter systems while drivers are probed; a spinner shows progress.
+GPU enumeration can take 10 to 30 seconds on multi-adapter systems while drivers are probed. It runs before the wizard's first screen, with a spinner.
 
 ## Manual Configuration
 
@@ -163,40 +163,65 @@ Controls the DDS compression backend. XEarthLayer encodes BC1 (DXT1) textures, a
 
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
-| `compressor` | string | `ispc` | Compression backend: `software`, `ispc` (SIMD), or `gpu` (wgpu compute) |
-| `gpu_device` | string | `integrated` | GPU adapter: `integrated`, `discrete`, or adapter name substring |
+| `compressor` | string | `ispc` | `ispc` (SIMD, CPU), `software`, `gpu` (every tile to a GPU) or `auto` (each tile to the CPU or a GPU, whichever is expected to finish it first) |
 
 **Example:**
 ```ini
 [texture]
-compressor = gpu
-gpu_device = integrated
+compressor = auto
 ```
 
 **Compressor Backends:**
 - **software**: Pure-Rust block compression. Slowest, no external dependencies.
-- **ispc** (default): Intel ISPC SIMD compression via `intel_tex_2`. 5-10x faster than software. Prebuilt ISPC kernels are included — no special build requirements.
-- **gpu**: wgpu compute shader compression. Built-in — no special build requirements. Offloads encoding to GPU via WGSL compute shaders, freeing CPU for X-Plane.
+- **ispc** (default): Intel ISPC SIMD compression via `intel_tex_2`. 5-10x faster than software. Prebuilt ISPC kernels are included, so there are no special build requirements.
+- **gpu**: wgpu compute shader compression, built in. Every tile goes to a GPU and waits for it; the CPU takes a tile only after a GPU failure or a wait past two seconds. It suits comparing encoders more than flying.
+- **auto**: each tile goes to the CPU or to one of XEarthLayer's GPUs, whichever is expected to finish it first. XEarthLayer measures each GPU at startup (a second or two, during which the CPU encodes) and from then on as tiles finish, keeps each GPU's faster compression kernel, and moves tiles to the CPU whenever the GPU would make X-Plane wait longer. On macOS `auto` encodes on the CPU.
 
 **Choosing a Compressor:**
 
 | Backend | Speed | CPU Usage | When to Use |
 |---------|-------|-----------|-------------|
 | `software` | Slowest | High | Fallback when ISPC/GPU unavailable |
-| `ispc` | Fast (5-10x) | High | Default — best overall performance for most users |
-| `gpu` | Fast | Low | When an idle GPU is available (e.g., iGPU while dGPU runs X-Plane) |
+| `ispc` | Fast (5-10x) | High | Default: best overall performance for most users |
+| `gpu` | Fast | Low | Comparing encoders: every tile waits for a GPU |
+| `auto` | Fast | Lower | When a GPU other than X-Plane's is available (e.g., the iGPU while the dGPU runs X-Plane) |
 
-The `gpu` backend is ideal for systems with both an integrated and discrete GPU. Configure `gpu_device = integrated` to use the iGPU for encoding while the discrete GPU handles X-Plane rendering. This eliminates CPU contention between encoding and the simulator.
+The GPUs are chosen in [[gpu]](#gpu): by default XEarthLayer encodes on every GPU except the one X-Plane renders with. The dashboard's Compute pane shows each unit XEarthLayer encodes on (the CPU and each GPU), with its load and the tiles it encodes per second.
 
-On a machine with one GPU, X-Plane renders on that GPU, so `gpu` encoding competes with the simulator for it. That covers every Apple Silicon Mac (one unified GPU, and no Apple-native BC1 encoder to make the contention worthwhile) and any PC with only an integrated or only a discrete GPU. XEarthLayer honours the setting, but logs a warning at startup and marks the Tile Processing Engine line on the dashboard's Status pane with an amber `!`; the setup wizard never selects `gpu` on such a machine. The ISPC default ships prebuilt kernels for x86-64 and Apple Silicon, so it needs nothing extra on either.
+On a machine with one GPU, X-Plane renders on that GPU, so `gpu` encoding competes with the simulator for it. That covers every Apple Silicon Mac (one unified GPU, and no Apple-native BC1 encoder to make the contention worthwhile) and any PC with only an integrated or only a discrete GPU. XEarthLayer honours the setting, but logs a warning at startup and marks the Encoding line on the dashboard's Status pane with an amber `!`. The setup wizard, and `xearthlayer config gpu` at any time, asks which GPU renders X-Plane and offers the others for `auto`; on a machine with one GPU the wizard keeps `ispc`. The ISPC default ships prebuilt kernels for x86-64 and Apple Silicon, so it needs nothing extra on either.
 
-**GPU Device Selection:**
-- `integrated` — Use the integrated GPU (e.g., AMD Radeon on Ryzen). Recommended when
-  a discrete GPU is handling X-Plane display.
-- `discrete` — Use the discrete GPU. Only recommended if no integrated GPU is available.
-- `<name>` — Match by adapter name substring (e.g., `Radeon`, `RTX 5090`).
+### [gpu]
 
-Run `xearthlayer diagnostics` to see available GPU adapters.
+The GPUs XEarthLayer encodes on with `texture.compressor = gpu` or `auto`, and the one it leaves to X-Plane. Not used on macOS, where X-Plane renders with the Mac's one GPU: XEarthLayer neither writes nor reads this section there.
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `xplane_device` | string | empty | The GPU X-Plane renders with: `integrated`, `discrete`, a `pci:` address or a name. A setting that matches several GPUs (a keyword with two GPUs of that kind, a name two GPUs share) means all of them, and XEarthLayer leaves each alone. Empty: the discrete GPU when there is exactly one, else the integrated GPU; with several discrete GPUs and this empty, all of them, so `auto` encodes on none of them and says so in the log; with neither discrete nor integrated GPUs, every GPU |
+| `devices` | string | `auto` | `auto` (every GPU except X-Plane's) or a comma-separated list of `integrated`, `discrete`, `pci:` addresses or names |
+
+In a list, `integrated` and `discrete` never select X-Plane's GPU, and an entry that matches several GPUs selects the first that is not X-Plane's. Naming X-Plane's GPU is allowed, to compare, and warned about at startup and on the Status pane. With `texture.compressor = gpu`, a list that selects no other GPU falls back on X-Plane's GPU, with the same warning. Each GPU must be listed once: the same entry twice is refused when the file is read, and two entries naming one GPU stop the startup with a message. XEarthLayer checks these settings when it starts, with its other startup checks and before anything is mounted, and an entry that matches no GPU stops a `gpu` startup with the list of GPUs it found (`auto` logs it and carries on without it). One log line at startup names X-Plane's GPU and the GPUs XEarthLayer encodes on.
+
+**Example:**
+```ini
+[gpu]
+xplane_device = NVIDIA GeForce RTX 5090
+devices = auto
+```
+
+or, to choose the GPUs:
+```ini
+[gpu]
+xplane_device = NVIDIA GeForce RTX 5090
+devices = integrated, RTX 4090
+```
+
+**GPU Device Selection** (both keys):
+- `integrated`: the integrated GPU (e.g., AMD Radeon on Ryzen). In `devices`, the first integrated GPU that is not X-Plane's.
+- `discrete`: the discrete GPU. In `devices`, the first discrete GPU that is not X-Plane's.
+- `<name>`: the GPUs whose name is exactly this, ignoring case, else those whose name contains it (e.g., `Radeon`, `RTX 5090`). `RTX 4070` selects an RTX 4070 rather than an RTX 4070 Ti. In `devices`, the first of them that is not X-Plane's.
+- `pci:0000:01:00.0`, or `pci:01:00.0` as `lspci` prints it: the GPU at that PCI address, which `xearthlayer diagnostics` lists for each GPU. Two GPUs of one model are told apart this way; the setup wizard and `xearthlayer config gpu` write it for them. A malformed address is refused when the file is read and by `xearthlayer config set`.
+
+Run `xearthlayer diagnostics` to see available GPU adapters. With `gpu` or `auto` it also measures each GPU XEarthLayer would use and one CPU core, and shows the compression kernel each GPU keeps. A GPU two Vulkan drivers both report (amdvlk and RADV) is listed once.
 
 Only Vulkan, Metal and DX12 adapters are listed. The OpenGL backend is not
 probed, because initialising it opens an X11 connection that XEarthLayer never
@@ -207,8 +232,10 @@ OpenGL falls back to the `ispc` compressor, which is the right outcome for it.
 For the same reason XEarthLayer removes `DISPLAY` and `WAYLAND_DISPLAY` from
 its own environment at startup: some Vulkan drivers and layers open the display
 when one is named, to ask which GPU drives the desktop, and XEarthLayer chooses
-its adapter from this setting instead. Nothing else in the process uses a
+its adapters from these settings instead. Nothing else in the process uses a
 display. The shell that launched XEarthLayer is not affected.
+
+**Moved in 0.5.2:** `texture.gpu_device` is now `gpu.devices`. XEarthLayer reads the old setting as the new one, so a 0.5.1 configuration selects the same GPU, and `xearthlayer config upgrade` moves it (on macOS it is dropped). 0.5.1's default, `texture.gpu_device = integrated`, becomes `gpu.devices = auto`, which selects the same GPU on any PC with an integrated GPU (on a PC whose only GPU is discrete, `gpu` refused to start with `integrated` in 0.5.1 and now encodes on the discrete GPU, with a warning); `config upgrade` then suggests `xearthlayer config gpu` to say which GPU X-Plane renders with.
 
 ### [generation]
 
@@ -298,6 +325,8 @@ Prefetch yields when XEarthLayer is busy or X-Plane is reading heavily, and paus
 | `window_buffer` | integer | `1` | Regions kept beyond the box on each side before their prefetch state is forgotten (0-3) |
 | `stale_region_timeout` | integer | `120` | Seconds before an InProgress region is considered stale (30-600) |
 
+When X-Plane runs below 30 fps for 2 seconds, XEarthLayer limits the rate prefetch tiles start: first to half the highest rate prefetch has kept up over 10 seconds this session, then halving it every 2 seconds while the frame rate stays low (never below a tenth of that highest rate), and raising it again every 10 seconds once X-Plane is back at 30 fps. Demand tiles are never limited; the prewarm of `run --airport` is limited as prefetch is. It needs the X-Plane Web API (`web_api_port`) for the frame rate and does nothing while X-Plane is paused, in replay or loading scenery. There is no setting: with prefetch on it is always there. The dashboard's Compute pane shows it, and the Prefetch line reads `Throttled (frame rate)` while it limits.
+
 `enabled` is the only switch. `xearthlayer run --no-prefetch` turns prefetch off for one run without changing the file, and so does `xearthlayer run --no-cache`, because without the disk cache prefetched tiles would be dropped before they are needed.
 
 Every setting given a range in these tables is checked when `config.ini` is read, by the same rule as `xearthlayer config set`; a value outside it stops XEarthLayer with a message naming the setting and its range. `box_extent = 6.5`, the default before 7.0, is read as 7.0, and `xearthlayer config upgrade` rewrites it.
@@ -342,7 +371,7 @@ The transition hold releases when the aircraft climbs `takeoff_climb_ft` feet ab
 **X-Plane Setup:**
 XEarthLayer connects to X-Plane automatically via its built-in Web API (port 8086). No configuration needed. The Web API provides position, heading, speed, and altitude telemetry at high update rates.
 
-**Note:** If X-Plane uses a non-default Web API port, set `web_api_port` to match. The system remains functional without the Web API by using FUSE file access patterns to infer aircraft position.
+**Note:** If X-Plane uses a non-default Web API port, set `web_api_port` to match. Without the Web API XEarthLayer still serves every tile X-Plane asks for, but prefetch has no aircraft position to work from, and the frame-rate governor has no frame rate.
 
 ### [prewarm]
 
@@ -586,8 +615,11 @@ memory_size = 4GB
 disk_size = 50GB
 
 [texture]
-; compressor = ispc       ; software, ispc (default), or gpu
-; gpu_device = integrated  ; integrated, discrete, or adapter name substring
+; compressor = ispc       ; ispc (default), software, gpu or auto
+
+[gpu]
+; xplane_device =          ; the GPU X-Plane renders with; empty: assumed
+; devices = auto           ; or a comma-separated list (not used on macOS)
 
 [generation]
 timeout = 10
@@ -703,6 +735,16 @@ xearthlayer config set packages.auto_install_overlays true
 
 Values are validated before being saved. Invalid values will produce an error message explaining the expected format.
 
+### Choose the GPUs
+
+```bash
+xearthlayer config gpu
+```
+
+Lists the GPUs, each with its kind and PCI address, and the settings that choose them (`texture.compressor`, `gpu.xplane_device`, `gpu.devices`), then asks which GPU X-Plane renders with (starting on the one the configuration names) and which of the others XEarthLayer may encode on, as the setup wizard does. It saves `gpu.xplane_device` and `gpu.devices`, written by PCI address for a GPU whose name another GPU shares (when its driver reports one). When GPUs are chosen and the compressor is not `auto` already, it asks whether to switch to `auto` and sets it only if you accept; when none is chosen and the compressor was `gpu` or `auto`, it sets `ispc`, since `gpu.devices` cannot say "none". Answering "Not sure" changes nothing.
+
+Without a terminal it prints the GPUs and the settings and saves nothing. On macOS there is nothing to choose: X-Plane renders with the Mac's one GPU. It is refused while XEarthLayer runs.
+
 ### Upgrade Configuration
 
 When XEarthLayer is updated, new configuration settings may be added. The `config upgrade` command safely adds missing settings with their default values while preserving your existing settings:
@@ -720,6 +762,7 @@ xearthlayer config upgrade
 - **Preserves all your existing settings** unchanged
 - **Creates a timestamped backup** before modifying (e.g., `config.ini.backup.1735315200`)
 - **Flags unknown settings** in case of typos (but doesn't remove them)
+- **Moves settings that moved**, such as `texture.gpu_device` to `gpu.devices`, and prints each move (`texture.gpu_device = discrete is now gpu.devices = discrete`)
 
 **Startup warning:** XEarthLayer will warn you on startup if your configuration is missing new settings:
 ```
@@ -738,8 +781,9 @@ Run 'xearthlayer config upgrade' to update your configuration.
 | `cache.memory_size` | size (e.g., `512MB`) | Memory cache size (staging buffer) |
 | `cache.disk_size` | size (e.g., `20GB`) | Total disk cache size (DDS + chunks, plus 5% for night lighting when enabled) |
 | `cache.dds_disk_ratio` | float (e.g., `0.6`) | Fraction of disk for DDS tiles (0.0-1.0), after any night lighting share |
-| `texture.compressor` | `software`, `ispc`, `gpu` | Compression backend |
-| `texture.gpu_device` | `integrated`, `discrete`, or name | GPU adapter selection (used when compressor = gpu) |
+| `texture.compressor` | `software`, `ispc`, `gpu`, `auto` | Compression backend |
+| `gpu.xplane_device` | empty, `integrated`, `discrete`, a `pci:` address or a name | The GPU X-Plane renders with (not on macOS) |
+| `gpu.devices` | `auto`, or a comma-separated list of `integrated`, `discrete`, `pci:` addresses or names | The GPUs for `gpu` and `auto` (not on macOS) |
 | `generation.timeout` | positive integer | Tile generation timeout (seconds) |
 | `executor.request_timeout_secs` | positive integer | Per-chunk HTTP timeout (seconds) |
 | `executor.max_retries` | positive integer | Max retry attempts per chunk |
@@ -789,6 +833,9 @@ xearthlayer run --timeout 60
 
 # Do not read or write the disk caches this session (memory cache only)
 xearthlayer run --no-cache
+
+# Encode with another compressor this session
+xearthlayer run --compressor auto
 ```
 
 ## Regenerating Config

@@ -33,10 +33,10 @@ use crate::dds::DdsFormat;
 pub struct TextureConfig {
     /// DDS compression format (only BC1 is supported, #395)
     format: DdsFormat,
-    /// Compressor backend: "software", "ispc", or "gpu"
+    /// Compressor backend: "software", "ispc", "gpu" or "auto". The GPUs are not
+    /// here: the service opens the ones the `gpu-selection` preflight check
+    /// planned (#475).
     compressor: String,
-    /// GPU device selector: "integrated", "discrete", or adapter name substring
-    gpu_device: String,
 }
 
 impl TextureConfig {
@@ -45,7 +45,6 @@ impl TextureConfig {
         Self {
             format,
             compressor: crate::config::defaults::DEFAULT_COMPRESSOR.to_string(),
-            gpu_device: crate::config::defaults::DEFAULT_GPU_DEVICE.to_string(),
         }
     }
 
@@ -60,20 +59,9 @@ impl TextureConfig {
         self
     }
 
-    /// Set the GPU device selector.
-    pub fn with_gpu_device(mut self, gpu_device: String) -> Self {
-        self.gpu_device = gpu_device;
-        self
-    }
-
     /// Get the compressor backend.
     pub fn compressor(&self) -> &str {
         &self.compressor
-    }
-
-    /// Get the GPU device selector.
-    pub fn gpu_device(&self) -> &str {
-        &self.gpu_device
     }
 }
 
@@ -82,7 +70,6 @@ impl Default for TextureConfig {
         Self {
             format: DdsFormat::BC1,
             compressor: crate::config::defaults::DEFAULT_COMPRESSOR.to_string(),
-            gpu_device: crate::config::defaults::DEFAULT_GPU_DEVICE.to_string(),
         }
     }
 }
@@ -142,17 +129,12 @@ mod tests {
 
     #[test]
     fn test_texture_config_compressor_default() {
-        let config = TextureConfig::default();
-        assert_eq!(config.compressor(), "ispc");
-        assert_eq!(config.gpu_device(), "integrated");
+        assert_eq!(TextureConfig::default().compressor(), "ispc");
     }
 
     #[test]
     fn test_texture_config_with_compressor() {
-        let config = TextureConfig::default()
-            .with_compressor("gpu".to_string())
-            .with_gpu_device("Radeon".to_string());
+        let config = TextureConfig::default().with_compressor("gpu".to_string());
         assert_eq!(config.compressor(), "gpu");
-        assert_eq!(config.gpu_device(), "Radeon");
     }
 }

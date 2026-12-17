@@ -68,6 +68,13 @@ pub struct ServiceConfig {
     ///
     /// From `network.connections` (#367).
     network_level: crate::config::NetworkLevel,
+    /// The GPUs the `gpu-detect` preflight check found (#475); `None` unless
+    /// the compressor encodes on compute units.
+    gpu_inventory: Option<crate::system::GpuInventory>,
+    /// X-Plane's GPU and XEarthLayer's, as the `gpu-selection` preflight
+    /// check planned them (#475, #487): the builder opens these and never
+    /// enumerates or selects.
+    gpu_plan: Option<crate::system::UnitPlan>,
 }
 
 impl ServiceConfig {
@@ -190,6 +197,16 @@ impl ServiceConfig {
     pub fn control_plane(&self) -> &ControlPlaneSettings {
         &self.control_plane
     }
+
+    /// The GPUs preflight detected (#475), when the compressor needs them.
+    pub fn gpu_inventory(&self) -> Option<&crate::system::GpuInventory> {
+        self.gpu_inventory.as_ref()
+    }
+
+    /// The GPUs preflight chose (#475, #487), when the compressor needs them.
+    pub fn gpu_plan(&self) -> Option<&crate::system::UnitPlan> {
+        self.gpu_plan.as_ref()
+    }
 }
 
 impl Default for ServiceConfig {
@@ -221,6 +238,8 @@ impl Default for ServiceConfig {
             chunk_max_retries: DEFAULT_MAX_RETRIES,
             prefetch_capacity_share: DEFAULT_PREFETCH_CAPACITY_SHARE,
             network_level: crate::config::NetworkLevel::default(),
+            gpu_inventory: None,
+            gpu_plan: None,
         }
     }
 }
@@ -246,6 +265,8 @@ pub struct ServiceConfigBuilder {
     prefetch_capacity_share: Option<f64>,
     network_level: Option<crate::config::NetworkLevel>,
     control_plane: Option<ControlPlaneSettings>,
+    gpu_inventory: Option<crate::system::GpuInventory>,
+    gpu_plan: Option<crate::system::UnitPlan>,
 }
 
 impl ServiceConfigBuilder {
@@ -346,6 +367,18 @@ impl ServiceConfigBuilder {
         self
     }
 
+    /// The GPUs preflight detected (#475); `None` leaves them unset.
+    pub fn gpu_inventory(mut self, inventory: Option<crate::system::GpuInventory>) -> Self {
+        self.gpu_inventory = inventory;
+        self
+    }
+
+    /// The plan preflight chose (#475, #487); `None` leaves it unset.
+    pub fn gpu_plan(mut self, plan: Option<crate::system::UnitPlan>) -> Self {
+        self.gpu_plan = plan;
+        self
+    }
+
     /// Build the configuration with defaults for unset values.
     pub fn build(self) -> ServiceConfig {
         use crate::config::{
@@ -381,6 +414,8 @@ impl ServiceConfigBuilder {
                 .prefetch_capacity_share
                 .unwrap_or(crate::config::DEFAULT_PREFETCH_CAPACITY_SHARE),
             network_level: self.network_level.unwrap_or_default(),
+            gpu_inventory: self.gpu_inventory,
+            gpu_plan: self.gpu_plan,
         }
     }
 }
@@ -389,6 +424,30 @@ impl ServiceConfigBuilder {
 mod tests {
     use super::*;
     use crate::dds::DdsFormat;
+
+    /// The GPUs preflight detected and the plan it chose travel with the
+    /// service's configuration, clones included: `OrchestratorConfig`
+    /// carries a clone to the builder (#475).
+    #[test]
+    fn the_gpus_preflight_chose_travel_with_the_configuration() {
+        use crate::system::{GpuInventory, UnitPlan, XplaneGpu};
+        let unset = ServiceConfig::builder().build();
+        assert!(unset.gpu_inventory().is_none() && unset.gpu_plan().is_none());
+        assert!(ServiceConfig::default().gpu_plan().is_none());
+        let plan = UnitPlan {
+            xplane: XplaneGpu::NotFound,
+            gpus: Vec::new(),
+            note: Some("why".to_string()),
+            warnings: Vec::new(),
+        };
+        let set = ServiceConfig::builder()
+            .gpu_inventory(Some(GpuInventory::default()))
+            .gpu_plan(Some(plan.clone()))
+            .build();
+        let carried = set.clone();
+        assert!(carried.gpu_inventory().is_some());
+        assert_eq!(carried.gpu_plan(), Some(&plan));
+    }
 
     #[test]
     fn night_enabled_defaults_off_and_round_trips() {

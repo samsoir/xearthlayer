@@ -14,6 +14,11 @@
 //! each window keeps at most [`WINDOW_CAP`] tiles. The numbers go to the
 //! log and, as spans, to the profile trace only: no metric events,
 //! telemetry or dashboard.
+//!
+//! With upload slots (#486) a tile's queue stage runs from its slot claim
+//! (`SlotClaim::asked_at`), so it includes the wait for a slot and the
+//! caller's own write of level 0, and the copy into the upload buffer no
+//! longer shows as `upload`.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, Weak};
@@ -97,6 +102,9 @@ pub struct GpuSample {
     /// fallback. No failure and no fallback in the sense above: the GPU is
     /// healthy and simply busy.
     pub busy: u64,
+    /// Demand tiles routed to this GPU that the check before the send moved
+    /// to the CPU, because it was by then expected to finish first (#475).
+    pub rerouted: u64,
     /// Requests whose job was cancelled before the worker started the tile
     /// (#422): the caller left, the worker skipped it, or its image came
     /// back to a job already cancelled, which encodes it on neither the GPU
@@ -147,6 +155,7 @@ impl GpuSample {
             && self.failed == 0
             && self.fallback == 0
             && self.busy == 0
+            && self.rerouted == 0
             && self.cancelled == 0
             && self.depth_max == 0
             && self.depth_now == 0
@@ -161,6 +170,8 @@ pub struct GpuEncodeStats {
     failed: AtomicU64,
     fallback: AtomicU64,
     busy: AtomicU64,
+    rerouted: AtomicU64,
+    device: std::sync::OnceLock<String>,
     cancelled: AtomicU64,
     depth: AtomicUsize,
     depth_peak: AtomicUsize,
@@ -206,6 +217,16 @@ impl GpuEncodeStats {
         self.fallback.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Records one tile the check before the send moved to the CPU (#475).
+    pub fn record_rerouted(&self) {
+        self.rerouted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Names the GPU on the sample line (#475); the first name is kept.
+    pub fn name_device(&self, device: &str) {
+        let _ = self.device.set(device.to_string());
+    }
+
     /// Records one demand tile handed back because the channel was full.
     pub fn record_busy(&self) {
         self.busy.fetch_add(1, Ordering::Relaxed);
@@ -247,6 +268,7 @@ impl GpuEncodeStats {
         let failed = self.failed.swap(0, Ordering::Relaxed);
         let fallback = self.fallback.swap(0, Ordering::Relaxed);
         let busy = self.busy.swap(0, Ordering::Relaxed);
+        let rerouted = self.rerouted.swap(0, Ordering::Relaxed);
         let cancelled = self.cancelled.swap(0, Ordering::Relaxed);
         let mut w = self.window.lock().ok()?;
         w.recorded = 0;
@@ -264,6 +286,7 @@ impl GpuEncodeStats {
             failed,
             fallback,
             busy,
+            rerouted,
             cancelled,
             depth_now,
             depth_max: depth_max.max(depth_now),
@@ -296,6 +319,7 @@ impl GpuEncodeStats {
         let (readback_p50_ms, readback_p95_ms, readback_max_ms) = fig(s.readback);
         let (process_p50_ms, process_p95_ms, process_max_ms) = fig(s.process);
         tracing::info!(
+            device = self.device.get().map_or("GPU", String::as_str),
             lane = lane.name(),
             tiles = s.tiles(),
             unsampled = s.unsampled,
@@ -303,6 +327,7 @@ impl GpuEncodeStats {
             failed = s.failed,
             fallback = s.fallback,
             busy = s.busy,
+            rerouted = s.rerouted,
             cancelled = s.cancelled,
             health = if health.is_failed() {
                 "failed"
@@ -551,6 +576,32 @@ mod tests {
         let s = stats.take_sample().expect("a fallback is not idle");
         assert_eq!((s.tiles(), s.failed, s.fallback), (0, 0, 2));
         assert!(stats.take_sample().is_none(), "taking starts a new sample");
+    }
+
+    #[test]
+    fn rerouted_tiles_are_counted_and_make_a_sample_not_idle() {
+        let stats = GpuEncodeStats::default();
+        stats.record_rerouted();
+        let sample = stats.take_sample().expect("not idle");
+        assert_eq!(sample.rerouted, 1);
+        assert!(stats.take_sample().is_none());
+    }
+
+    #[test]
+    fn the_sample_line_names_its_device_and_its_rerouted_tiles() {
+        let stats = GpuEncodeStats::default();
+        stats.name_device("Radeon 890M");
+        stats.record_rerouted();
+        let events = capture_events(|| stats.log_sample(GpuLane::Demand, &SharedGpuHealth::new()));
+        let line = events
+            .iter()
+            .find(|e| e.get("message").map(String::as_str) == Some("GPU encode sample"))
+            .expect("a sample line");
+        assert_eq!(
+            line.get("device").map(String::as_str),
+            Some("\"Radeon 890M\"")
+        );
+        assert_eq!(line.get("rerouted").map(String::as_str), Some("1"));
     }
 
     #[test]

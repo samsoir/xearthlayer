@@ -12,7 +12,8 @@
 //! GPU encoding does not implement [`ImageCompressor`]: it owns the whole mip
 //! chain through [`MipmapCompressor`], implemented by
 //! [`GpuEncoderChannel`](super::gpu_channel::GpuEncoderChannel), whose worker
-//! gets its device from [`create_gpu_resources`].
+//! gets its device from [`create_gpu_device`], on an adapter the
+//! `gpu-detect` preflight check found (#475).
 
 use super::layout::{self, BLOCK_DIM};
 use super::types::{DdsError, DdsFormat};
@@ -513,12 +514,17 @@ mod gpu {
 
     /// Create GPU resources for block compression.
     ///
-    /// Initializes a wgpu device and queue for the selected GPU adapter, for the GPU pipeline worker
-    /// ([`crate::dds::gpu_channel`]).
+    /// Enumerates the adapters, selects one by `gpu_device` (a selector, as
+    /// one entry of `gpu.devices`) and opens a
+    /// device on it ([`create_gpu_device`]). For tests and measurements
+    /// only: the service opens the GPUs the `gpu-selection` preflight check
+    /// planned, on the adapters `gpu-detect` found, and never enumerates
+    /// (#475).
     ///
     /// # Arguments
     ///
-    /// * `gpu_device` - Device selector: "integrated", "discrete", or adapter name substring
+    /// * `gpu_device` - Device selector: "integrated", "discrete", or an adapter name (exact
+    ///   first, else the first name that contains it)
     /// * `health` - The encoder's health, which the device's lost callback
     ///   fails when the device is lost
     ///   ([`device_lost`](crate::dds::gpu_health::device_lost))
@@ -548,6 +554,17 @@ mod gpu {
             ),
         };
 
+        let (device, queue) = create_gpu_device(adapter, health)?;
+        Ok((device, queue, selected))
+    }
+
+    /// A wgpu device and queue on `adapter` (#475: one per GPU unit), with
+    /// timestamp queries where it offers them (#476), its errors logged and
+    /// its loss failing `health` (#420).
+    pub fn create_gpu_device(
+        adapter: &wgpu::Adapter,
+        health: &crate::dds::gpu_health::SharedGpuHealth,
+    ) -> Result<(wgpu::Device, wgpu::Queue), DdsError> {
         // Timestamp queries for the kernel's own time (#476), only where
         // the adapter offers them: log and trace only.
         let required_features = crate::dds::gpu_timestamps::requested_features(adapter.features());
@@ -571,18 +588,18 @@ mod gpu {
         });
 
         tracing::info!(
-            adapter = %selected.adapter,
+            adapter = %crate::system::GpuAdapter::from_wgpu(adapter),
             // Whether the worker can build its kernel timer: timestamp
             // queries and a usable timestamp period (#476).
             kernel_timing = crate::dds::gpu_timestamps::KernelTimer::available(&device, &queue),
             "GPU resources initialized"
         );
 
-        Ok((device, queue, selected))
+        Ok((device, queue))
     }
 }
 
-pub use gpu::create_gpu_resources;
+pub use gpu::{create_gpu_device, create_gpu_resources};
 
 // =============================================================================
 // Tests
@@ -1102,7 +1119,7 @@ mod gpu_tests {
 
     /// The device-lost callback is registered: destroying the device calls
     /// it with `Destroyed`, which is logged and leaves the GPU healthy (#420).
-    /// `XEL_TEST_GPU_DEVICE` picks the adapter as `texture.gpu_device` does
+    /// `XEL_TEST_GPU_DEVICE` picks the adapter as an entry of `gpu.devices` does
     /// (default `integrated`).
     #[test]
     #[ignore] // Requires GPU hardware

@@ -503,6 +503,12 @@ impl MetricsClient {
             queued,
         });
     }
+
+    /// Record the prefetch governor's state and limit (#475).
+    #[inline]
+    pub fn prefetch_governor(&self, state: &'static str, limit: f64) {
+        self.send(MetricEvent::PrefetchGovernor { state, limit });
+    }
 }
 
 impl std::fmt::Debug for MetricsClient {

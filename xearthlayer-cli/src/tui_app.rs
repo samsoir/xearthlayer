@@ -26,7 +26,6 @@ use xearthlayer::config::ConfigFile;
 use xearthlayer::executor::LaneSizing;
 use xearthlayer::manager::{InstalledPackage, LocalPackageStore};
 use xearthlayer::prefetch::{PrewarmHandle, SharedPrefetchStatus};
-use xearthlayer::service::EncoderBackend;
 use xearthlayer::service::{PrewarmOrchestrator, ServiceOrchestrator, StartupProgress};
 use xearthlayer::update::{RemoteUpdateChecker, UpdateChecker, UpdateInfo};
 use xearthlayer::xplane::XPlaneEnvironment;
@@ -189,13 +188,7 @@ pub fn run_tui(config: TuiAppConfig) -> Result<CancellationToken, CliError> {
         dashboard = dashboard.with_runtime_health(runtime_health);
     }
 
-    // The GPU encoder's health, read every tick: a GPU that fails during
-    // the session turns the encoder line amber (#420).
     let encoder_backend = orchestrator.encoder_backend();
-    if let Some(EncoderBackend::Gpu { health, .. }) = &encoder_backend {
-        dashboard = dashboard.with_gpu_health(health.clone());
-    }
-
     // The imagery hosts' protocol, read every tick: the Provider line shows
     // `(http/2)` once the provider's hosts answer over HTTP/2.
     if let Some(imagery_protocol) = orchestrator.imagery_protocol() {
@@ -210,7 +203,10 @@ pub fn run_tui(config: TuiAppConfig) -> Result<CancellationToken, CliError> {
     // Key features' state for the Status pane: what the service actually
     // selected and resolved, not what the configuration asked for.
     dashboard.set_feature_status(FeatureStatus {
-        encoder: encoder_backend.as_ref().map(EncoderStatus::from),
+        // GPUs named from the Compute pane's snapshot, read once (#475).
+        encoder: encoder_backend
+            .as_ref()
+            .map(|backend| EncoderStatus::of(backend, orchestrator.compute_snapshot().as_ref())),
         night: orchestrator.night_lighting(),
         xworld_pro,
         startup_warnings,
@@ -375,6 +371,8 @@ pub fn run_tui(config: TuiAppConfig) -> Result<CancellationToken, CliError> {
 
         // Update dashboard at tick rate
         if last_tick.elapsed() >= tick_rate {
+            dashboard.record_compute(orchestrator.compute_snapshot(), Instant::now());
+            dashboard.record_governor(orchestrator.governor());
             let snapshot = orchestrator.telemetry_snapshot();
             match dashboard.draw(&snapshot) {
                 Ok(()) => {}

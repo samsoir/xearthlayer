@@ -188,6 +188,8 @@ pub const DEPRECATED_KEYS: &[&str] = &[
     // produced a usable tile), so the setting has nothing to choose and
     // nothing to fold.
     "texture.format",
+    // Moved in #487 to gpu.devices (see MOVED_KEYS).
+    "texture.gpu_device",
 ];
 
 /// A value a setting no longer accepts, and the value that replaces it.
@@ -290,6 +292,91 @@ pub fn folded_value(key: &str, value: &str) -> Option<FoldedValue> {
         .copied()
 }
 
+/// A retired setting whose value moves, whole, to a current one (#487):
+/// the parser reads `from` into `to` unless the file sets `to`, and `config
+/// upgrade` writes it so. A fold (`FOLDED_VALUES`) moves particular
+/// values; a move carries any, renaming those `renamed` lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MovedKey {
+    /// The retired setting, in `DEPRECATED_KEYS`.
+    pub from: &'static str,
+    /// The current setting that holds its value now.
+    pub to: &'static str,
+    /// Old values (matched ignoring case) that arrive as another, each a
+    /// value `to` accepts.
+    pub renamed: &'static [(&'static str, &'static str)],
+}
+
+/// Settings that moved.
+pub const MOVED_KEYS: &[MovedKey] = &[
+    // #487: the GPUs XEarthLayer encodes on, beside the GPU X-Plane renders
+    // with in `[gpu]`. 0.5.1's default, `integrated`, becomes `auto`: on
+    // every PC with an integrated GPU it selects the same GPU (the
+    // integrated GPU beside a discrete one; with no discrete GPU, `gpu`
+    // falls back on the one integrated GPU), and it is the new default,
+    // which leaves X-Plane's GPU alone wherever it is. On a PC with only a
+    // discrete GPU, `gpu` with `integrated` refused to start in 0.5.1; it
+    // now falls back on the discrete GPU, with #203's warning.
+    MovedKey {
+        from: "texture.gpu_device",
+        to: "gpu.devices",
+        renamed: &[("integrated", "auto")],
+    },
+];
+
+/// A moved setting's value in a file, as `config upgrade` writes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovedValue {
+    pub from: &'static str,
+    pub to: &'static str,
+    /// The value the file holds.
+    pub value: String,
+    /// The value it arrives as: `value`, or its rename.
+    pub becomes: String,
+}
+
+impl MovedValue {
+    /// One line for the user: what their file said and what it now says.
+    pub fn describe(&self) -> String {
+        format!(
+            "{} = {} is now {} = {}",
+            self.from, self.value, self.to, self.becomes
+        )
+    }
+}
+
+/// `key`'s value in `ini`, `key` being `section.key`.
+fn ini_value<'a>(ini: &'a Ini, key: &str) -> Option<&'a str> {
+    let (section, name) = key.split_once('.')?;
+    ini.section(Some(section))?.get(name)
+}
+
+/// The moves `ini` holds on a Mac (`apple`) or another platform: a
+/// non-empty old value whose new key the file does not set and the
+/// platform reads. The one statement of the rule: the parser applies these
+/// and `config upgrade` reports them.
+pub(super) fn moved_values(ini: &Ini, apple: bool) -> Vec<MovedValue> {
+    MOVED_KEYS
+        .iter()
+        .filter_map(|moved| {
+            let value = ini_value(ini, moved.from)?.trim();
+            let to: ConfigKey = moved.to.parse().ok()?;
+            (!value.is_empty() && ini_value(ini, moved.to).is_none() && to.applies_on(apple)).then(
+                || MovedValue {
+                    from: moved.from,
+                    to: moved.to,
+                    value: value.to_string(),
+                    becomes: moved
+                        .renamed
+                        .iter()
+                        .find(|(old, _)| old.eq_ignore_ascii_case(value))
+                        .map_or_else(|| value.to_string(), |(_, new)| (*new).to_string()),
+                },
+            )
+        })
+        .collect()
+}
+
 /// Result of analyzing a configuration file for upgrade needs.
 #[derive(Debug, Clone)]
 pub struct ConfigUpgradeAnalysis {
@@ -310,6 +397,9 @@ pub struct ConfigUpgradeAnalysis {
     /// is also in `deprecated_keys`.
     pub folded_values: Vec<FoldedValue>,
 
+    /// Retired settings whose value moves whole to a current one (#487).
+    pub moved_values: Vec<MovedValue>,
+
     /// Whether any upgrade action is needed.
     pub needs_upgrade: bool,
 }
@@ -323,6 +413,7 @@ impl ConfigUpgradeAnalysis {
             unknown_keys: Vec::new(),
             migrated_values: Vec::new(),
             folded_values: Vec::new(),
+            moved_values: Vec::new(),
             needs_upgrade: false,
         }
     }
@@ -380,6 +471,9 @@ pub struct UpgradeResult {
     /// Retired settings whose value was moved to a current setting.
     pub folded_values: Vec<FoldedValue>,
 
+    /// Retired settings whose value moves whole to a current one (#487).
+    pub moved_values: Vec<MovedValue>,
+
     /// Whether this was a dry run (no changes made).
     pub dry_run: bool,
 }
@@ -407,6 +501,9 @@ impl UpgradeResult {
         for fold in &self.folded_values {
             msg.push_str(&format!("\n{}", fold.describe()));
         }
+        for moved in &self.moved_values {
+            msg.push_str(&format!("\n{}", moved.describe()));
+        }
 
         msg
     }
@@ -432,7 +529,10 @@ impl UpgradeResult {
 /// # Errors
 ///
 /// Returns an error if the configuration file exists but cannot be parsed.
-pub fn analyze_config(path: &Path) -> Result<ConfigUpgradeAnalysis, ConfigFileError> {
+pub fn analyze_config_on(
+    path: &Path,
+    apple: bool,
+) -> Result<ConfigUpgradeAnalysis, ConfigFileError> {
     // If no config file exists, no upgrade needed (defaults will be used)
     if !path.exists() {
         return Ok(ConfigUpgradeAnalysis::up_to_date());
@@ -456,7 +556,11 @@ pub fn analyze_config(path: &Path) -> Result<ConfigUpgradeAnalysis, ConfigFileEr
     }
 
     // Build set of all valid keys from ConfigKey::all()
-    let valid_keys: HashSet<&str> = ConfigKey::all().iter().map(|k| k.name()).collect();
+    let valid_keys: HashSet<&str> = ConfigKey::all()
+        .iter()
+        .filter(|k| k.applies_on(apple))
+        .map(|k| k.name())
+        .collect();
 
     // Build set of deprecated keys
     let deprecated: HashSet<&str> = DEPRECATED_KEYS.iter().copied().collect();
@@ -498,8 +602,14 @@ pub fn analyze_config(path: &Path) -> Result<ConfigUpgradeAnalysis, ConfigFileEr
         unknown_keys,
         migrated_values,
         folded_values,
+        moved_values: moved_values(&ini, apple),
         needs_upgrade,
     })
+}
+
+/// [`analyze_config_on`] this platform.
+pub fn analyze_config(path: &Path) -> Result<ConfigUpgradeAnalysis, ConfigFileError> {
+    analyze_config_on(path, cfg!(target_os = "macos"))
 }
 
 /// Generate a timestamp string for backup filenames.
@@ -533,8 +643,12 @@ fn backup_timestamp() -> String {
 /// # Errors
 ///
 /// Returns an error if the file cannot be read, parsed, or written.
-pub fn upgrade_config(path: &Path, dry_run: bool) -> Result<UpgradeResult, ConfigFileError> {
-    let analysis = analyze_config(path)?;
+pub fn upgrade_config_on(
+    path: &Path,
+    dry_run: bool,
+    apple: bool,
+) -> Result<UpgradeResult, ConfigFileError> {
+    let analysis = analyze_config_on(path, apple)?;
 
     // If no upgrade needed, return early
     if !analysis.needs_upgrade {
@@ -544,6 +658,7 @@ pub fn upgrade_config(path: &Path, dry_run: bool) -> Result<UpgradeResult, Confi
             removed_keys: Vec::new(),
             migrated_values: Vec::new(),
             folded_values: Vec::new(),
+            moved_values: Vec::new(),
             dry_run,
         });
     }
@@ -556,6 +671,7 @@ pub fn upgrade_config(path: &Path, dry_run: bool) -> Result<UpgradeResult, Confi
             removed_keys: analysis.deprecated_keys,
             migrated_values: analysis.migrated_values,
             folded_values: analysis.folded_values,
+            moved_values: analysis.moved_values,
             dry_run: true,
         });
     }
@@ -574,10 +690,10 @@ pub fn upgrade_config(path: &Path, dry_run: bool) -> Result<UpgradeResult, Confi
     // Load existing config (fills missing values with defaults, and the parser
     // reads each retired value as its replacement and applies each fold, so
     // a folded value is written before its retired key disappears)
-    let config = ConfigFile::load_from(path)?;
+    let config = ConfigFile::load_from_on(path, apple)?;
 
     // Save back - this regenerates the complete INI with all settings
-    config.save_to(path)?;
+    config.save_to_on(path, apple)?;
 
     Ok(UpgradeResult {
         backup_path,
@@ -585,8 +701,14 @@ pub fn upgrade_config(path: &Path, dry_run: bool) -> Result<UpgradeResult, Confi
         removed_keys: analysis.deprecated_keys,
         migrated_values: analysis.migrated_values,
         folded_values: analysis.folded_values,
+        moved_values: analysis.moved_values,
         dry_run: false,
     })
+}
+
+/// [`upgrade_config_on`] this platform.
+pub fn upgrade_config(path: &Path, dry_run: bool) -> Result<UpgradeResult, ConfigFileError> {
+    upgrade_config_on(path, dry_run, cfg!(target_os = "macos"))
 }
 
 #[cfg(test)]
@@ -623,7 +745,10 @@ mod tests {
         assert!(analysis.needs_upgrade);
         assert!(!analysis.missing_keys.is_empty());
         // Should be missing all keys
-        assert_eq!(analysis.missing_keys.len(), ConfigKey::all().len());
+        assert_eq!(
+            analysis.missing_keys.len(),
+            ConfigKey::all().iter().filter(|k| k.applies()).count()
+        );
     }
 
     #[test]
@@ -800,6 +925,7 @@ type = bing
                 deprecated_value("packages.library_url", LEGACY_LIBRARY_URL).unwrap()
             ],
             folded_values: Vec::new(),
+            moved_values: Vec::new(),
             needs_upgrade: true,
         };
 
@@ -984,6 +1110,7 @@ disk_io_concurrent = 64
             removed_keys: Vec::new(),
             migrated_values: Vec::new(),
             folded_values: Vec::new(),
+            moved_values: Vec::new(),
             dry_run: true,
         };
 
@@ -998,6 +1125,7 @@ disk_io_concurrent = 64
             removed_keys: vec!["prefetch.mode".to_string()],
             migrated_values: Vec::new(),
             folded_values: FOLDED_VALUES.to_vec(),
+            moved_values: Vec::new(),
             dry_run: false,
         };
 
@@ -1208,5 +1336,192 @@ disk_io_concurrent = 64
         let contents = std::fs::read_to_string(&config_path).unwrap();
         assert!(!contents.contains("macos_backend"), "{contents}");
         assert!(contents.contains("\nmax_background = 300\n"), "{contents}");
+    }
+
+    #[test]
+    fn gpu_device_is_retired_and_moves_to_gpu_devices() {
+        assert!(DEPRECATED_KEYS.contains(&"texture.gpu_device"));
+        for moved in MOVED_KEYS {
+            assert!(DEPRECATED_KEYS.contains(&moved.from), "{}", moved.from);
+            assert!(moved.from.parse::<ConfigKey>().is_err(), "{}", moved.from);
+            assert!(moved.to.parse::<ConfigKey>().is_ok(), "{}", moved.to);
+            let to: ConfigKey = moved.to.parse().unwrap();
+            for (_, becomes) in moved.renamed {
+                assert!(to.validate(becomes).is_ok(), "{} = {becomes}", moved.to);
+            }
+        }
+    }
+
+    /// 0.5.1's default `integrated` (in almost every 0.5.1 file) moves to
+    /// `auto`, which selects the same GPU on every PC and leaves X-Plane's
+    /// alone; `config upgrade` says so (#487).
+    #[test]
+    fn integrated_moves_to_auto() {
+        let dir = TempDir::new().unwrap();
+        let path = file_0_5_1(&dir, "gpu_device = Integrated\n");
+        let moved = MovedValue {
+            from: "texture.gpu_device",
+            to: "gpu.devices",
+            value: "Integrated".to_string(),
+            becomes: "auto".to_string(),
+        };
+        assert_eq!(
+            analyze_config_on(&path, false).unwrap().moved_values,
+            vec![moved.clone()]
+        );
+        assert_eq!(
+            moved.describe(),
+            "texture.gpu_device = Integrated is now gpu.devices = auto"
+        );
+        assert_eq!(
+            ConfigFile::load_from_on(&path, false).unwrap().gpu.devices,
+            "auto",
+            "read so before the upgrade"
+        );
+        upgrade_config_on(&path, false, false).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("devices = auto\n"), "{written}");
+    }
+
+    /// A file as 0.5.1 wrote one, with a `gpu` encoder and `texture` lines.
+    fn file_0_5_1(dir: &TempDir, texture: &str) -> PathBuf {
+        let path = dir.path().join("config.ini");
+        std::fs::write(
+            &path,
+            format!("[general]\nlayout_version = 1\n\n[texture]\ncompressor = gpu\n{texture}"),
+        )
+        .unwrap();
+        path
+    }
+
+    /// `config upgrade` writes the move: `[gpu] devices` holds the old
+    /// value, `texture.gpu_device` is gone, and the result says so (#487).
+    #[test]
+    fn upgrade_moves_gpu_device_to_gpu_devices() {
+        let dir = TempDir::new().unwrap();
+        let path = file_0_5_1(&dir, "gpu_device = discrete\n");
+        let moved = MovedValue {
+            from: "texture.gpu_device",
+            to: "gpu.devices",
+            value: "discrete".to_string(),
+            becomes: "discrete".to_string(),
+        };
+        let analysis = analyze_config_on(&path, false).unwrap();
+        assert!(analysis
+            .deprecated_keys
+            .contains(&"texture.gpu_device".to_string()));
+        assert_eq!(analysis.moved_values, vec![moved.clone()]);
+        let result = upgrade_config_on(&path, false, false).unwrap();
+        assert_eq!(result.moved_values, vec![moved]);
+        let summary = result.summary();
+        assert!(
+            summary.contains("texture.gpu_device = discrete is now gpu.devices = discrete"),
+            "{summary}"
+        );
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            written.contains("[gpu]") && written.contains("devices = discrete\n"),
+            "{written}"
+        );
+        assert!(!written.contains("gpu_device"), "{written}");
+        assert_eq!(
+            ConfigFile::load_from_on(&path, false).unwrap().gpu.devices,
+            "discrete"
+        );
+        assert!(
+            !analyze_config_on(&path, false).unwrap().needs_upgrade,
+            "upgraded once"
+        );
+    }
+
+    #[test]
+    fn upgrade_keeps_the_new_key_when_both_are_set() {
+        let dir = TempDir::new().unwrap();
+        let path = file_0_5_1(&dir, "gpu_device = discrete\n\n[gpu]\ndevices = RTX 4090\n");
+        let result = upgrade_config_on(&path, false, false).unwrap();
+        assert!(result.moved_values.is_empty());
+        assert!(result
+            .removed_keys
+            .contains(&"texture.gpu_device".to_string()));
+        assert_eq!(
+            ConfigFile::load_from_on(&path, false).unwrap().gpu.devices,
+            "RTX 4090"
+        );
+    }
+
+    /// On a Mac `config upgrade` drops `texture.gpu_device`, writes no
+    /// `[gpu]` section, and does not count its keys as missing.
+    #[test]
+    fn upgrade_on_a_mac_drops_gpu_device_and_writes_no_gpu_section() {
+        let dir = TempDir::new().unwrap();
+        let path = file_0_5_1(&dir, "gpu_device = discrete\n");
+        let analysis = analyze_config_on(&path, true).unwrap();
+        assert!(analysis.moved_values.is_empty());
+        assert!(
+            !analysis.missing_keys.iter().any(|k| k.starts_with("gpu.")),
+            "{:?}",
+            analysis.missing_keys
+        );
+        let result = upgrade_config_on(&path, false, true).unwrap();
+        assert!(result
+            .removed_keys
+            .contains(&"texture.gpu_device".to_string()));
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !written.contains("[gpu]") && !written.contains("gpu_device"),
+            "{written}"
+        );
+        assert!(!analyze_config_on(&path, true).unwrap().needs_upgrade);
+    }
+
+    /// A 0.5.1 `gpu` file encodes on the GPU 0.5.1 chose, read and planned
+    /// as 0.5.2 reads and plans it (#487): `integrated`, `discrete` and
+    /// names, on a PC with both, a laptop with one, and a desktop with two
+    /// discrete GPUs. A value 0.5.1 refused is skipped.
+    #[test]
+    fn a_0_5_1_gpu_file_selects_the_same_gpu() {
+        use crate::system::{
+            parse_gpu_devices, select_adapter, CompressorKind, DefaultEncoderPolicy, EncoderPolicy,
+            GpuAdapter, GpuKind, HardwareProfile,
+        };
+        let gpu = |name: &str, kind| GpuAdapter {
+            name: name.to_string(),
+            kind,
+            backend: "vulkan".to_string(),
+            pci_bus: String::new(),
+        };
+        let hosts = [
+            HardwareProfile::new(vec![
+                gpu("AMD Radeon 890M", GpuKind::Integrated),
+                gpu("NVIDIA GeForce RTX 5070", GpuKind::Discrete),
+            ]),
+            HardwareProfile::new(vec![gpu("AMD Radeon 780M", GpuKind::Integrated)]),
+            HardwareProfile::new(vec![
+                gpu("NVIDIA GeForce RTX 5090", GpuKind::Discrete),
+                gpu("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+            ]),
+        ];
+        let dir = TempDir::new().unwrap();
+        for hw in &hosts {
+            for value in ["integrated", "discrete", "NVIDIA", "Radeon"] {
+                let Some(chosen) = select_adapter(&hw.adapters, value) else {
+                    continue;
+                };
+                let path = file_0_5_1(&dir, &format!("gpu_device = {value}\n"));
+                let config = ConfigFile::load_from_on(&path, false).unwrap();
+                let devices = parse_gpu_devices(&config.gpu.devices).unwrap();
+                let plan = DefaultEncoderPolicy
+                    .plan_units(
+                        hw,
+                        CompressorKind::Gpu,
+                        &config.gpu.xplane_device,
+                        &devices,
+                        false,
+                    )
+                    .unwrap();
+                let indices: Vec<usize> = plan.gpus.iter().map(|g| g.index).collect();
+                assert_eq!(indices, vec![chosen], "{value} on {hw:?}");
+            }
+        }
     }
 }

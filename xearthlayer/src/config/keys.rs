@@ -29,6 +29,10 @@ pub enum ConfigKeyError {
     /// Validation failed for the value.
     #[error("Invalid value for {key}: {reason}")]
     ValidationFailed { key: String, reason: String },
+
+    /// The key is not used on this platform (#487).
+    #[error("{0} is not used on macOS: the Mac's one GPU renders X-Plane")]
+    NotOnThisPlatform(String),
 }
 
 /// Supported configuration keys.
@@ -54,7 +58,10 @@ pub enum ConfigKey {
 
     // Texture settings
     TextureCompressor,
-    TextureGpuDevice,
+
+    // GPU settings (#487)
+    GpuXplaneDevice,
+    GpuDevices,
 
     // Generation settings
     GenerationTimeout,
@@ -135,7 +142,8 @@ impl FromStr for ConfigKey {
             "cache.dds_disk_ratio" => Ok(ConfigKey::CacheDdsDiskRatio),
 
             "texture.compressor" => Ok(ConfigKey::TextureCompressor),
-            "texture.gpu_device" => Ok(ConfigKey::TextureGpuDevice),
+            "gpu.xplane_device" => Ok(ConfigKey::GpuXplaneDevice),
+            "gpu.devices" => Ok(ConfigKey::GpuDevices),
 
             "generation.timeout" => Ok(ConfigKey::GenerationTimeout),
 
@@ -203,7 +211,8 @@ impl ConfigKey {
             ConfigKey::CacheDiskSize => "cache.disk_size",
             ConfigKey::CacheDdsDiskRatio => "cache.dds_disk_ratio",
             ConfigKey::TextureCompressor => "texture.compressor",
-            ConfigKey::TextureGpuDevice => "texture.gpu_device",
+            ConfigKey::GpuXplaneDevice => "gpu.xplane_device",
+            ConfigKey::GpuDevices => "gpu.devices",
             ConfigKey::GenerationTimeout => "generation.timeout",
             ConfigKey::XplaneSceneryDir => "xplane.scenery_dir",
             ConfigKey::PackagesLibraryUrl => "packages.library_url",
@@ -293,7 +302,8 @@ impl ConfigKey {
             ConfigKey::CacheDiskSize => format_size(config.cache.disk_size),
             ConfigKey::CacheDdsDiskRatio => config.cache.dds_disk_ratio.to_string(),
             ConfigKey::TextureCompressor => config.texture.compressor.clone(),
-            ConfigKey::TextureGpuDevice => config.texture.gpu_device.clone(),
+            ConfigKey::GpuXplaneDevice => config.gpu.xplane_device.clone(),
+            ConfigKey::GpuDevices => config.gpu.devices.clone(),
             ConfigKey::GenerationTimeout => config.generation.timeout.to_string(),
             ConfigKey::XplaneSceneryDir => config
                 .xplane
@@ -377,13 +387,36 @@ impl ConfigKey {
         }
     }
 
-    /// Set the value in a config file.
-    ///
-    /// Validates the value according to the key's specification before setting.
+    /// Set the value with validation, on this platform.
     pub fn set(&self, config: &mut ConfigFile, value: &str) -> Result<(), ConfigKeyError> {
+        self.set_on(config, value, cfg!(target_os = "macos"))
+    }
+
+    /// [`set`](Self::set) on a Mac (`apple`) or another platform: a key
+    /// that does not apply there is refused (#487).
+    pub fn set_on(
+        &self,
+        config: &mut ConfigFile,
+        value: &str,
+        apple: bool,
+    ) -> Result<(), ConfigKeyError> {
+        if !self.applies_on(apple) {
+            return Err(ConfigKeyError::NotOnThisPlatform(self.name().to_string()));
+        }
         self.validate(value)?;
         self.set_unchecked(config, value);
         Ok(())
+    }
+
+    /// Whether the key is read and written on a Mac (`apple`) or another
+    /// platform (#487): the `[gpu]` section is neither, on a Mac.
+    pub fn applies_on(&self, apple: bool) -> bool {
+        !(apple && self.section() == "gpu")
+    }
+
+    /// [`applies_on`](Self::applies_on) this platform.
+    pub fn applies(&self) -> bool {
+        self.applies_on(cfg!(target_os = "macos"))
     }
 
     /// Set the value without validation. Use `set()` for validated setting.
@@ -423,8 +456,11 @@ impl ConfigKey {
             ConfigKey::TextureCompressor => {
                 config.texture.compressor = value.to_lowercase();
             }
-            ConfigKey::TextureGpuDevice => {
-                config.texture.gpu_device = value.to_string();
+            ConfigKey::GpuXplaneDevice => {
+                config.gpu.xplane_device = value.trim().to_string();
+            }
+            ConfigKey::GpuDevices => {
+                config.gpu.devices = value.trim().to_string();
             }
             ConfigKey::GenerationTimeout => {
                 config.generation.timeout = value.parse().unwrap();
@@ -583,8 +619,11 @@ impl ConfigKey {
             ConfigKey::CacheMemorySize => Box::new(SizeSpec),
             ConfigKey::CacheDiskSize => Box::new(SizeSpec),
             ConfigKey::CacheDdsDiskRatio => Box::new(FloatRangeSpec::new(0.0, 1.0)),
-            ConfigKey::TextureCompressor => Box::new(OneOfSpec::new(&["software", "ispc", "gpu"])),
-            ConfigKey::TextureGpuDevice => Box::new(NonEmptyStringSpec),
+            ConfigKey::TextureCompressor => {
+                Box::new(OneOfSpec::new(&["software", "ispc", "gpu", "auto"]))
+            }
+            ConfigKey::GpuXplaneDevice => Box::new(XplaneDeviceSpec),
+            ConfigKey::GpuDevices => Box::new(GpuDevicesSpec),
             ConfigKey::GenerationTimeout => Box::new(PositiveIntegerSpec),
             ConfigKey::XplaneSceneryDir => Box::new(OptionalPathSpec),
             ConfigKey::PackagesLibraryUrl => Box::new(OptionalUrlSpec),
@@ -651,7 +690,8 @@ impl ConfigKey {
             ConfigKey::CacheDiskSize,
             ConfigKey::CacheDdsDiskRatio,
             ConfigKey::TextureCompressor,
-            ConfigKey::TextureGpuDevice,
+            ConfigKey::GpuXplaneDevice,
+            ConfigKey::GpuDevices,
             ConfigKey::GenerationTimeout,
             ConfigKey::XplaneSceneryDir,
             ConfigKey::PackagesLibraryUrl,
@@ -722,15 +762,25 @@ impl ValueSpecification for AnyStringSpec {
     }
 }
 
-/// Specification that requires a non-empty string value.
-struct NonEmptyStringSpec;
+/// `gpu.devices` (#487): `auto`, or comma-separated GPUs, each once.
+struct GpuDevicesSpec;
 
-impl ValueSpecification for NonEmptyStringSpec {
+impl ValueSpecification for GpuDevicesSpec {
     fn is_satisfied_by(&self, value: &str) -> Result<(), String> {
-        if value.trim().is_empty() {
-            Err("must be a non-empty string".to_string())
+        crate::system::parse_gpu_devices(value).map(|_| ())
+    }
+}
+
+/// `gpu.xplane_device` (#487): empty, or one GPU, a `pci:` selector being
+/// an address.
+struct XplaneDeviceSpec;
+
+impl ValueSpecification for XplaneDeviceSpec {
+    fn is_satisfied_by(&self, value: &str) -> Result<(), String> {
+        if value.contains(',') {
+            Err("names one GPU: X-Plane renders with one".to_string())
         } else {
-            Ok(())
+            crate::system::check_gpu_selector(value)
         }
     }
 }
@@ -1441,10 +1491,19 @@ mod tests {
     }
 
     #[test]
-    fn test_texture_gpu_device_key_parse() {
-        let key: ConfigKey = "texture.gpu_device".parse().unwrap();
-        assert_eq!(key, ConfigKey::TextureGpuDevice);
-        assert_eq!(key.name(), "texture.gpu_device");
+    fn the_gpu_keys_parse_and_the_retired_one_does_not() {
+        for (name, key) in [
+            ("gpu.xplane_device", ConfigKey::GpuXplaneDevice),
+            ("gpu.devices", ConfigKey::GpuDevices),
+        ] {
+            assert_eq!(name.parse::<ConfigKey>().unwrap(), key);
+            assert_eq!(key.name(), name);
+            assert!(ConfigKey::all().contains(&key));
+        }
+        assert!(
+            "texture.gpu_device".parse::<ConfigKey>().is_err(),
+            "retired in #487"
+        );
     }
 
     #[test]
@@ -1453,18 +1512,70 @@ mod tests {
         assert!(key.validate("software").is_ok());
         assert!(key.validate("ispc").is_ok());
         assert!(key.validate("gpu").is_ok());
+        assert!(key.validate("auto").is_ok());
+        assert!(key.validate("AUTO").is_ok());
         assert!(key.validate("invalid").is_err());
     }
 
     #[test]
-    fn test_texture_gpu_device_validation() {
-        let key = ConfigKey::TextureGpuDevice;
-        assert!(key.validate("integrated").is_ok());
-        assert!(key.validate("discrete").is_ok());
-        assert!(key.validate("Radeon").is_ok());
-        assert!(key.validate("RTX 5090").is_ok());
-        assert!(key.validate("").is_err());
-        assert!(key.validate("   ").is_err());
+    fn the_gpu_keys_are_validated() {
+        let devices = ConfigKey::GpuDevices;
+        for ok in [
+            "auto",
+            "AUTO",
+            "integrated",
+            "integrated, RTX 4090",
+            "pci:0000:01:00.0",
+            "pci:01:00.0",
+        ] {
+            assert!(devices.validate(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "integrated,,discrete",
+            "auto, integrated",
+            "Radeon, radeon",
+        ] {
+            assert!(devices.validate(bad).is_err(), "{bad}");
+        }
+        let xplane = ConfigKey::GpuXplaneDevice;
+        for ok in [
+            "",
+            "discrete",
+            "NVIDIA GeForce RTX 5090",
+            "pci:0000:01:00.0",
+            "pci:01:00.0",
+        ] {
+            assert!(xplane.validate(ok).is_ok(), "{ok}");
+        }
+        assert!(
+            xplane.validate("RTX 5090, RTX 4090").is_err(),
+            "one GPU renders X-Plane"
+        );
+        for key in [ConfigKey::GpuDevices, ConfigKey::GpuXplaneDevice] {
+            assert!(
+                key.validate("pci:01:00").is_err(),
+                "{key:?}: not an address"
+            );
+        }
+    }
+
+    /// On a Mac the `[gpu]` section is neither written nor read, so `config
+    /// set` refuses its keys there (#487).
+    #[test]
+    fn the_gpu_keys_do_not_apply_on_a_mac() {
+        let mut config = ConfigFile::default();
+        for key in [ConfigKey::GpuXplaneDevice, ConfigKey::GpuDevices] {
+            assert!(key.applies_on(false) && !key.applies_on(true));
+            let error = key.set_on(&mut config, "discrete", true).unwrap_err();
+            assert!(error.to_string().contains("macOS"), "{error}");
+        }
+        assert!(ConfigKey::TextureCompressor.applies_on(true));
+        ConfigKey::GpuDevices
+            .set_on(&mut config, "integrated, RTX 4090", false)
+            .unwrap();
+        assert_eq!(config.gpu.devices, "integrated, RTX 4090");
+        assert_eq!(ConfigKey::GpuDevices.get(&config), "integrated, RTX 4090");
     }
 
     #[test]
