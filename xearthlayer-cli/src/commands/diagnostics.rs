@@ -62,7 +62,10 @@ fn start_trials(gpus: &GpuInventory) -> String {
                 Some(adapter) => trial_gpu(adapter, &trial).map_err(|e| e.to_string()),
                 None => Err("no wgpu adapter to open".to_string()),
             };
-            (gpus.adapters()[gpu.index].short_name(), result)
+            (
+                gpus.adapters()[gpu.index].distinct_name(gpus.adapters()),
+                result,
+            )
         })
         .collect();
     format_trials(&plan.startup_line(gpus.profile()), cpu, &measured)

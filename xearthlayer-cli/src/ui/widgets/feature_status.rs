@@ -435,6 +435,7 @@ mod tests {
             name: name.to_string(),
             kind,
             backend: "vulkan".to_string(),
+            pci_bus: String::new(),
         }
     }
 
@@ -903,6 +904,7 @@ mod tests {
                     name: "Apple M2 Max".to_string(),
                     kind: GpuKind::Integrated,
                     backend: "metal".to_string(),
+                    pci_bus: String::new(),
                 }],
                 shared_with_sim: true,
                 failed: 0,

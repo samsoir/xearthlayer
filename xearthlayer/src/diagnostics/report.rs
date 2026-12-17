@@ -1255,6 +1255,7 @@ google_api_key = THIS_IS_NOT_A_REAL_KEY_AND_NOT_SENSITIVE
                     name: "AMD Radeon 780M".to_string(),
                     kind: crate::system::GpuKind::Integrated,
                     backend: "vulkan".to_string(),
+                    pci_bus: String::new(),
                 }],
                 ..GpuInfo::default()
             },

@@ -279,6 +279,7 @@ mod tests {
                 name: format!("Test GPU {index}"),
                 kind: GpuKind::Discrete,
                 backend: "vulkan".to_string(),
+                pci_bus: String::new(),
             },
             channels,
             load: Arc::new(super::super::GpuUnitLoad::new()),

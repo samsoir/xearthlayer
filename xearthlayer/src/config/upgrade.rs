@@ -1434,6 +1434,7 @@ disk_io_concurrent = 64
             name: name.to_string(),
             kind,
             backend: "vulkan".to_string(),
+            pci_bus: String::new(),
         };
         let hosts = [
             HardwareProfile::new(vec![

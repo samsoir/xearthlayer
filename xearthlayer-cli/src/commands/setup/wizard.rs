@@ -1037,7 +1037,7 @@ fn offered_gpus(adapters: &[GpuAdapter], render: usize) -> Vec<usize> {
 
 /// The GPUs `gpu.devices` selects, read back as the service reads the
 /// configuration: `None` when `devices` does not parse or resolve.
-fn read_back(adapters: &[GpuAdapter], xplane: XplaneGpu, devices: &str) -> Option<Vec<usize>> {
+fn read_back(adapters: &[GpuAdapter], xplane: &XplaneGpu, devices: &str) -> Option<Vec<usize>> {
     let parsed = parse_gpu_devices(devices).ok()?;
     let mut found = resolve_gpus(adapters, &parsed, xplane).ok()?.found;
     found.sort_unstable();
@@ -1095,7 +1095,7 @@ fn encoding_choice(
 
     if !named_ok {
         // X-Plane's GPU cannot be named; `auto` leaves out whatever may be it.
-        let auto = read_back(adapters, xplane, GPU_DEVICES_AUTO).unwrap_or_default();
+        let auto = read_back(adapters, &xplane, GPU_DEVICES_AUTO).unwrap_or_default();
         let note = unnamed_note;
         if !auto.is_empty() && auto.iter().all(|i| want.contains(i)) {
             return (
@@ -1118,7 +1118,7 @@ fn encoding_choice(
     }
 
     if chosen.len() == offered.len()
-        && read_back(adapters, xplane, GPU_DEVICES_AUTO).as_deref() == Some(want.as_slice())
+        && read_back(adapters, &xplane, GPU_DEVICES_AUTO).as_deref() == Some(want.as_slice())
     {
         return (
             EncodingChoice {
@@ -1134,7 +1134,7 @@ fn encoding_choice(
     let mut entries: Vec<(usize, String)> = Vec::new();
     for &index in chosen {
         let entry = adapters[index].config_value(adapters);
-        if read_back(adapters, xplane, &entry).as_deref() == Some(&[index][..]) {
+        if read_back(adapters, &xplane, &entry).as_deref() == Some(&[index][..]) {
             entries.push((index, entry));
         }
     }
@@ -1215,6 +1215,7 @@ mod tests {
             name: name.to_string(),
             kind,
             backend: "vulkan".to_string(),
+            pci_bus: String::new(),
         }
     }
 
@@ -1239,7 +1240,7 @@ mod tests {
             return (xplane, Vec::new());
         }
         let devices = parse_gpu_devices(&choice.devices).unwrap();
-        let mut found = resolve_gpus(&hw.adapters, &devices, xplane).unwrap().found;
+        let mut found = resolve_gpus(&hw.adapters, &devices, &xplane).unwrap().found;
         found.sort_unstable();
         (xplane, found)
     }
@@ -1251,7 +1252,7 @@ mod tests {
             "{choice:?} encodes on X-Plane's GPU"
         );
         for i in found {
-            assert!(!xplane.may_be(&hw.adapters, i), "{choice:?}");
+            assert!(!xplane.may_be(i), "{choice:?}");
         }
     }
 

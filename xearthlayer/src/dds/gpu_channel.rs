@@ -4059,6 +4059,7 @@ mod tests {
             name: "Test GPU".to_string(),
             kind: crate::system::GpuKind::Integrated,
             backend: "vulkan".to_string(),
+            pci_bus: String::new(),
         };
         let health = SharedGpuHealth::new();
         let spec = UnitSpec::new(1, adapter.clone(), DemandChannel::SCHEDULED, 4);

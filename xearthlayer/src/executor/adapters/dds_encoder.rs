@@ -690,6 +690,7 @@ mod tests {
             name: "Test GPU".to_string(),
             kind: crate::system::GpuKind::Integrated,
             backend: "vulkan".to_string(),
+            pci_bus: String::new(),
         }
     }
 

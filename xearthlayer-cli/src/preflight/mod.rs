@@ -523,6 +523,7 @@ mod tests {
                 name: name.to_string(),
                 kind,
                 backend: "vulkan".to_string(),
+                pci_bus: String::new(),
             };
             GpuInventory::described(HardwareProfile::new(vec![
                 gpu("AMD Radeon 780M", GpuKind::Integrated),

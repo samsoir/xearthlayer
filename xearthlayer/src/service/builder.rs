@@ -514,6 +514,7 @@ mod tests {
             name: name.to_string(),
             kind: gpu_kind,
             backend: "vulkan".to_string(),
+            pci_bus: String::new(),
         };
         let hw = HardwareProfile::new(vec![
             gpu("AMD Radeon 780M", GpuKind::Integrated),

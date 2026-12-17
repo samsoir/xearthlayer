@@ -56,41 +56,70 @@ pub struct GpuAdapter {
     pub kind: GpuKind,
     /// Backend (Vulkan, Metal, DX12, GL, etc.) reported by wgpu, lowercased.
     pub backend: String,
+    /// The PCI address the driver reports (#487), as wgpu formats it
+    /// (`0000:01:00.0`), lower-case; empty when the driver reports none (no
+    /// Vulkan `VK_EXT_pci_bus_info`, Metal). It tells identical GPUs apart.
+    pub pci_bus: String,
 }
 
 impl GpuAdapter {
     /// Build a metadata-only `GpuAdapter` from a live `wgpu::Adapter`.
     pub fn from_wgpu(adapter: &wgpu::Adapter) -> Self {
-        let info = adapter.get_info();
+        Self::from_info(&adapter.get_info())
+    }
+
+    fn from_info(info: &wgpu::AdapterInfo) -> Self {
         Self {
-            name: info.name,
+            name: info.name.clone(),
             kind: gpu_kind_from(info.device_type),
             backend: format!("{:?}", info.backend).to_lowercase(),
+            pci_bus: info.device_pci_bus_id.to_ascii_lowercase(),
         }
     }
 
-    /// Compute the `gpu.devices` entry that will reselect this adapter via
-    /// [`find_adapter`] at runtime.
+    /// The `gpu.devices` or `gpu.xplane_device` entry that selects this
+    /// adapter again ([`select_index`]).
     ///
-    /// When the adapter's kind is unique within `all_adapters` and is
-    /// either Integrated or Discrete, the kind keyword is preferred
-    /// (`"integrated"` or `"discrete"`) — these are stable across driver
-    /// updates and easy for users to read in their config file. When the
-    /// kind is ambiguous (e.g., two discrete GPUs) or otherwise unhelpful
-    /// (Virtual, Cpu, Other), the adapter name is returned so that
-    /// the case-insensitive match in [`select_index`] (exact name first, then
-    /// substring) picks it.
+    /// The kind keyword (`integrated`, `discrete`) when its kind is unique
+    /// in `all_adapters`: stable across driver updates and readable. Else
+    /// its name, unless another adapter shares that name (ignoring case) or
+    /// the name holds a comma, which a list cannot carry: then its `pci:`
+    /// address when the driver reports one (#487). With neither, the name,
+    /// which selects the first of its name; the wizard's read-back drops it.
     ///
-    /// The pairing of [`config_value`](Self::config_value) and
-    /// [`select_index`] is enforced by `config_value_and_select_index_round_trip`
-    /// — whenever you touch one, run the test to confirm the other still
-    /// finds what was written.
+    /// The pairing with [`select_index`] is enforced by
+    /// `config_value_and_select_index_round_trip`.
     pub fn config_value(&self, all_adapters: &[GpuAdapter]) -> String {
         let same_kind_count = all_adapters.iter().filter(|a| a.kind == self.kind).count();
         match self.kind {
             GpuKind::Integrated if same_kind_count == 1 => "integrated".to_string(),
             GpuKind::Discrete if same_kind_count == 1 => "discrete".to_string(),
-            _ => self.name.clone(),
+            _ => {
+                let shared = all_adapters
+                    .iter()
+                    .filter(|a| a.name.eq_ignore_ascii_case(&self.name))
+                    .count()
+                    > 1;
+                if (shared || self.name.contains(',')) && !self.pci_bus.is_empty() {
+                    format!("{PCI_SELECTOR_PREFIX}{}", self.pci_bus)
+                } else {
+                    self.name.clone()
+                }
+            }
+        }
+    }
+
+    /// [`short_name`](Self::short_name), with the PCI address when another
+    /// adapter of `adapters` (which holds this one) has the same short name
+    /// and this one has an address (#487): how the startup line and
+    /// X-Plane's GPU name an adapter, so two of one model are told apart.
+    pub fn distinct_name(&self, adapters: &[GpuAdapter]) -> String {
+        let short = self.short_name();
+        let alike = adapters.iter().filter(|a| a.short_name() == short).count();
+        if alike > 1 && !self.pci_bus.is_empty() {
+            format!("{short} ({})", self.pci_bus)
+        } else {
+            short
         }
     }
 
@@ -134,11 +163,15 @@ impl fmt::Display for GpuAdapter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} ({}, {})",
+            "{} ({}, {}",
             self.name,
             self.kind.display(),
             self.backend
-        )
+        )?;
+        if !self.pci_bus.is_empty() {
+            write!(f, ", pci {}", self.pci_bus)?;
+        }
+        f.write_str(")")
     }
 }
 
@@ -301,13 +334,32 @@ impl GpuInventory {
         Self::from_adapters(enumerate_raw())
     }
 
-    /// The inventory of `adapters`, in their order.
+    /// The inventory of `adapters`, in their order, one adapter per card
+    /// (#487): a card two Vulkan drivers both report (amdvlk and RADV) is
+    /// kept once, as the first enumerated, and each one dropped is logged at
+    /// debug.
     pub fn from_adapters(adapters: Vec<wgpu::Adapter>) -> Self {
+        let infos: Vec<wgpu::AdapterInfo> = adapters.iter().map(wgpu::Adapter::get_info).collect();
+        let cards: Vec<CardId> = infos.iter().map(CardId::of).collect();
+        let kept = one_adapter_per_card(&cards);
+        let mut described = Vec::with_capacity(kept.len());
+        let mut handles = Vec::with_capacity(kept.len());
+        for (index, adapter) in adapters.into_iter().enumerate() {
+            if kept.contains(&index) {
+                described.push(GpuAdapter::from_info(&infos[index]));
+                handles.push(adapter);
+            } else {
+                tracing::debug!(
+                    adapter = %infos[index].name,
+                    backend = ?infos[index].backend,
+                    pci = %infos[index].device_pci_bus_id,
+                    "GPU reported twice (two drivers for one card): kept the first"
+                );
+            }
+        }
         Self {
-            profile: super::HardwareProfile::new(
-                adapters.iter().map(GpuAdapter::from_wgpu).collect(),
-            ),
-            handles: adapters,
+            profile: super::HardwareProfile::new(described),
+            handles,
         }
     }
 
@@ -339,15 +391,44 @@ impl GpuInventory {
     }
 }
 
+/// What makes an adapter one physical card (#487): its vendor, its device
+/// and its PCI address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CardId {
+    vendor: u32,
+    device: u32,
+    pci_bus: String,
+}
+
+impl CardId {
+    fn of(info: &wgpu::AdapterInfo) -> Self {
+        Self {
+            vendor: info.vendor,
+            device: info.device,
+            pci_bus: info.device_pci_bus_id.to_ascii_lowercase(),
+        }
+    }
+}
+
+/// The adapters to keep, as indices into `cards` (#487): each card once, as
+/// the first adapter that reports it; an adapter with no address is kept,
+/// since nothing says which card it is.
+fn one_adapter_per_card(cards: &[CardId]) -> Vec<usize> {
+    (0..cards.len())
+        .filter(|&i| cards[i].pci_bus.is_empty() || !cards[..i].contains(&cards[i]))
+        .collect()
+}
+
 /// Find a live `wgpu::Adapter` matching the given selector, one entry of
 /// `gpu.devices` or `gpu.xplane_device`.
 ///
-/// Selector semantics:
+/// Selector semantics: the first adapter [`matching_adapters`] gives:
+/// - `pci:<address>`: the adapter at that PCI address (#487)
 /// - `"integrated"` or `"discrete"` (case-insensitive): match by [`GpuKind`]
 /// - anything else: the adapter whose name equals it (case-insensitive),
 ///   else the first whose name contains it
 ///
-/// This is the inverse of [`GpuAdapter::config_value`] — they round-trip
+/// This is the inverse of [`GpuAdapter::config_value`]: they round-trip
 /// for any adapter present in `adapters` (verified by the round-trip
 /// test in this module).
 pub fn find_adapter<'a>(
@@ -366,32 +447,10 @@ pub fn find_adapter<'a>(
         })
 }
 
-/// Pure selection logic operating on metadata-only adapter records.
-///
-/// Returns the index of the first adapter matching `gpu_device`, or
-/// `None` if no match is found. Exposed at module visibility so the
-/// round-trip test can verify the inverse of [`GpuAdapter::config_value`]
-/// without needing live `wgpu::Adapter` instances.
+/// The index of the first adapter `gpu_device` matches
+/// ([`matching_adapters`]), or `None`.
 fn select_index(adapters: &[GpuAdapter], gpu_device: &str) -> Option<usize> {
-    let needle = gpu_device.to_lowercase();
-    let target_kind = match needle.as_str() {
-        "integrated" => Some(GpuKind::Integrated),
-        "discrete" => Some(GpuKind::Discrete),
-        _ => None,
-    };
-    if let Some(kind) = target_kind {
-        adapters.iter().position(|a| a.kind == kind)
-    } else {
-        // An exact name first, so "RTX 4070" is not taken for "RTX 4070 Ti".
-        adapters
-            .iter()
-            .position(|a| a.name.to_lowercase() == needle)
-            .or_else(|| {
-                adapters
-                    .iter()
-                    .position(|a| a.name.to_lowercase().contains(&needle))
-            })
-    }
+    matching_adapters(adapters, gpu_device).first().copied()
 }
 
 /// The adapters as the selection errors list them, one per line.
@@ -411,6 +470,95 @@ pub fn select_adapter(adapters: &[GpuAdapter], selector: &str) -> Option<usize> 
     select_index(adapters, selector)
 }
 
+/// The prefix of a selector that names an adapter by its PCI address (#487).
+pub const PCI_SELECTOR_PREFIX: &str = "pci:";
+
+/// What a malformed `pci:` selector is told.
+fn pci_error(selector: &str) -> String {
+    format!(
+        "'{selector}' is not a PCI address: write pci:0000:01:00.0, or pci:01:00.0 as lspci \
+         prints it (xearthlayer diagnostics lists each GPU's)"
+    )
+}
+
+/// A `pci:` selector's address in wgpu's form (#487): `domain:bus:device.function`,
+/// lower-case, the domain padded to four digits and `0000` when the
+/// selector has none, as `lspci` prints it. `None` when `selector` is not a
+/// `pci:` selector; `Some(Err)` when its address is malformed.
+fn pci_address(selector: &str) -> Option<Result<String, String>> {
+    let selector = selector.trim();
+    let prefix = selector.get(..PCI_SELECTOR_PREFIX.len())?;
+    if !prefix.eq_ignore_ascii_case(PCI_SELECTOR_PREFIX) {
+        return None;
+    }
+    let address = selector[PCI_SELECTOR_PREFIX.len()..].to_ascii_lowercase();
+    let hex = |part: &str, most: usize| {
+        !part.is_empty() && part.len() <= most && part.bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    let parsed = address.rsplit_once('.').and_then(|(head, function)| {
+        let parts: Vec<&str> = head.split(':').collect();
+        let (domain, bus, device) = match parts.as_slice() {
+            [bus, device] => ("0000", *bus, *device),
+            [domain, bus, device] => (*domain, *bus, *device),
+            _ => return None,
+        };
+        let function_ok = function.len() == 1 && matches!(function.as_bytes()[0], b'0'..=b'7');
+        (hex(domain, 8) && hex(bus, 2) && hex(device, 2) && function_ok)
+            .then(|| format!("{domain:0>4}:{bus:0>2}:{device:0>2}.{function}"))
+    });
+    Some(parsed.ok_or_else(|| pci_error(selector)))
+}
+
+/// Whether `selector` can stand in `gpu.xplane_device` or `gpu.devices`
+/// (#487): every selector can but a `pci:` selector that is not an address.
+/// Checked when the configuration is read and by `config set`.
+///
+/// # Errors
+///
+/// A malformed `pci:` address, with the forms it takes.
+pub fn check_gpu_selector(selector: &str) -> Result<(), String> {
+    match pci_address(selector) {
+        Some(Err(e)) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Every adapter `selector` matches, in the adapters' order (#487):
+/// - `pci:<address>`: the adapter that reports that address (none for a
+///   malformed one, which the configuration refuses anyway);
+/// - `integrated` or `discrete` (any case): every adapter of that kind;
+/// - anything else: every adapter named exactly so (ignoring case), else
+///   every adapter whose name contains it, so `RTX 4070` is not taken for
+///   an `RTX 4070 Ti`.
+///
+/// X-Plane's GPU is all of them ([`xplane_gpu`]); a `gpu.devices` entry and
+/// 0.5.1's rule ([`select_adapter`]) take the first.
+pub fn matching_adapters(adapters: &[GpuAdapter], selector: &str) -> Vec<usize> {
+    let selector = selector.trim();
+    let all = |matches: &dyn Fn(&GpuAdapter) -> bool| -> Vec<usize> {
+        (0..adapters.len())
+            .filter(|&i| matches(&adapters[i]))
+            .collect()
+    };
+    if let Some(address) = pci_address(selector) {
+        return match address {
+            Ok(address) => all(&|a: &GpuAdapter| {
+                !a.pci_bus.is_empty() && a.pci_bus.eq_ignore_ascii_case(&address)
+            }),
+            Err(_) => Vec::new(),
+        };
+    }
+    if let Some(kind) = keyword_kind(selector) {
+        return all(&|a: &GpuAdapter| a.kind == kind);
+    }
+    let needle = selector.to_lowercase();
+    let exact = all(&|a: &GpuAdapter| a.name.to_lowercase() == needle);
+    if !exact.is_empty() {
+        return exact;
+    }
+    all(&|a: &GpuAdapter| a.name.to_lowercase().contains(&needle))
+}
+
 /// `gpu.devices`' value for every GPU but X-Plane's (#487).
 pub const GPU_DEVICES_AUTO: &str = "auto";
 
@@ -420,8 +568,8 @@ pub const GPU_DEVICES_AUTO: &str = "auto";
 pub enum GpuDevices {
     /// Every GPU except the one X-Plane renders with.
     Auto,
-    /// These selectors, in order: `integrated`, `discrete`, or part of an
-    /// adapter's name.
+    /// These selectors, in order: `integrated`, `discrete`, a `pci:`
+    /// address, or part of an adapter's name.
     List(Vec<String>),
 }
 
@@ -444,6 +592,7 @@ pub fn parse_gpu_devices(value: &str) -> Result<GpuDevices, String> {
         if entry.is_empty() {
             return Err("has an empty entry: separate GPUs with one comma".to_string());
         }
+        check_gpu_selector(entry)?;
         if entry.eq_ignore_ascii_case(GPU_DEVICES_AUTO) {
             return Err("auto stands alone: it means every GPU but X-Plane's".to_string());
         }
@@ -455,56 +604,80 @@ pub fn parse_gpu_devices(value: &str) -> Result<GpuDevices, String> {
     Ok(GpuDevices::List(entries))
 }
 
-/// The GPU X-Plane renders with (#487), which XEarthLayer leaves alone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The GPU X-Plane renders with (#487), which XEarthLayer leaves alone: the
+/// set of adapters `gpu.xplane_device` could mean, never a guess at one.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum XplaneGpu {
-    /// This adapter: named by `gpu.xplane_device`, or `assumed` (the one
-    /// discrete GPU, or the integrated GPU when there is no discrete one).
+    /// One adapter: the only one the setting selects, or, `assumed`, the
+    /// only one of the kind X-Plane's GPU is taken to be.
     Known { index: usize, assumed: bool },
-    /// No `gpu.xplane_device` and several discrete GPUs: any of them may be
-    /// X-Plane's.
-    OneOfTheDiscrete,
-    /// None it could be: no GPU but software rasterisers.
+    /// Several adapters, any of which may be X-Plane's, in the adapters'
+    /// order: those a setting matches (a keyword with several adapters of
+    /// its kind, a name part several names contain, a name several
+    /// adapters share), or, `assumed`, several of the kind X-Plane's GPU is
+    /// taken to be.
+    OneOf { indices: Vec<usize>, assumed: bool },
+    /// None it could be: no adapter but software rasterisers.
     NotFound,
 }
 
 impl XplaneGpu {
-    /// Whether adapter `index` is, or may be, X-Plane's.
-    pub fn may_be(self, adapters: &[GpuAdapter], index: usize) -> bool {
-        match self {
-            Self::Known { index: xplane, .. } => xplane == index,
-            Self::OneOfTheDiscrete => adapters
-                .get(index)
-                .is_some_and(|a| a.kind == GpuKind::Discrete),
-            Self::NotFound => false,
+    /// The set `indices` is: one adapter `Known`, several `OneOf`, none
+    /// `NotFound`.
+    fn of(indices: Vec<usize>, assumed: bool) -> Self {
+        match indices.as_slice() {
+            [] => Self::NotFound,
+            [index] => Self::Known {
+                index: *index,
+                assumed,
+            },
+            _ => Self::OneOf { indices, assumed },
         }
+    }
+
+    /// Every adapter that is, or may be, X-Plane's.
+    pub fn indices(&self) -> &[usize] {
+        match self {
+            Self::Known { index, .. } => std::slice::from_ref(index),
+            Self::OneOf { indices, .. } => indices,
+            Self::NotFound => &[],
+        }
+    }
+
+    /// Whether adapter `index` is, or may be, X-Plane's.
+    pub fn may_be(&self, index: usize) -> bool {
+        self.indices().contains(&index)
     }
 
     /// The GPU `texture.compressor = gpu` encodes on when `gpu.devices`
-    /// leaves no other: X-Plane's, or the first discrete GPU when it may be
-    /// any of them (0.5.1's `discrete`).
-    pub fn fallback(self, adapters: &[GpuAdapter]) -> Option<usize> {
-        match self {
-            Self::Known { index, .. } => Some(index),
-            Self::OneOfTheDiscrete => adapters.iter().position(|a| a.kind == GpuKind::Discrete),
-            Self::NotFound => None,
-        }
+    /// leaves no other: X-Plane's, or the first that may be (0.5.1's
+    /// `discrete` took the first).
+    pub fn fallback(&self) -> Option<usize> {
+        self.indices().first().copied()
+    }
+
+    /// The adapters in the set, by [`GpuAdapter::distinct_name`], joined.
+    pub fn names(&self, adapters: &[GpuAdapter]) -> String {
+        self.indices()
+            .iter()
+            .map(|&i| {
+                adapters
+                    .get(i)
+                    .map_or_else(|| format!("adapter {i}"), |a| a.distinct_name(adapters))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// X-Plane's GPU for the startup line.
-    pub fn describe(self, adapters: &[GpuAdapter]) -> String {
+    pub fn describe(&self, adapters: &[GpuAdapter]) -> String {
         match self {
-            Self::Known { index, assumed } => {
-                let name = adapters[index].short_name();
-                if assumed {
-                    format!("{name} (assumed)")
-                } else {
-                    name
-                }
+            Self::Known { assumed: true, .. } => format!("{} (assumed)", self.names(adapters)),
+            Self::Known { .. } => self.names(adapters),
+            Self::OneOf { assumed: true, .. } => {
+                format!("one of {} (assumed)", self.names(adapters))
             }
-            Self::OneOfTheDiscrete => {
-                "one of the discrete GPUs (gpu.xplane_device not set)".to_string()
-            }
+            Self::OneOf { .. } => format!("one of {}", self.names(adapters)),
             Self::NotFound => "no GPU found".to_string(),
         }
     }
@@ -516,42 +689,34 @@ fn is_real_gpu(kind: GpuKind) -> bool {
     !matches!(kind, GpuKind::Cpu)
 }
 
-/// The GPU X-Plane renders with (#487): the adapter `xplane_device` names
-/// by [`find_adapter`]'s rule; left empty, or naming no GPU (the policy
-/// warns), the one discrete GPU, or the integrated GPU when there is no
-/// discrete one. Assuming rather than knowing nothing keeps `auto` off the
-/// GPU most likely to be X-Plane's.
+/// The GPU X-Plane renders with (#487): every adapter `xplane_device`
+/// matches ([`matching_adapters`]); left empty, or matching nothing (the
+/// policy warns), assumed: the discrete GPUs, else the integrated GPUs,
+/// else every real adapter. Assuming the whole set rather than one of it
+/// keeps `auto` off every GPU that may be X-Plane's, a lone virtual GPU
+/// included.
 pub fn xplane_gpu(adapters: &[GpuAdapter], xplane_device: &str) -> XplaneGpu {
     let setting = xplane_device.trim();
-    if let Some(index) = (!setting.is_empty())
-        .then(|| select_index(adapters, setting))
-        .flatten()
-    {
-        return XplaneGpu::Known {
-            index,
-            assumed: false,
-        };
+    if !setting.is_empty() {
+        let named = matching_adapters(adapters, setting);
+        if !named.is_empty() {
+            return XplaneGpu::of(named, false);
+        }
     }
-    let discrete: Vec<usize> = adapters
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| a.kind == GpuKind::Discrete)
-        .map(|(i, _)| i)
-        .collect();
-    match discrete.as_slice() {
-        [index] => XplaneGpu::Known {
-            index: *index,
-            assumed: true,
-        },
-        [] => adapters
-            .iter()
-            .position(|a| a.kind == GpuKind::Integrated)
-            .map_or(XplaneGpu::NotFound, |index| XplaneGpu::Known {
-                index,
-                assumed: true,
-            }),
-        _ => XplaneGpu::OneOfTheDiscrete,
-    }
+    let where_kind = |keep: &dyn Fn(GpuKind) -> bool| -> Vec<usize> {
+        (0..adapters.len())
+            .filter(|&i| keep(adapters[i].kind))
+            .collect()
+    };
+    let assumed = [
+        where_kind(&|k: GpuKind| k == GpuKind::Discrete),
+        where_kind(&|k: GpuKind| k == GpuKind::Integrated),
+        where_kind(&is_real_gpu),
+    ]
+    .into_iter()
+    .find(|set| !set.is_empty())
+    .unwrap_or_default();
+    XplaneGpu::of(assumed, true)
 }
 
 /// The GPUs `gpu.devices` selects (#487).
@@ -590,8 +755,10 @@ fn keyword_kind(selector: &str) -> Option<GpuKind> {
 
 /// The GPUs `devices` selects on `adapters`, X-Plane's being `xplane`
 /// (#487). `auto` is every GPU that is not, and may not be, X-Plane's,
-/// never a software rasteriser. In a list a name selects the adapter named
-/// exactly, else the first whose name contains it, X-Plane's included (the policy warns), and
+/// never a software rasteriser. In a list a `pci:` address selects the
+/// adapter at it, and a name the adapter named exactly, else the first
+/// whose name contains it, X-Plane's included either way (the policy
+/// warns), and
 /// `integrated` or `discrete` the first GPU of that kind that is not, and
 /// may not be, X-Plane's.
 ///
@@ -601,9 +768,9 @@ fn keyword_kind(selector: &str) -> Option<GpuKind> {
 pub fn resolve_gpus(
     adapters: &[GpuAdapter],
     devices: &GpuDevices,
-    xplane: XplaneGpu,
+    xplane: &XplaneGpu,
 ) -> Result<GpuResolution, GpuSelectError> {
-    let usable = |i: usize| is_real_gpu(adapters[i].kind) && !xplane.may_be(adapters, i);
+    let usable = |i: usize| is_real_gpu(adapters[i].kind) && !xplane.may_be(i);
     let mut resolution = GpuResolution::default();
     let entries = match devices {
         GpuDevices::Auto => {
@@ -660,6 +827,7 @@ mod tests {
             name: name.to_string(),
             kind: GpuKind::Integrated,
             backend: "vulkan".to_string(),
+            pci_bus: String::new(),
         }
     }
 
@@ -758,6 +926,7 @@ mod tests {
             name: name.to_string(),
             kind,
             backend: "vulkan".to_string(),
+            pci_bus: String::new(),
         }
     }
 
@@ -872,6 +1041,8 @@ mod tests {
                 adapter("Virtual GPU", GpuKind::Virtual),
                 adapter("NVIDIA Tesla T4", GpuKind::Discrete),
             ],
+            // Two of one model on their PCI addresses (#487)
+            twin_4090s(),
         ];
         for adapters in scenarios {
             for (i, adapter) in adapters.iter().enumerate() {
@@ -985,10 +1156,16 @@ mod tests {
             adapter("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
         ];
         let unknown = xplane_gpu(&two_discrete, "");
-        assert_eq!(unknown, XplaneGpu::OneOfTheDiscrete);
-        assert!(unknown.may_be(&two_discrete, 0) && unknown.may_be(&two_discrete, 2));
-        assert!(!unknown.may_be(&two_discrete, 1));
-        assert_eq!(unknown.fallback(&two_discrete), Some(0));
+        assert_eq!(
+            unknown,
+            XplaneGpu::OneOf {
+                indices: vec![0, 2],
+                assumed: true
+            }
+        );
+        assert!(unknown.may_be(0) && unknown.may_be(2));
+        assert!(!unknown.may_be(1));
+        assert_eq!(unknown.fallback(), Some(0));
         assert_eq!(
             xplane_gpu(&[adapter("llvmpipe", GpuKind::Cpu)], ""),
             XplaneGpu::NotFound
@@ -1019,18 +1196,20 @@ mod tests {
         let host = igpu_and_dgpu();
         let x = xplane_gpu(&host, "");
         assert_eq!(
-            resolve_gpus(&host, &GpuDevices::Auto, x).unwrap().found,
+            resolve_gpus(&host, &GpuDevices::Auto, &x).unwrap().found,
             vec![0]
         );
         let named = xplane_gpu(&host, "Radeon");
         assert_eq!(
-            resolve_gpus(&host, &GpuDevices::Auto, named).unwrap().found,
+            resolve_gpus(&host, &GpuDevices::Auto, &named)
+                .unwrap()
+                .found,
             vec![1]
         );
         let mut with_llvmpipe = host.clone();
         with_llvmpipe.push(adapter("llvmpipe (LLVM 17)", GpuKind::Cpu));
         assert_eq!(
-            resolve_gpus(&with_llvmpipe, &GpuDevices::Auto, x)
+            resolve_gpus(&with_llvmpipe, &GpuDevices::Auto, &x)
                 .unwrap()
                 .found,
             vec![0]
@@ -1042,14 +1221,14 @@ mod tests {
         ];
         let unknown = xplane_gpu(&two_discrete, "");
         assert_eq!(
-            resolve_gpus(&two_discrete, &GpuDevices::Auto, unknown)
+            resolve_gpus(&two_discrete, &GpuDevices::Auto, &unknown)
                 .unwrap()
                 .found,
             vec![1]
         );
         let told = xplane_gpu(&two_discrete, "RTX 5090");
         assert_eq!(
-            resolve_gpus(&two_discrete, &GpuDevices::Auto, told)
+            resolve_gpus(&two_discrete, &GpuDevices::Auto, &told)
                 .unwrap()
                 .found,
             vec![1, 2]
@@ -1062,14 +1241,14 @@ mod tests {
     fn a_list_selects_by_name_and_by_kind_but_never_x_planes_by_kind() {
         let host = igpu_and_dgpu();
         let x = xplane_gpu(&host, "");
-        let both = resolve_gpus(&host, &list(&["discrete", "integrated"]), x).unwrap();
+        let both = resolve_gpus(&host, &list(&["discrete", "integrated"]), &x).unwrap();
         assert_eq!(both.found, vec![0]);
         assert_eq!(
             both.skipped,
             vec!["discrete"],
             "only X-Plane's GPU is discrete"
         );
-        let named = resolve_gpus(&host, &list(&["RTX 5070", "Tesla"]), x).unwrap();
+        let named = resolve_gpus(&host, &list(&["RTX 5070", "Tesla"]), &x).unwrap();
         assert_eq!(named.found, vec![1], "a name may select X-Plane's GPU");
         assert_eq!(named.missing, vec!["Tesla"]);
         let text = named
@@ -1082,7 +1261,7 @@ mod tests {
         );
         let lone = [adapter("NVIDIA GeForce RTX 4070", GpuKind::Discrete)];
         let none_integrated =
-            resolve_gpus(&lone, &list(&["integrated"]), xplane_gpu(&lone, "")).unwrap();
+            resolve_gpus(&lone, &list(&["integrated"]), &xplane_gpu(&lone, "")).unwrap();
         assert_eq!(
             none_integrated.missing,
             vec!["integrated"],
@@ -1097,7 +1276,7 @@ mod tests {
     fn two_entries_of_one_adapter_are_refused() {
         let host = igpu_and_dgpu();
         let x = xplane_gpu(&host, "");
-        let error = resolve_gpus(&host, &list(&["RTX", "NVIDIA"]), x).unwrap_err();
+        let error = resolve_gpus(&host, &list(&["RTX", "NVIDIA"]), &x).unwrap_err();
         assert!(
             matches!(error, GpuSelectError::SameAdapter { .. }),
             "{error:?}"
@@ -1119,7 +1298,7 @@ mod tests {
             adapter("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
         ];
         let unknown = xplane_gpu(&two_discrete, "");
-        let resolution = resolve_gpus(&two_discrete, &list(&["discrete"]), unknown).unwrap();
+        let resolution = resolve_gpus(&two_discrete, &list(&["discrete"]), &unknown).unwrap();
         assert!(resolution.found.is_empty(), "{resolution:?}");
         assert_eq!(resolution.skipped, vec!["discrete"]);
         assert!(resolution.missing.is_empty());
@@ -1135,33 +1314,30 @@ mod tests {
             adapter("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
         ];
         let told = xplane_gpu(&two_discrete, "RTX 5090");
-        let resolution = resolve_gpus(&two_discrete, &list(&["discrete"]), told).unwrap();
+        let resolution = resolve_gpus(&two_discrete, &list(&["discrete"]), &told).unwrap();
         assert_eq!(resolution.found, vec![2]);
         assert!(resolution.skipped.is_empty() && resolution.missing.is_empty());
         let told = xplane_gpu(&two_discrete, "RTX 4090");
-        let resolution = resolve_gpus(&two_discrete, &list(&["discrete"]), told).unwrap();
+        let resolution = resolve_gpus(&two_discrete, &list(&["discrete"]), &told).unwrap();
         assert_eq!(resolution.found, vec![0]);
     }
 
-    /// Two integrated GPUs and no discrete one: X-Plane's is assumed to be
-    /// the first, and `integrated` selects the second (#487).
+    /// Two integrated GPUs and no discrete one: either may be X-Plane's, so
+    /// `integrated` is skipped until `xplane_device` names one, then selects
+    /// the other (#487).
     #[test]
     fn integrated_selects_the_integrated_gpu_x_plane_does_not_render_with() {
         let two_integrated = [
             adapter("Intel UHD Graphics 770", GpuKind::Integrated),
             adapter("AMD Radeon 780M", GpuKind::Integrated),
         ];
-        let x = xplane_gpu(&two_integrated, "");
-        assert_eq!(
-            x,
-            XplaneGpu::Known {
-                index: 0,
-                assumed: true
-            }
-        );
-        let resolution = resolve_gpus(&two_integrated, &list(&["integrated"]), x).unwrap();
+        let unknown = xplane_gpu(&two_integrated, "");
+        let resolution = resolve_gpus(&two_integrated, &list(&["integrated"]), &unknown).unwrap();
+        assert!(resolution.found.is_empty(), "{resolution:?}");
+        assert_eq!(resolution.skipped, vec!["integrated"]);
+        let told = xplane_gpu(&two_integrated, "Intel");
+        let resolution = resolve_gpus(&two_integrated, &list(&["integrated"]), &told).unwrap();
         assert_eq!(resolution.found, vec![1]);
-        assert!(resolution.skipped.is_empty() && resolution.missing.is_empty());
     }
 
     /// A described inventory names its adapters and opens none: what tests
@@ -1199,5 +1375,307 @@ mod tests {
         assert_eq!(select_adapter(&host, "integrated"), Some(0));
         assert_eq!(select_adapter(&host, "rtx"), Some(1));
         assert_eq!(select_adapter(&host, "Tesla"), None);
+    }
+
+    fn at(name: &str, kind: GpuKind, pci_bus: &str) -> GpuAdapter {
+        GpuAdapter {
+            pci_bus: pci_bus.to_string(),
+            ..adapter(name, kind)
+        }
+    }
+
+    /// Two RTX 4090s on their PCI addresses, and an integrated GPU.
+    fn twin_4090s() -> Vec<GpuAdapter> {
+        vec![
+            at("NVIDIA GeForce RTX 4090", GpuKind::Discrete, "0000:01:00.0"),
+            at("NVIDIA GeForce RTX 4090", GpuKind::Discrete, "0000:02:00.0"),
+            at("AMD Radeon Graphics", GpuKind::Integrated, "0000:7c:00.0"),
+        ]
+    }
+
+    /// X-Plane's GPU is every adapter the setting could mean (#487): a
+    /// keyword with several adapters of its kind, a name part several names
+    /// contain, and a name several adapters share each mean all of them; a
+    /// setting that selects one adapter names it. Catches: a first-match
+    /// guess where the setting cannot tell.
+    #[test]
+    fn x_planes_gpu_is_every_adapter_the_setting_could_mean() {
+        let two_discrete = [
+            adapter("NVIDIA GeForce RTX 5090", GpuKind::Discrete),
+            adapter("AMD Radeon Graphics", GpuKind::Integrated),
+            adapter("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+        ];
+        let several = XplaneGpu::OneOf {
+            indices: vec![0, 2],
+            assumed: false,
+        };
+        assert_eq!(xplane_gpu(&two_discrete, "discrete"), several);
+        assert_eq!(xplane_gpu(&two_discrete, "RTX"), several);
+        assert_eq!(
+            xplane_gpu(&two_discrete, "integrated"),
+            XplaneGpu::Known {
+                index: 1,
+                assumed: false
+            }
+        );
+        assert_eq!(
+            xplane_gpu(&two_discrete, "rtx 4090"),
+            XplaneGpu::Known {
+                index: 2,
+                assumed: false
+            }
+        );
+        assert_eq!(
+            xplane_gpu(&twin_4090s(), "NVIDIA GeForce RTX 4090"),
+            XplaneGpu::OneOf {
+                indices: vec![0, 1],
+                assumed: false
+            },
+            "a name two adapters share"
+        );
+        assert!(several.may_be(0) && several.may_be(2) && !several.may_be(1));
+        assert_eq!(several.fallback(), Some(0));
+        assert_eq!(several.indices(), &[0, 2]);
+        let auto = resolve_gpus(&two_discrete, &GpuDevices::Auto, &several).unwrap();
+        assert_eq!(
+            auto.found,
+            vec![1],
+            "auto leaves out every adapter in the set"
+        );
+        let named = resolve_gpus(&two_discrete, &list(&["RTX 4090"]), &several).unwrap();
+        assert_eq!(named.found, vec![2], "naming one of them still selects it");
+    }
+
+    /// Left empty, or naming no GPU, X-Plane's GPU is assumed: the discrete
+    /// GPUs, else the integrated ones, else every real adapter, so a lone
+    /// virtual GPU is X-Plane's and `auto` never takes it unnamed (#487).
+    #[test]
+    fn x_planes_gpu_is_assumed_by_kind_and_a_lone_virtual_gpu_is_never_taken_unnamed() {
+        let assumed = |adapters: &[GpuAdapter]| xplane_gpu(adapters, "");
+        assert_eq!(
+            assumed(&igpu_and_dgpu()),
+            XplaneGpu::Known {
+                index: 1,
+                assumed: true
+            }
+        );
+        assert_eq!(
+            xplane_gpu(&igpu_and_dgpu(), "Tesla"),
+            XplaneGpu::Known {
+                index: 1,
+                assumed: true
+            },
+            "a setting that names no GPU falls back on the assumption"
+        );
+        let two_integrated = [
+            adapter("Intel UHD Graphics 770", GpuKind::Integrated),
+            adapter("AMD Radeon 780M", GpuKind::Integrated),
+        ];
+        assert_eq!(
+            assumed(&two_integrated),
+            XplaneGpu::OneOf {
+                indices: vec![0, 1],
+                assumed: true
+            }
+        );
+        let lone_virtual = [
+            adapter("Virtual GPU", GpuKind::Virtual),
+            adapter("llvmpipe (LLVM 17)", GpuKind::Cpu),
+        ];
+        let x = assumed(&lone_virtual);
+        assert_eq!(
+            x,
+            XplaneGpu::Known {
+                index: 0,
+                assumed: true
+            }
+        );
+        assert!(
+            resolve_gpus(&lone_virtual, &GpuDevices::Auto, &x)
+                .unwrap()
+                .found
+                .is_empty(),
+            "auto never takes a lone virtual GPU unnamed"
+        );
+        assert_eq!(
+            resolve_gpus(&lone_virtual, &list(&["Virtual GPU"]), &x)
+                .unwrap()
+                .found,
+            vec![0],
+            "named, it is selected (the policy warns)"
+        );
+        assert_eq!(
+            xplane_gpu(&[adapter("llvmpipe", GpuKind::Cpu)], ""),
+            XplaneGpu::NotFound
+        );
+    }
+
+    /// `pci:` names an adapter by the address its driver reports, with the
+    /// domain or as `lspci` prints it, in any case; one that matches no
+    /// adapter is treated as a name that matches none (#487).
+    #[test]
+    fn a_pci_selector_names_one_of_two_identical_gpus() {
+        let twins = twin_4090s();
+        for selector in [
+            "pci:0000:02:00.0",
+            "pci:02:00.0",
+            "PCI:02:00.0",
+            " pci:0000:02:00.0 ",
+        ] {
+            assert_eq!(matching_adapters(&twins, selector), vec![1], "{selector}");
+            assert_eq!(
+                xplane_gpu(&twins, selector),
+                XplaneGpu::Known {
+                    index: 1,
+                    assumed: false
+                },
+                "{selector}"
+            );
+        }
+        let x = xplane_gpu(&twins, "pci:0000:02:00.0");
+        assert_eq!(
+            resolve_gpus(&twins, &GpuDevices::Auto, &x).unwrap().found,
+            vec![0, 2],
+            "the other 4090 and the integrated GPU"
+        );
+        assert_eq!(
+            resolve_gpus(&twins, &list(&["pci:01:00.0"]), &x)
+                .unwrap()
+                .found,
+            vec![0]
+        );
+        let nowhere = resolve_gpus(&twins, &list(&["pci:0000:09:00.0"]), &x).unwrap();
+        assert_eq!(nowhere.missing, vec!["pci:0000:09:00.0"]);
+        assert_eq!(
+            xplane_gpu(&twins, "pci:0000:09:00.0"),
+            XplaneGpu::OneOf {
+                indices: vec![0, 1],
+                assumed: true
+            },
+            "matching nothing, the assumption stands in"
+        );
+        let unaddressed = [adapter("NVIDIA GeForce RTX 4090", GpuKind::Discrete)];
+        assert!(
+            matching_adapters(&unaddressed, "pci:0000:01:00.0").is_empty(),
+            "an adapter without an address matches no pci: selector"
+        );
+    }
+
+    /// A `pci:` selector must be an address; every other selector passes
+    /// (#487). The message shows both forms.
+    #[test]
+    fn pci_selectors_are_checked() {
+        for ok in [
+            "pci:0000:01:00.0",
+            "pci:01:00.0",
+            "PCI:0000:0A:1f.7",
+            "pci:10000:e1:00.0",
+            "RTX 4090",
+            "discrete",
+            "",
+        ] {
+            assert!(check_gpu_selector(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "pci:",
+            "pci:01:00",
+            "pci:0000:01:00",
+            "pci:zz:00.0",
+            "pci:01:00.8",
+            "pci:0000:001:00.0",
+            "pci:01:00.0.0",
+        ] {
+            let error = check_gpu_selector(bad).unwrap_err();
+            assert!(
+                error.contains("pci:0000:01:00.0") && error.contains("pci:01:00.0"),
+                "{bad}: {error}"
+            );
+        }
+        assert!(parse_gpu_devices("integrated, pci:01:00").is_err());
+        assert!(parse_gpu_devices("integrated, pci:01:00.0").is_ok());
+    }
+
+    /// A name another adapter shares, or one the file cannot hold, is
+    /// written by address when the driver gives one (#487).
+    #[test]
+    fn a_shared_name_is_written_by_address() {
+        let twins = twin_4090s();
+        assert_eq!(twins[0].config_value(&twins), "pci:0000:01:00.0");
+        assert_eq!(twins[1].config_value(&twins), "pci:0000:02:00.0");
+        assert_eq!(twins[2].config_value(&twins), "integrated");
+        let unaddressed = [
+            adapter("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+            adapter("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+        ];
+        assert_eq!(
+            unaddressed[0].config_value(&unaddressed),
+            "NVIDIA GeForce RTX 4090",
+            "no address: the name, which cannot tell them apart"
+        );
+        let comma = [
+            at("Odd GPU, rev 2", GpuKind::Discrete, "0000:03:00.0"),
+            adapter("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+        ];
+        assert_eq!(comma[0].config_value(&comma), "pci:0000:03:00.0");
+    }
+
+    /// One card seen by two Vulkan drivers (amdvlk and RADV) is one adapter,
+    /// the first enumerated; identical cards on their own addresses, and
+    /// adapters with no address, are kept as reported (#487).
+    #[test]
+    fn one_card_seen_by_two_drivers_is_one_adapter() {
+        let card = |vendor, device, pci_bus: &str| CardId {
+            vendor,
+            device,
+            pci_bus: pci_bus.to_string(),
+        };
+        let navi31 = card(0x1002, 0x744c, "0000:03:00.0");
+        assert_eq!(
+            one_adapter_per_card(&[navi31.clone(), card(0x10de, 0x2684, "0000:01:00.0"), navi31]),
+            vec![0, 1]
+        );
+        assert_eq!(
+            one_adapter_per_card(&[
+                card(0x10de, 0x2684, "0000:01:00.0"),
+                card(0x10de, 0x2684, "0000:02:00.0")
+            ]),
+            vec![0, 1],
+            "two cards of one model"
+        );
+        assert_eq!(
+            one_adapter_per_card(&[card(0x10de, 0x2684, ""), card(0x10de, 0x2684, "")]),
+            vec![0, 1],
+            "no address: kept as reported"
+        );
+    }
+
+    /// The address tells two adapters of one name apart, and is listed with
+    /// every adapter that has one (#487).
+    #[test]
+    fn the_address_tells_two_adapters_of_one_name_apart() {
+        let twins = twin_4090s();
+        assert_eq!(
+            twins[0].distinct_name(&twins),
+            "NVIDIA GeForce RTX 4090 (0000:01:00.0)"
+        );
+        assert_eq!(twins[2].distinct_name(&twins), "AMD Radeon Graphics");
+        assert_eq!(
+            twins[0].to_string(),
+            "NVIDIA GeForce RTX 4090 (Discrete, vulkan, pci 0000:01:00.0)"
+        );
+        assert_eq!(
+            xplane_gpu(&twins, "").describe(&twins),
+            "one of NVIDIA GeForce RTX 4090 (0000:01:00.0), NVIDIA GeForce RTX 4090 \
+             (0000:02:00.0) (assumed)"
+        );
+        assert_eq!(
+            XplaneGpu::Known {
+                index: 7,
+                assumed: false
+            }
+            .describe(&twins),
+            "adapter 7",
+            "an index the adapters do not hold is named, not a panic"
+        );
     }
 }

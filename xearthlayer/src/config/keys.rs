@@ -771,7 +771,8 @@ impl ValueSpecification for GpuDevicesSpec {
     }
 }
 
-/// `gpu.xplane_device` (#487): empty, or one GPU.
+/// `gpu.xplane_device` (#487): empty, or one GPU, a `pci:` selector being
+/// an address.
 struct XplaneDeviceSpec;
 
 impl ValueSpecification for XplaneDeviceSpec {
@@ -779,7 +780,7 @@ impl ValueSpecification for XplaneDeviceSpec {
         if value.contains(',') {
             Err("names one GPU: X-Plane renders with one".to_string())
         } else {
-            Ok(())
+            crate::system::check_gpu_selector(value)
         }
     }
 }
@@ -1519,7 +1520,14 @@ mod tests {
     #[test]
     fn the_gpu_keys_are_validated() {
         let devices = ConfigKey::GpuDevices;
-        for ok in ["auto", "AUTO", "integrated", "integrated, RTX 4090"] {
+        for ok in [
+            "auto",
+            "AUTO",
+            "integrated",
+            "integrated, RTX 4090",
+            "pci:0000:01:00.0",
+            "pci:01:00.0",
+        ] {
             assert!(devices.validate(ok).is_ok(), "{ok}");
         }
         for bad in [
@@ -1531,13 +1539,25 @@ mod tests {
             assert!(devices.validate(bad).is_err(), "{bad}");
         }
         let xplane = ConfigKey::GpuXplaneDevice;
-        for ok in ["", "discrete", "NVIDIA GeForce RTX 5090"] {
+        for ok in [
+            "",
+            "discrete",
+            "NVIDIA GeForce RTX 5090",
+            "pci:0000:01:00.0",
+            "pci:01:00.0",
+        ] {
             assert!(xplane.validate(ok).is_ok(), "{ok}");
         }
         assert!(
             xplane.validate("RTX 5090, RTX 4090").is_err(),
             "one GPU renders X-Plane"
         );
+        for key in [ConfigKey::GpuDevices, ConfigKey::GpuXplaneDevice] {
+            assert!(
+                key.validate("pci:01:00").is_err(),
+                "{key:?}: not an address"
+            );
+        }
     }
 
     /// On a Mac the `[gpu]` section is neither written nor read, so `config

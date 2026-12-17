@@ -39,14 +39,15 @@ pub mod unmount;
 
 pub use encoder_policy::{
     plan_gpus, CompressorKind, DefaultEncoderPolicy, EncoderDecision, EncoderPolicy,
-    HardwareProfile, PlannedGpu, UnitPlan,
+    HardwareProfile, PlannedGpu, UnitPlan, XPLANE_GPU_HINT,
 };
 pub use filesystem::{fs_info, is_immutable_os, FilesystemInfo};
 pub use gpu::{
-    disown_display, enumerate as enumerate_gpus, enumerate_raw as enumerate_gpus_raw,
-    exclude_implicit_vulkan_layers, find_adapter as find_gpu, parse_gpu_devices, resolve_gpus,
-    select_adapter, xplane_gpu, GpuAdapter, GpuDevices, GpuInventory, GpuKind, GpuResolution,
-    GpuSelectError, GpuSelection, XplaneGpu, GPU_DEVICES_AUTO,
+    check_gpu_selector, disown_display, enumerate as enumerate_gpus,
+    enumerate_raw as enumerate_gpus_raw, exclude_implicit_vulkan_layers, find_adapter as find_gpu,
+    matching_adapters, parse_gpu_devices, resolve_gpus, select_adapter, xplane_gpu, GpuAdapter,
+    GpuDevices, GpuInventory, GpuKind, GpuResolution, GpuSelectError, GpuSelection, XplaneGpu,
+    GPU_DEVICES_AUTO, PCI_SELECTOR_PREFIX,
 };
 pub use hardware::{detect_cpu_cores, detect_total_memory, StorageType, SystemInfo};
 pub use macfuse::{
