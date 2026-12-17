@@ -551,6 +551,37 @@ mod tests {
         }
     }
 
+    /// What the wizard and `config gpu` write for X-Plane's GPU is what
+    /// the question starts on the next time (Ruling 36): the wizard passes
+    /// the configured `gpu.xplane_device`, so Enter keeps the last answer;
+    /// two GPUs of one name with no address start on "Not sure". Catches: a
+    /// written selector that does not read back as that GPU alone.
+    #[test]
+    fn the_answer_written_is_the_answer_the_question_starts_on() {
+        let unaddressed = profile(&[
+            ("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+            ("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+        ]);
+        for hw in [twins(), three_gpus(), unaddressed] {
+            let real = gpu_question(&hw).unwrap();
+            for (position, &render) in real.iter().enumerate() {
+                let offered = offered_gpus(&hw.adapters, render);
+                let (written, _) = encoding_choice(&hw, render, &offered, &[]);
+                let expected = if written.xplane_device.is_empty() {
+                    real.len()
+                } else {
+                    position
+                };
+                assert_eq!(
+                    default_answer(&hw, &real, &written.xplane_device),
+                    expected,
+                    "{}",
+                    hw.adapters[render]
+                );
+            }
+        }
+    }
+
     /// The X-Plane question starts on the GPU the configuration names, when
     /// it names one alone, and on "Not sure" otherwise, so Enter keeps a
     /// known answer (#487, Ruling 35).

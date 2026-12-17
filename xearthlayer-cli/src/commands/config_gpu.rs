@@ -3,9 +3,9 @@
 //! ([`super::gpu_choice`]) on the GPUs the `gpu-detect` preflight check
 //! found, and saved. The X-Plane question starts on the GPU the file
 //! names, and "Not sure" changes nothing. Without a terminal it prints the
-//! GPUs and the settings. A Mac has one GPU, X-Plane's: nothing to choose. Refused while
-//! `run` is active, as the package commands are: the session holds the
-//! GPUs it planned.
+//! GPUs and the settings. A Mac has one GPU, X-Plane's: nothing to choose.
+//! Refused while `run` is active, as the package commands are: the session
+//! holds the GPUs it planned.
 
 use std::io::IsTerminal;
 use std::path::Path;

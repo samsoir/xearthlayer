@@ -328,7 +328,8 @@ fn gpu_section(config: &ConfigFile, apple: bool) -> String {
          ; or pci:<address> (two GPUs of one name). Empty: XEarthLayer assumes\n\
          ; the discrete GPU, else the integrated GPU; with several discrete GPUs,\n\
          ; auto encodes on none of them. Run xearthlayer config gpu to choose.\n\
-         ; XEarthLayer never encodes on it unless devices names it.\n\
+         ; auto never encodes on X-Plane's GPU unless devices names it; gpu falls\n\
+         ; back on it, with a warning, when devices selects no other GPU.\n\
          xplane_device = {}\n\
          ; The GPUs XEarthLayer encodes on with texture.compressor = gpu or auto:\n\
          ; auto (every GPU except X-Plane's) or a comma-separated list.\n\
@@ -441,7 +442,9 @@ mod tests {
     }
 
     /// The `[gpu]` comment says what the file takes, `pci:` addresses
-    /// included, what empty means, and the command that writes it (#487).
+    /// included, what empty means, the command that writes it (#487), and
+    /// last when X-Plane's GPU is used: never by `auto` unless `devices`
+    /// names it, by `gpu` as a warned fallback (Ruling 37).
     #[test]
     fn the_gpu_comment_names_addresses_the_assumption_and_config_gpu() {
         let text = super::to_config_string(&ConfigFile::default(), false);
@@ -451,6 +454,8 @@ mod tests {
             "Empty: XEarthLayer assumes",
             "several discrete GPUs",
             "xearthlayer config gpu",
+            "; auto never encodes on X-Plane's GPU unless devices names it; gpu falls\n",
+            "; back on it, with a warning, when devices selects no other GPU.\nxplane_device",
         ] {
             assert!(section.contains(said), "{said}: {section}");
         }

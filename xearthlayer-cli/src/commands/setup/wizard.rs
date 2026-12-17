@@ -127,7 +127,11 @@ pub fn run_wizard(gpus: Option<&GpuInventory>) -> Result<(), CliError> {
 
     // Step 6: DDS Encoding (GPU selection if multi-GPU)
     print_step_header("Step 6: DDS Encoding");
-    let encoding = step_encoding(&theme, gpus)?;
+    let encoding = step_encoding(
+        &theme,
+        gpus,
+        &ConfigFile::load().unwrap_or_default().gpu.xplane_device,
+    )?;
 
     // Step 7: Third-party Scenery. Last: it needs Step 1's Custom Scenery folder.
     print_step_header("Step 7: Third-party Scenery");
@@ -885,11 +889,15 @@ fn prompt_memory_cache_size(
 /// is not a GPU), or a Mac: ISPC, the policy's default, and no GPU question
 /// (a Mac's `[gpu]` section is not written). The GPUs are the ones the
 /// `gpu-detect` preflight check detected (#475): the wizard never enumerates.
+/// The X-Plane question starts on the GPU `xplane_device`, the configured
+/// `gpu.xplane_device`, names when it reads back as that GPU alone, as
+/// `config gpu` does; else on "Not sure" (Ruling 36).
 fn step_encoding(
     theme: &ColorfulTheme,
     gpus: Option<&GpuInventory>,
+    xplane_device: &str,
 ) -> Result<EncodingChoice, CliError> {
-    step_encoding_on(theme, gpus, cfg!(target_os = "macos"))
+    step_encoding_on(theme, gpus, xplane_device, cfg!(target_os = "macos"))
 }
 
 /// [`step_encoding`] on a Mac (`apple`) or not, so both outcomes are tested
@@ -897,6 +905,7 @@ fn step_encoding(
 fn step_encoding_on(
     theme: &ColorfulTheme,
     gpus: Option<&GpuInventory>,
+    xplane_device: &str,
     apple: bool,
 ) -> Result<EncodingChoice, CliError> {
     if apple {
@@ -938,8 +947,7 @@ fn step_encoding_on(
 
     println!("Multiple GPUs detected.");
     println!();
-    // The wizard writes a fresh answer: it starts on "Not sure".
-    Ok(ask_gpus(theme, &hw, &real, "")?.unwrap_or_else(|| {
+    Ok(ask_gpus(theme, &hw, &real, xplane_device)?.unwrap_or_else(|| {
         println!(
             "  {} ISPC (CPU): XEarthLayer leaves the GPUs alone when it cannot tell which renders X-Plane",
             style("✓").green()
@@ -1001,7 +1009,7 @@ mod tests {
 
     #[test]
     fn a_mac_asks_nothing() {
-        let choice = step_encoding_on(&ColorfulTheme::default(), None, true).unwrap();
+        let choice = step_encoding_on(&ColorfulTheme::default(), None, "", true).unwrap();
         assert_eq!(choice, ispc_choice(String::new()));
     }
 
