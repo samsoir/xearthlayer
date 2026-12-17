@@ -1274,6 +1274,8 @@ max_retries = 5
         for (text, name) in [
             ("[gpu]\ndevices = integrated,,discrete\n", "devices"),
             ("[gpu]\nxplane_device = a, b\n", "xplane_device"),
+            ("[gpu]\nxplane_device = pci:01:00\n", "xplane_device"),
+            ("[gpu]\ndevices = integrated, pci:zz:00.0\n", "devices"),
         ] {
             let error = load_on(text, false).unwrap_err();
             assert!(

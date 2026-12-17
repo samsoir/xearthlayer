@@ -1269,6 +1269,12 @@ google_api_key = THIS_IS_NOT_A_REAL_KEY_AND_NOT_SENSITIVE
             text.contains("## GPU Compute Adapters\n  [0] AMD Radeon 780M (Integrated, vulkan)\n"),
             "{text}"
         );
+        report.gpu.adapters[0].pci_bus = "0000:7a:00.0".to_string();
+        let text = report.to_string();
+        assert!(
+            text.contains("  [0] AMD Radeon 780M (Integrated, vulkan, pci 0000:7a:00.0)\n"),
+            "the address, when the driver gives one (#487): {text}"
+        );
         report.gpu.adapters.clear();
         let text = report.to_string();
         assert!(
