@@ -293,6 +293,12 @@ impl DiskCacheProvider {
     }
 }
 
+impl crate::cache::TierSizeReporter for DiskCacheProvider {
+    fn report_size(&self) {
+        self.report_size_to_metrics();
+    }
+}
+
 /// Numbers each write's temp file, so concurrent writes in this process
 /// never share one.
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);

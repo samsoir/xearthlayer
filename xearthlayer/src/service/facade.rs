@@ -218,7 +218,8 @@ impl XEarthLayerService {
             let max_size = chunk_provider.max_size_bytes();
 
             let gc_daemon = GcSchedulerDaemon::new(lru_index, cache_dir, max_size, job_submitter)
-                .with_metrics(gc_metrics_client.clone());
+                .with_metrics(gc_metrics_client.clone())
+                .with_size_reporter(chunk_provider);
 
             let gc_shutdown_clone = gc_shutdown.clone();
             // Detached on purpose: the daemon ends with the runtime.
@@ -238,7 +239,8 @@ impl XEarthLayerService {
             let max_size = dds_provider.max_size_bytes();
 
             let gc_daemon = GcSchedulerDaemon::new(lru_index, cache_dir, max_size, job_submitter)
-                .with_metrics(gc_metrics_client);
+                .with_metrics(gc_metrics_client)
+                .with_size_reporter(dds_provider);
 
             let gc_shutdown_clone = gc_shutdown.clone();
             // Detached on purpose: the daemon ends with the runtime.
@@ -259,7 +261,8 @@ impl XEarthLayerService {
             let cache_dir = lit_provider.directory().to_path_buf();
             let max_size = lit_provider.max_size_bytes();
 
-            let gc_daemon = GcSchedulerDaemon::new(lru_index, cache_dir, max_size, job_submitter);
+            let gc_daemon = GcSchedulerDaemon::new(lru_index, cache_dir, max_size, job_submitter)
+                .with_size_reporter(lit_provider);
 
             let gc_shutdown_clone = gc_shutdown.clone();
             // Detached on purpose: the daemon ends with the runtime.
