@@ -49,7 +49,7 @@ pub use multiplexed::{
     http2_connections_per_host, HostProtocols, MultiplexedClient, Protocol, ProtocolReader,
     ProtocolSource, ReqwestFactory, RouteLimits, STREAMS_PER_CONNECTION,
 };
-pub use redact::{redact_error, redact_url, CREDENTIAL_PARAMS, REDACTED};
+pub(crate) use redact::redact_error;
 pub use types::{AsyncProvider, Provider, ProviderError};
 pub use usgs::{AsyncUsgsProvider, UsgsProvider};
 
