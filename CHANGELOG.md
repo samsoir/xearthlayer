@@ -68,12 +68,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **One "Encoding failed" in the log** ([#446](https://github.com/samsoir/xearthlayer/issues/446)): A tile whose encode failed was logged as "Encoding failed: Encoding failed: ..."; it now reads once.
 
+#### Cache
+
+- **The disk cache sizes drop as soon as GC frees space** ([#475](https://github.com/samsoir/xearthlayer/issues/475)): after the disk cache's garbage collection deleted old tiles, the Caches pane and the `dds_disk_mb`, `chunk_disk_mb` and `chunk_index_entries` figures in the flight log kept the old size until the next tile was written to disk. When nothing was written again, as after X-Plane quit, they stayed high until XEarthLayer stopped: 339 GB shown against about 294 GB on disk on a test flight. Each GC batch now reports the new size when it finishes.
+
+#### Telemetry
+
+- **Telemetry coming back is logged** ([#475](https://github.com/samsoir/xearthlayer/issues/475)): when X-Plane stopped sending its position for a few seconds the log said `Telemetry timeout, marking as disconnected`, but nothing when it came back, so the log could not tell a short gap from a lost connection. The return is now logged as `Telemetry back, marking as connected`, with how long telemetry was out (`gap_ms`).
+
 #### Packages
 
 - **A package cancelled as its download finishes is no longer queued for install** ([#500](https://github.com/samsoir/xearthlayer/issues/500)): if a cancel landed just as a package's last part arrived, the package went to the install queue anyway and reported Cancelled only when the installer reached it, after every install ahead of it. Nothing was installed, but the cancel was late. It now ends as Cancelled at once, its downloaded parts deleted first. This also fixes a test that failed now and then in CI.
 
 ### Security
 
+- **Keys stay out of the flight log** ([#475](https://github.com/samsoir/xearthlayer/issues/475)): when a tile download failed, the warning in the flight log named the full address requested, with the access key in it: Apple's access key, the user's own API key and session for Google Maps, and the access token for MapBox. The flight log is the file people attach to bug reports, and a Google key is a paid, long lived credential. Every error and log line now shows these values as `REDACTED`, keeping the rest of the address, so tile coordinates can still be read.
 - **Imagery is decoded as JPEG or PNG only** ([#443](https://github.com/samsoir/xearthlayer/issues/443)): every provider serves one of the two, but XEarthLayer was built with the image library's decoders for fifteen formats, and a downloaded tile was handed to whichever decoder its first bytes named. A body in WebP, GIF, TIFF or any of the other formats, from a provider or from a proxy, CDN or captive portal in between, reached a decoder nothing needed. Such a body is now refused before any decoder sees it, retried like an error page and, if every attempt answers the same, shown as a magenta square with a warning. Leaving the other decoders out also removes 48 libraries from the build. Imagery from every provider decodes exactly as before.
 
 ## [0.5.1] - 2026-12-04
