@@ -597,7 +597,7 @@ impl ServiceOrchestrator {
     }
 
     /// The compute units now (#475), or `None` before the service starts:
-    /// the dashboard's Compute pane reads it every tick.
+    /// the dashboard's Processors pane reads it every tick.
     pub fn compute_snapshot(&self) -> Option<crate::dds::compute::ComputeSnapshot> {
         self.service().map(XEarthLayerService::compute_snapshot)
     }

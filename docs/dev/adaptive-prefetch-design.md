@@ -1196,9 +1196,13 @@ whose prefetch runs, contributes `GovernorChoice::FrameRate`;
 (`Prefetch governor started` at info). See
 [Preflight Checks](preflight-design.md#prefetch-governor-check-475).
 
-**Dashboard**: the Compute pane draws a governor column beside its unit lines,
-the light and `Governor  frame rate`, then a summary: `waiting for X-Plane`,
-`active, open` or `active, limiting 25%`. While the light is yellow or red the
+**Dashboard**: the Processors pane draws a governor column beside its unit
+lines, in the third column of the Scenery System and Caches panes: the light
+and `Frame Rate Governor` (the governor's name, capitalised), then a summary:
+`waiting for X-Plane`, `active, open` or `active, limiting 25%`. The Prefetch
+System pane's second line is the lane's backlog, `Backlog:` with a grey
+two-minute burn-down (24 cells of 5 s, scaled to the window's peak) and the
+tiles running and waiting; how busy the units are is the Processors pane's. While the light is yellow or red the
 Prefetch line reads `Throttled (frame rate)`; in `PrefetchState`'s precedence
 it comes after `Paused (demand)` and before `Holding (takeoff)` (Disabled,
 Paused (demand), Throttled, Holding (takeoff), Deferred (load), Ramping,

@@ -23,7 +23,6 @@ use tokio_util::sync::CancellationToken;
 
 use xearthlayer::aircraft_position::SharedAircraftPosition;
 use xearthlayer::config::ConfigFile;
-use xearthlayer::executor::LaneSizing;
 use xearthlayer::manager::{InstalledPackage, LocalPackageStore};
 use xearthlayer::prefetch::{PrewarmHandle, SharedPrefetchStatus};
 use xearthlayer::service::{PrewarmOrchestrator, ServiceOrchestrator, StartupProgress};
@@ -117,11 +116,7 @@ pub fn run_tui(config: TuiAppConfig) -> Result<CancellationToken, CliError> {
         chunk_disk_cache_max: chunk_disk_max,
         disk_caching: orchestrator.config().disk_cache_enabled(),
         provider_name: cfg.provider.provider_type.clone(),
-        // Same derivation the runtime builder uses, so the group the panel
-        // shows is the group the lane enforces.
         prefetch_lane: PrefetchLaneConfig {
-            group: LaneSizing::from_configured_share(cfg.prefetch.capacity_share)
-                .prefetch_tile_generation,
             generation_timeout: Duration::from_secs(cfg.generation.timeout),
         },
         symbols: SymbolPreference::from_config(&cfg.tui.symbols),
@@ -203,7 +198,7 @@ pub fn run_tui(config: TuiAppConfig) -> Result<CancellationToken, CliError> {
     // Key features' state for the Status pane: what the service actually
     // selected and resolved, not what the configuration asked for.
     dashboard.set_feature_status(FeatureStatus {
-        // GPUs named from the Compute pane's snapshot, read once (#475).
+        // GPUs named from the Processors pane's snapshot, read once (#475).
         encoder: encoder_backend
             .as_ref()
             .map(|backend| EncoderStatus::of(backend, orchestrator.compute_snapshot().as_ref())),

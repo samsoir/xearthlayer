@@ -350,7 +350,7 @@ stays off for the session. It turns Failed on:
   worker's shutdown token is not cancelled.
 
 The first failure logs one WARN, `GPU encoder failed, encoding on CPU (ISPC)
-for the rest of the session`, with the reason. The dashboard's Compute pane
+for the rest of the session`, with the reason. The dashboard's Processors pane
 keeps the GPU's line, in red, with the reason, and the Status pane's Encoding
 line counts the failed GPUs (#475).
 
@@ -643,7 +643,7 @@ Each adapter shows its PCI address where the driver reports one (the address a
 
 Nothing is stored between sessions, so it measures again rather than reading
 a running session's trial. The units a running session encodes on are on the
-dashboard's Compute pane and in the log (the `gpu-selection` startup line and
+dashboard's Processors pane and in the log (the `gpu-selection` startup line and
 `GPU start trial`).
 
 ## Service Wiring
@@ -653,7 +653,7 @@ dashboard's Compute pane and in the log (the `gpu-selection` startup line and
 - `"software"` and `"ispc"` -> `Scheduler::cpu_only()` with `SoftwareCompressor` or `IspcCompressor` (default), `EncoderBackend::Software` or `EncoderBackend::Ispc`, no GPU worker
 - `"gpu"` and `"auto"` -> one unit per GPU of the plan the `gpu-selection` preflight check made on the adapters `gpu-detect` found (`ServiceConfig::gpu_plan` and `gpu_inventory`; the check logs the line naming X-Plane's GPU and XEarthLayer's, and the service never enumerates or selects). Each is opened with `create_gpu_device` on its `GpuInventory::handle`, given a `WgpuTileProcessor` `with_upload_slots`, and started by `start_gpu_unit` with its own health, channels (`DemandChannel::FORCED` for `gpu`, `SCHEDULED` for `auto`), start trial and `GPU encode sample` logger per lane. A GPU that cannot be started stops `gpu` (the units already started are stopped and joined first) and is left out, warned, by `auto`. The scheduler routes `RouteMode::Forced` for `gpu` and `Auto` for `auto`; with `auto` and a GPU, a thread of its own (`xel-cpu-trial`) seeds the CPU's `C`. The CPU compressor is `IspcCompressor`, so a tile a GPU hands back is ISPC's bytes. `EncoderBackend::Scheduled { mode, gpus, note }` holds one `GpuUnitInfo { adapter, warning, health }` per GPU started and, when `auto` encodes on the CPU alone, why; `gpu_workers` holds the workers, which the service stops at shutdown
 
-The dashboard's Status pane reads the `EncoderBackend` through `ServiceOrchestrator::encoder_backend()`, each GPU's health inside it every tick, and the Compute pane reads `ServiceOrchestrator::compute_snapshot()` (a `ComputeSnapshot`). The Compute pane's GPU names come from `system::pane_names`, made once in `Scheduler::new` (`with_adapters`, against every real adapter of the machine), and the Status pane's Encoding line reads the same names from the snapshot. No task, executor or job code knows the backend: the build task encodes through the encode port on `DdsEncoder`.
+The dashboard's Status pane reads the `EncoderBackend` through `ServiceOrchestrator::encoder_backend()`, each GPU's health inside it every tick, and the Processors pane reads `ServiceOrchestrator::compute_snapshot()` (a `ComputeSnapshot`). The Processors pane's GPU names come from `system::pane_names`, made once in `Scheduler::new` (`with_adapters`, against every real adapter of the machine), and the Status pane's Encoding line reads the same names from the snapshot. No task, executor or job code knows the backend: the build task encodes through the encode port on `DdsEncoder`.
 
 ## Key Files
 

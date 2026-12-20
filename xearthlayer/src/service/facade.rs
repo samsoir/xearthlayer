@@ -64,7 +64,7 @@ pub struct XEarthLayerService {
     runtime_handle: Handle,
 
     /// The compute scheduler both lanes route through (#475), for the
-    /// dashboard's Compute pane.
+    /// dashboard's Processors pane.
     scheduler: Arc<crate::dds::compute::Scheduler>,
 
     /// Texture encoder for DDS generation

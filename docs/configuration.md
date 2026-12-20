@@ -186,7 +186,7 @@ compressor = auto
 | `gpu` | Fast | Low | Comparing encoders: every tile waits for a GPU |
 | `auto` | Fast | Lower | When a GPU other than X-Plane's is available (e.g., the iGPU while the dGPU runs X-Plane) |
 
-The GPUs are chosen in [[gpu]](#gpu): by default XEarthLayer encodes on every GPU except the one X-Plane renders with. The dashboard's Compute pane shows each unit XEarthLayer encodes on (the CPU and each GPU), with its load and the tiles it encodes per second.
+The GPUs are chosen in [[gpu]](#gpu): by default XEarthLayer encodes on every GPU except the one X-Plane renders with. The dashboard's Processors pane shows each unit XEarthLayer encodes on (the CPU and each GPU), with its load and the tiles it encodes per second.
 
 On a machine with one GPU, X-Plane renders on that GPU, so `gpu` encoding competes with the simulator for it. That covers every Apple Silicon Mac (one unified GPU, and no Apple-native BC1 encoder to make the contention worthwhile) and any PC with only an integrated or only a discrete GPU. XEarthLayer honours the setting, but logs a warning at startup and marks the Encoding line on the dashboard's Status pane with an amber `!`. The setup wizard, and `xearthlayer config gpu` at any time, asks which GPU renders X-Plane and offers the others for `auto`; on a machine with one GPU the wizard keeps `ispc`. The ISPC default ships prebuilt kernels for x86-64 and Apple Silicon, so it needs nothing extra on either.
 
@@ -325,7 +325,7 @@ Prefetch yields when XEarthLayer is busy or X-Plane is reading heavily, and paus
 | `window_buffer` | integer | `1` | Regions kept beyond the box on each side before their prefetch state is forgotten (0-3) |
 | `stale_region_timeout` | integer | `120` | Seconds before an InProgress region is considered stale (30-600) |
 
-When X-Plane runs below 30 fps for 2 seconds, XEarthLayer limits the rate prefetch tiles start: first to half the highest rate prefetch has kept up over 10 seconds this session, then halving it every 2 seconds while the frame rate stays low (never below a tenth of that highest rate), and raising it again every 10 seconds once X-Plane is back at 30 fps. Demand tiles are never limited; the prewarm of `run --airport` is limited as prefetch is. It needs the X-Plane Web API (`web_api_port`) for the frame rate and does nothing while X-Plane is paused, in replay or loading scenery. There is no setting: with prefetch on it is always there. The dashboard's Compute pane shows it, and the Prefetch line reads `Throttled (frame rate)` while it limits.
+When X-Plane runs below 30 fps for 2 seconds, XEarthLayer limits the rate prefetch tiles start: first to half the highest rate prefetch has kept up over 10 seconds this session, then halving it every 2 seconds while the frame rate stays low (never below a tenth of that highest rate), and raising it again every 10 seconds once X-Plane is back at 30 fps. Demand tiles are never limited; the prewarm of `run --airport` is limited as prefetch is. It needs the X-Plane Web API (`web_api_port`) for the frame rate and does nothing while X-Plane is paused, in replay or loading scenery. There is no setting: with prefetch on it is always there. The dashboard's Processors pane shows it, and the Prefetch line reads `Throttled (frame rate)` while it limits.
 
 `enabled` is the only switch. `xearthlayer run --no-prefetch` turns prefetch off for one run without changing the file, and so does `xearthlayer run --no-cache`, because without the disk cache prefetched tiles would be dropped before they are needed.
 

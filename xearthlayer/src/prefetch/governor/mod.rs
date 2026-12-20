@@ -197,8 +197,8 @@ mod tests {
     /// it.
     #[test]
     fn a_status_reads_as_its_light_and_its_limit() {
-        // Short enough for the Compute pane's governor column, with its
-        // three-space indent (#475).
+        // Short enough for the Processors pane's governor column, with its
+        // four-space indent (#475).
         assert_eq!(GovernorStatus::waiting().summary(), "waiting for X-Plane");
         assert_eq!(WAITING_NOTE, "waiting for X-Plane");
         let limiting = GovernorStatus {

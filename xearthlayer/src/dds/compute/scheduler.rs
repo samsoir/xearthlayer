@@ -24,7 +24,7 @@ pub struct Scheduler {
     mode: RouteMode,
     cpu: CpuUnitLoad,
     gpus: Vec<GpuUnit>,
-    /// The Compute pane's name of each GPU, made once (final review).
+    /// The Processors pane's name of each GPU, made once (final review).
     names: Vec<String>,
     /// Index 0 the CPU, `n + 1` GPU `n`.
     counts: Vec<Counts>,
@@ -39,7 +39,7 @@ impl Scheduler {
         Self::with_adapters(mode, gpus, &[])
     }
 
-    /// [`new`](Self::new), the GPUs' names on the Compute pane told apart
+    /// [`new`](Self::new), the GPUs' names on the Processors pane told apart
     /// from every real adapter of `machine` too (Ruling 43): a unit whose
     /// twin is X-Plane's GPU shows its address, as the startup line names
     /// it.

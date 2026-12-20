@@ -1,4 +1,4 @@
-//! Compute pane (#475): one line per unit XEarthLayer encodes on. The CPU
+//! Processors pane (#475): one line per unit XEarthLayer encodes on. The CPU
 //! line always (it decodes every tile, and with `ispc` it is the only
 //! line), then each GPU XEarthLayer selected and started this session, in
 //! `gpu.devices` order; never the GPU X-Plane renders with
@@ -16,12 +16,14 @@
 //! tile time. A CPU tile is built under the permit its task already holds,
 //! so the CPU's `wait` is always 0.
 //!
-//! With a prefetch governor (#475) a column at the right shows its traffic
-//! light, its name and what it is doing (`waiting for X-Plane`, `active,
-//! open`, `active, limiting 25%`, the last in the default colour); never
-//! the frame rate, which the Status pane shows. The column is narrow enough
-//! that a unit line stays whole at 110 columns; a line wider than what is
-//! left is cut at the column.
+//! With a prefetch governor (#475) a column shows its traffic light, its
+//! title (`Frame Rate Governor`) and what it is doing (`waiting for
+//! X-Plane`, `active, open`, `active, limiting 25%`, the last in the default
+//! colour); never the frame rate, which the Status pane shows. The column
+//! starts where the third column of the Scenery System and Caches panes
+//! does; when that would cut a unit line it starts just past the longest
+//! one, and when even that leaves it less than [`GOVERNOR_COLUMN`] it is
+//! pinned to the right edge and a wider line is cut at the column.
 
 use std::time::{Duration, Instant};
 
@@ -53,13 +55,15 @@ const NAME_CHARS: usize = 11;
 /// Characters of a GPU's name on its line, and the name column's greatest
 /// width (final review, Ruling 42): the width the scheduler fits names into
 /// (`system::pane_names`), so a name is never cut here. At 16 a unit line
-/// with a two-digit `wait` is 82 columns, one less than a 110-column
-/// dashboard leaves beside the governor column: a space before its light.
+/// with a two-digit `wait` is 82 columns, so at 110 the governor column
+/// starts just past it rather than in the third column.
 const MAX_NAME_CHARS: usize = xearthlayer::system::PANE_NAME_CHARS;
-/// The governor column's width (#475, Ruling 42): its longest line,
-/// `   active, limiting 100%` (24), and one column to spare. The header,
-/// `<light> Governor  frame rate`, is 23.
-pub const GOVERNOR_COLUMN: u16 = 25;
+/// The governor column's least width (#475, Ruling 42): its longest line,
+/// `    active, limiting 100%` (25), and one column to spare. The header,
+/// ` <light> Frame Rate Governor`, is 23. Both open with a space, as the
+/// unit lines and the Caches pane's tiers do, so the column's text starts
+/// one cell inside its edge as theirs does.
+pub const GOVERNOR_COLUMN: u16 = 26;
 /// The governor column's lines: its light and name, then what it does.
 pub const GOVERNOR_LINES: u16 = 2;
 
@@ -342,7 +346,22 @@ fn light(light: GovernorLight, set: SymbolSet) -> Span<'static> {
     }
 }
 
-/// The governor column: its light and name, then what it is doing, in the
+/// The governor's title from its name: `frame rate` is `Frame Rate
+/// Governor`, so the title says what it governs on.
+fn governor_title(name: &str) -> String {
+    let words: Vec<String> = name
+        .split_whitespace()
+        .map(|word| {
+            let mut chars = word.chars();
+            chars.next().map_or_else(String::new, |first| {
+                first.to_uppercase().chain(chars).collect()
+            })
+        })
+        .collect();
+    format!("{} Governor", words.join(" "))
+}
+
+/// The governor column: its light and title, then what it is doing, in the
 /// default colour while it limits (the one figure that matters then).
 /// Never the frame rate, which the Status pane shows.
 fn governor_lines(reading: &GovernorReading, set: SymbolSet) -> Vec<Line<'static>> {
@@ -353,11 +372,12 @@ fn governor_lines(reading: &GovernorReading, set: SymbolSet) -> Vec<Line<'static
     };
     vec![
         Line::from(vec![
+            Span::raw(" "),
             light(reading.status.light, set),
-            Span::styled(format!(" Governor  {}", reading.name), label),
+            Span::styled(format!(" {}", governor_title(reading.name)), label),
         ]),
         Line::from(Span::styled(
-            format!("   {}", reading.status.summary()),
+            format!("    {}", reading.status.summary()),
             summary,
         )),
     ]
@@ -384,18 +404,47 @@ impl<'a> ComputeWidget<'a> {
     }
 }
 
+/// Where the governor column starts in `area`, the longest unit line being
+/// `widest`: the third column, as the Scenery System and Caches panes split
+/// theirs; else right after the longest line (the column's leading space
+/// is the gap); never closer to the right edge than [`GOVERNOR_COLUMN`].
+fn governor_x(area: Rect, widest: u16) -> u16 {
+    let [_, _, third] = Layout::horizontal([Constraint::Ratio(1, 3); 3]).areas(area);
+    let past_units = area.x.saturating_add(widest);
+    third
+        .x
+        .max(past_units)
+        .min(area.right().saturating_sub(GOVERNOR_COLUMN))
+        .max(area.x)
+}
+
 impl Widget for ComputeWidget<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        let lines = self.unit_lines();
         let units = match self.history.governor() {
             Some(reading) => {
-                let [units, column] =
-                    Layout::horizontal([Constraint::Min(0), Constraint::Length(GOVERNOR_COLUMN)])
-                        .areas(area);
+                let widest = lines.iter().map(Line::width).max().unwrap_or(0);
+                let x = governor_x(area, u16::try_from(widest).unwrap_or(u16::MAX));
+                let column = Rect {
+                    x,
+                    width: area.right() - x,
+                    ..area
+                };
                 Paragraph::new(governor_lines(reading, self.symbols)).render(column, buf);
-                units
+                Rect {
+                    width: x - area.x,
+                    ..area
+                }
             }
             None => area,
         };
+        Paragraph::new(lines).render(units, buf);
+    }
+}
+
+impl ComputeWidget<'_> {
+    /// One line per unit, its name column as wide as the longest name.
+    fn unit_lines(&self) -> Vec<Line<'static>> {
         let lines = self.history.lines();
         let name_width = lines
             .iter()
@@ -407,14 +456,13 @@ impl Widget for ComputeWidget<'_> {
             .iter()
             .skip(1)
             .any(|line| !matches!(line.state, UnitState::Failed(_)));
-        let lines: Vec<Line<'static>> = lines
+        lines
             .iter()
             .enumerate()
             .map(|(unit, line)| {
                 unit_line(line, self.history.sparkline(unit), name_width, gpus_left)
             })
-            .collect();
-        Paragraph::new(lines).render(units, buf);
+            .collect()
     }
 }
 
@@ -496,7 +544,11 @@ mod tests {
     }
 
     fn rows_with(history: &ComputeHistory, symbols: SymbolSet) -> (Buffer, Vec<String>) {
-        let area = Rect::new(0, 0, 120, history.line_count());
+        rows_at(history, symbols, 120)
+    }
+
+    fn rows_at(history: &ComputeHistory, symbols: SymbolSet, width: u16) -> (Buffer, Vec<String>) {
+        let area = Rect::new(0, 0, width, history.line_count());
         let mut buf = Buffer::empty(area);
         ComputeWidget::new(history)
             .with_symbols(symbols)
@@ -513,25 +565,100 @@ mod tests {
         (buf, rows)
     }
 
-    /// With a governor the pane draws its column at the right: the light,
-    /// its name, what it is doing; two lines even with the CPU alone. No
-    /// frame rate: the Status pane shows it (#475).
+    /// A row from column `col` on (cells, not bytes: `░` is three bytes).
+    fn from_col(row: &str, col: usize) -> String {
+        row.chars().skip(col).collect()
+    }
+
+    /// The column of the first `pattern` in a row, in cells.
+    fn col_of(row: &str, pattern: &str) -> Option<usize> {
+        row.find(pattern).map(|byte| row[..byte].chars().count())
+    }
+
+    /// Where the third column of a pane `width` wide starts, as the Scenery
+    /// System and Caches panes split theirs.
+    fn third_column(width: u16) -> u16 {
+        let [_, _, third] =
+            Layout::horizontal([Constraint::Ratio(1, 3); 3]).areas(Rect::new(0, 0, width, 1));
+        third.x
+    }
+
+    /// With a governor the pane draws its column in the third column of
+    /// the panes above and below: the light and its title, then what it is
+    /// doing; two lines even with the CPU alone. No frame rate: the Status
+    /// pane shows it (#475).
     #[test]
-    fn a_governor_draws_its_column_beside_the_units() {
+    fn a_governor_draws_its_column_in_the_third_column() {
         let mut history = ComputeHistory::new();
         history.record(snapshot([0, 0], [0, 0], vec![]), Instant::now());
         assert_eq!(history.line_count(), 1);
         history.set_governor(Some(reading(GovernorLight::Yellow, Some(0.25))));
         assert_eq!(history.line_count(), GOVERNOR_LINES);
         let (buf, rows) = rows_with(&history, SymbolSet::Plain);
-        let column = 120 - GOVERNOR_COLUMN;
+        let column = usize::from(third_column(120));
         // The plain light is two columns, as an emoji is: "●" and a space.
-        assert!(rows[0].contains("●  Governor  frame rate"), "{}", rows[0]);
-        assert!(rows[1].ends_with("active, limiting 25%"), "{}", rows[1]);
-        assert_eq!(buf[(column, 0)].fg, Color::Yellow, "the light, coloured");
+        // One cell inside the column's edge, as the units and the Caches
+        // pane's tiers start.
+        assert_eq!(
+            from_col(&rows[0], column),
+            " ●  Frame Rate Governor",
+            "{}",
+            rows[0]
+        );
+        assert_eq!(
+            from_col(&rows[1], column),
+            "    active, limiting 25%",
+            "{}",
+            rows[1]
+        );
+        assert_eq!(
+            buf[(third_column(120) + 1, 0)].fg,
+            Color::Yellow,
+            "the light, coloured"
+        );
         assert!(!rows.iter().any(|r| r.contains("fps")));
         assert!(rows[0].starts_with(" CPU"), "the units keep their place");
         assert_eq!(history.throttled_by(), Some("frame rate"));
+    }
+
+    /// At 150 columns the column still starts where the third column does.
+    #[test]
+    fn the_governor_column_follows_the_thirds_at_any_width() {
+        let mut history = ComputeHistory::new();
+        history.record(snapshot([0, 0], [0, 0], vec![]), Instant::now());
+        history.set_governor(Some(reading(GovernorLight::Green, None)));
+        let (_, rows) = rows_at(&history, SymbolSet::Plain, 150);
+        let column = usize::from(third_column(150));
+        assert!(from_col(&rows[0], column).starts_with(" ● "), "{}", rows[0]);
+    }
+
+    /// When the third column would cut a unit line, the governor moves right
+    /// just past the longest line; never further than its own width allows
+    /// from the right edge, where it was before.
+    #[test]
+    fn the_governor_column_never_cuts_a_unit_line_it_can_avoid() {
+        let mut history = ComputeHistory::new();
+        let name = "R".repeat(MAX_NAME_CHARS);
+        let gpus = vec![gpu(&name, GpuUnitState::Ready, 0, [0, 0], [0, 0], 12)];
+        history.record(snapshot([0, 0], [0, 0], gpus), Instant::now());
+        history.set_governor(Some(reading(GovernorLight::Green, None)));
+        let (_, rows) = rows_at(&history, SymbolSet::Plain, 110);
+        let unit = col_of(&rows[1], "wait 12").expect("the GPU line is whole") + "wait 12".len();
+        assert!(unit < usize::from(110 - GOVERNOR_COLUMN), "{}", rows[1]);
+        let column = col_of(&rows[0], "●").expect("the light");
+        assert_eq!(
+            column,
+            unit + 1,
+            "one space past the longest line: {}",
+            rows[1]
+        );
+        assert!(column > usize::from(third_column(110)));
+        // Too narrow even for that: pinned to the right edge, as before.
+        let (_, rows) = rows_at(&history, SymbolSet::Plain, 90);
+        assert_eq!(
+            col_of(&rows[0], "●"),
+            Some(usize::from(90 - GOVERNOR_COLUMN) + 1)
+        );
     }
 
     /// Each light in either symbol set: the plain mark coloured grey, green,
@@ -539,6 +666,7 @@ mod tests {
     #[test]
     fn the_light_follows_the_symbol_set() {
         let mut history = ComputeHistory::new();
+        let column = third_column(120) + 1;
         for (light, colour, emoji) in [
             (GovernorLight::Grey, Color::DarkGray, "⚪"),
             (GovernorLight::Green, Color::Green, "🟢"),
@@ -548,14 +676,14 @@ mod tests {
             let share = matches!(light, GovernorLight::Yellow | GovernorLight::Red).then_some(0.1);
             history.set_governor(Some(reading(light, share)));
             let (buf, _) = rows_with(&history, SymbolSet::Plain);
-            assert_eq!(buf[(120 - GOVERNOR_COLUMN, 0)].fg, colour, "{light:?}");
+            assert_eq!(buf[(column, 0)].fg, colour, "{light:?}");
             // The summary stands out only while it limits.
             let summary = if share.is_some() {
                 Color::Reset
             } else {
                 Color::DarkGray
             };
-            assert_eq!(buf[(120 - GOVERNOR_COLUMN + 3, 1)].fg, summary, "{light:?}");
+            assert_eq!(buf[(column + 3, 1)].fg, summary, "{light:?}");
             let (_, rows) = rows_with(&history, SymbolSet::Emoji);
             assert!(rows[0].contains(emoji), "{light:?}: {}", rows[0]);
             // The light alone says whether prefetch is throttled: green is
@@ -568,6 +696,13 @@ mod tests {
         let (_, rows) = rows_with(&history, SymbolSet::Plain);
         assert!(rows[1].ends_with("waiting for X-Plane"), "{}", rows[1]);
         assert_eq!(history.throttled_by(), None, "waiting, not limiting");
+    }
+
+    /// The title is the governor's own name, each word capitalised.
+    #[test]
+    fn the_title_names_what_the_governor_governs_on() {
+        assert_eq!(governor_title("frame rate"), "Frame Rate Governor");
+        assert_eq!(governor_title("thermal"), "Thermal Governor");
     }
 
     /// Without a governor nothing is drawn for one.

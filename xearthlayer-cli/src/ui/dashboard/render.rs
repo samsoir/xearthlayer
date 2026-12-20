@@ -16,7 +16,7 @@
 //! │ TILE REQUESTS   │   QUEUE (3/12)   │  TILE PROCESSING   │
 //! │ Latency: p50 │ p95 │ max │ cached │ timeouts            │
 //! ├─────────────────────────────────────────────────────────┤
-//! │ Compute (units + 2 lines) - CPU and GPU lines           │
+//! │ Processors (units + 2 lines) - CPU and GPU lines        │
 //! ├─────────────────────────────────────────────────────────┤
 //! │ Input/Output (8 lines) - 2-column                       │
 //! │ NETWORK              │ DISK                             │
@@ -121,7 +121,6 @@ pub fn render_ui(
         chunks[2],
         prefetch_snapshot,
         snapshot,
-        prefetch_lane.group,
         lane_history,
         compute.throttled_by(),
     );
@@ -145,11 +144,14 @@ pub fn render_ui(
         scenery_inner,
     );
 
-    // 5. Compute (#475): a line per unit, between the tiles and the I/O
+    // 5. Processors (#475): a line per unit, between the tiles and the I/O
     let compute_block = Block::default()
         .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
         .border_style(Style::default().fg(Color::DarkGray))
-        .title(Span::styled(" Compute ", Style::default().fg(Color::Blue)));
+        .title(Span::styled(
+            " Processors ",
+            Style::default().fg(Color::Blue),
+        ));
     frame.render_widget(compute_block, chunks[4]);
     frame.render_widget(
         ComputeWidget::new(compute).with_symbols(symbols),
@@ -240,7 +242,6 @@ fn render_prefetch_system(
     area: Rect,
     prefetch: &PrefetchStatusSnapshot,
     telemetry: &TelemetrySnapshot,
-    lane_group: usize,
     lane_history: &LaneHistory,
     throttled_by: Option<&'static str>,
 ) {
@@ -267,7 +268,7 @@ fn render_prefetch_system(
         lane_busy,
         ..prefetch.state_inputs
     });
-    let lane = lane_view(telemetry, lane_group);
+    let lane = lane_view(telemetry);
 
     frame.render_widget(
         PrefetchSystemWidget::new(
@@ -316,12 +317,11 @@ pub(super) fn provider_label(
     }
 }
 
-/// The prefetch lane as the dashboard shows and records it: running jobs and
-/// backlog from telemetry, group size from configuration.
-pub(super) fn lane_view(telemetry: &TelemetrySnapshot, group: usize) -> LaneView {
+/// The prefetch lane as the dashboard shows and records it: running and
+/// waiting tiles from telemetry.
+pub(super) fn lane_view(telemetry: &TelemetrySnapshot) -> LaneView {
     LaneView {
         running: telemetry.prefetch_lane_running,
-        group,
         queued: telemetry.prefetch_lane_queued,
     }
 }
@@ -566,20 +566,29 @@ mod tests {
     }
 
     #[test]
-    fn lane_view_shows_the_lanes_job_counts() {
+    fn lane_view_shows_the_lanes_running_and_waiting_tiles() {
         let telemetry = TelemetrySnapshot {
             prefetch_lane_load: 1.0,
             prefetch_lane_running: 28,
             prefetch_lane_queued: 1_904,
             ..TelemetrySnapshot::default()
         };
-        let lane = lane_view(&telemetry, 70);
-        assert_eq!((lane.running, lane.group, lane.queued), (28, 70, 1_904));
+        let lane = lane_view(&telemetry);
+        assert_eq!((lane.running, lane.queued), (28, 1_904));
     }
 
-    /// The screen's text, one string per row, for a Compute pane of
+    /// The screen's text, one string per row, for a Processors pane of
     /// `gpus` GPU lines (the CPU's is always there).
     fn screen(
+        gpus: usize,
+        governor: Option<xearthlayer::prefetch::governor::GovernorReading>,
+    ) -> Vec<String> {
+        screen_at(110, gpus, governor)
+    }
+
+    /// As [`screen`], `width` columns wide.
+    fn screen_at(
+        width: u16,
         gpus: usize,
         governor: Option<xearthlayer::prefetch::governor::GovernorReading>,
     ) -> Vec<String> {
@@ -633,7 +642,7 @@ mod tests {
             Instant::now(),
         );
         compute.set_governor(governor);
-        let mut terminal = Terminal::new(TestBackend::new(110, 70)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(width, 70)).unwrap();
         terminal
             .draw(|frame| {
                 render_ui(
@@ -655,7 +664,6 @@ mod tests {
                     &[],
                     None,
                     PrefetchLaneConfig {
-                        group: 1,
                         generation_timeout: Duration::from_secs(10),
                     },
                     None,
@@ -684,12 +692,12 @@ mod tests {
     /// The pane sits between Scenery System and Input / Output, its height
     /// the units' lines plus two; the panes above it do not move.
     #[test]
-    fn the_compute_pane_is_its_units_plus_two_lines_between_scenery_and_io() {
+    fn the_processors_pane_is_its_units_plus_two_lines_between_scenery_and_io() {
         for gpus in 0..3 {
             let rows = screen(gpus, None);
             let (scenery, compute, io) = (
                 row_of(&rows, "Scenery System"),
-                row_of(&rows, " Compute "),
+                row_of(&rows, " Processors "),
                 row_of(&rows, "Input / Output"),
             );
             assert!(scenery < compute, "{gpus} gpus");
@@ -703,7 +711,7 @@ mod tests {
     /// With a governor and the CPU alone, the pane grows to the column's two
     /// lines; the panes above stay put (#475).
     #[test]
-    fn a_governor_makes_the_compute_pane_two_lines_tall() {
+    fn a_governor_makes_the_processors_pane_two_lines_tall() {
         use xearthlayer::prefetch::governor::{GovernorReading, GovernorStatus};
         let rows = screen(
             0,
@@ -714,15 +722,47 @@ mod tests {
         );
         let (scenery, compute, io) = (
             row_of(&rows, "Scenery System"),
-            row_of(&rows, " Compute "),
+            row_of(&rows, " Processors "),
             row_of(&rows, "Input / Output"),
         );
         assert_eq!(io - compute, 2 + 2);
         assert_eq!(compute - scenery, 9);
         assert!(
-            rows[compute + 1].contains("Governor  frame rate"),
+            rows[compute + 1].contains("Frame Rate Governor"),
             "{}",
             rows[compute + 1]
+        );
+    }
+
+    /// At 140 columns, about a 1440 pixel window, the governor column
+    /// starts in the same column as the Caches pane's third tier, as the
+    /// Scenery System pane's third column does.
+    #[test]
+    fn the_governor_column_lines_up_with_the_third_column_of_the_caches() {
+        use xearthlayer::prefetch::governor::{GovernorReading, GovernorStatus};
+        let rows = screen_at(
+            140,
+            1,
+            Some(GovernorReading {
+                name: "frame rate",
+                status: GovernorStatus::waiting(),
+            }),
+        );
+        let col = |row: &String, pattern: &str| {
+            row.find(pattern)
+                .map(|byte| row[..byte].chars().count())
+                .unwrap_or_else(|| panic!("no {pattern} in {row}"))
+        };
+        let processors = row_of(&rows, " Processors ");
+        let caches = row_of(&rows, " Caches ");
+        let light = col(&rows[processors + 1], "●");
+        let chunks = col(&rows[caches + 1], "Chunks");
+        assert_eq!(
+            light,
+            chunks,
+            "{}\n{}",
+            rows[processors + 1],
+            rows[caches + 1]
         );
     }
 
@@ -756,7 +796,8 @@ mod tests {
         assert!(!rows[row_of(&rows, "Prefetch:")].contains("Throttled"));
     }
 
-    /// At 110 columns the governor column leaves every unit line whole,
+    /// At 110 columns the third column would cut the unit lines, so the
+    /// governor column starts just past the longest: every unit line whole,
     /// a two-digit `wait N` included, with a space before the governor's
     /// light, with three GPUs whose names fill the widest name column and a
     /// governor at its maximum (#475, Ruling 42).
@@ -774,14 +815,14 @@ mod tests {
             },
         };
         let rows = screen(3, Some(at_maximum));
-        let compute = row_of(&rows, " Compute ");
-        // The governor's light opens its column: the units' area is the
-        // pane's inside (from column 1, 108 wide) less 25 columns.
+        let compute = row_of(&rows, " Processors ");
+        // The governor's column starts right after the longest unit line
+        // (82 columns from column 1), its light one cell inside.
         let light = rows[compute + 1]
             .chars()
             .position(|c| c == '●')
             .expect("the governor's light");
-        assert_eq!(light, 1 + 108 - 25, "{}", rows[compute + 1]);
+        assert_eq!(light, 1 + 82 + 1, "{}", rows[compute + 1]);
         for (i, row) in rows[compute + 1..=compute + 4].iter().enumerate() {
             let units: String = row.chars().skip(1).take(light - 1).collect();
             let wait = if i == 0 { "wait 0" } else { "wait 32" };
@@ -789,7 +830,7 @@ mod tests {
             assert_eq!(row.chars().nth(light - 1), Some(' '), "a gap: {row}");
         }
         assert!(
-            rows[compute + 1].contains("Governor  frame rate"),
+            rows[compute + 1].contains("Frame Rate Governor"),
             "{}",
             rows[compute + 1]
         );

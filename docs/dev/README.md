@@ -21,7 +21,7 @@ Technical documentation for XEarthLayer developers and contributors.
 | [DDS Implementation](dds-implementation.md) | BC1 texture compression (the only supported format), mipmap generation |
 | [GPU Encoding](gpu-encoding-design.md) | wgpu compute shader encoding, channel worker, memory optimization |
 | [Chunk-Row Build](chunk-row-build-design.md) | A tile's DDS built one chunk row at a time, helper threads on borrowed CPU permits (#449, #450, v0.5.2) |
-| [Compute Scheduling](compute-scheduling-design.md) | Tiles routed between the CPU and several GPUs by measured finish time, `texture.compressor = auto`, the Compute pane (#475, v0.5.2) |
+| [Compute Scheduling](compute-scheduling-design.md) | Tiles routed between the CPU and several GPUs by measured finish time, `texture.compressor = auto`, the Processors pane (#475, v0.5.2) |
 | [Night Lighting Design](night-lighting-design.md) | Lit textures generated from OXO night recipes and Laminar art (proposed, v0.5.0) |
 | [GeoIndex Design](geo-index-design.md) | Geospatial reference database, patch region ownership |
 | [Cache Design](cache-design.md) | Three-tier caching (memory, DDS disk, chunk disk), LRU eviction |

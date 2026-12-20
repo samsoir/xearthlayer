@@ -1,4 +1,4 @@
-//! What the dashboard's Compute pane reads every tick (#475), through
+//! What the dashboard's Processors pane reads every tick (#475), through
 //! `ServiceOrchestrator::compute_snapshot`. Counts and times are totals
 //! since the session started; the pane differences two snapshots for rates
 //! and loads. Arrays are by lane (`GpuLane::index`).
@@ -52,7 +52,7 @@ pub enum GpuUnitState {
 /// A GPU unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuUnitSnapshot {
-    /// The name the Compute pane shows (`system::pane_names`), made once
+    /// The name the Processors pane shows (`system::pane_names`), made once
     /// with the scheduler, at most `system::PANE_NAME_CHARS` characters.
     pub name: String,
     pub state: GpuUnitState,

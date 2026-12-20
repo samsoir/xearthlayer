@@ -12,7 +12,7 @@ tile by tile, which unit will finish it first, from figures it measures in the
 running session: each GPU's latency for a lone tile and its period under a
 backlog, and the CPU's time to compress a tile on one thread. A start trial
 gives each GPU its first figures and picks its faster BC1 kernel. The
-dashboard gains a Compute pane with one line per unit XEarthLayer uses, each
+dashboard gains a Processors pane with one line per unit XEarthLayer uses, each
 with its load split by lane. `texture.compressor = gpu` becomes a forced mode
 (every tile to a GPU) for comparison, and `ispc` stays the default.
 
@@ -144,7 +144,7 @@ state.
 - **One routing record per encoded tile**: unit, lane, and outcome (GPU; CPU
   because sooner; CPU after a failure or the valve). A tile whose job is
   cancelled before any encode (during the slot wait, or queued and never
-  taken) records nothing. The Compute pane's counters and the `GPU encode
+  taken) records nothing. The Processors pane's counters and the `GPU encode
   sample` line read these records.
 
 This replaces #502's one-slot demand channel in `auto` (#464's part 2).
@@ -342,7 +342,7 @@ session keeps its line, in red, with the reason.
   load is CPU permits in use over capacity, both lanes, borrowed permits
   included. A GPU's load is the share of the window with tiles in flight,
   split by lane by tile time.
-- The sparkline is 12 cells of one second, as the Prefetch pane's.
+- The sparkline is 12 cells of one second.
 - `dem` and `pre`: tiles encoded per second on that unit, by lane. `wait`:
   tiles routed to that unit and not yet taken.
 - A GPU shows "starting" while its trial runs. The kernel chosen is not on the
@@ -356,14 +356,14 @@ session keeps its line, in red, with the reason.
 As implemented: the CPU's `wait` is always 0, as a CPU tile is built under
 the permit its task holds. The Status pane's Encoding line counts failed
 GPUs (`1 of 2 GPUs failed`, or `tiles on CPU` when none is left), whose
-reasons are on their Compute lines. The `GPU encode sample` line also gains
+reasons are on their Processors lines. The `GPU encode sample` line also gains
 `rerouted`.
 
 ## Failure
 
 A GPU that fails (#420's rules: a caught panic, a device lost, three misses
 in a row, a worker gone) leaves the schedule for the session, with its
-Compute line in red. Its queued tiles come back to their callers and are
+Processors line in red. Its queued tiles come back to their callers and are
 encoded on the CPU; later tiles are routed among the units still healthy.
 Because routing happens before assembly, a tile routed to the CPU after a
 failure takes the chunk-row build, not a 4096 x 4096 image.
@@ -395,7 +395,7 @@ at one adapter, and identical GPUs are common.
   `pci:0000:01:00.0`, the address wgpu reports (`device_pci_bus_id`, from the
   Vulkan driver), or `pci:01:00.0` as `lspci` prints it (domain `0000`).
   It tells identical GPUs apart. `xearthlayer diagnostics` lists each
-  adapter's address; the startup line and the Compute pane show it only to
+  adapter's address; the startup line and the Processors pane show it only to
   tell two adapters of one name apart. A `pci:` selector that matches nothing
   is treated as a name that matches nothing.
 - **The wizard** writes `pci:` for a GPU whose name another real adapter
@@ -433,7 +433,7 @@ read and by `config set`. A name another adapter shares is written as
 `pci:<address>` by `GpuAdapter::config_value`, and so is a name holding a
 comma. `distinct_name` adds the full address to the startup line (`NVIDIA
 GeForce RTX 4090 (0000:01:00.0)`); `pane_names` names each unit on the
-Compute pane against every real adapter of the machine, in at most
+Processors pane against every real adapter of the machine, in at most
 `PANE_NAME_CHARS` (16) characters: the bus and device (`RTX 4090 01:00`), the
 function only when it is not 0 or is needed, `#1`, `#2` without an address,
 and the model cut so the suffix survives (`RTX 4070… 01:00`). The names are
@@ -498,11 +498,15 @@ below 30 fps.
   - An untrusted or missing frame rate opens it at once.
   - Fixed constants, no settings: 30 fps, 2 s, 10 s, halving, 10% up, 10%
     floor.
-- **Display.** When a governor is loaded, the Compute pane draws a governor
+- **Display.** When a governor is loaded, the Processors pane draws a governor
   column beside its unit lines, from `GovernorStatus`: whether it is active
-  (reading a frame rate) and how much it limits, plus its notes, for example
-  `Governor  frame rate  waiting for X-Plane`, `active, open`, `active,
-  limiting 25%`. It does not repeat the frame rate, which the
+  (reading a frame rate) and how much it limits, plus its notes. Its title is
+  the governor's name, capitalised (`Frame Rate Governor`), and the line
+  below it reads `waiting for X-Plane`, `active, open` or `active, limiting
+  25%`. The column starts where the third column of the Scenery System and
+  Caches panes does, its text one cell inside as theirs is; when that would
+  cut a unit line it starts right after the longest one, and when even that
+  leaves it less than 26 columns it keeps 26 at the right edge. It does not repeat the frame rate, which the
   Status pane shows. The column leads with a traffic light,
   `GovernorStatus`'s light, which every governor reports and the column
   draws with the dashboard's symbol set:

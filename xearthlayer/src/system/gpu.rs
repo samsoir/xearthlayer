@@ -123,7 +123,7 @@ impl GpuAdapter {
         }
     }
 
-    /// The name the dashboard's Compute pane shows (final review): the
+    /// The name the dashboard's Processors pane shows (final review): the
     /// short name without vendor words (`NVIDIA`, `GeForce`, `AMD`,
     /// `Intel`), without `Radeon` before `RX` (the RX names it) and without
     /// `Graphics` when other words remain. An integrated adapter named
@@ -622,11 +622,11 @@ pub fn matching_adapters(adapters: &[GpuAdapter], selector: &str) -> Vec<usize> 
     all(&|a: &GpuAdapter| a.name.to_lowercase().contains(&needle))
 }
 
-/// Characters of a GPU's name on the dashboard's Compute pane (Ruling 42):
+/// Characters of a GPU's name on the dashboard's Processors pane (Ruling 42):
 /// the name column's greatest width, which [`pane_names`] fits names into.
 pub const PANE_NAME_CHARS: usize = 16;
 
-/// The Compute pane's names for `units` (final review, Ruling 43), at most
+/// The Processors pane's names for `units` (final review, Ruling 43), at most
 /// `max_chars` characters each: each [`GpuAdapter::pane_name`], and a GPU
 /// whose model another real adapter of `machine` or another unit shares
 /// told apart by its PCI `bus:device` (`01:00`, no domain; `.f` when the
@@ -1584,7 +1584,7 @@ mod tests {
         ]
     }
 
-    /// Names short enough for the Compute pane and readable: no vendor
+    /// Names short enough for the Processors pane and readable: no vendor
     /// prefix, and an APU named after its CPU shown as its integrated GPU
     /// (final review), from names drivers report.
     #[test]

@@ -245,11 +245,8 @@ impl Dashboard {
             sample_interval,
         );
 
-        // Record the prefetch lane's utilization for its sparkline
-        self.lane_history.record(
-            render::lane_view(snapshot, self.config.prefetch_lane.group),
-            now,
-        );
+        // Record the prefetch lane's backlog for its burn-down
+        self.lane_history.record(render::lane_view(snapshot), now);
 
         let uptime = self.start_time.elapsed();
         let cache_config = CacheConfig {

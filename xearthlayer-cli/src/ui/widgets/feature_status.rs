@@ -34,7 +34,7 @@ pub enum EncoderStatus {
     /// GPU X-Plane renders with (#203), and how many failed this session.
     Scheduled {
         auto: bool,
-        /// The GPUs' names, the Compute pane's, made once.
+        /// The GPUs' names, the Processors pane's, made once.
         names: Vec<String>,
         /// The first GPU's kind, which colours the `gpu` summary.
         first_kind: Option<GpuKind>,
@@ -87,7 +87,7 @@ impl XworldProStatus {
 
 impl EncoderStatus {
     /// What `backend` selected, read once when the dashboard starts. The
-    /// GPUs are named as the Compute pane names them, from `compute`, the
+    /// GPUs are named as the Processors pane names them, from `compute`, the
     /// scheduler's snapshot (Ruling 44: one source for GPU names on the
     /// dashboard, told apart from every GPU of the machine); without one,
     /// by [`pane_names`] among the GPUs started.
@@ -138,7 +138,7 @@ impl FeatureStatus {
         4 + u16::from(self.startup_warnings > 0)
     }
 
-    /// The status with `failed` GPUs, as the Compute pane shows them this
+    /// The status with `failed` GPUs, as the Processors pane shows them this
     /// tick (#475). Borrowed unchanged when that is what it shows already,
     /// so a healthy tick allocates nothing.
     pub fn with_failed_gpus(&self, failed: usize) -> Cow<'_, FeatureStatus> {
@@ -778,7 +778,7 @@ mod tests {
     }
 
     /// Two GPUs of one model under `gpu` are two names on the Encoding
-    /// line, the Compute pane's (Ruling 44). Catches: the line naming
+    /// line, the Processors pane's (Ruling 44). Catches: the line naming
     /// GPUs its own way.
     #[test]
     fn twins_are_two_names_on_the_encoding_line() {
@@ -809,7 +809,7 @@ mod tests {
     }
 
     /// The Encoding line names the GPUs from the scheduler's snapshot,
-    /// the Compute pane's names (Ruling 44): XEarthLayer on the RTX 4090
+    /// the Processors pane's names (Ruling 44): XEarthLayer on the RTX 4090
     /// beside X-Plane's twin reads with its address, an APU and an RTX 5090
     /// as the pane reads them. Catches: names made apart from the pane's.
     #[test]
@@ -977,7 +977,7 @@ mod tests {
         }
     }
 
-    /// Named as the Compute pane names it: an APU named after its CPU is
+    /// Named as the Processors pane names it: an APU named after its CPU is
     /// its integrated GPU.
     #[test]
     fn the_adapter_is_named_without_the_drivers_additions() {
@@ -1026,7 +1026,7 @@ mod tests {
 
     /// A GPU that failed this session turns the line into a warning saying
     /// how many, and says tiles are on the CPU only when none remain; the reason is on the GPU's own
-    /// Compute line (#420, #475).
+    /// Processors line (#420, #475).
     #[test]
     fn failed_gpus_make_the_line_a_warning_saying_how_many() {
         let gpus = vec![radeon(), adapter("RTX 5070", GpuKind::Discrete)];

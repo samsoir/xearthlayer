@@ -137,7 +137,7 @@ pub struct XEarthLayerRuntime {
     /// Memory pinned by open virtual DDS handles (#246).
     pinned_budget: Arc<PinnedTileBudget>,
 
-    /// Each lane's pools: the Compute pane reads their CPU permits (#475).
+    /// Each lane's pools: the Processors pane reads their CPU permits (#475).
     demand_pools: Arc<crate::executor::ResourcePools>,
     prefetch_pools: Arc<crate::executor::ResourcePools>,
 
@@ -187,7 +187,7 @@ impl XEarthLayerRuntime {
         self.prefetch_admission.clone()
     }
 
-    /// Both lanes' resource pools, demand first (#475): the Compute pane's
+    /// Both lanes' resource pools, demand first (#475): the Processors pane's
     /// CPU line reads their CPU permits in use, borrowed ones included.
     pub fn cpu_pools(&self) -> [Arc<crate::executor::ResourcePools>; 2] {
         [
