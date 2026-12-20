@@ -26,6 +26,7 @@ mod google;
 mod http;
 mod mapbox;
 pub mod multiplexed;
+mod redact;
 mod types;
 mod usgs;
 
@@ -48,8 +49,9 @@ pub use multiplexed::{
     http2_connections_per_host, HostProtocols, MultiplexedClient, Protocol, ProtocolReader,
     ProtocolSource, ReqwestFactory, RouteLimits, STREAMS_PER_CONNECTION,
 };
+pub use redact::{redact_error, redact_url, CREDENTIAL_PARAMS, REDACTED};
 pub use types::{AsyncProvider, Provider, ProviderError};
 pub use usgs::{AsyncUsgsProvider, UsgsProvider};
 
 #[cfg(test)]
-pub use http::tests::{MockAsyncHttpClient, MockHttpClient};
+pub use http::tests::{refused_url, MockAsyncHttpClient, MockHttpClient};
