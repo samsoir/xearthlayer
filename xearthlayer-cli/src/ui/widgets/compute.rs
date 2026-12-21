@@ -16,7 +16,8 @@
 //! tile time. A CPU tile is built under the permit its task already holds,
 //! so the CPU's `wait` is always 0.
 //!
-//! With a prefetch governor (#475) a column shows its traffic light, its
+//! With a prefetch governor (#475) a column shows its traffic light (the
+//! coloured dot the Prefetch line's state has, never an emoji), its
 //! title (`Frame Rate Governor`) and what it is doing (`waiting for
 //! X-Plane`, `active, open`, `active, limiting 25%`, the last in the default
 //! colour); never the frame rate, which the Status pane shows. The column
@@ -38,7 +39,6 @@ use xearthlayer::dds::compute::{ComputeSnapshot, GpuUnitState};
 use xearthlayer::prefetch::governor::{GovernorLight, GovernorReading};
 
 use super::primitives::SparklineHistory;
-use crate::ui::symbols::{self, SymbolSet};
 
 const LABEL: Color = Color::DarkGray;
 /// The demand lane's part of a meter.
@@ -59,11 +59,11 @@ const NAME_CHARS: usize = 11;
 /// starts just past it rather than in the third column.
 const MAX_NAME_CHARS: usize = xearthlayer::system::PANE_NAME_CHARS;
 /// The governor column's least width (#475, Ruling 42): its longest line,
-/// `    active, limiting 100%` (25), and one column to spare. The header,
-/// ` <light> Frame Rate Governor`, is 23. Both open with a space, as the
-/// unit lines and the Caches pane's tiers do, so the column's text starts
-/// one cell inside its edge as theirs does.
-pub const GOVERNOR_COLUMN: u16 = 26;
+/// `   active, limiting 100%` (24), and one column to spare. The header,
+/// ` ● Frame Rate Governor`, is 22. Both open with a space, as the unit
+/// lines and the Caches pane's tiers do, so the column's text starts one
+/// cell inside its edge as theirs does.
+pub const GOVERNOR_COLUMN: u16 = 25;
 /// The governor column's lines: its light and name, then what it does.
 pub const GOVERNOR_LINES: u16 = 2;
 
@@ -332,18 +332,17 @@ fn unit_line(line: &UnitLine, spark: String, name_width: usize, gpus_left: bool)
     }
 }
 
-/// The governor's light, two columns wide in either symbol set.
-fn light(light: GovernorLight, set: SymbolSet) -> Span<'static> {
-    let (emoji, colour) = match light {
-        GovernorLight::Grey => (symbols::LIGHT_GREY, LABEL),
-        GovernorLight::Green => (symbols::LIGHT_GREEN, Color::Green),
-        GovernorLight::Yellow => (symbols::LIGHT_YELLOW, Color::Yellow),
-        GovernorLight::Red => (symbols::LIGHT_RED, Color::Red),
+/// The governor's light: the coloured dot and space the Prefetch line's
+/// state is drawn with, in every symbol set. An emoji light is drawn two
+/// cells wide and stood out beside the panes' other lights.
+fn light(light: GovernorLight) -> Span<'static> {
+    let colour = match light {
+        GovernorLight::Grey => LABEL,
+        GovernorLight::Green => Color::Green,
+        GovernorLight::Yellow => Color::Yellow,
+        GovernorLight::Red => Color::Red,
     };
-    match set {
-        SymbolSet::Emoji => Span::raw(emoji),
-        SymbolSet::Plain => Span::styled("● ", Style::default().fg(colour)),
-    }
+    Span::styled("● ", Style::default().fg(colour))
 }
 
 /// The governor's title from its name: `frame rate` is `Frame Rate
@@ -364,7 +363,7 @@ fn governor_title(name: &str) -> String {
 /// The governor column: its light and title, then what it is doing, in the
 /// default colour while it limits (the one figure that matters then).
 /// Never the frame rate, which the Status pane shows.
-fn governor_lines(reading: &GovernorReading, set: SymbolSet) -> Vec<Line<'static>> {
+fn governor_lines(reading: &GovernorReading) -> Vec<Line<'static>> {
     let label = Style::default().fg(LABEL);
     let summary = match reading.status.light {
         GovernorLight::Yellow | GovernorLight::Red => Style::default(),
@@ -373,11 +372,11 @@ fn governor_lines(reading: &GovernorReading, set: SymbolSet) -> Vec<Line<'static
     vec![
         Line::from(vec![
             Span::raw(" "),
-            light(reading.status.light, set),
-            Span::styled(format!(" {}", governor_title(reading.name)), label),
+            light(reading.status.light),
+            Span::styled(governor_title(reading.name), label),
         ]),
         Line::from(Span::styled(
-            format!("    {}", reading.status.summary()),
+            format!("   {}", reading.status.summary()),
             summary,
         )),
     ]
@@ -386,21 +385,11 @@ fn governor_lines(reading: &GovernorReading, set: SymbolSet) -> Vec<Line<'static
 /// The pane's lines.
 pub struct ComputeWidget<'a> {
     history: &'a ComputeHistory,
-    symbols: SymbolSet,
 }
 
 impl<'a> ComputeWidget<'a> {
     pub fn new(history: &'a ComputeHistory) -> Self {
-        Self {
-            history,
-            symbols: SymbolSet::default(),
-        }
-    }
-
-    /// Draw the governor's light as an emoji or a plain mark.
-    pub fn with_symbols(mut self, symbols: SymbolSet) -> Self {
-        self.symbols = symbols;
-        self
+        Self { history }
     }
 }
 
@@ -430,7 +419,7 @@ impl Widget for ComputeWidget<'_> {
                     width: area.right() - x,
                     ..area
                 };
-                Paragraph::new(governor_lines(reading, self.symbols)).render(column, buf);
+                Paragraph::new(governor_lines(reading)).render(column, buf);
                 Rect {
                     width: x - area.x,
                     ..area
@@ -543,16 +532,14 @@ mod tests {
         }
     }
 
-    fn rows_with(history: &ComputeHistory, symbols: SymbolSet) -> (Buffer, Vec<String>) {
-        rows_at(history, symbols, 120)
+    fn rows_with(history: &ComputeHistory) -> (Buffer, Vec<String>) {
+        rows_at(history, 120)
     }
 
-    fn rows_at(history: &ComputeHistory, symbols: SymbolSet, width: u16) -> (Buffer, Vec<String>) {
+    fn rows_at(history: &ComputeHistory, width: u16) -> (Buffer, Vec<String>) {
         let area = Rect::new(0, 0, width, history.line_count());
         let mut buf = Buffer::empty(area);
-        ComputeWidget::new(history)
-            .with_symbols(symbols)
-            .render(area, &mut buf);
+        ComputeWidget::new(history).render(area, &mut buf);
         let rows = (0..area.height)
             .map(|y| {
                 (0..area.width)
@@ -594,20 +581,21 @@ mod tests {
         assert_eq!(history.line_count(), 1);
         history.set_governor(Some(reading(GovernorLight::Yellow, Some(0.25))));
         assert_eq!(history.line_count(), GOVERNOR_LINES);
-        let (buf, rows) = rows_with(&history, SymbolSet::Plain);
+        let (buf, rows) = rows_with(&history);
         let column = usize::from(third_column(120));
-        // The plain light is two columns, as an emoji is: "●" and a space.
-        // One cell inside the column's edge, as the units and the Caches
-        // pane's tiers start.
+        // The light is the dot the Prefetch line and the Status pane's
+        // frame rate use, one space before the title, whatever the symbol
+        // set. One cell inside the column's edge, as the units and the
+        // Caches pane's tiers start; the line below starts under the title.
         assert_eq!(
             from_col(&rows[0], column),
-            " ●  Frame Rate Governor",
+            " ● Frame Rate Governor",
             "{}",
             rows[0]
         );
         assert_eq!(
             from_col(&rows[1], column),
-            "    active, limiting 25%",
+            "   active, limiting 25%",
             "{}",
             rows[1]
         );
@@ -627,7 +615,7 @@ mod tests {
         let mut history = ComputeHistory::new();
         history.record(snapshot([0, 0], [0, 0], vec![]), Instant::now());
         history.set_governor(Some(reading(GovernorLight::Green, None)));
-        let (_, rows) = rows_at(&history, SymbolSet::Plain, 150);
+        let (_, rows) = rows_at(&history, 150);
         let column = usize::from(third_column(150));
         assert!(from_col(&rows[0], column).starts_with(" ● "), "{}", rows[0]);
     }
@@ -642,7 +630,7 @@ mod tests {
         let gpus = vec![gpu(&name, GpuUnitState::Ready, 0, [0, 0], [0, 0], 12)];
         history.record(snapshot([0, 0], [0, 0], gpus), Instant::now());
         history.set_governor(Some(reading(GovernorLight::Green, None)));
-        let (_, rows) = rows_at(&history, SymbolSet::Plain, 110);
+        let (_, rows) = rows_at(&history, 110);
         let unit = col_of(&rows[1], "wait 12").expect("the GPU line is whole") + "wait 12".len();
         assert!(unit < usize::from(110 - GOVERNOR_COLUMN), "{}", rows[1]);
         let column = col_of(&rows[0], "●").expect("the light");
@@ -654,28 +642,29 @@ mod tests {
         );
         assert!(column > usize::from(third_column(110)));
         // Too narrow even for that: pinned to the right edge, as before.
-        let (_, rows) = rows_at(&history, SymbolSet::Plain, 90);
+        let (_, rows) = rows_at(&history, 90);
         assert_eq!(
             col_of(&rows[0], "●"),
             Some(usize::from(90 - GOVERNOR_COLUMN) + 1)
         );
     }
 
-    /// Each light in either symbol set: the plain mark coloured grey, green,
-    /// yellow, red; an emoji in its own colour.
+    /// Each light is the dot the other panes' status lights are, coloured
+    /// grey, green, yellow or red: never an emoji, which a terminal draws
+    /// two cells wide and larger than the dots beside it.
     #[test]
-    fn the_light_follows_the_symbol_set() {
+    fn the_light_is_a_coloured_dot_as_the_other_status_lights_are() {
         let mut history = ComputeHistory::new();
         let column = third_column(120) + 1;
-        for (light, colour, emoji) in [
-            (GovernorLight::Grey, Color::DarkGray, "⚪"),
-            (GovernorLight::Green, Color::Green, "🟢"),
-            (GovernorLight::Yellow, Color::Yellow, "🟡"),
-            (GovernorLight::Red, Color::Red, "🔴"),
+        for (light, colour) in [
+            (GovernorLight::Grey, Color::DarkGray),
+            (GovernorLight::Green, Color::Green),
+            (GovernorLight::Yellow, Color::Yellow),
+            (GovernorLight::Red, Color::Red),
         ] {
             let share = matches!(light, GovernorLight::Yellow | GovernorLight::Red).then_some(0.1);
             history.set_governor(Some(reading(light, share)));
-            let (buf, _) = rows_with(&history, SymbolSet::Plain);
+            let (buf, _) = rows_with(&history);
             assert_eq!(buf[(column, 0)].fg, colour, "{light:?}");
             // The summary stands out only while it limits.
             let summary = if share.is_some() {
@@ -684,8 +673,8 @@ mod tests {
                 Color::DarkGray
             };
             assert_eq!(buf[(column + 3, 1)].fg, summary, "{light:?}");
-            let (_, rows) = rows_with(&history, SymbolSet::Emoji);
-            assert!(rows[0].contains(emoji), "{light:?}: {}", rows[0]);
+            assert_eq!(buf[(column, 0)].symbol(), "●", "{light:?}");
+            assert_eq!(buf[(column + 1, 0)].symbol(), " ", "{light:?}");
             // The light alone says whether prefetch is throttled: green is
             // active and never throttles.
             let throttled =
@@ -693,7 +682,7 @@ mod tests {
             assert_eq!(history.throttled_by(), throttled, "{light:?}");
         }
         history.set_governor(Some(reading(GovernorLight::Grey, None)));
-        let (_, rows) = rows_with(&history, SymbolSet::Plain);
+        let (_, rows) = rows_with(&history);
         assert!(rows[1].ends_with("waiting for X-Plane"), "{}", rows[1]);
         assert_eq!(history.throttled_by(), None, "waiting, not limiting");
     }
@@ -710,7 +699,7 @@ mod tests {
     fn no_governor_no_column() {
         let mut history = ComputeHistory::new();
         history.record(snapshot([0, 0], [0, 0], vec![]), Instant::now());
-        let (_, rows) = rows_with(&history, SymbolSet::Plain);
+        let (_, rows) = rows_with(&history);
         assert!(!rows.iter().any(|r| r.contains("Governor")));
         assert_eq!(history.throttled_by(), None);
     }

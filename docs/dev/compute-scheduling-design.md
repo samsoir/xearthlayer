@@ -506,10 +506,11 @@ below 30 fps.
   25%`. The column starts where the third column of the Scenery System and
   Caches panes does, its text one cell inside as theirs is; when that would
   cut a unit line it starts right after the longest one, and when even that
-  leaves it less than 26 columns it keeps 26 at the right edge. It does not repeat the frame rate, which the
+  leaves it less than 25 columns it keeps 25 at the right edge. It does not repeat the frame rate, which the
   Status pane shows. The column leads with a traffic light,
   `GovernorStatus`'s light, which every governor reports and the column
-  draws with the dashboard's symbol set:
+  draws as the coloured dot the Prefetch line's state has, in either
+  symbol set (an emoji light stood out beside the other panes' lights):
   - grey: disabled, no signal input (X-Plane not started, paused, in replay
     or loading scenery, or the Web API off);
   - green: active, not limiting;

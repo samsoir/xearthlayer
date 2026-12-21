@@ -153,10 +153,7 @@ pub fn render_ui(
             Style::default().fg(Color::Blue),
         ));
     frame.render_widget(compute_block, chunks[4]);
-    frame.render_widget(
-        ComputeWidget::new(compute).with_symbols(symbols),
-        inner_rect(chunks[4], 1, 1),
-    );
+    frame.render_widget(ComputeWidget::new(compute), inner_rect(chunks[4], 1, 1));
 
     // 6. Input/Output (replaces Network + Chunk Tasks)
     let io_block = Block::default()
