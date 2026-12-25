@@ -20,9 +20,11 @@
 //!   every tile routed there was decided before the new one. At the send,
 //!   only the tiles decided before this one are counted among the waiting.
 //!   Each tile decided after it counted this one when it was decided; were
-//!   they counted against it in turn, a burst the GPU could take would
-//!   turn its first tile away. A tile in flight is ahead whenever it was
-//!   decided: the worker is on it.
+//!   they counted against it in turn, the first tiles of a burst would be
+//!   judged against the whole burst, so anything that moved between their
+//!   decision and their send (a prefetch tile begun meanwhile, a figure
+//!   sampled higher) would turn them back for tiles queued behind them. A
+//!   tile in flight is ahead whenever it was decided: the worker is on it.
 //!
 //! `C` is one ISPC thread's compress time for a tile; the helpers a CPU
 //! build may borrow are not counted (decided 2026-12-15), so a GPU takes a
@@ -34,7 +36,9 @@
 //! no prefetch tile ran there (a scene load, `--no-prefetch`). An `L` with
 //! no sample for [`LATENCY_STALE_AFTER`] is therefore not trusted: a demand
 //! tile goes to that GPU when nothing is ahead of it, as while `C` is
-//! unknown, and gives `L` a fresh sample.
+//! unknown, and gives `L` a fresh sample, which replaces the stale figure
+//! rather than being averaged with it (`GpuUnitLoad::latency`), so one
+//! sample undoes a wrong `L`.
 
 use std::time::Duration;
 
@@ -237,6 +241,13 @@ pub fn route(view: &ScheduleView<'_>, lane: GpuLane) -> Route {
     }
 }
 
+/// Whether the check at the send judges a tile of `lane` under `mode`:
+/// only an `auto` demand tile. Every other tile stays where it was routed
+/// ([`still_sooner`] answers `true` for it without reading the figures).
+pub fn checked_at_the_send(mode: RouteMode, lane: GpuLane) -> bool {
+    mode == RouteMode::Auto && lane == GpuLane::Demand
+}
+
 /// At the send, after the image is assembled: whether a tile routed to
 /// `gpu` still goes there. `before` is the tiles routed to that GPU before
 /// this one and not yet taken, by lane (`GpuLane::index`): they stand in
@@ -256,7 +267,7 @@ pub fn still_sooner(
     let Some(g) = view.gpus.get(gpu) else {
         return false;
     };
-    if view.mode == RouteMode::Forced || lane == GpuLane::Prefetch || !g.healthy {
+    if !checked_at_the_send(view.mode, lane) || !g.healthy {
         return true;
     }
     let g = GpuView {
@@ -686,8 +697,10 @@ mod tests {
 
     /// B7: the view's waiting count holds this tile and the tiles decided
     /// after it; only those decided before it are ahead of it. A 4 ms GPU
-    /// against a 25 ms CPU takes a burst of five; the first of them, at the
-    /// send, has the other four behind it.
+    /// with a 6 ms `P` against a 25 ms CPU takes four of a burst (4, 10, 16
+    /// and 22 ms; a fifth would finish at 28); the first of them, at the
+    /// send, has the other three behind it, and a tile with four decided
+    /// before it is turned back.
     /// Catches: every waiting tile but its own counted as ahead.
     #[test]
     fn tiles_decided_later_do_not_turn_a_routed_tile_back_at_the_send() {
@@ -708,6 +721,16 @@ mod tests {
             still_sooner(&auto(25, &burst), GpuLane::Demand, 0, [0, 9]),
             "prefetch tiles decided before a demand tile are not ahead of it"
         );
+    }
+
+    /// Only an `auto` demand tile is judged at the send; the scheduler
+    /// skips the count of the tiles before any other.
+    #[test]
+    fn only_an_auto_demand_tile_is_checked_at_the_send() {
+        assert!(checked_at_the_send(RouteMode::Auto, GpuLane::Demand));
+        assert!(!checked_at_the_send(RouteMode::Auto, GpuLane::Prefetch));
+        assert!(!checked_at_the_send(RouteMode::Forced, GpuLane::Demand));
+        assert!(!checked_at_the_send(RouteMode::Forced, GpuLane::Prefetch));
     }
 
     /// A tile in flight is ahead of the tile at the send whenever it was

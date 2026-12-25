@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::estimate::RunningEstimate;
+use super::route::LATENCY_STALE_AFTER;
 use crate::dds::gpu_channel::{GpuEncoderChannel, GpuEncoderChannels, GpuLane};
 use crate::dds::gpu_health::SharedGpuHealth;
 
@@ -24,10 +25,10 @@ struct Busy {
 #[derive(Debug, Default)]
 struct Waiting {
     /// The next reservation's place in that order. 32 bits keep a
-    /// [`Reservation`] at two words inside every request to the worker, and
-    /// are 497 days of tiles at 100 a second; were it ever to wrap, the
-    /// check at the send would misjudge what is ahead of a few tiles, an
-    /// estimate either way.
+    /// [`Reservation`] at two words inside every request to the worker (the
+    /// assertion after `Reservation` says why), and are 497 days of tiles
+    /// at 100 a second; were it ever to wrap, the check at the send would
+    /// misjudge what is ahead of a few tiles, an estimate either way.
     next: u32,
     /// The places of the reservations alive, by lane.
     by_lane: [BTreeSet<u32>; 2],
@@ -35,7 +36,7 @@ struct Waiting {
 
 /// A GPU unit's load, written by its worker and its callers, read by the
 /// scheduler and the dashboard (#475).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct GpuUnitLoad {
     /// Tiles routed to the unit and not yet taken by its worker.
     waiting: Mutex<Waiting>,
@@ -44,7 +45,11 @@ pub struct GpuUnitLoad {
     /// Whether its start trial is done: until then it is "starting".
     ready: AtomicBool,
     /// `L`: the process time of tiles begun with no other in flight. The
-    /// worker's time only.
+    /// worker's time only. A sample that comes [`LATENCY_STALE_AFTER`] or
+    /// more after the last one replaces it rather than moving it a fifth of
+    /// the way: the router sends a demand tile to measure a stale `L`, and
+    /// that one sample is the figure's only current evidence. `H` and `P`
+    /// average every sample.
     pub latency: RunningEstimate,
     /// `H`: the caller's time before the worker has the tile, from its
     /// upload slot granted to its request taken (the write of level 0 and
@@ -62,6 +67,23 @@ pub struct GpuUnitLoad {
     /// it has cleared its backlog and before it waits.
     #[cfg(test)]
     pub idles: AtomicUsize,
+}
+
+impl Default for GpuUnitLoad {
+    fn default() -> Self {
+        Self {
+            waiting: Mutex::default(),
+            in_flight: AtomicUsize::default(),
+            ready: AtomicBool::default(),
+            latency: RunningEstimate::replacing_after(LATENCY_STALE_AFTER),
+            handoff: RunningEstimate::new(),
+            period: RunningEstimate::new(),
+            busy: Mutex::default(),
+            tile_nanos: Default::default(),
+            #[cfg(test)]
+            idles: AtomicUsize::default(),
+        }
+    }
 }
 
 impl GpuUnitLoad {
@@ -190,8 +212,11 @@ impl Reservation {
     }
 }
 
-/// A reservation rides in every request to the worker: two words, so the
-/// request stays within the size its channel's messages were written for.
+/// A reservation rides in every request to the worker, and the request
+/// rides in two enums of `gpu_channel.rs` (`Taken` and `Woken`). A `u64`
+/// sequence makes it three words, which takes the request past clippy's
+/// `large_enum_variant` threshold in both; hence the `u32`, kept two words
+/// here.
 const _: () = assert!(std::mem::size_of::<Reservation>() <= 2 * std::mem::size_of::<usize>());
 
 impl Drop for Reservation {
@@ -235,6 +260,25 @@ impl GpuUnit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A GPU's `L` is replaced by a sample that comes
+    /// [`LATENCY_STALE_AFTER`] or more after its last one; `P` and `H` keep
+    /// averaging every sample, however late.
+    /// Catches: the replace rule on the wrong figure, or on none.
+    #[test]
+    fn only_l_is_replaced_by_a_late_sample() {
+        let t0 = Instant::now();
+        let late = t0 + LATENCY_STALE_AFTER;
+        let ms = Duration::from_millis;
+        let load = GpuUnitLoad::new();
+        for estimate in [&load.latency, &load.period, &load.handoff] {
+            estimate.record_at(ms(10), t0);
+            estimate.record_at(ms(20), late);
+        }
+        assert_eq!(load.latency.get(), Some(ms(20)));
+        assert_eq!(load.period.get(), Some(ms(12)));
+        assert_eq!(load.handoff.get(), Some(ms(12)));
+    }
 
     #[test]
     fn a_reservation_counts_while_it_lives() {

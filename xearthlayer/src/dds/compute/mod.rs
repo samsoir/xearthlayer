@@ -3,7 +3,9 @@
 //! session. See `docs/dev/compute-scheduling-design.md`.
 //!
 //! - [`RunningEstimate`]: `L`, `H`, `P` and `C`, following a change within
-//!   about ten tiles, each with the time of its last sample.
+//!   about ten tiles, each with the time of its last sample; a sample that
+//!   comes after `L` has gone [`LATENCY_STALE_AFTER`] without one replaces
+//!   it.
 //! - [`GpuUnitLoad`]: what a GPU unit's worker and callers publish (tiles
 //!   waiting by lane in the order they were decided, tiles in flight, `L`,
 //!   `H`, `P`, busy time), and [`Reservation`], one tile's place among the
@@ -13,7 +15,7 @@
 //!   GPU's expected finish being `L + H + P x ahead`; [`still_sooner`], the
 //!   check at the send, which counts only the tiles decided before the
 //!   tile's own; [`LATENCY_STALE_AFTER`], after which an `L` without a
-//!   sample is measured again by one demand tile.
+//!   sample is measured again by one demand tile, whose sample replaces it.
 //! - [`Scheduler`]: decides under one lock, reserves, counts one record per
 //!   encoded tile.
 //! - [`ComputeSnapshot`]: what the dashboard reads every tick.

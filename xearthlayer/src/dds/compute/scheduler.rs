@@ -5,13 +5,14 @@
 //! is read: a view carries the age of each GPU's `L`, never a time.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
 use super::route::{
-    route, still_sooner, GpuView, Outcome, Route, RouteMode, RoutingRecord, ScheduleView, Unit,
+    checked_at_the_send, route, still_sooner, GpuView, Outcome, Route, RouteMode, RoutingRecord,
+    ScheduleView, Unit,
 };
 use super::snapshot::{ComputeSnapshot, CpuUnitSnapshot, GpuUnitSnapshot, GpuUnitState};
 use super::unit::{CpuUnitLoad, GpuUnit, Reservation};
@@ -105,7 +106,18 @@ impl Scheduler {
     /// the view: a decision or a check at the send, which therefore see one
     /// another.
     fn with_view<R>(&self, now: Instant, read: impl FnOnce(&ScheduleView<'_>) -> R) -> R {
-        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let _turn = self.lock_turn();
+        self.read_view(now, read)
+    }
+
+    /// The scheduler's lock: decisions and checks at the send take it.
+    fn lock_turn(&self) -> MutexGuard<'_, ()> {
+        self.turn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reads the units at `now` and gives `read` the view; the caller holds
+    /// the scheduler's lock.
+    fn read_view<R>(&self, now: Instant, read: impl FnOnce(&ScheduleView<'_>) -> R) -> R {
         let gpus = self.views(now);
         read(&ScheduleView {
             mode: self.mode,
@@ -283,12 +295,24 @@ impl GpuTicket {
     /// [`still_sooner`](Self::still_sooner) at `now`, which only the age of
     /// the GPU's `L` is read against.
     fn still_sooner_at(&self, now: Instant) -> bool {
-        self.scheduler.with_view(now, |view| {
-            let before = self.scheduler.gpus[self.gpu]
-                .load
-                .waiting_before(self.sequence);
-            still_sooner(view, self.lane, self.gpu, before)
-        })
+        // Only an `auto` demand tile is judged; the count of the tiles
+        // before it is a walk under the scheduler's lock, so it is not made
+        // for an answer that does not read it.
+        if !checked_at_the_send(self.scheduler.mode, self.lane) {
+            return true;
+        }
+        let _turn = self.scheduler.lock_turn();
+        // The tiles waiting before this one first, then the view's tiles in
+        // flight: the worker raises `in_flight` before it drops a tile's
+        // reservation, so a tile it takes between the two reads is counted
+        // in both, one too many ahead, and never in neither. Read the other
+        // way round it would be missed, and the check would be too kind to
+        // the GPU.
+        let before = self.scheduler.gpus[self.gpu]
+            .load
+            .waiting_before(self.sequence);
+        self.scheduler
+            .read_view(now, |view| still_sooner(view, self.lane, self.gpu, before))
     }
 
     /// An upload slot on the GPU (#486).
@@ -459,6 +483,37 @@ mod tests {
         );
     }
 
+    /// A 1 s outlier takes a 10 ms `L` to 208 ms, above a 33 ms `C`, so
+    /// demand stays off the GPU. Thirty seconds on, one demand tile samples
+    /// it, and that one sample replaces the stale figure: the next demand
+    /// tile goes to the GPU again.
+    /// Catches: the late sample averaged in, which keeps `L` above `C` for
+    /// about ten more samples, 30 s apart.
+    #[test]
+    fn one_late_sample_brings_demand_back_after_an_outlier() {
+        let (gpu, _queues) = unit(0, 10, 10);
+        let scheduler = auto(vec![gpu], 33);
+        let sampled = Instant::now();
+        let latency = &scheduler.gpus()[0].load.latency;
+        latency.record_at(ms(1000), sampled);
+        assert_eq!(latency.get(), Some(ms(208)));
+        let after = |secs: u64| sampled + Duration::from_secs(secs);
+        assert!(matches!(
+            scheduler.decide_at(GpuLane::Demand, after(29)),
+            Decision::Cpu(Outcome::CpuSooner)
+        ));
+        let Decision::Gpu(ticket) = scheduler.decide_at(GpuLane::Demand, after(30)) else {
+            panic!("L is stale and nothing is ahead");
+        };
+        latency.record_at(ms(10), after(31));
+        drop(ticket);
+        assert_eq!(latency.get(), Some(ms(10)));
+        assert!(matches!(
+            scheduler.decide_at(GpuLane::Demand, after(32)),
+            Decision::Gpu(_)
+        ));
+    }
+
     /// A4: an `L` above `C` keeps demand off the GPU, so nothing samples it.
     /// Thirty seconds after its last sample one demand tile goes there, one
     /// at a time, stays there at the send, and the sample it brings is
@@ -543,8 +598,11 @@ mod tests {
     }
 
     /// B7: tiles decided after this one are not ahead of it. Each of them
-    /// counted this tile when it was decided; counted back against it, a
-    /// burst the GPU could take would turn its first tile to the CPU.
+    /// counted this tile when it was decided; counted back against it, the
+    /// first tile of a burst would be judged against the whole burst, and
+    /// anything that moved between its decision and its send (a prefetch
+    /// tile begun meanwhile, a figure sampled higher) would turn it to the
+    /// CPU for tiles queued behind it.
     /// Catches: the check at the send leaving out only the tile's own place.
     #[test]
     fn tiles_decided_later_do_not_turn_a_routed_tile_back_at_the_send() {
