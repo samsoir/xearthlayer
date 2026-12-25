@@ -33,6 +33,14 @@ impl GpuKind {
             GpuKind::Other => "Other",
         }
     }
+
+    /// Whether an adapter of this kind renders or encodes: anything but a
+    /// software rasteriser posing as a GPU. The one statement of it: X-Plane's
+    /// GPU, `gpu.devices`, the Processors pane and the GPU question all ask
+    /// it here.
+    pub fn is_real_gpu(self) -> bool {
+        !matches!(self, GpuKind::Cpu)
+    }
 }
 
 /// A single enumerated GPU adapter.
@@ -227,7 +235,7 @@ pub fn pane_names(units: &[GpuAdapter], machine: &[GpuAdapter], max_chars: usize
     let models: Vec<String> = units.iter().map(GpuAdapter::pane_name).collect();
     let machine: Vec<(String, &GpuAdapter)> = machine
         .iter()
-        .filter(|a| is_real_gpu(a.kind))
+        .filter(|a| a.kind.is_real_gpu())
         .map(|a| (a.pane_name(), a))
         .collect();
     let suffix = |i: usize| -> String {
@@ -306,12 +314,6 @@ fn fit_pane_name(model: &str, suffix: &str, max_chars: usize) -> String {
         return suffix.chars().skip(skip).collect();
     }
     format!("{cut}…{tail}")
-}
-
-/// Whether an adapter of `kind` renders or encodes: anything but a software
-/// rasteriser posing as a GPU.
-pub(super) fn is_real_gpu(kind: GpuKind) -> bool {
-    !matches!(kind, GpuKind::Cpu)
 }
 
 fn gpu_kind_from(device_type: wgpu::DeviceType) -> GpuKind {
@@ -431,6 +433,22 @@ mod tests {
         assert_eq!(GpuKind::Virtual.display(), "Virtual");
         assert_eq!(GpuKind::Cpu.display(), "Software fallback");
         assert_eq!(GpuKind::Other.display(), "Other");
+    }
+
+    /// Every kind renders or encodes but a software rasteriser posing as a
+    /// GPU: the one statement the planning, the pane and the GPU question
+    /// read.
+    #[test]
+    fn every_kind_but_a_software_rasteriser_is_a_real_gpu() {
+        for kind in [
+            GpuKind::Discrete,
+            GpuKind::Integrated,
+            GpuKind::Virtual,
+            GpuKind::Other,
+        ] {
+            assert!(kind.is_real_gpu(), "{kind:?}");
+        }
+        assert!(!GpuKind::Cpu.is_real_gpu());
     }
 
     /// Names short enough for the Processors pane and readable: no vendor

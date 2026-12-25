@@ -270,7 +270,7 @@ mod tests {
     /// on the GPUs `devices` selects.
     fn ctx(command: &'static str, compressor: &str, devices: &str) -> BootstrapContext {
         let mut config = ConfigFile::default();
-        config.texture.compressor = compressor.to_string();
+        config.texture.compressor = compressor.parse().unwrap();
         config.gpu.devices = devices.to_string();
         let mut ctx = BootstrapContext::new(command, None);
         ctx.set_config(config);
@@ -600,7 +600,7 @@ mod tests {
         assert!(GpuDetect::new(detect, false).applies(&flagged_auto));
         assert!(GpuSelect::new(false).applies(&flagged_auto));
         let mut config = ConfigFile::default();
-        config.texture.compressor = "gpu".to_string();
+        config.texture.compressor = CompressorKind::Gpu;
         let mut flagged_ispc = BootstrapContext::new("run", None)
             .with_requested_compressor(Some(CompressorKind::Ispc));
         flagged_ispc.set_config(config);

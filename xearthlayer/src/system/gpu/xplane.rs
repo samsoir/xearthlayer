@@ -1,7 +1,7 @@
 //! X-Plane's GPU, which XEarthLayer leaves alone, and the GPUs
 //! `gpu.devices` selects beside it (#487).
 
-use super::adapter::{is_real_gpu, GpuAdapter, GpuKind};
+use super::adapter::{GpuAdapter, GpuKind};
 use super::selector::{keyword_kind, list_adapters, matching_adapters, GpuDevices, GpuSelectError};
 
 /// The GPU X-Plane renders with (#487), which XEarthLayer leaves alone: the
@@ -105,7 +105,7 @@ pub fn xplane_gpu(adapters: &[GpuAdapter], xplane_device: &str) -> XplaneGpu {
         // X-Plane never renders on a software rasteriser: a setting that
         // matches only one matches no GPU.
         let mut named = matching_adapters(adapters, setting);
-        named.retain(|&i| is_real_gpu(adapters[i].kind));
+        named.retain(|&i| adapters[i].kind.is_real_gpu());
         if !named.is_empty() {
             return XplaneGpu::of(named, false);
         }
@@ -118,7 +118,7 @@ pub fn xplane_gpu(adapters: &[GpuAdapter], xplane_device: &str) -> XplaneGpu {
     let assumed = [
         where_kind(&|k: GpuKind| k == GpuKind::Discrete),
         where_kind(&|k: GpuKind| k == GpuKind::Integrated),
-        where_kind(&is_real_gpu),
+        where_kind(&GpuKind::is_real_gpu),
     ]
     .into_iter()
     .find(|set| !set.is_empty())
@@ -169,7 +169,7 @@ pub fn resolve_gpus(
     devices: &GpuDevices,
     xplane: &XplaneGpu,
 ) -> Result<GpuResolution, GpuSelectError> {
-    let usable = |i: usize| is_real_gpu(adapters[i].kind) && !xplane.may_be(i);
+    let usable = |i: usize| adapters[i].kind.is_real_gpu() && !xplane.may_be(i);
     let mut resolution = GpuResolution::default();
     let entries = match devices {
         GpuDevices::Auto => {

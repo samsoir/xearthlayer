@@ -150,11 +150,8 @@ impl BootstrapContext {
     /// contributed; `None` before that. The GPU checks and `run` read it, so
     /// the session's compressor is decided here alone.
     pub fn compressor(&self) -> Option<crate::system::CompressorKind> {
-        self.requested_compressor.or_else(|| {
-            self.config
-                .as_ref()
-                .and_then(|config| crate::system::CompressorKind::parse(&config.texture.compressor))
-        })
+        self.requested_compressor
+            .or_else(|| self.config.as_ref().map(|config| config.texture.compressor))
     }
 
     /// The GPUs the `gpu-detect` check found (#475), once it has run.
@@ -316,7 +313,7 @@ mod tests {
         let mut ctx = BootstrapContext::new("run", None);
         assert_eq!(ctx.compressor(), None, "nothing to read before load-config");
         let mut config = ConfigFile::default();
-        config.texture.compressor = "gpu".to_string();
+        config.texture.compressor = crate::system::CompressorKind::Gpu;
         ctx.set_config(config);
         assert_eq!(ctx.compressor(), Some(crate::system::CompressorKind::Gpu));
     }

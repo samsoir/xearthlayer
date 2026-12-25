@@ -1,6 +1,7 @@
 //! Texture encoding configuration.
 
 use crate::dds::DdsFormat;
+use crate::system::CompressorKind;
 
 /// Configuration for texture encoding.
 ///
@@ -33,10 +34,9 @@ use crate::dds::DdsFormat;
 pub struct TextureConfig {
     /// DDS compression format (only BC1 is supported, #395)
     format: DdsFormat,
-    /// Compressor backend: "software", "ispc", "gpu" or "auto". The GPUs are not
-    /// here: the service opens the ones the `gpu-selection` preflight check
-    /// planned (#475).
-    compressor: String,
+    /// Compressor backend. The GPUs are not here: the service opens the ones
+    /// the `gpu-selection` preflight check planned (#475).
+    compressor: CompressorKind,
 }
 
 impl TextureConfig {
@@ -44,7 +44,7 @@ impl TextureConfig {
     pub fn new(format: DdsFormat) -> Self {
         Self {
             format,
-            compressor: crate::config::defaults::DEFAULT_COMPRESSOR.to_string(),
+            compressor: crate::config::defaults::DEFAULT_COMPRESSOR,
         }
     }
 
@@ -54,14 +54,14 @@ impl TextureConfig {
     }
 
     /// Set the compressor backend.
-    pub fn with_compressor(mut self, compressor: String) -> Self {
+    pub fn with_compressor(mut self, compressor: CompressorKind) -> Self {
         self.compressor = compressor;
         self
     }
 
     /// Get the compressor backend.
-    pub fn compressor(&self) -> &str {
-        &self.compressor
+    pub fn compressor(&self) -> CompressorKind {
+        self.compressor
     }
 }
 
@@ -69,7 +69,7 @@ impl Default for TextureConfig {
     fn default() -> Self {
         Self {
             format: DdsFormat::BC1,
-            compressor: crate::config::defaults::DEFAULT_COMPRESSOR.to_string(),
+            compressor: crate::config::defaults::DEFAULT_COMPRESSOR,
         }
     }
 }
@@ -129,12 +129,12 @@ mod tests {
 
     #[test]
     fn test_texture_config_compressor_default() {
-        assert_eq!(TextureConfig::default().compressor(), "ispc");
+        assert_eq!(TextureConfig::default().compressor(), CompressorKind::Ispc);
     }
 
     #[test]
     fn test_texture_config_with_compressor() {
-        let config = TextureConfig::default().with_compressor("gpu".to_string());
-        assert_eq!(config.compressor(), "gpu");
+        let config = TextureConfig::default().with_compressor(CompressorKind::Gpu);
+        assert_eq!(config.compressor(), CompressorKind::Gpu);
     }
 }

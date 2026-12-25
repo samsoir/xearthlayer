@@ -16,6 +16,7 @@
 //! every platform.
 
 use std::fmt;
+use std::str::FromStr;
 
 use super::gpu::{
     parse_gpu_devices, resolve_gpus, xplane_gpu, GpuAdapter, GpuDevices, GpuKind, GpuSelectError,
@@ -36,19 +37,30 @@ pub enum CompressorKind {
 }
 
 impl CompressorKind {
-    /// Parse a `texture.compressor` value. `None` for anything unknown.
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "software" => Some(Self::Software),
-            "ispc" => Some(Self::Ispc),
-            "gpu" => Some(Self::Gpu),
-            "auto" => Some(Self::Auto),
-            _ => None,
+    /// Every compressor, in the order they are listed: the one list of the
+    /// `texture.compressor` values, which the configuration, `config set`
+    /// and `run --compressor` all take from here.
+    pub const ALL: [CompressorKind; 4] = [
+        CompressorKind::Software,
+        CompressorKind::Ispc,
+        CompressorKind::Gpu,
+        CompressorKind::Auto,
+    ];
+
+    /// [`ALL`](Self::ALL)'s values as `config.ini` writes them, for what
+    /// takes a list of names (`config set`'s check, clap's values).
+    pub const NAMES: [&'static str; 4] = {
+        let mut names = [""; 4];
+        let mut i = 0;
+        while i < names.len() {
+            names[i] = Self::ALL[i].config_value();
+            i += 1;
         }
-    }
+        names
+    };
 
     /// The `texture.compressor` value that selects this backend.
-    pub fn config_value(self) -> &'static str {
+    pub const fn config_value(self) -> &'static str {
         match self {
             Self::Software => "software",
             Self::Ispc => "ispc",
@@ -79,6 +91,18 @@ impl CompressorKind {
 impl fmt::Display for CompressorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.config_value())
+    }
+}
+
+impl FromStr for CompressorKind {
+    type Err = String;
+
+    /// Case-insensitive, as every enumerated setting is.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.config_value().eq_ignore_ascii_case(s.trim()))
+            .ok_or_else(|| format!("must be one of: {}", Self::NAMES.join(", ")))
     }
 }
 
@@ -532,19 +556,25 @@ mod tests {
 
     #[test]
     fn compressor_kind_round_trips_through_its_config_value() {
-        for kind in [
-            CompressorKind::Software,
-            CompressorKind::Ispc,
-            CompressorKind::Gpu,
-            CompressorKind::Auto,
-        ] {
-            assert_eq!(CompressorKind::parse(kind.config_value()), Some(kind));
+        for (kind, name) in CompressorKind::ALL.into_iter().zip(CompressorKind::NAMES) {
+            assert_eq!(kind.config_value(), name);
+            assert_eq!(name.parse::<CompressorKind>(), Ok(kind));
             assert_eq!(kind.to_string(), kind.config_value());
         }
-        assert_eq!(CompressorKind::parse("gpu"), Some(CompressorKind::Gpu));
-        assert_eq!(CompressorKind::parse("auto"), Some(CompressorKind::Auto));
-        assert_eq!(CompressorKind::parse("cuda"), None);
-        assert_eq!(CompressorKind::parse(""), None);
+        assert_eq!(
+            CompressorKind::NAMES,
+            ["software", "ispc", "gpu", "auto"],
+            "the order config.ini and the help list them in"
+        );
+        assert_eq!(" GPU ".parse::<CompressorKind>(), Ok(CompressorKind::Gpu));
+        assert_eq!("Auto".parse::<CompressorKind>(), Ok(CompressorKind::Auto));
+        for unknown in ["cuda", ""] {
+            assert_eq!(
+                unknown.parse::<CompressorKind>(),
+                Err("must be one of: software, ispc, gpu, auto".to_string()),
+                "{unknown:?}"
+            );
+        }
     }
 
     fn plan(

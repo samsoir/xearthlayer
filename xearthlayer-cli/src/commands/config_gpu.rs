@@ -13,7 +13,7 @@ use std::path::Path;
 use dialoguer::{theme::ColorfulTheme, Confirm};
 use xearthlayer::config::{config_file_path, ConfigFile, ConfigKey};
 use xearthlayer::preflight::BootstrapContext;
-use xearthlayer::system::{xplane_gpu, CompressorKind, GpuKind, HardwareProfile};
+use xearthlayer::system::{xplane_gpu, CompressorKind, HardwareProfile};
 
 use super::gpu_choice::{ask_gpus, gpu_question, EncodingChoice};
 use crate::commands::packages::actions::RunActive;
@@ -65,11 +65,11 @@ fn run_at(
     println!();
     let theme = ColorfulTheme::default();
     let answer = ask_gpus(&theme, &hw, &real, &config.gpu.xplane_device)?;
-    let current = config.texture.compressor.as_str();
+    let current = config.texture.compressor;
     let offered_auto = answer
         .as_ref()
-        .is_some_and(|choice| choice.compressor == CompressorKind::Auto.config_value())
-        && current != CompressorKind::Auto.config_value();
+        .is_some_and(|choice| choice.compressor == CompressorKind::Auto)
+        && current != CompressorKind::Auto;
     let switch_to_auto = offered_auto
         && Confirm::with_theme(&theme)
             .with_prompt(format!(
@@ -129,7 +129,7 @@ fn listing(hw: &HardwareProfile, config: &ConfigFile) -> Vec<String> {
     let real: Vec<String> = hw
         .adapters
         .iter()
-        .filter(|a| a.kind != GpuKind::Cpu)
+        .filter(|a| a.kind.is_real_gpu())
         .map(|a| format!("  - {a}"))
         .collect();
     if real.is_empty() {
@@ -168,7 +168,7 @@ fn listing(hw: &HardwareProfile, config: &ConfigFile) -> Vec<String> {
 /// on GPUs the user did not choose (`gpu.devices` cannot say "none");
 /// else the compressor stays.
 fn settings_to_save(
-    current: &str,
+    current: CompressorKind,
     answer: Option<&EncodingChoice>,
     switch_to_auto: bool,
 ) -> Vec<(ConfigKey, String)> {
@@ -179,18 +179,13 @@ fn settings_to_save(
         (ConfigKey::GpuXplaneDevice, choice.xplane_device.clone()),
         (ConfigKey::GpuDevices, choice.devices.clone()),
     ];
-    let compressor = if choice.compressor == CompressorKind::Auto.config_value() {
+    let compressor = if choice.compressor == CompressorKind::Auto {
         switch_to_auto.then_some(CompressorKind::Auto)
     } else {
-        CompressorKind::parse(current)
-            .is_some_and(CompressorKind::is_scheduled)
-            .then_some(CompressorKind::Ispc)
+        current.is_scheduled().then_some(CompressorKind::Ispc)
     };
-    if let Some(kind) = compressor.filter(|kind| kind.config_value() != current) {
-        updates.push((
-            ConfigKey::TextureCompressor,
-            kind.config_value().to_string(),
-        ));
+    if let Some(kind) = compressor.filter(|&kind| kind != current) {
+        updates.push((ConfigKey::TextureCompressor, kind.to_string()));
     }
     updates
 }
@@ -267,8 +262,8 @@ mod tests {
     /// GPUs the user did not choose (#487).
     #[test]
     fn the_compressor_follows_the_choice() {
-        let choice = |compressor: &str| EncodingChoice {
-            compressor: compressor.to_string(),
+        let choice = |compressor: CompressorKind| EncodingChoice {
+            compressor,
             xplane_device: "pci:0000:01:00.0".to_string(),
             devices: "auto".to_string(),
         };
@@ -283,29 +278,53 @@ mod tests {
             all
         };
         assert_eq!(
-            keys(&settings_to_save("ispc", Some(&choice("auto")), true)),
+            keys(&settings_to_save(
+                CompressorKind::Ispc,
+                Some(&choice(CompressorKind::Auto)),
+                true
+            )),
             with("auto")
         );
         assert_eq!(
-            keys(&settings_to_save("ispc", Some(&choice("auto")), false)),
+            keys(&settings_to_save(
+                CompressorKind::Ispc,
+                Some(&choice(CompressorKind::Auto)),
+                false
+            )),
             base,
             "kept ispc"
         );
         assert_eq!(
-            keys(&settings_to_save("auto", Some(&choice("auto")), false)),
+            keys(&settings_to_save(
+                CompressorKind::Auto,
+                Some(&choice(CompressorKind::Auto)),
+                false
+            )),
             base,
             "already auto"
         );
         assert_eq!(
-            keys(&settings_to_save("auto", Some(&choice("ispc")), false)),
+            keys(&settings_to_save(
+                CompressorKind::Auto,
+                Some(&choice(CompressorKind::Ispc)),
+                false
+            )),
             with("ispc")
         );
         assert_eq!(
-            keys(&settings_to_save("gpu", Some(&choice("ispc")), false)),
+            keys(&settings_to_save(
+                CompressorKind::Gpu,
+                Some(&choice(CompressorKind::Ispc)),
+                false
+            )),
             with("ispc")
         );
         assert_eq!(
-            keys(&settings_to_save("software", Some(&choice("ispc")), false)),
+            keys(&settings_to_save(
+                CompressorKind::Software,
+                Some(&choice(CompressorKind::Ispc)),
+                false
+            )),
             base
         );
     }
@@ -330,7 +349,7 @@ mod tests {
         let config = ConfigFile::load_from_on(&path, false).unwrap();
         assert_eq!(config.gpu.xplane_device, "pci:0000:01:00.0");
         assert_eq!(config.gpu.devices, "auto");
-        assert_eq!(config.texture.compressor, "auto");
+        assert_eq!(config.texture.compressor, CompressorKind::Auto);
         assert_eq!(config.provider.provider_type, "go2");
     }
 
@@ -412,7 +431,11 @@ mod tests {
     /// answer.
     #[test]
     fn not_sure_writes_nothing() {
-        for current in ["gpu", "auto", "ispc"] {
+        for current in [
+            CompressorKind::Gpu,
+            CompressorKind::Auto,
+            CompressorKind::Ispc,
+        ] {
             assert!(
                 settings_to_save(current, None, false).is_empty(),
                 "{current}"

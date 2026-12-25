@@ -25,9 +25,7 @@ use xearthlayer::config::{
     SceneryDetectionResult, GB, MB,
 };
 use xearthlayer::provider::catalog::{find as find_provider, PROVIDERS};
-use xearthlayer::system::{
-    GpuInventory, GpuKind, SystemInfo, MIN_DISK_CACHE_BYTES, MIN_MEMORY_CACHE_BYTES,
-};
+use xearthlayer::system::{GpuInventory, SystemInfo, MIN_DISK_CACHE_BYTES, MIN_MEMORY_CACHE_BYTES};
 
 use crate::commands::gpu_choice::{ask_gpus, gpu_question, ispc_choice, EncodingChoice};
 use crate::error::CliError;
@@ -47,8 +45,8 @@ pub struct SetupConfig {
     pub disk_cache_size: usize,
     /// Fraction of disk cache budget allocated to encoded DDS tiles
     pub dds_disk_ratio: f64,
-    /// `texture.compressor`: "ispc" or "auto" (#487)
-    pub texture_compressor: String,
+    /// `texture.compressor`: ispc or auto (#487)
+    pub texture_compressor: xearthlayer::system::CompressorKind,
     /// `gpu.xplane_device`: the GPU X-Plane renders with, by its full name;
     /// empty when not asked (#487).
     pub gpu_xplane_device: String,
@@ -922,7 +920,7 @@ fn step_encoding_on(
         .profile()
         .clone();
     let Some(real) = gpu_question(&hw) else {
-        match hw.adapters.iter().find(|a| a.kind != GpuKind::Cpu) {
+        match hw.adapters.iter().find(|a| a.kind.is_real_gpu()) {
             None => println!(
                 "{}",
                 style("No GPU adapters detected: using ISPC (CPU-based, recommended).").cyan()
@@ -968,7 +966,7 @@ fn write_config(setup: &SetupConfig) -> Result<ConfigFile, CliError> {
     config.cache.disk_size = setup.disk_cache_size;
     config.cache.dds_disk_ratio = setup.dds_disk_ratio;
 
-    config.texture.compressor = setup.texture_compressor.clone();
+    config.texture.compressor = setup.texture_compressor;
     config.gpu.devices = setup.gpu_devices.clone();
     config.gpu.xplane_device = setup.gpu_xplane_device.clone();
 
@@ -999,6 +997,7 @@ fn write_config(setup: &SetupConfig) -> Result<ConfigFile, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xearthlayer::system::GpuKind;
 
     #[test]
     fn a_mac_asks_nothing() {

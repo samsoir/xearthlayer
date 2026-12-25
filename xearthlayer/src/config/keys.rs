@@ -301,7 +301,7 @@ impl ConfigKey {
             ConfigKey::CacheMemorySize => format_size(config.cache.memory_size),
             ConfigKey::CacheDiskSize => format_size(config.cache.disk_size),
             ConfigKey::CacheDdsDiskRatio => config.cache.dds_disk_ratio.to_string(),
-            ConfigKey::TextureCompressor => config.texture.compressor.clone(),
+            ConfigKey::TextureCompressor => config.texture.compressor.to_string(),
             ConfigKey::GpuXplaneDevice => config.gpu.xplane_device.clone(),
             ConfigKey::GpuDevices => config.gpu.devices.clone(),
             ConfigKey::GenerationTimeout => config.generation.timeout.to_string(),
@@ -454,7 +454,7 @@ impl ConfigKey {
                 config.cache.dds_disk_ratio = value.parse().unwrap();
             }
             ConfigKey::TextureCompressor => {
-                config.texture.compressor = value.to_lowercase();
+                config.texture.compressor = value.parse().unwrap();
             }
             ConfigKey::GpuXplaneDevice => {
                 config.gpu.xplane_device = value.trim().to_string();
@@ -620,7 +620,7 @@ impl ConfigKey {
             ConfigKey::CacheDiskSize => Box::new(SizeSpec),
             ConfigKey::CacheDdsDiskRatio => Box::new(FloatRangeSpec::new(0.0, 1.0)),
             ConfigKey::TextureCompressor => {
-                Box::new(OneOfSpec::new(&["software", "ispc", "gpu", "auto"]))
+                Box::new(OneOfSpec::new(&crate::system::CompressorKind::NAMES))
             }
             ConfigKey::GpuXplaneDevice => Box::new(XplaneDeviceSpec),
             ConfigKey::GpuDevices => Box::new(GpuDevicesSpec),

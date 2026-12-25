@@ -140,7 +140,7 @@ pub(crate) fn lane_encoders(
 
 /// Create texture encoder from configuration.
 ///
-/// The backend is `texture.compressor`, parsed as a [`CompressorKind`]:
+/// The backend is `texture.compressor`, a [`CompressorKind`]:
 /// - `"ispc"`: SIMD-optimized via Intel ISPC (default)
 /// - `"software"`: pure-Rust fallback
 /// - `"gpu"`: every tile to a GPU, via wgpu
@@ -161,12 +161,7 @@ pub fn create_encoder(config: &ServiceConfig) -> Result<EncoderComponents, Servi
         .ensure_supported()
         .map_err(|e| ServiceError::ConfigError(format!("Texture format: {e}")))?;
 
-    let kind = CompressorKind::parse(config.texture().compressor()).ok_or_else(|| {
-        ServiceError::ConfigError(format!(
-            "Unknown texture compressor '{}'. Valid options: software, ispc, gpu, auto",
-            config.texture().compressor()
-        ))
-    })?;
+    let kind = config.texture().compressor();
 
     let format = config.texture().format();
     let cpu_only = |compressor: Arc<dyn crate::dds::ImageCompressor>, backend| {
@@ -533,7 +528,7 @@ mod tests {
     /// settings; `None` when that plan is refused (no GPU for `gpu`).
     fn detected_config(compressor: &str) -> Option<ServiceConfig> {
         use crate::system::{plan_gpus, CompressorKind, GpuInventory};
-        let kind = CompressorKind::parse(compressor)?;
+        let kind: CompressorKind = compressor.parse().ok()?;
         let inventory = GpuInventory::detect();
         let plan = plan_gpus(
             inventory.profile(),
@@ -545,7 +540,7 @@ mod tests {
         .ok()?;
         Some(
             ServiceConfig::builder()
-                .texture(TextureConfig::default().with_compressor(compressor.to_string()))
+                .texture(TextureConfig::default().with_compressor(kind))
                 .gpu_inventory(Some(inventory))
                 .gpu_plan(Some(plan))
                 .build(),
@@ -565,7 +560,9 @@ mod tests {
     #[test]
     fn test_create_encoder_software_compressor() {
         let config = ServiceConfig::builder()
-            .texture(TextureConfig::default().with_compressor("software".to_string()))
+            .texture(
+                TextureConfig::default().with_compressor(crate::system::CompressorKind::Software),
+            )
             .build();
         let components = create_encoder(&config).unwrap();
         assert_eq!(components.encoder.format(), DdsFormat::BC1);
@@ -577,9 +574,9 @@ mod tests {
     /// error names the format whether or not this host has a GPU.
     #[tokio::test]
     async fn test_create_encoder_rejects_unsupported_format() {
-        for compressor in ["software", "ispc", "gpu", "auto"] {
+        for compressor in crate::system::CompressorKind::ALL {
             let config = ServiceConfig::builder()
-                .texture(TextureConfig::new(DdsFormat::BC3).with_compressor(compressor.to_string()))
+                .texture(TextureConfig::new(DdsFormat::BC3).with_compressor(compressor))
                 .build();
             match create_encoder(&config) {
                 Err(ServiceError::ConfigError(msg)) => assert!(
@@ -590,14 +587,6 @@ mod tests {
                 Ok(_) => panic!("{compressor}: an unsupported format must be refused"),
             }
         }
-    }
-
-    #[test]
-    fn test_create_encoder_unknown_compressor_fails() {
-        let config = ServiceConfig::builder()
-            .texture(TextureConfig::default().with_compressor("invalid".to_string()))
-            .build();
-        assert!(create_encoder(&config).is_err());
     }
 
     #[tokio::test]
@@ -720,7 +709,7 @@ mod tests {
     fn each_lane_has_its_own_encoder_on_one_scheduler() {
         for compressor in ["software", "ispc"] {
             let config = ServiceConfig::builder()
-                .texture(TextureConfig::default().with_compressor(compressor.to_string()))
+                .texture(TextureConfig::default().with_compressor(compressor.parse().unwrap()))
                 .build();
             let components = create_encoder(&config).unwrap();
             let (demand, demand_lane) = components.encoder.scheduled().expect("scheduled");
@@ -746,8 +735,9 @@ mod tests {
     #[test]
     fn gpu_without_the_preflight_values_is_refused_naming_them() {
         let gpu = || {
-            ServiceConfig::builder()
-                .texture(TextureConfig::default().with_compressor("gpu".to_string()))
+            ServiceConfig::builder().texture(
+                TextureConfig::default().with_compressor(crate::system::CompressorKind::Gpu),
+            )
         };
         let error = create_encoder(&gpu().build()).err().expect("no plan");
         assert!(error.to_string().contains("gpu-selection"), "{error}");
@@ -774,7 +764,7 @@ mod tests {
             "a plan with warnings to not log"
         );
         let config = ServiceConfig::builder()
-            .texture(TextureConfig::default().with_compressor("gpu".to_string()))
+            .texture(TextureConfig::default().with_compressor(crate::system::CompressorKind::Gpu))
             .gpu_inventory(Some(inventory))
             .gpu_plan(Some(plan))
             .build();
@@ -855,7 +845,7 @@ mod tests {
         let (_, plan) = described_gpus(crate::system::CompressorKind::Auto, "no such GPU 7f3e");
         assert!(plan.gpus.is_empty());
         let config = ServiceConfig::builder()
-            .texture(TextureConfig::default().with_compressor("auto".to_string()))
+            .texture(TextureConfig::default().with_compressor(crate::system::CompressorKind::Auto))
             .gpu_plan(Some(plan))
             .build();
         let components = create_encoder(&config).unwrap();
@@ -885,7 +875,7 @@ mod tests {
             described_gpus(crate::system::CompressorKind::Auto, "Tesla, integrated");
         assert_eq!(plan.gpus.len(), 1);
         let config = ServiceConfig::builder()
-            .texture(TextureConfig::default().with_compressor("auto".to_string()))
+            .texture(TextureConfig::default().with_compressor(crate::system::CompressorKind::Auto))
             .gpu_inventory(Some(inventory))
             .gpu_plan(Some(plan))
             .build();

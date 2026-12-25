@@ -8,8 +8,8 @@
 use console::style;
 use dialoguer::{theme::ColorfulTheme, MultiSelect, Select};
 use xearthlayer::system::{
-    parse_gpu_devices, resolve_gpus, xplane_gpu, CompressorKind, GpuAdapter, GpuKind,
-    HardwareProfile, XplaneGpu, GPU_DEVICES_AUTO, PCI_SELECTOR_PREFIX,
+    parse_gpu_devices, resolve_gpus, xplane_gpu, CompressorKind, GpuAdapter, HardwareProfile,
+    XplaneGpu, GPU_DEVICES_AUTO, PCI_SELECTOR_PREFIX,
 };
 
 use crate::error::CliError;
@@ -18,7 +18,7 @@ use crate::error::CliError;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EncodingChoice {
     /// `texture.compressor`.
-    pub(crate) compressor: String,
+    pub(crate) compressor: CompressorKind,
     /// `gpu.xplane_device`.
     pub(crate) xplane_device: String,
     /// `gpu.devices`.
@@ -28,7 +28,7 @@ pub(crate) struct EncodingChoice {
 /// ISPC, with X-Plane's GPU as answered (empty when not asked).
 pub(crate) fn ispc_choice(xplane_device: String) -> EncodingChoice {
     EncodingChoice {
-        compressor: CompressorKind::Ispc.config_value().to_string(),
+        compressor: CompressorKind::Ispc,
         xplane_device,
         devices: GPU_DEVICES_AUTO.to_string(),
     }
@@ -42,7 +42,7 @@ pub(crate) fn gpu_question(hw: &HardwareProfile) -> Option<Vec<usize>> {
         .adapters
         .iter()
         .enumerate()
-        .filter(|(_, a)| a.kind != GpuKind::Cpu)
+        .filter(|(_, a)| a.kind.is_real_gpu())
         .map(|(i, _)| i)
         .collect();
     (real.len() >= 2).then_some(real)
@@ -108,7 +108,7 @@ pub(crate) fn ask_gpus(
     if let Some(note) = note {
         println!("{}", style(note).yellow());
     }
-    if choice.compressor == CompressorKind::Auto.config_value() {
+    if choice.compressor == CompressorKind::Auto {
         println!(
             "  {} auto: each tile on the CPU or the chosen GPUs, whichever finishes it first (gpu.devices = {})",
             style("✓").green(),
@@ -127,7 +127,7 @@ fn offered_gpus(adapters: &[GpuAdapter], render: usize) -> Vec<usize> {
     adapters
         .iter()
         .enumerate()
-        .filter(|(i, adapter)| *i != render && adapter.kind != GpuKind::Cpu)
+        .filter(|(i, adapter)| *i != render && adapter.kind.is_real_gpu())
         .map(|(i, _)| i)
         .collect()
 }
@@ -214,7 +214,7 @@ fn encoding_choice(
         if !auto.is_empty() && auto.iter().all(|i| want.contains(i)) {
             return (
                 EncodingChoice {
-                    compressor: CompressorKind::Auto.config_value().to_string(),
+                    compressor: CompressorKind::Auto,
                     xplane_device,
                     devices: GPU_DEVICES_AUTO.to_string(),
                 },
@@ -236,7 +236,7 @@ fn encoding_choice(
     {
         return (
             EncodingChoice {
-                compressor: CompressorKind::Auto.config_value().to_string(),
+                compressor: CompressorKind::Auto,
                 xplane_device,
                 devices: GPU_DEVICES_AUTO.to_string(),
             },
@@ -265,7 +265,7 @@ fn encoding_choice(
         .join(", ");
     (
         EncodingChoice {
-            compressor: CompressorKind::Auto.config_value().to_string(),
+            compressor: CompressorKind::Auto,
             xplane_device,
             devices,
         },
@@ -276,6 +276,7 @@ fn encoding_choice(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xearthlayer::system::GpuKind;
 
     fn gpu(name: &str, kind: GpuKind) -> GpuAdapter {
         GpuAdapter {
@@ -303,7 +304,7 @@ mod tests {
     /// XEarthLayer encodes on, with `gpu.devices` read as it reads it.
     fn service_reads(hw: &HardwareProfile, choice: &EncodingChoice) -> (XplaneGpu, Vec<usize>) {
         let xplane = xplane_gpu(&hw.adapters, &choice.xplane_device);
-        if choice.compressor != "auto" {
+        if choice.compressor != CompressorKind::Auto {
             return (xplane, Vec::new());
         }
         let devices = parse_gpu_devices(&choice.devices).unwrap();
@@ -372,7 +373,7 @@ mod tests {
         assert_eq!(
             all,
             EncodingChoice {
-                compressor: "auto".to_string(),
+                compressor: CompressorKind::Auto,
                 xplane_device: "NVIDIA GeForce RTX 5090".to_string(),
                 devices: "auto".to_string(),
             }
@@ -403,7 +404,7 @@ mod tests {
             };
             let (choice, note) = encoding_choice(&hw, render, &offered, &chosen);
             assert_never_on_xplane(&hw, render, &choice);
-            if choice.compressor == "auto" {
+            if choice.compressor == CompressorKind::Auto {
                 let (_, found) = service_reads(&hw, &choice);
                 assert!(!found.is_empty());
                 assert!(found.iter().all(|i| chosen.contains(i)), "{choice:?}");
@@ -470,7 +471,7 @@ mod tests {
         assert_eq!(
             ispc_choice(String::new()),
             EncodingChoice {
-                compressor: "ispc".to_string(),
+                compressor: CompressorKind::Ispc,
                 xplane_device: String::new(),
                 devices: "auto".to_string(),
             }

@@ -91,8 +91,8 @@ pub struct CacheSettings {
 /// Texture configuration.
 #[derive(Debug, Clone)]
 pub struct TextureSettings {
-    /// Compressor backend: "software", "ispc", "gpu" or "auto"
-    pub compressor: String,
+    /// Compressor backend: `texture.compressor`.
+    pub compressor: crate::system::CompressorKind,
 }
 
 /// GPU settings (#487): `[gpu]`. Neither written nor read on a Mac, whose

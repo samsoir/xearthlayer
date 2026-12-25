@@ -108,20 +108,13 @@ pub(super) fn parse_ini(ini: &Ini, apple: bool) -> Result<ConfigFile, ConfigFile
         // `format` was retired in #395 (BC1 only) and is not read: an old
         // config loads whatever the line says, and `config upgrade` drops it.
         if let Some(v) = section.get("compressor") {
-            let v = v.to_lowercase();
-            match v.as_str() {
-                "software" | "ispc" | "gpu" | "auto" => {
-                    config.texture.compressor = v;
-                }
-                _ => {
-                    return Err(ConfigFileError::InvalidValue {
-                        section: "texture".to_string(),
-                        key: "compressor".to_string(),
-                        value: v,
-                        reason: "must be 'software', 'ispc', 'gpu' or 'auto'".to_string(),
-                    });
-                }
-            }
+            config.texture.compressor =
+                v.parse().map_err(|reason| ConfigFileError::InvalidValue {
+                    section: "texture".to_string(),
+                    key: "compressor".to_string(),
+                    value: v.trim().to_string(),
+                    reason,
+                })?;
         }
     }
 
@@ -585,6 +578,7 @@ fn check_ranges(ini: &Ini) -> Result<(), ConfigFileError> {
 
 #[cfg(test)]
 mod tests {
+    use crate::system::CompressorKind;
 
     #[test]
     fn a_config_file_without_layout_version_reads_as_predating_the_layout() {
@@ -901,7 +895,7 @@ disk_size = 50GB
 
             let config = ConfigFile::load_from(&config_path)
                 .unwrap_or_else(|e| panic!("format = {value} must not fail the load: {e}"));
-            assert_eq!(config.texture.compressor, "software");
+            assert_eq!(config.texture.compressor, CompressorKind::Software);
         }
     }
 
@@ -1252,7 +1246,7 @@ max_retries = 5
     #[test]
     fn auto_is_read() {
         let config = load_on("[texture]\ncompressor = auto\n", false).unwrap();
-        assert_eq!(config.texture.compressor, "auto");
+        assert_eq!(config.texture.compressor, CompressorKind::Auto);
     }
 
     #[test]
@@ -1316,7 +1310,7 @@ max_retries = 5
             .unwrap();
             assert_eq!(
                 (
-                    config.texture.compressor.as_str(),
+                    config.texture.compressor.config_value(),
                     config.gpu.devices.as_str()
                 ),
                 (compressor, devices)
@@ -1356,7 +1350,7 @@ max_retries = 5
             ),
             ("", "auto")
         );
-        assert_eq!(config.texture.compressor, "gpu");
+        assert_eq!(config.texture.compressor, CompressorKind::Gpu);
         assert!(
             load_on("[gpu]\ndevices = ,,\n", true).is_ok(),
             "not read, so not refused"

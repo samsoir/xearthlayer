@@ -393,7 +393,7 @@ fn cache_banner(memory_size: usize, disk_size: usize, no_cache: bool) -> String 
 /// the bootstrap context resolves it). Mipmap levels are left unset so the
 /// encoder emits the full chain for the texture size.
 fn session_texture(compressor: CompressorKind) -> TextureConfig {
-    TextureConfig::new(DdsFormat::BC1).with_compressor(compressor.config_value().to_string())
+    TextureConfig::new(DdsFormat::BC1).with_compressor(compressor)
 }
 
 /// Resolve the per-chunk HTTP timeout from the `--timeout` flag and config.
@@ -456,14 +456,9 @@ mod tests {
     #[test]
     fn the_sessions_texture_is_bc1_on_the_sessions_compressor() {
         use xearthlayer::system::CompressorKind;
-        for kind in [
-            CompressorKind::Auto,
-            CompressorKind::Ispc,
-            CompressorKind::Gpu,
-            CompressorKind::Software,
-        ] {
+        for kind in CompressorKind::ALL {
             let texture = session_texture(kind);
-            assert_eq!(texture.compressor(), kind.config_value());
+            assert_eq!(texture.compressor(), kind);
             assert_eq!(texture.format(), DdsFormat::BC1);
         }
     }

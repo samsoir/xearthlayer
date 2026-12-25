@@ -9,7 +9,7 @@ use xearthlayer::dds::gpu_channel::trial_gpu;
 use xearthlayer::dds::TILE_PIXELS;
 use xearthlayer::diagnostics::SystemReport;
 use xearthlayer::preflight::BootstrapContext;
-use xearthlayer::system::{CompressorKind, GpuInventory};
+use xearthlayer::system::GpuInventory;
 
 use super::common::load_config;
 
@@ -38,15 +38,12 @@ fn start_trials(gpus: &GpuInventory) -> String {
         Ok(config) => config,
         Err(e) => return format!("{TRIAL_HEADING}\n  Not run: {e}\n"),
     };
-    let kind = match CompressorKind::parse(&config.texture.compressor) {
-        Some(kind) if kind.is_scheduled() => kind,
-        _ => {
-            return format!(
-                "{TRIAL_HEADING}\n  Not run: texture.compressor = {}; it runs with gpu or auto\n",
-                config.texture.compressor
-            )
-        }
-    };
+    let kind = config.texture.compressor;
+    if !kind.is_scheduled() {
+        return format!(
+            "{TRIAL_HEADING}\n  Not run: texture.compressor = {kind}; it runs with gpu or auto\n"
+        );
+    }
     let plan = match session_plan(&config, kind, gpus.profile(), cfg!(target_os = "macos")) {
         Ok(plan) => plan,
         Err(e) => return format!("{TRIAL_HEADING}\n  Not run: {e}\n"),

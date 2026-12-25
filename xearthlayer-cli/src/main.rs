@@ -191,9 +191,9 @@ enum Commands {
         #[arg(long)]
         no_prefetch: bool,
 
-        /// Encoder for this session: auto, ispc, gpu or software (default: texture.compressor)
-        #[arg(long, value_parser = ["auto", "ispc", "gpu", "software"])]
-        compressor: Option<String>,
+        /// Encoder for this session (default: texture.compressor)
+        #[arg(long, value_parser = compressor_values())]
+        compressor: Option<xearthlayer::system::CompressorKind>,
 
         /// ICAO airport code for cold-start pre-warming (e.g., LFBO, KJFK)
         ///
@@ -262,14 +262,21 @@ fn requested_airport(command: &Option<Commands>) -> Option<String> {
     }
 }
 
+/// `run --compressor`'s values: `CompressorKind::NAMES`, the values
+/// `texture.compressor` takes (#487), listed in the help.
+fn compressor_values(
+) -> impl clap::builder::TypedValueParser<Value = xearthlayer::system::CompressorKind> {
+    use clap::builder::TypedValueParser;
+    clap::builder::PossibleValuesParser::new(xearthlayer::system::CompressorKind::NAMES)
+        .map(|name| name.parse().expect("a value clap accepted is a compressor"))
+}
+
 /// The compressor `run --compressor` asked for, if any (#487), for the
 /// bootstrap context: the GPU checks and `run` read the session's
 /// compressor there.
 fn requested_compressor(command: &Option<Commands>) -> Option<xearthlayer::system::CompressorKind> {
     match command {
-        Some(Commands::Run { compressor, .. }) => compressor
-            .as_deref()
-            .and_then(xearthlayer::system::CompressorKind::parse),
+        Some(Commands::Run { compressor, .. }) => *compressor,
         _ => None,
     }
 }
@@ -416,11 +423,11 @@ mod tests {
     /// `texture.compressor` takes (#487).
     #[test]
     fn run_takes_a_compressor_for_the_session() {
-        for value in ["auto", "ispc", "gpu", "software"] {
+        for value in xearthlayer::system::CompressorKind::NAMES {
             let cli = Cli::try_parse_from(["xearthlayer", "run", "--compressor", value]).unwrap();
             match &cli.command {
                 Some(Commands::Run { compressor, .. }) => {
-                    assert_eq!(compressor.as_deref(), Some(value))
+                    assert_eq!(compressor.map(|kind| kind.config_value()), Some(value))
                 }
                 _ => panic!("run parsed as another command"),
             }
@@ -435,6 +442,41 @@ mod tests {
             let cli = Cli::try_parse_from(argv).unwrap();
             assert_eq!(requested_compressor(&cli.command), None, "{argv:?}");
         }
+    }
+
+    /// The compressors are listed once (`CompressorKind::ALL`): `run
+    /// --compressor` offers exactly them, in that order, and `config set
+    /// texture.compressor` accepts exactly them. Catches: a list of values
+    /// written out again and drifting.
+    #[test]
+    fn the_compressors_clap_and_config_set_take_are_compressor_kind_all() {
+        use xearthlayer::config::ConfigKey;
+        use xearthlayer::system::CompressorKind;
+
+        let command = Cli::command();
+        let run = command.find_subcommand("run").expect("run is a subcommand");
+        let flag = run
+            .get_arguments()
+            .find(|arg| arg.get_id() == "compressor")
+            .expect("run takes --compressor");
+        let offered: Vec<String> = flag
+            .get_possible_values()
+            .iter()
+            .map(|value| value.get_name().to_string())
+            .collect();
+        let all: Vec<String> = CompressorKind::ALL.iter().map(|k| k.to_string()).collect();
+        assert_eq!(offered, all, "clap lists CompressorKind::ALL");
+        for kind in CompressorKind::ALL {
+            assert!(
+                ConfigKey::TextureCompressor
+                    .validate(&kind.to_string())
+                    .is_ok(),
+                "config set accepts {kind}"
+            );
+            assert_eq!(kind.to_string().parse::<CompressorKind>(), Ok(kind));
+        }
+        assert!(ConfigKey::TextureCompressor.validate("cuda").is_err());
+        assert!("cuda".parse::<CompressorKind>().is_err());
     }
 
     /// `--no-prefetch` and `--no-cache` reach the context, where whether
