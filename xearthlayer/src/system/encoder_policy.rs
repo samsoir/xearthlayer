@@ -102,8 +102,8 @@ struct SharedGpuWording {
     /// `auto`, which encodes on X-Plane's GPU only when `gpu.devices`
     /// names it; else `gpu`, the comparison mode.
     auto: bool,
-    /// The plan carries the hint on no other line, so this warning, on a
-    /// GPU that only may be X-Plane's, does.
+    /// The plan carries the hint on no other line, and this is the first
+    /// GPU of the plan that only may be X-Plane's, so this warning does.
     hint: bool,
 }
 
@@ -308,7 +308,8 @@ fn resolution_warnings(
 
 /// `found`, each with #203's warning when it is, or may be, X-Plane's,
 /// worded for `kind` (`gpu` or `auto`); `warnings` are the plan's other
-/// lines, so [`XPLANE_GPU_HINT`] is given once.
+/// lines, so [`XPLANE_GPU_HINT`] is given once: on the first GPU that may
+/// be X-Plane's when none of them carries it.
 fn planned(
     adapters: &[GpuAdapter],
     xplane: &XplaneGpu,
@@ -316,10 +317,11 @@ fn planned(
     kind: CompressorKind,
     warnings: &[String],
 ) -> Vec<PlannedGpu> {
-    let wording = SharedGpuWording {
-        auto: kind == CompressorKind::Auto,
-        hint: !warnings.iter().any(|w| w.contains(XPLANE_GPU_HINT)),
-    };
+    // The hint goes on the first GPU that may be X-Plane's, and only when
+    // no other line of the plan carries it.
+    let hinted = (!warnings.iter().any(|w| w.contains(XPLANE_GPU_HINT)))
+        .then(|| found.iter().copied().find(|&index| xplane.may_be(index)))
+        .flatten();
     found
         .iter()
         .map(|&index| PlannedGpu {
@@ -328,7 +330,10 @@ fn planned(
                 shared_gpu_warning(
                     &adapters[index],
                     matches!(xplane, XplaneGpu::Known { .. }),
-                    wording,
+                    SharedGpuWording {
+                        auto: kind == CompressorKind::Auto,
+                        hint: hinted == Some(index),
+                    },
                 )
             }),
         })
@@ -807,6 +812,42 @@ mod tests {
                  prewarming while X-Plane is closed; {XPLANE_GPU_HINT}"
             )
         );
+    }
+
+    /// Two discrete GPUs, no `xplane_device`, and `gpu.devices` naming
+    /// both: each may be X-Plane's and carries #203's warning, but the plan
+    /// says how to tell XEarthLayer which renders X-Plane once, on the
+    /// first. Catches: the hint on every GPU that may be X-Plane's.
+    #[test]
+    fn the_hint_is_given_once_when_several_planned_gpus_may_be_x_planes() {
+        let hw = HardwareProfile::new(vec![
+            adapter("NVIDIA GeForce RTX 5090", GpuKind::Discrete),
+            adapter("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+        ]);
+        let devices = crate::system::parse_gpu_devices("RTX 5090, RTX 4090").unwrap();
+        for kind in [CompressorKind::Gpu, CompressorKind::Auto] {
+            let plan = DefaultEncoderPolicy
+                .plan_units(&hw, kind, "", &devices, false)
+                .unwrap();
+            assert_eq!(indices(&plan), vec![0, 1], "{kind}");
+            assert!(
+                plan.gpus.iter().all(|gpu| gpu.warning.is_some()),
+                "{kind}: both may be X-Plane's: {plan:?}"
+            );
+            let all = plan.all_warnings();
+            assert_eq!(
+                all.iter().filter(|w| w.contains(XPLANE_GPU_HINT)).count(),
+                1,
+                "{kind}: the hint once: {all:?}"
+            );
+            assert!(
+                plan.gpus[0]
+                    .warning
+                    .as_deref()
+                    .is_some_and(|w| w.contains(XPLANE_GPU_HINT)),
+                "{kind}: on the first: {all:?}"
+            );
+        }
     }
 
     /// Under `auto` X-Plane's GPU is encoded on only when `gpu.devices`
