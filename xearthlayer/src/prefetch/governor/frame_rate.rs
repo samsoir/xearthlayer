@@ -1,17 +1,27 @@
-//! The frame-rate governor (#475): while X-Plane runs below 30 fps it
+//! The frame-rate governor (#475): while X-Plane runs short of frames it
 //! limits the rate prefetch tiles enter the prefetch lane, and lets go as
 //! the frame rate recovers. Fixed constants, no settings.
+//!
+//! Short of frames is below [`FRAME_RATE_THRESHOLD`], 30 fps, unless the
+//! limit has shown that it does not help: a simulator that stays below
+//! 30 fps with prefetch held at its floor (VR, heavy scenery) runs at its
+//! own rate, not at one prefetch costs it, and is judged against that from
+//! then on (`FrameRateGovernor::threshold`).
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use super::{GovernorLight, GovernorStatus, Limit, Observation, PrefetchGovernor};
 
-/// Below this, X-Plane is short of frames.
+/// Below this, X-Plane is short of frames, unless it has shown a lower
+/// rate of its own ([`FLOOR_HOLD`]).
 pub const FRAME_RATE_THRESHOLD: u16 = 30;
-/// Below the threshold this long, it cuts; and again each time as long.
+/// Below the threshold this long without a break, it cuts; and again each
+/// time as long.
 pub const CUT_AFTER: Duration = Duration::from_secs(2);
-/// At or above the threshold this long, it raises; and again each time.
+/// At or above the threshold this long in all since the last cut or raise,
+/// it raises; and again each time. Also how long 30 fps or more must hold
+/// for X-Plane's own rate to be forgotten.
 pub const RAISE_EVERY: Duration = Duration::from_secs(10);
 /// The admission rate over this long, while open, is the reference.
 pub const REFERENCE_WINDOW: Duration = Duration::from_secs(10);
@@ -19,8 +29,54 @@ pub const REFERENCE_WINDOW: Duration = Duration::from_secs(10);
 pub const RAISE_STEP: f64 = 0.10;
 /// The lowest limit, as a share of the reference.
 pub const FLOOR: f64 = 0.10;
+/// At the floor this long with the frame rate still below the threshold,
+/// the limit is not what holds X-Plane back: the frame rate it ran at
+/// there is its own. 30 s because the floor is reached 8 s after the frame
+/// rate falls and a scene's worst passes in a few seconds, so half a
+/// minute below with prefetch at a tenth is the simulator and not a
+/// moment; and longer would keep prefetch at a tenth for that long on
+/// every simulator that never reaches the threshold, whose tiles then
+/// arrive on demand.
+pub const FLOOR_HOLD: Duration = Duration::from_secs(30);
+/// X-Plane is short of frames below this share of its own rate. A tenth
+/// under it, so that the frame rate's own wander (a frame or two at
+/// 25 fps) is not read as prefetch costing frames, while a fifth lost to
+/// prefetch (25 fps to 20) is.
+pub const OWN_RATE_MARGIN: f64 = 0.9;
 /// Rates this close are equal: limits are sums of tenths.
 const EPSILON: f64 = 1e-9;
+
+/// `threshold` as the log messages name it, to a tenth of a frame: `30`
+/// for the fixed one, so those messages read as they always have, and
+/// `22.5` for nine tenths of 25 fps.
+fn shown(threshold: f64) -> f64 {
+    (threshold * 10.0).round() / 10.0
+}
+
+/// The time at the floor, and the frame rate seen there.
+#[derive(Debug, Clone, Copy)]
+struct FloorHold {
+    /// When the limit reached the floor, or the last hold ended.
+    since: Instant,
+    /// The frame rates observed since, summed, and how many.
+    frames: u64,
+    samples: u32,
+}
+
+impl FloorHold {
+    fn starting(now: Instant) -> Self {
+        Self {
+            since: now,
+            frames: 0,
+            samples: 0,
+        }
+    }
+
+    /// The mean frame rate seen, `None` before the first.
+    fn mean(&self) -> Option<f64> {
+        (self.samples > 0).then(|| self.frames as f64 / f64::from(self.samples))
+    }
+}
 
 /// A limit in force.
 #[derive(Debug, Clone, Copy)]
@@ -34,6 +90,11 @@ struct Limiting {
     changed_at: Instant,
     /// Tiles admitted since `changed_at`: the rate prefetch actually runs at.
     admitted: u64,
+    /// The raise clock: the time at or above the threshold since the last
+    /// cut or raise. A dip below pauses it; only a cut sets it back.
+    above_for: Duration,
+    /// While the limit is the floor.
+    floor_hold: Option<FloorHold>,
 }
 
 impl Limiting {
@@ -44,33 +105,70 @@ impl Limiting {
     fn at_floor(&self) -> bool {
         self.share() <= FLOOR + EPSILON
     }
+
+    /// The limit is now `limit`: the raise clock, the running rate and the
+    /// wait for the next cut start again.
+    fn change(&mut self, limit: f64, now: Instant) {
+        self.limit = limit;
+        self.changed_at = now;
+        self.admitted = 0;
+        self.above_for = Duration::ZERO;
+    }
 }
 
-/// Limits prefetch while X-Plane runs below [`FRAME_RATE_THRESHOLD`]
-/// (spec, "Frame-rate governor"). The reference is the session's high-water
-/// mark: the highest admission rate over any full [`REFERENCE_WINDOW`]
-/// measured while open, kept for the session (a pause, a scene load, an
-/// untrusted tick or a reopen does not forget it, and a higher window
-/// raises it; it never falls). Before one full window has been measured it
-/// does not cut. Below the threshold for [`CUT_AFTER`], it halves the
-/// reference, then every [`CUT_AFTER`] while below halves the rate prefetch
-/// ran at, never below [`FLOOR`] of the reference; at or above it, every
-/// [`RAISE_EVERY`] it raises by [`RAISE_STEP`] of the reference and opens
-/// on reaching or passing it; an untrusted or missing frame rate opens it
-/// at once.
+/// Limits prefetch while X-Plane runs below the threshold (spec,
+/// "Frame-rate governor").
+///
+/// **The reference** is the session's high-water mark: the highest
+/// admission rate over any full [`REFERENCE_WINDOW`] measured while open,
+/// kept for the session (a pause, a scene load, an untrusted tick or a
+/// reopen does not forget it, and a higher window raises it; it never
+/// falls). A window begins at an admission: the time before prefetch ran is
+/// no part of one, the idle time after it is. Before one full window has
+/// been measured it does not cut. The mark counts admissions, which
+/// include the tiles the lane's cached-tile probe then finds cached: the
+/// limit meters admissions too (the executor's token bucket), so the
+/// reference and the limit are in the same unit.
+///
+/// **Cuts.** Below the threshold for [`CUT_AFTER`] without a break, it
+/// halves the reference, then every [`CUT_AFTER`] while still below halves
+/// the rate prefetch ran at, never below [`FLOOR`] of the reference.
+///
+/// **Raises.** Each [`RAISE_EVERY`] at or above the threshold, counted in
+/// all since the last cut or raise (a dip too short to cut pauses the
+/// count and does not set it back), it raises by [`RAISE_STEP`] of the
+/// reference, and opens on reaching or passing it.
+///
+/// **The threshold** is [`FRAME_RATE_THRESHOLD`], until the limit has
+/// shown that it does not help: at the floor for [`FLOOR_HOLD`] with the
+/// frame rate still below the threshold, the mean frame rate seen there is
+/// X-Plane's own rate, and the threshold is [`OWN_RATE_MARGIN`] of it. So
+/// the limit steps back up, and is cut again only when prefetch takes the
+/// simulator below what it manages without prefetch. The own rate is kept
+/// across untrusted periods and while open, learned downward by another
+/// floor hold, and forgotten when the frame rate holds
+/// [`FRAME_RATE_THRESHOLD`] or more for [`RAISE_EVERY`].
+///
+/// An untrusted or missing frame rate opens it at once.
 #[derive(Debug, Default)]
 pub struct FrameRateGovernor {
-    /// While open: each observation's time and tiles admitted, the last
-    /// [`REFERENCE_WINDOW`] (and the observation before it, so that a
-    /// window spans the whole of it).
+    /// While open: each observation's time and tiles admitted, from the
+    /// observation before the window's first admission (its own tiles came
+    /// before the window began), [`REFERENCE_WINDOW`] at most.
     window: VecDeque<(Instant, u64)>,
     /// The highest admission rate over a full window while open, tiles a
     /// second, kept for the session.
     high_water: Option<f64>,
+    /// The frame rate X-Plane ran at with prefetch at the floor, once a
+    /// floor hold has shown one that lowers the threshold.
+    own_rate: Option<f64>,
     /// Since when the frame rate has been below the threshold.
     below_since: Option<Instant>,
-    /// Since when it has been at or above the threshold.
-    above_since: Option<Instant>,
+    /// The last observation, when it was at or above the threshold: the
+    /// time since it counts on the raise clock.
+    above_at: Option<Instant>,
+    /// Since when the frame rate has been [`FRAME_RATE_THRESHOLD`] or more.
+    full_rate_since: Option<Instant>,
     limiting: Option<Limiting>,
     /// Reading a trusted frame rate.
     active: bool,
@@ -80,6 +178,16 @@ impl FrameRateGovernor {
     /// Open and waiting for a frame rate.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The frame rate below which X-Plane is short of frames now:
+    /// [`FRAME_RATE_THRESHOLD`], or [`OWN_RATE_MARGIN`] of its own rate
+    /// once it has shown a lower one. The one statement of it: the cut,
+    /// the raise, the floor hold and the log read it here.
+    fn threshold(&self) -> f64 {
+        let fixed = f64::from(FRAME_RATE_THRESHOLD);
+        self.own_rate
+            .map_or(fixed, |own| (own * OWN_RATE_MARGIN).min(fixed))
     }
 
     /// Tiles a second admitted over the window, `None` until it spans a
@@ -92,16 +200,13 @@ impl FrameRateGovernor {
         (span >= REFERENCE_WINDOW).then(|| admitted as f64 / span.as_secs_f64())
     }
 
-    /// Open again. The measurement starts afresh; the high-water mark stays.
-    fn open(&mut self) {
-        self.limiting = None;
-        self.window.clear();
-    }
-
-    /// While open: measure the window, raise the high-water mark if it is
-    /// beaten, and, below the threshold for [`CUT_AFTER`] with a mark above
-    /// zero, make the first cut, to half the reference.
-    fn measure_and_engage(&mut self, now: Instant, fps: u16, admitted: u64) {
+    /// Adds an observation to the window and drops what is no longer part
+    /// of one: observations older than [`REFERENCE_WINDOW`], then those
+    /// before the first admission left, so that a window begins at an
+    /// admission. Without the second, a window measured as prefetch starts
+    /// after idle time is mostly that idle time, and a reference taken
+    /// from it puts the limit near zero.
+    fn slide_window(&mut self, now: Instant, admitted: u64) {
         self.window.push_back((now, admitted));
         while self
             .window
@@ -110,6 +215,61 @@ impl FrameRateGovernor {
         {
             self.window.pop_front();
         }
+        while self.window.get(1).is_some_and(|(_, tiles)| *tiles == 0) {
+            self.window.pop_front();
+        }
+    }
+
+    /// Open again. The measurement starts afresh; the high-water mark and
+    /// the own rate stay.
+    fn open(&mut self) {
+        self.limiting = None;
+        self.window.clear();
+    }
+
+    /// [`FRAME_RATE_THRESHOLD`] or more for [`RAISE_EVERY`] without a
+    /// break: X-Plane manages it after all, and its own rate is forgotten.
+    fn forget_own_rate_at_full_rate(&mut self, now: Instant, fps: u16) {
+        if fps < FRAME_RATE_THRESHOLD {
+            self.full_rate_since = None;
+            return;
+        }
+        let since = *self.full_rate_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < RAISE_EVERY {
+            return;
+        }
+        if let Some(own_rate) = self.own_rate.take() {
+            tracing::info!(
+                frame_rate = fps,
+                own_rate,
+                threshold = self.threshold(),
+                "Prefetch governor: X-Plane holds {FRAME_RATE_THRESHOLD} fps or more, its own rate is forgotten"
+            );
+        }
+    }
+
+    /// Whether `fps` is below the threshold, and the time it adds to the
+    /// raise clock: the time since the last observation when both are at
+    /// or above the threshold, none otherwise.
+    fn judge(&mut self, now: Instant, fps: u16) -> (bool, Duration) {
+        if f64::from(fps) < self.threshold() {
+            self.above_at = None;
+            self.below_since.get_or_insert(now);
+            return (true, Duration::ZERO);
+        }
+        self.below_since = None;
+        let above_for = self
+            .above_at
+            .replace(now)
+            .map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
+        (false, above_for)
+    }
+
+    /// While open: measure the window, raise the high-water mark if it is
+    /// beaten, and, below the threshold for [`CUT_AFTER`] with a mark above
+    /// zero, make the first cut, to half the reference.
+    fn measure_and_engage(&mut self, now: Instant, fps: u16, admitted: u64) {
+        self.slide_window(now, admitted);
         if let Some(rate) = self.full_window_rate() {
             if self.high_water.is_none_or(|mark| rate > mark) {
                 self.high_water = Some(rate);
@@ -125,19 +285,118 @@ impl FrameRateGovernor {
             return;
         }
         let limit = (reference / 2.0).max(reference * FLOOR);
+        let threshold = shown(self.threshold());
         tracing::info!(
             frame_rate = fps,
             limit,
             reference,
-            "Prefetch governor engaged: X-Plane below {FRAME_RATE_THRESHOLD} fps, prefetch limited"
+            threshold,
+            "Prefetch governor engaged: X-Plane below {threshold} fps, prefetch limited"
         );
         self.limiting = Some(Limiting {
             reference,
             limit,
             changed_at: now,
             admitted: 0,
+            above_for: Duration::ZERO,
+            floor_hold: None,
         });
         self.window.clear();
+    }
+
+    /// While limiting and below the threshold: after [`CUT_AFTER`] below
+    /// without a break, and as long since the last cut or raise, halve the
+    /// rate prefetch ran at. A cut that lowers nothing (the limit at the
+    /// floor already, or prefetch running at twice the limit) is a cut all
+    /// the same: the raise clock starts again.
+    fn cut(&self, limiting: &mut Limiting, below_since: Instant, now: Instant, fps: u16) {
+        if now.saturating_duration_since(below_since.max(limiting.changed_at)) < CUT_AFTER {
+            return;
+        }
+        // At least CUT_AFTER since the last change: never a zero span.
+        let span = now
+            .saturating_duration_since(limiting.changed_at)
+            .as_secs_f64();
+        let running = limiting.admitted as f64 / span;
+        let limit = (running / 2.0)
+            .min(limiting.limit)
+            .max(limiting.reference * FLOOR);
+        if limit < limiting.limit - EPSILON {
+            let threshold = shown(self.threshold());
+            tracing::info!(
+                frame_rate = fps,
+                limit,
+                reference = limiting.reference,
+                threshold,
+                "Prefetch governor: still below {threshold} fps, prefetch limited further"
+            );
+        }
+        limiting.change(limit, now);
+    }
+
+    /// While limiting and at or above the threshold: `above_for` more on
+    /// the raise clock, and at [`RAISE_EVERY`] a raise. `false` when the
+    /// raise reaches the reference: open.
+    fn raise(&self, limiting: &mut Limiting, above_for: Duration, now: Instant, fps: u16) -> bool {
+        limiting.above_for += above_for;
+        if limiting.above_for < RAISE_EVERY {
+            return true;
+        }
+        let raised = limiting.limit + limiting.reference * RAISE_STEP;
+        if raised >= limiting.reference * (1.0 - EPSILON) {
+            let threshold = shown(self.threshold());
+            tracing::info!(
+                frame_rate = fps,
+                reference = limiting.reference,
+                threshold,
+                "Prefetch governor: X-Plane at {threshold} fps or more, prefetch open again"
+            );
+            return false;
+        }
+        tracing::debug!(
+            frame_rate = fps,
+            limit = raised,
+            reference = limiting.reference,
+            "Prefetch governor: raised"
+        );
+        limiting.change(raised, now);
+        true
+    }
+
+    /// The floor hold: while the limit is the floor, the frame rate seen
+    /// there; and once it has been there [`FLOOR_HOLD`] with the frame rate
+    /// below the threshold, the mean seen is X-Plane's own rate when that
+    /// lowers the threshold (so a floor that helps, where the mean is well
+    /// above the threshold, teaches nothing, and a later hold only learns
+    /// downward). Then the hold starts again.
+    fn hold_at_floor(&mut self, limiting: &mut Limiting, below: bool, now: Instant, fps: u16) {
+        if !limiting.at_floor() {
+            limiting.floor_hold = None;
+            return;
+        }
+        let Some(hold) = limiting.floor_hold.as_mut() else {
+            limiting.floor_hold = Some(FloorHold::starting(now));
+            return;
+        };
+        hold.frames += u64::from(fps);
+        hold.samples += 1;
+        if !below || now.saturating_duration_since(hold.since) < FLOOR_HOLD {
+            return;
+        }
+        let seen = hold.mean();
+        limiting.floor_hold = Some(FloorHold::starting(now));
+        let Some(own_rate) = seen.filter(|rate| rate * OWN_RATE_MARGIN < self.threshold()) else {
+            return;
+        };
+        self.own_rate = Some(own_rate);
+        tracing::info!(
+            frame_rate = fps,
+            own_rate,
+            threshold = self.threshold(),
+            limit = limiting.limit,
+            reference = limiting.reference,
+            "Prefetch governor: X-Plane stays short of frames with prefetch at its floor, the frame rate there is taken as its own"
+        );
     }
 
     /// The limit in force.
@@ -165,68 +424,26 @@ impl PrefetchGovernor for FrameRateGovernor {
             }
             self.open();
             self.below_since = None;
-            self.above_since = None;
+            self.above_at = None;
+            self.full_rate_since = None;
             self.active = false;
             return Limit::Open;
         };
         self.active = true;
-        if fps < FRAME_RATE_THRESHOLD {
-            self.above_since = None;
-            self.below_since.get_or_insert(now);
-        } else {
-            self.below_since = None;
-            self.above_since.get_or_insert(now);
-        }
+        self.forget_own_rate_at_full_rate(now, fps);
+        let (below, above_for) = self.judge(now, fps);
         let Some(mut limiting) = self.limiting else {
             self.measure_and_engage(now, fps, observation.admitted);
             return self.limit();
         };
         limiting.admitted += observation.admitted;
-        if let Some(below) = self.below_since {
-            if now.saturating_duration_since(below.max(limiting.changed_at)) >= CUT_AFTER {
-                // At least CUT_AFTER since the last change: never a zero span.
-                let span = now
-                    .saturating_duration_since(limiting.changed_at)
-                    .as_secs_f64();
-                let running = limiting.admitted as f64 / span;
-                let limit = (running / 2.0)
-                    .min(limiting.limit)
-                    .max(limiting.reference * FLOOR);
-                if limit < limiting.limit - EPSILON {
-                    tracing::info!(
-                        frame_rate = fps,
-                        limit,
-                        reference = limiting.reference,
-                        "Prefetch governor: still below {FRAME_RATE_THRESHOLD} fps, prefetch limited further"
-                    );
-                }
-                limiting.limit = limit;
-                limiting.changed_at = now;
-                limiting.admitted = 0;
-            }
-        } else if let Some(above) = self.above_since {
-            if now.saturating_duration_since(above.max(limiting.changed_at)) >= RAISE_EVERY {
-                let raised = limiting.limit + limiting.reference * RAISE_STEP;
-                if raised >= limiting.reference * (1.0 - EPSILON) {
-                    tracing::info!(
-                        frame_rate = fps,
-                        reference = limiting.reference,
-                        "Prefetch governor: X-Plane at {FRAME_RATE_THRESHOLD} fps or more, prefetch open again"
-                    );
-                    self.open();
-                    return Limit::Open;
-                }
-                tracing::debug!(
-                    frame_rate = fps,
-                    limit = raised,
-                    reference = limiting.reference,
-                    "Prefetch governor: raised"
-                );
-                limiting.limit = raised;
-                limiting.changed_at = now;
-                limiting.admitted = 0;
-            }
+        if let Some(below_since) = self.below_since {
+            self.cut(&mut limiting, below_since, now, fps);
+        } else if !self.raise(&mut limiting, above_for, now, fps) {
+            self.open();
+            return Limit::Open;
         }
+        self.hold_at_floor(&mut limiting, below, now, fps);
         self.limiting = Some(limiting);
         self.limit()
     }
@@ -238,7 +455,6 @@ impl PrefetchGovernor for FrameRateGovernor {
         match &self.limiting {
             None => GovernorStatus {
                 light: GovernorLight::Green,
-                active: true,
                 ..GovernorStatus::default()
             },
             Some(limiting) => GovernorStatus {
@@ -247,7 +463,6 @@ impl PrefetchGovernor for FrameRateGovernor {
                 } else {
                     GovernorLight::Yellow
                 },
-                active: true,
                 limit: Some(limiting.limit),
                 share: Some(limiting.share()),
                 note: None,
@@ -317,6 +532,54 @@ mod tests {
             assert_eq!(run.ticks(1, 25, 40), Limit::TilesPerSecond(40.0));
             run
         }
+
+        /// Engaged, then held at 25 fps with prefetch running at its limit
+        /// until the third cut lands on the floor, 8 tiles a second.
+        fn floored() -> Self {
+            let mut run = Self::engaged();
+            assert_eq!(run.ticks(4, 25, 20), Limit::TilesPerSecond(20.0));
+            assert_eq!(run.ticks(4, 25, 10), Limit::TilesPerSecond(10.0));
+            assert_eq!(run.ticks(4, 25, 5), Limit::TilesPerSecond(8.0));
+            assert_eq!(run.status().light, GovernorLight::Red);
+            run
+        }
+
+        /// At the floor for 30 s with X-Plane still at 25 fps: 25 fps is
+        /// taken as its own rate on the 60th tick after the floor was
+        /// reached, and the limit is still the floor on that tick.
+        fn released_at_25() -> Self {
+            let mut run = Self::floored();
+            assert_eq!(run.ticks(59, 25, 4), Limit::TilesPerSecond(8.0));
+            assert_eq!(run.governor.threshold(), 30.0, "29.5 s at the floor");
+            assert_eq!(run.ticks(1, 25, 4), Limit::TilesPerSecond(8.0));
+            assert_eq!(run.governor.threshold(), 22.5, "nine tenths of 25 fps");
+            run
+        }
+
+        /// Released at 25 fps, then raised a tenth of the reference every
+        /// 10 s at 25 fps until it opens.
+        fn reopened_at_25() -> Self {
+            let mut run = Self::released_at_25();
+            // The first tick at or above starts the clock: 10 s on the 21st.
+            assert_eq!(run.ticks(20, 25, 4), Limit::TilesPerSecond(8.0));
+            assert_eq!(run.ticks(1, 25, 4), Limit::TilesPerSecond(16.0));
+            for expected in [24.0, 32.0, 40.0, 48.0, 56.0, 64.0, 72.0] {
+                assert_eq!(run.ticks(19, 25, 4), Limit::TilesPerSecond(expected - 8.0));
+                assert_eq!(run.ticks(1, 25, 4), Limit::TilesPerSecond(expected));
+            }
+            assert_eq!(run.ticks(19, 25, 4), Limit::TilesPerSecond(72.0));
+            assert_eq!(run.ticks(1, 25, 4), Limit::Open, "80 is the reference");
+            run
+        }
+    }
+
+    /// The log names the threshold to a tenth of a frame, and the fixed
+    /// one as it always has: `below 30 fps`.
+    #[test]
+    fn the_log_names_the_threshold_to_a_tenth() {
+        assert_eq!(shown(30.0).to_string(), "30");
+        assert_eq!(shown(25.0 * OWN_RATE_MARGIN).to_string(), "22.5");
+        assert_eq!(shown(29.5 * OWN_RATE_MARGIN).to_string(), "26.6");
     }
 
     /// At 30 fps or more nothing happens, whatever prefetch admits. Catches:
@@ -328,7 +591,7 @@ mod tests {
         assert_eq!(run.ticks(60, 144, 40), Limit::Open);
         let status = run.status();
         assert_eq!(status.light, GovernorLight::Green);
-        assert!(status.active && status.limit.is_none());
+        assert!(!status.is_limiting() && status.limit.is_none());
         assert_eq!(status.summary(), "active, open");
     }
 
@@ -387,11 +650,14 @@ mod tests {
         assert_eq!(run.status().light, GovernorLight::Green);
     }
 
-    /// A dip below 30 fps shorter than 2 s cuts nothing, and the 10 s
-    /// before the next raise count from the return above. Catches: a raise
-    /// timer that ignores the dip.
+    /// A dip below 30 fps shorter than 2 s cuts nothing and only pauses the
+    /// wait for a raise: the 10 s are the time at or above 30 fps since the
+    /// last cut or raise, 7.5 s before the dip and 2.5 s after it (the
+    /// first tick back above starts counting again, so the sixth completes
+    /// them). Catches: a raise clock a dip sets back to zero, and one that
+    /// counts the dip.
     #[test]
-    fn a_short_dip_restarts_the_wait_for_a_raise() {
+    fn a_short_dip_pauses_the_wait_for_a_raise() {
         let mut run = Run::engaged();
         assert_eq!(run.ticks(16, 45, 20), Limit::TilesPerSecond(40.0));
         assert_eq!(
@@ -400,11 +666,47 @@ mod tests {
             "1 s below: no cut"
         );
         assert_eq!(
-            run.ticks(20, 45, 20),
+            run.ticks(5, 45, 20),
             Limit::TilesPerSecond(40.0),
-            "9.5 s back above"
+            "2 s back above, 9.5 s in all"
         );
         assert_eq!(run.ticks(1, 45, 20), Limit::TilesPerSecond(48.0));
+    }
+
+    /// A cut sets the wait for a raise back to zero: 7.5 s at or above,
+    /// then 2 s below (a cut), then a full 10 s before the raise. Catches:
+    /// time at or above kept across a cut.
+    #[test]
+    fn a_cut_restarts_the_wait_for_a_raise() {
+        let mut run = Run::engaged();
+        assert_eq!(run.ticks(16, 45, 20), Limit::TilesPerSecond(40.0));
+        assert_eq!(run.ticks(4, 25, 20), Limit::TilesPerSecond(40.0));
+        assert_eq!(run.ticks(1, 25, 20), Limit::TilesPerSecond(20.0), "a cut");
+        assert_eq!(run.ticks(20, 45, 10), Limit::TilesPerSecond(20.0));
+        assert_eq!(run.ticks(1, 45, 10), Limit::TilesPerSecond(28.0));
+    }
+
+    /// X-Plane hovering at 29 and 30 fps, never 2 s below: nothing is cut,
+    /// and the time at 30 fps adds up (1 s of every 3 s here) to a raise
+    /// every 30 s, until it opens. Catches: the ratchet, where each dip set
+    /// the wait for a raise back to zero, so the limit could only fall.
+    #[test]
+    fn hovering_at_the_threshold_does_not_ratchet_to_the_floor() {
+        let mut run = Run::engaged();
+        let mut limits = Vec::new();
+        for _ in 0..50 {
+            run.ticks(3, 29, 20);
+            limits.push(run.ticks(3, 30, 20));
+        }
+        for (cycle, limit) in limits.iter().enumerate() {
+            // Ten cycles a raise: 48 after the 10th, open after the 50th.
+            let expected = match 40.0 + 8.0 * ((cycle + 1) / 10) as f64 {
+                raised if raised < 80.0 => Limit::TilesPerSecond(raised),
+                _ => Limit::Open,
+            };
+            assert_eq!(*limit, expected, "cycle {cycle}");
+        }
+        assert_eq!(run.status().light, GovernorLight::Green);
     }
 
     /// An untrusted or missing frame rate opens it at once, and it waits,
@@ -418,7 +720,7 @@ mod tests {
             assert_eq!(run.tick_with(frame_rate, trusted), Limit::Open);
             let status = run.status();
             assert_eq!(status.light, GovernorLight::Grey);
-            assert!(!status.active && status.limit.is_none());
+            assert!(!status.is_limiting() && status.limit.is_none());
             assert_eq!(status.summary(), WAITING_NOTE);
             assert_eq!(status.sample_state(), "waiting");
             // Trusted again and below: a fresh 2 s, the reference kept (80).
@@ -439,15 +741,35 @@ mod tests {
     }
 
     /// With no prefetch running there is nothing to limit: it does not
-    /// engage, so a zero limit never stops prefetch for good. Once prefetch
-    /// runs below 30 fps it cuts at once, from the window's rate: 40 tiles
-    /// in 10 s, a reference of 4 a second, a limit of 2.
+    /// engage, so a zero limit never stops prefetch for good. And the idle
+    /// time is no part of a window: once prefetch runs, below 30 fps, the
+    /// reference is still unknown, so nothing is cut until 10 s have passed
+    /// from the first admission, and then from the rate prefetch ran at, 80
+    /// tiles a second. Catches: a reference of 4 a second, 40 tiles over
+    /// the 10 idle seconds before them, and a limit of 2 from it.
     #[test]
     fn without_prefetch_running_it_does_not_engage() {
         let mut run = Run::new();
         assert_eq!(run.ticks(40, 20, 0), Limit::Open);
         assert_eq!(run.status().light, GovernorLight::Green);
-        assert_eq!(run.ticks(1, 20, 40), Limit::TilesPerSecond(2.0));
+        assert_eq!(run.ticks(19, 20, 40), Limit::Open, "9.5 s of prefetch");
+        assert_eq!(run.status().light, GovernorLight::Green);
+        assert_eq!(run.ticks(1, 20, 40), Limit::TilesPerSecond(40.0));
+    }
+
+    /// A window begins at an admission and is 10 s long, so the idle time
+    /// after a burst is part of it and the idle time before it is not: 400
+    /// tiles in 2 s, then nothing, are 40 tiles a second over the window
+    /// that began with them, and no later window is full. Catches: a
+    /// window cut short at its last admission (200 tiles a second).
+    #[test]
+    fn idle_time_counts_after_the_first_admission_and_not_before() {
+        let mut run = Run::new();
+        run.ticks(30, 60, 0);
+        run.ticks(4, 60, 100);
+        run.ticks(60, 60, 0);
+        assert_eq!(run.ticks(4, 25, 0), Limit::Open);
+        assert_eq!(run.ticks(1, 25, 0), Limit::TilesPerSecond(20.0));
     }
 
     /// The reference is the highest full window seen while open, not the
@@ -519,6 +841,158 @@ mod tests {
         }
         // 79 + 8 = 87 is past 80.
         assert_eq!(run.ticks(20, 45, 0), Limit::Open);
+        assert_eq!(run.status().light, GovernorLight::Green);
+    }
+
+    /// A limit that does not help is released (A2b): X-Plane steady at
+    /// 25 fps is cut to the floor, and after 30 s there, still below
+    /// 30 fps, 25 fps is taken as its own rate and it is judged against
+    /// nine tenths of it, 22.5 fps. From then on 25 fps raises the limit a
+    /// tenth every 10 s until it opens, and it stays open at 25 fps.
+    /// Catches: prefetch held at 10% for the whole flight on a sim that
+    /// never reaches 30 fps.
+    #[test]
+    fn a_sim_that_stays_below_30_fps_is_released_from_the_floor() {
+        let mut run = Run::reopened_at_25();
+        assert_eq!(run.status().light, GovernorLight::Green);
+        assert_eq!(run.ticks(120, 25, 40), Limit::Open, "a minute at 25 fps");
+        assert_eq!(run.governor.threshold(), 22.5);
+    }
+
+    /// With an own rate of 25 fps a drop to 20 fps is below what the sim
+    /// manages without prefetch: it cuts again after 2 s, from the
+    /// reference, and at the floor for another 30 s the own rate is learned
+    /// downward, 20 fps, judged against 18. Catches: an own rate that ends
+    /// the governor's work, and one that cannot fall.
+    #[test]
+    fn below_its_own_rate_it_cuts_again_and_learns_it_downward() {
+        let mut run = Run::reopened_at_25();
+        assert_eq!(run.ticks(4, 20, 40), Limit::Open, "below for 1.5 s");
+        assert_eq!(run.ticks(1, 20, 40), Limit::TilesPerSecond(40.0));
+        assert_eq!(run.ticks(4, 20, 20), Limit::TilesPerSecond(20.0));
+        assert_eq!(run.ticks(4, 20, 10), Limit::TilesPerSecond(10.0));
+        assert_eq!(run.ticks(4, 20, 5), Limit::TilesPerSecond(8.0));
+        assert_eq!(run.ticks(59, 20, 4), Limit::TilesPerSecond(8.0));
+        assert_eq!(run.governor.threshold(), 22.5);
+        assert_eq!(run.ticks(1, 20, 4), Limit::TilesPerSecond(8.0));
+        assert_eq!(run.governor.threshold(), 18.0, "nine tenths of 20 fps");
+        // And 20 fps now raises it.
+        assert_eq!(run.ticks(20, 20, 4), Limit::TilesPerSecond(8.0));
+        assert_eq!(run.ticks(1, 20, 4), Limit::TilesPerSecond(16.0));
+    }
+
+    /// A floor hold never raises the own rate: at the floor for 30 s at
+    /// 24 fps, below the 25 fps learned before and still at or above nine
+    /// tenths of it, is not a floor hold at all (24 fps raises), and one at
+    /// 22 fps learns 22. Catches: an own rate taken from the last hold
+    /// whatever it was.
+    #[test]
+    fn the_own_rate_is_only_learned_downward() {
+        let mut run = Run::released_at_25();
+        // 24 fps is at or above 22.5: the limit rises off the floor.
+        assert_eq!(run.ticks(21, 24, 4), Limit::TilesPerSecond(16.0));
+        assert_eq!(run.governor.threshold(), 22.5);
+        // 22 fps is below it: cut to the floor, held 30 s, learned.
+        assert_eq!(run.ticks(4, 22, 4), Limit::TilesPerSecond(16.0));
+        assert_eq!(run.ticks(1, 22, 4), Limit::TilesPerSecond(8.0));
+        assert_eq!(run.ticks(59, 22, 4), Limit::TilesPerSecond(8.0));
+        assert_eq!(run.governor.threshold(), 22.5);
+        run.ticks(1, 22, 4);
+        assert!((run.governor.threshold() - 19.8).abs() < 1e-9);
+    }
+
+    /// 30 fps or more for 10 s forgets the own rate: the sim manages
+    /// 30 fps after all, so 25 fps is short of frames again. Catches: an
+    /// own rate kept for the session, and one forgotten at the first good
+    /// frame.
+    #[test]
+    fn thirty_fps_for_ten_seconds_forgets_the_own_rate() {
+        let mut run = Run::reopened_at_25();
+        // 9.5 s at 30 fps, a dip, and 9.5 s again: never 10 s.
+        for _ in 0..2 {
+            assert_eq!(run.ticks(20, 30, 40), Limit::Open);
+            assert_eq!(run.governor.threshold(), 22.5);
+            assert_eq!(run.ticks(1, 29, 40), Limit::Open);
+        }
+        assert_eq!(run.ticks(20, 45, 40), Limit::Open);
+        assert_eq!(run.governor.threshold(), 22.5, "9.5 s");
+        assert_eq!(run.ticks(1, 45, 40), Limit::Open);
+        assert_eq!(run.governor.threshold(), 30.0, "10 s at 30 fps or more");
+        // 25 fps is below the threshold again.
+        assert_eq!(run.ticks(4, 25, 40), Limit::Open);
+        assert_eq!(run.ticks(1, 25, 40), Limit::TilesPerSecond(40.0));
+    }
+
+    /// It is forgotten while limiting too: released at 25 fps and still
+    /// stepping up, 10 s at 30 fps or more put the threshold back.
+    #[test]
+    fn the_own_rate_is_forgotten_while_limiting_too() {
+        let mut run = Run::released_at_25();
+        assert_eq!(run.ticks(20, 40, 4), Limit::TilesPerSecond(8.0));
+        assert_eq!(run.governor.threshold(), 22.5, "9.5 s");
+        assert_eq!(run.ticks(1, 40, 4), Limit::TilesPerSecond(16.0));
+        assert_eq!(run.governor.threshold(), 30.0);
+    }
+
+    /// An untrusted period (a pause, a scene load) opens the governor and
+    /// keeps the own rate: 25 fps after it stays open, and 20 fps cuts.
+    /// Catches: an own rate lost at every pause, so each pause costs
+    /// another descent to the floor and 30 s there.
+    #[test]
+    fn an_untrusted_period_keeps_the_own_rate() {
+        let mut run = Run::released_at_25();
+        assert_eq!(run.tick_with(Some(25), false), Limit::Open);
+        assert_eq!(run.status().light, GovernorLight::Grey);
+        assert_eq!(run.governor.threshold(), 22.5);
+        assert_eq!(run.ticks(60, 25, 40), Limit::Open, "30 s at 25 fps");
+        assert_eq!(run.status().light, GovernorLight::Green);
+        assert_eq!(run.ticks(4, 20, 40), Limit::Open);
+        assert_eq!(run.ticks(1, 20, 40), Limit::TilesPerSecond(40.0));
+    }
+
+    /// A floor that helps is kept: at the floor X-Plane is back at 30 fps
+    /// or more, so no own rate is learned however long it lasts, the limit
+    /// rises as ever, and 25 fps later cuts as ever. Catches: an own rate
+    /// learned from any 30 s at the floor.
+    #[test]
+    fn a_floor_that_helps_teaches_no_own_rate() {
+        let mut run = Run::floored();
+        // Dips of 2 s keep it at the floor for 36 s, above 30 fps between.
+        for _ in 0..6 {
+            assert_eq!(run.ticks(7, 60, 4), Limit::TilesPerSecond(8.0));
+            assert_eq!(run.ticks(5, 29, 4), Limit::TilesPerSecond(8.0));
+        }
+        // The mean there, 47 fps, is above what 30 fps asks for.
+        assert_eq!(run.governor.threshold(), 30.0);
+        assert_eq!(run.ticks(21, 60, 4), Limit::TilesPerSecond(16.0));
+        assert_eq!(run.ticks(4, 25, 4), Limit::TilesPerSecond(16.0));
+        assert_eq!(run.ticks(1, 25, 4), Limit::TilesPerSecond(8.0));
+    }
+
+    /// X-Plane hovering at 29 and 30 fps with dips of 2 s and more is cut
+    /// to the floor, and 30 s there with the frame rate below 30 again
+    /// teach its own rate, the mean it ran at there, 29.5 fps: judged
+    /// against 26.55 fps it steps up and opens. Catches: a floor hold that
+    /// starts again at every sample at 30 fps, which keeps such a sim at
+    /// the floor for the flight.
+    #[test]
+    fn a_sim_hovering_with_longer_dips_is_released_too() {
+        let mut run = Run::engaged();
+        // Below from tick 26: the cut on the fifth tick lands on the floor
+        // (prefetch ran at 8 a second), and every dip after it is a cut.
+        for _ in 0..6 {
+            assert_eq!(run.ticks(5, 29, 4), Limit::TilesPerSecond(8.0));
+            assert_eq!(run.governor.threshold(), 30.0);
+            assert_eq!(run.ticks(5, 30, 4), Limit::TilesPerSecond(8.0));
+        }
+        assert_eq!(run.ticks(5, 29, 4), Limit::TilesPerSecond(8.0));
+        assert!((run.governor.threshold() - 26.55).abs() < 1e-9);
+        let mut limit = Limit::TilesPerSecond(8.0);
+        for _ in 0..20 {
+            run.ticks(5, 30, 4);
+            limit = run.ticks(5, 29, 4);
+        }
+        assert_eq!(limit, Limit::Open);
         assert_eq!(run.status().light, GovernorLight::Green);
     }
 }

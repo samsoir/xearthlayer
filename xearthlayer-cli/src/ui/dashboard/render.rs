@@ -261,7 +261,7 @@ fn render_prefetch_system(
         || telemetry.prefetch_lane_queued > 0;
     let state = resolve_state(StateInputs {
         demand_paused: telemetry.prefetch_paused,
-        throttled_by: throttled_by.or(prefetch.state_inputs.throttled_by),
+        throttled_by,
         lane_busy,
         ..prefetch.state_inputs
     });
@@ -772,7 +772,6 @@ mod tests {
             name: "frame rate",
             status: GovernorStatus {
                 light: GovernorLight::Yellow,
-                active: true,
                 limit: Some(20.0),
                 share: Some(0.25),
                 note: None,
@@ -805,7 +804,6 @@ mod tests {
             name: "frame rate",
             status: GovernorStatus {
                 light: GovernorLight::Red,
-                active: true,
                 limit: Some(8.0),
                 share: Some(0.10),
                 note: None,

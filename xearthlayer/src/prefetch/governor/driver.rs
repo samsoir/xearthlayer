@@ -185,7 +185,6 @@ mod tests {
                 } else {
                     GovernorLight::Green
                 },
-                active: true,
                 limit,
                 share: limit.map(|_| 0.5),
                 note: None,

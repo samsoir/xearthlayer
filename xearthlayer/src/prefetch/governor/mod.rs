@@ -20,8 +20,8 @@ pub use driver::{
     observation, Connected, GovernorDriver, GovernorReading, GovernorView, DRIVER_PERIOD,
 };
 pub use frame_rate::{
-    FrameRateGovernor, CUT_AFTER, FLOOR, FRAME_RATE_THRESHOLD, RAISE_EVERY, RAISE_STEP,
-    REFERENCE_WINDOW,
+    FrameRateGovernor, CUT_AFTER, FLOOR, FLOOR_HOLD, FRAME_RATE_THRESHOLD, OWN_RATE_MARGIN,
+    RAISE_EVERY, RAISE_STEP, REFERENCE_WINDOW,
 };
 
 /// What a governor is shown, every half second.
@@ -95,9 +95,10 @@ pub enum GovernorLight {
 /// What a governor is doing, for the dashboard and the log.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct GovernorStatus {
+    /// What it is doing, in one of four: every other question about a
+    /// status ([`is_limiting`](Self::is_limiting), the summary, the sample
+    /// word) is answered from it.
     pub light: GovernorLight,
-    /// Reading a signal it trusts.
-    pub active: bool,
     /// The limit, tiles a second, while it limits.
     pub limit: Option<f64>,
     /// That limit as a share of the governor's reference (0.25 for 25%),
@@ -122,24 +123,31 @@ impl GovernorStatus {
         }
     }
 
+    /// Whether it limits prefetch now: its light is yellow or red. The one
+    /// statement of it: the summary, the dashboard's `Throttled (frame
+    /// rate)` and the colour of its column ask here.
+    pub fn is_limiting(&self) -> bool {
+        matches!(self.light, GovernorLight::Yellow | GovernorLight::Red)
+    }
+
     /// The column's text, by the light: the note alone while grey,
     /// `active, open` while green, `active, limiting 25%` (or `active,
     /// limiting 2.5 tiles/s`, to one decimal, when the governor gives no
-    /// share) while yellow or red, then a note after a comma. Short, to fit
+    /// share) while it limits, then a note after a comma. Short, to fit
     /// the dashboard's governor column beside the unit lines.
     pub fn summary(&self) -> String {
-        let state = match self.light {
-            GovernorLight::Grey => {
-                return self.note.clone().unwrap_or_else(|| "waiting".to_string());
-            }
-            GovernorLight::Green => "active, open".to_string(),
-            GovernorLight::Yellow | GovernorLight::Red => match (self.share, self.limit) {
+        let state = if self.is_limiting() {
+            match (self.share, self.limit) {
                 (Some(share), _) => {
                     format!("active, limiting {}%", (share * 100.0).round() as u32)
                 }
                 (None, Some(limit)) => format!("active, limiting {limit:.1} tiles/s"),
                 (None, None) => "active, limiting".to_string(),
-            },
+            }
+        } else if self.light == GovernorLight::Green {
+            "active, open".to_string()
+        } else {
+            return self.note.clone().unwrap_or_else(|| "waiting".to_string());
         };
         match &self.note {
             Some(note) => format!("{state}, {note}"),
@@ -203,13 +211,13 @@ mod tests {
         assert_eq!(WAITING_NOTE, "waiting for X-Plane");
         let limiting = GovernorStatus {
             light: GovernorLight::Yellow,
-            active: true,
             limit: Some(20.0),
             share: Some(0.25),
             note: None,
         };
         assert_eq!(limiting.summary(), "active, limiting 25%");
         assert_eq!(limiting.sample_state(), "limiting");
+        assert!(limiting.is_limiting());
         let noted = GovernorStatus {
             note: Some("road lights pending".to_string()),
             ..limiting
@@ -219,13 +227,22 @@ mod tests {
         // for any governor.
         let unshared = GovernorStatus {
             light: GovernorLight::Red,
-            active: true,
             limit: Some(2.5),
             share: None,
             note: None,
         };
         assert_eq!(unshared.summary(), "active, limiting 2.5 tiles/s");
         assert_eq!(unshared.sample_state(), "maximum");
+        assert!(unshared.is_limiting(), "red limits too");
+        // Waiting and open do not limit.
+        assert!(!GovernorStatus::waiting().is_limiting());
+        let open = GovernorStatus {
+            light: GovernorLight::Green,
+            ..GovernorStatus::default()
+        };
+        assert!(!open.is_limiting());
+        assert_eq!(open.summary(), "active, open");
+        assert_eq!(open.sample_state(), "open");
         // The figure is rounded to one decimal, to fit the column.
         let unrounded = GovernorStatus {
             limit: Some(2.4567),

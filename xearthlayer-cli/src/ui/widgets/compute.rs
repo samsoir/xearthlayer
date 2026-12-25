@@ -231,17 +231,13 @@ impl ComputeHistory {
         self.governor.as_ref()
     }
 
-    /// The governor's name while it limits prefetch (its light yellow or
-    /// red): the Prefetch line's `Throttled (frame rate)`.
+    /// The governor's name while it limits prefetch (`GovernorStatus`'s
+    /// `is_limiting`, the one statement of that): the Prefetch line's
+    /// `Throttled (frame rate)`.
     pub fn throttled_by(&self) -> Option<&'static str> {
         self.governor
             .as_ref()
-            .filter(|reading| {
-                matches!(
-                    reading.status.light,
-                    GovernorLight::Yellow | GovernorLight::Red
-                )
-            })
+            .filter(|reading| reading.status.is_limiting())
             .map(|reading| reading.name)
     }
 
@@ -365,9 +361,10 @@ fn governor_title(name: &str) -> String {
 /// Never the frame rate, which the Status pane shows.
 fn governor_lines(reading: &GovernorReading) -> Vec<Line<'static>> {
     let label = Style::default().fg(LABEL);
-    let summary = match reading.status.light {
-        GovernorLight::Yellow | GovernorLight::Red => Style::default(),
-        GovernorLight::Grey | GovernorLight::Green => label,
+    let summary = if reading.status.is_limiting() {
+        Style::default()
+    } else {
+        label
     };
     vec![
         Line::from(vec![
@@ -524,7 +521,6 @@ mod tests {
             name: "frame rate",
             status: GovernorStatus {
                 light,
-                active: light != GovernorLight::Grey,
                 limit: share.map(|s| s * 80.0),
                 share,
                 note: (light == GovernorLight::Grey).then(|| "waiting for X-Plane".to_string()),
@@ -662,7 +658,8 @@ mod tests {
             (GovernorLight::Yellow, Color::Yellow),
             (GovernorLight::Red, Color::Red),
         ] {
-            let share = matches!(light, GovernorLight::Yellow | GovernorLight::Red).then_some(0.1);
+            let limiting = matches!(light, GovernorLight::Yellow | GovernorLight::Red);
+            let share = limiting.then_some(0.1);
             history.set_governor(Some(reading(light, share)));
             let (buf, _) = rows_with(&history);
             assert_eq!(buf[(column, 0)].fg, colour, "{light:?}");
@@ -677,8 +674,7 @@ mod tests {
             assert_eq!(buf[(column + 1, 0)].symbol(), " ", "{light:?}");
             // The light alone says whether prefetch is throttled: green is
             // active and never throttles.
-            let throttled =
-                matches!(light, GovernorLight::Yellow | GovernorLight::Red).then_some("frame rate");
+            let throttled = limiting.then_some("frame rate");
             assert_eq!(history.throttled_by(), throttled, "{light:?}");
         }
         history.set_governor(Some(reading(GovernorLight::Grey, None)));
