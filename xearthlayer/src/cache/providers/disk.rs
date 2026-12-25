@@ -450,10 +450,12 @@ impl Cache for DiskCacheProvider {
                     Ok(Some(Bytes::from(data)))
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    // File not on disk - ensure index is clean
-                    let was_in_index = self.lru_index.contains(&key_owned);
+                    // File not on disk: ensure the index is clean, and
+                    // report the tier's size when it shrank, or the gauge
+                    // stays high until the next write.
+                    let was_in_index = self.lru_index.remove(&key_owned).is_some();
                     if was_in_index {
-                        self.lru_index.remove(&key_owned);
+                        self.report_size_to_metrics();
                     }
                     debug!(
                         key = %key_owned,
@@ -486,20 +488,25 @@ impl Cache for DiskCacheProvider {
         let key_owned = key.to_string();
 
         Box::pin(async move {
-            // Remove from index first
-            self.lru_index.remove(&key_owned);
+            // Remove from index first, and report the tier's size whenever
+            // the index shrank, whatever the file's fate: a missing file or
+            // a failed delete still leaves the index smaller, and the gauge
+            // would otherwise stay high until the next write.
+            let was_in_index = self.lru_index.remove(&key_owned).is_some();
 
             // Then delete file
-            match tokio::fs::remove_file(&path).await {
+            let result = match tokio::fs::remove_file(&path).await {
                 Ok(()) => {
-                    // Report authoritative cache size to metrics
-                    self.report_size_to_metrics();
                     debug!(key = %key_owned, "Cache delete");
                     Ok(true)
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
                 Err(e) => Err(ServiceCacheError::Io(e)),
+            };
+            if was_in_index {
+                self.report_size_to_metrics();
             }
+            result
         })
     }
 
@@ -1018,6 +1025,90 @@ mod tests {
         );
 
         provider.shutdown().await;
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Size gauges when an entry's file is missing: the index shrinks, so the
+    // tier's size is reported then, as GC reports it after a batch (the
+    // gauge otherwise stays high until the next write)
+    // ─────────────────────────────────────────────────────────────────────
+
+    use crate::metrics::{MetricEvent, MetricsClient};
+
+    /// A chunk-tier provider reporting to a metrics sink, holding two
+    /// 1000-byte entries, `kept` and `gone`, with `gone`'s file deleted
+    /// behind the cache's back. Events up to then are drained.
+    async fn provider_with_a_missing_file(
+        temp: &TempDir,
+    ) -> (
+        Arc<DiskCacheProvider>,
+        tokio::sync::mpsc::UnboundedReceiver<MetricEvent>,
+    ) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let provider = Arc::new(DiskCacheProvider {
+            directory: temp.path().to_path_buf(),
+            max_size_bytes: AtomicU64::new(1_000_000_000),
+            lru_index: Arc::new(LruIndex::new(temp.path().to_path_buf())),
+            shutdown: CancellationToken::new(),
+            metrics_client: Some(MetricsClient::new(tx)),
+            tier: DiskTier::Chunk,
+            validator: Arc::new(raw_chunk_validator()),
+        });
+        for key in ["kept", "gone"] {
+            provider
+                .set(key, Bytes::from(vec![1u8; 1000]))
+                .await
+                .unwrap();
+        }
+        std::fs::remove_file(provider.key_path("gone")).unwrap();
+        while rx.try_recv().is_ok() {}
+        (provider, rx)
+    }
+
+    /// The last chunk tier size and entry count the sink saw.
+    fn last_chunk_gauges(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<MetricEvent>,
+    ) -> (Option<u64>, Option<u64>) {
+        let (mut size, mut entries) = (None, None);
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                MetricEvent::DiskCacheSizeUpdate { bytes } => size = Some(bytes),
+                MetricEvent::ChunkIndexEntriesUpdate { entries: n } => entries = Some(n),
+                _ => {}
+            }
+        }
+        (size, entries)
+    }
+
+    #[tokio::test]
+    async fn a_get_that_finds_the_file_missing_reports_the_smaller_tier() {
+        let temp = TempDir::new().unwrap();
+        let (provider, mut rx) = provider_with_a_missing_file(&temp).await;
+
+        assert!(provider.get("gone").await.unwrap().is_none());
+
+        assert_eq!(last_chunk_gauges(&mut rx), (Some(1000), Some(1)));
+    }
+
+    #[tokio::test]
+    async fn a_delete_of_an_entry_whose_file_is_missing_reports_the_smaller_tier() {
+        let temp = TempDir::new().unwrap();
+        let (provider, mut rx) = provider_with_a_missing_file(&temp).await;
+
+        assert!(!provider.delete("gone").await.unwrap());
+
+        assert_eq!(last_chunk_gauges(&mut rx), (Some(1000), Some(1)));
+    }
+
+    #[tokio::test]
+    async fn a_get_or_delete_of_a_key_never_indexed_reports_nothing() {
+        let temp = TempDir::new().unwrap();
+        let (provider, mut rx) = provider_with_a_missing_file(&temp).await;
+
+        assert!(provider.get("never").await.unwrap().is_none());
+        assert!(!provider.delete("never").await.unwrap());
+
+        assert_eq!(last_chunk_gauges(&mut rx), (None, None));
     }
 
     #[tokio::test]
