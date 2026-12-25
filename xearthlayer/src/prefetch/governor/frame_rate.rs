@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use super::{GovernorLight, GovernorStatus, Limit, Observation, PrefetchGovernor};
+use super::{GovernorLight, GovernorStatus, Limit, Observation, PrefetchGovernor, DRIVER_PERIOD};
 
 /// Below this, X-Plane is short of frames, unless it has shown a lower
 /// rate of its own ([`FLOOR_HOLD`]).
@@ -19,10 +19,22 @@ pub const FRAME_RATE_THRESHOLD: u16 = 30;
 /// Below the threshold this long without a break, it cuts; and again each
 /// time as long.
 pub const CUT_AFTER: Duration = Duration::from_secs(2);
-/// At or above the threshold this long in all since the last cut or raise,
-/// it raises; and again each time. Also how long 30 fps or more must hold
-/// for X-Plane's own rate to be forgotten.
+/// With this much on the raise clock, it raises; and again each time. The
+/// clock is the time at or above the threshold since the last cut or
+/// raise, counted an observation at a time: each observation at or above
+/// the threshold adds the time since the observation before it
+/// ([`RAISE_CREDIT_CAP`] at most), whatever that one was, and an
+/// observation below adds nothing. Also how long 30 fps or more must hold
+/// without a break for X-Plane's own rate to be forgotten.
 pub const RAISE_EVERY: Duration = Duration::from_secs(10);
+/// The most one observation adds to the raise clock: two of the driver's
+/// periods. An observation speaks for the time since the one before it,
+/// which is one period; when the driver stalled (a suspended machine, a
+/// starved runtime) nobody watched the frame rate in between, and without
+/// a cap one observation after 10 s would be a raise in one step. Two
+/// periods and not one, so that a tick the runtime delivers late is still
+/// counted whole.
+pub const RAISE_CREDIT_CAP: Duration = DRIVER_PERIOD.saturating_mul(2);
 /// The admission rate over this long, while open, is the reference.
 pub const REFERENCE_WINDOW: Duration = Duration::from_secs(10);
 /// Each raise, as a share of the reference.
@@ -90,8 +102,10 @@ struct Limiting {
     changed_at: Instant,
     /// Tiles admitted since `changed_at`: the rate prefetch actually runs at.
     admitted: u64,
-    /// The raise clock: the time at or above the threshold since the last
-    /// cut or raise. A dip below pauses it; only a cut sets it back.
+    /// The raise clock: for each observation at or above the threshold
+    /// since the last cut or raise, the time since the observation before
+    /// it ([`RAISE_CREDIT_CAP`] at most). An observation below adds
+    /// nothing, so a dip costs its own length; only a cut sets it back.
     above_for: Duration,
     /// While the limit is the floor.
     floor_hold: Option<FloorHold>,
@@ -135,9 +149,12 @@ impl Limiting {
 /// the rate prefetch ran at, never below [`FLOOR`] of the reference.
 ///
 /// **Raises.** Each [`RAISE_EVERY`] at or above the threshold, counted in
-/// all since the last cut or raise (a dip too short to cut pauses the
-/// count and does not set it back), it raises by [`RAISE_STEP`] of the
-/// reference, and opens on reaching or passing it.
+/// all since the last cut or raise, it raises by [`RAISE_STEP`] of the
+/// reference, and opens on reaching or passing it. Every observation at or
+/// above the threshold counts for the time since the one before it, so a
+/// dip too short to cut costs its own length and no more, and a frame rate
+/// alternating about the threshold earns the share of the time it spends
+/// at or above it.
 ///
 /// **The threshold** is [`FRAME_RATE_THRESHOLD`], until the limit has
 /// shown that it does not help: at the floor for [`FLOOR_HOLD`] with the
@@ -164,9 +181,9 @@ pub struct FrameRateGovernor {
     own_rate: Option<f64>,
     /// Since when the frame rate has been below the threshold.
     below_since: Option<Instant>,
-    /// The last observation, when it was at or above the threshold: the
-    /// time since it counts on the raise clock.
-    above_at: Option<Instant>,
+    /// The last trusted observation: the time since it is what the next
+    /// one at or above the threshold adds to the raise clock.
+    seen_at: Option<Instant>,
     /// Since when the frame rate has been [`FRAME_RATE_THRESHOLD`] or more.
     full_rate_since: Option<Instant>,
     limiting: Option<Limiting>,
@@ -242,27 +259,28 @@ impl FrameRateGovernor {
             tracing::info!(
                 frame_rate = fps,
                 own_rate,
-                threshold = self.threshold(),
+                threshold = shown(self.threshold()),
                 "Prefetch governor: X-Plane holds {FRAME_RATE_THRESHOLD} fps or more, its own rate is forgotten"
             );
         }
     }
 
     /// Whether `fps` is below the threshold, and the time it adds to the
-    /// raise clock: the time since the last observation when both are at
-    /// or above the threshold, none otherwise.
+    /// raise clock: none when it is below, else the time since the last
+    /// trusted observation, whatever that one was, [`RAISE_CREDIT_CAP`] at
+    /// most.
     fn judge(&mut self, now: Instant, fps: u16) -> (bool, Duration) {
+        let since_last = self
+            .seen_at
+            .replace(now)
+            .map_or(Duration::ZERO, |last| now.saturating_duration_since(last))
+            .min(RAISE_CREDIT_CAP);
         if f64::from(fps) < self.threshold() {
-            self.above_at = None;
             self.below_since.get_or_insert(now);
             return (true, Duration::ZERO);
         }
         self.below_since = None;
-        let above_for = self
-            .above_at
-            .replace(now)
-            .map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
-        (false, above_for)
+        (false, since_last)
     }
 
     /// While open: measure the window, raise the high-water mark if it is
@@ -392,7 +410,7 @@ impl FrameRateGovernor {
         tracing::info!(
             frame_rate = fps,
             own_rate,
-            threshold = self.threshold(),
+            threshold = shown(self.threshold()),
             limit = limiting.limit,
             reference = limiting.reference,
             "Prefetch governor: X-Plane stays short of frames with prefetch at its floor, the frame rate there is taken as its own"
@@ -424,7 +442,7 @@ impl PrefetchGovernor for FrameRateGovernor {
             }
             self.open();
             self.below_since = None;
-            self.above_at = None;
+            self.seen_at = None;
             self.full_rate_since = None;
             self.active = false;
             return Limit::Open;
@@ -521,6 +539,11 @@ mod tests {
             self.governor.status()
         }
 
+        /// `n` ticks' time passes with no observation: a stalled driver.
+        fn stall(&mut self, n: u32) {
+            self.ticks += n;
+        }
+
         /// Open at 60 fps for 10 s, admitting 40 tiles a tick (a reference
         /// of 80 tiles a second), then below 30 fps until it cuts: the cut
         /// comes on the fifth tick below (2 s after the first), at half the
@@ -560,8 +583,9 @@ mod tests {
         /// 10 s at 25 fps until it opens.
         fn reopened_at_25() -> Self {
             let mut run = Self::released_at_25();
-            // The first tick at or above starts the clock: 10 s on the 21st.
-            assert_eq!(run.ticks(20, 25, 4), Limit::TilesPerSecond(8.0));
+            // Each tick at or above counts for the half second before it:
+            // 10 s on the 20th.
+            assert_eq!(run.ticks(19, 25, 4), Limit::TilesPerSecond(8.0));
             assert_eq!(run.ticks(1, 25, 4), Limit::TilesPerSecond(16.0));
             for expected in [24.0, 32.0, 40.0, 48.0, 56.0, 64.0, 72.0] {
                 assert_eq!(run.ticks(19, 25, 4), Limit::TilesPerSecond(expected - 8.0));
@@ -637,8 +661,9 @@ mod tests {
     #[test]
     fn it_raises_a_tenth_every_ten_seconds_and_opens_at_the_reference() {
         let mut run = Run::engaged();
-        // Above from the next tick: 20 ticks are 9.5 s, the 21st is 10 s.
-        assert_eq!(run.ticks(20, 45, 20), Limit::TilesPerSecond(40.0));
+        // Above from the next tick, each counting for the half second
+        // before it: 19 ticks are 9.5 s, the 20th is 10 s.
+        assert_eq!(run.ticks(19, 45, 20), Limit::TilesPerSecond(40.0));
         assert_eq!(run.ticks(1, 45, 20), Limit::TilesPerSecond(48.0));
         // Each later raise 10 s after the last: 19 ticks, then the 20th.
         for expected in [56.0, 64.0, 72.0] {
@@ -652,10 +677,9 @@ mod tests {
 
     /// A dip below 30 fps shorter than 2 s cuts nothing and only pauses the
     /// wait for a raise: the 10 s are the time at or above 30 fps since the
-    /// last cut or raise, 7.5 s before the dip and 2.5 s after it (the
-    /// first tick back above starts counting again, so the sixth completes
-    /// them). Catches: a raise clock a dip sets back to zero, and one that
-    /// counts the dip.
+    /// last cut or raise, 8 s before the dip and 2 s after it, the 1.5 s
+    /// of the dip's three observations left out. Catches: a raise clock a
+    /// dip sets back to zero, and one that counts the dip.
     #[test]
     fn a_short_dip_pauses_the_wait_for_a_raise() {
         let mut run = Run::engaged();
@@ -666,14 +690,14 @@ mod tests {
             "1 s below: no cut"
         );
         assert_eq!(
-            run.ticks(5, 45, 20),
+            run.ticks(3, 45, 20),
             Limit::TilesPerSecond(40.0),
-            "2 s back above, 9.5 s in all"
+            "1.5 s back above, 9.5 s in all"
         );
         assert_eq!(run.ticks(1, 45, 20), Limit::TilesPerSecond(48.0));
     }
 
-    /// A cut sets the wait for a raise back to zero: 7.5 s at or above,
+    /// A cut sets the wait for a raise back to zero: 8 s at or above,
     /// then 2 s below (a cut), then a full 10 s before the raise. Catches:
     /// time at or above kept across a cut.
     #[test]
@@ -682,31 +706,88 @@ mod tests {
         assert_eq!(run.ticks(16, 45, 20), Limit::TilesPerSecond(40.0));
         assert_eq!(run.ticks(4, 25, 20), Limit::TilesPerSecond(40.0));
         assert_eq!(run.ticks(1, 25, 20), Limit::TilesPerSecond(20.0), "a cut");
-        assert_eq!(run.ticks(20, 45, 10), Limit::TilesPerSecond(20.0));
+        assert_eq!(run.ticks(19, 45, 10), Limit::TilesPerSecond(20.0));
         assert_eq!(run.ticks(1, 45, 10), Limit::TilesPerSecond(28.0));
     }
 
-    /// X-Plane hovering at 29 and 30 fps, never 2 s below: nothing is cut,
-    /// and the time at 30 fps adds up (1 s of every 3 s here) to a raise
-    /// every 30 s, until it opens. Catches: the ratchet, where each dip set
-    /// the wait for a raise back to zero, so the limit could only fall.
+    /// X-Plane hovering at 29, 29 and 30 fps, over and over: never 2 s
+    /// below, so nothing is cut, and every observation at 30 fps adds the
+    /// half second since the one before it to the raise clock, a third of
+    /// the time. A raise every 30 s (20 rounds), open after 150 s (100
+    /// rounds). Catches: a raise clock that a dip sets back, and one that
+    /// counts only the time between two observations at or above, which
+    /// here is none: either leaves the limit at 40 for as long as the
+    /// hovering lasts.
     #[test]
-    fn hovering_at_the_threshold_does_not_ratchet_to_the_floor() {
+    fn hovering_at_the_threshold_still_raises() {
         let mut run = Run::engaged();
-        let mut limits = Vec::new();
-        for _ in 0..50 {
-            run.ticks(3, 29, 20);
-            limits.push(run.ticks(3, 30, 20));
-        }
-        for (cycle, limit) in limits.iter().enumerate() {
-            // Ten cycles a raise: 48 after the 10th, open after the 50th.
-            let expected = match 40.0 + 8.0 * ((cycle + 1) / 10) as f64 {
+        for round in 1..=100 {
+            run.ticks(2, 29, 20);
+            let expected = match 40.0 + 8.0 * f64::from(round / 20) {
                 raised if raised < 80.0 => Limit::TilesPerSecond(raised),
                 _ => Limit::Open,
             };
-            assert_eq!(*limit, expected, "cycle {cycle}");
+            assert_eq!(run.ticks(1, 30, 20), expected, "round {round}");
         }
         assert_eq!(run.status().light, GovernorLight::Green);
+    }
+
+    /// Strictly alternating 29 and 30 fps earns half the time: a raise
+    /// every 20 s, open after 100 s.
+    #[test]
+    fn alternating_about_the_threshold_earns_half_the_time() {
+        let mut run = Run::engaged();
+        for round in 1..=100 {
+            run.ticks(1, 29, 20);
+            let expected = match 40.0 + 8.0 * f64::from(round / 20) {
+                raised if raised < 80.0 => Limit::TilesPerSecond(raised),
+                _ => Limit::Open,
+            };
+            assert_eq!(run.ticks(1, 30, 20), expected, "round {round}");
+        }
+    }
+
+    /// At the floor, X-Plane alternating 25 and 35 fps every observation:
+    /// no dip lasts 2 s, so nothing is cut, and the observations at 35 fps
+    /// earn half the time: the limit leaves the floor after 20 s, before a
+    /// floor hold completes, rises every 20 s and opens 180 s after the
+    /// floor was reached, with no own rate learned on the way. Catches: a
+    /// raise clock that earns nothing here, so that the floor hold learns
+    /// the mean, 30 fps, judges against 27 and leaves 25 fps below it and
+    /// the limit red at the floor for good.
+    #[test]
+    fn alternating_at_the_floor_raises_and_opens() {
+        let mut run = Run::floored();
+        let alternate = |run: &mut Run, rounds: u32| {
+            let mut limit = Limit::Open;
+            for _ in 0..rounds {
+                run.ticks(1, 25, 4);
+                limit = run.ticks(1, 35, 4);
+            }
+            limit
+        };
+        assert_eq!(alternate(&mut run, 19), Limit::TilesPerSecond(8.0), "19 s");
+        assert_eq!(alternate(&mut run, 1), Limit::TilesPerSecond(16.0), "20 s");
+        assert_eq!(run.status().light, GovernorLight::Yellow);
+        assert_eq!(alternate(&mut run, 140), Limit::TilesPerSecond(72.0));
+        assert_eq!(alternate(&mut run, 19), Limit::TilesPerSecond(72.0));
+        assert_eq!(alternate(&mut run, 1), Limit::Open, "180 s");
+        assert!(run.governor.own_rate.is_none());
+        assert_eq!(run.governor.threshold(), 30.0);
+    }
+
+    /// One observation adds a second to the raise clock at most
+    /// (`RAISE_CREDIT_CAP`): after 30 s with no observation, a stalled
+    /// driver, the next one at 45 fps counts for 1 s, and the raise comes
+    /// 9 s later. Catches: a raise, or several, granted for time nobody
+    /// watched the frame rate.
+    #[test]
+    fn a_stalled_driver_earns_a_second_at_most() {
+        let mut run = Run::engaged();
+        run.stall(60);
+        assert_eq!(run.ticks(1, 45, 20), Limit::TilesPerSecond(40.0), "1 s");
+        assert_eq!(run.ticks(17, 45, 20), Limit::TilesPerSecond(40.0), "9.5 s");
+        assert_eq!(run.ticks(1, 45, 20), Limit::TilesPerSecond(48.0));
     }
 
     /// An untrusted or missing frame rate opens it at once, and it waits,
@@ -800,7 +881,7 @@ mod tests {
     #[test]
     fn a_reopen_keeps_the_reference() {
         let mut run = Run::engaged();
-        assert_eq!(run.ticks(21, 45, 20), Limit::TilesPerSecond(48.0));
+        assert_eq!(run.ticks(20, 45, 20), Limit::TilesPerSecond(48.0));
         for expected in [56.0, 64.0, 72.0] {
             assert_eq!(run.ticks(20, 45, 20), Limit::TilesPerSecond(expected));
         }
@@ -835,7 +916,7 @@ mod tests {
     fn a_raise_past_the_reference_opens() {
         let mut run = Run::engaged();
         assert_eq!(run.ticks(4, 25, 15), Limit::TilesPerSecond(15.0));
-        assert_eq!(run.ticks(21, 45, 0), Limit::TilesPerSecond(23.0));
+        assert_eq!(run.ticks(20, 45, 0), Limit::TilesPerSecond(23.0));
         for expected in [31.0, 39.0, 47.0, 55.0, 63.0, 71.0, 79.0] {
             assert_eq!(run.ticks(20, 45, 0), Limit::TilesPerSecond(expected));
         }
@@ -877,7 +958,7 @@ mod tests {
         assert_eq!(run.ticks(1, 20, 4), Limit::TilesPerSecond(8.0));
         assert_eq!(run.governor.threshold(), 18.0, "nine tenths of 20 fps");
         // And 20 fps now raises it.
-        assert_eq!(run.ticks(20, 20, 4), Limit::TilesPerSecond(8.0));
+        assert_eq!(run.ticks(19, 20, 4), Limit::TilesPerSecond(8.0));
         assert_eq!(run.ticks(1, 20, 4), Limit::TilesPerSecond(16.0));
     }
 
@@ -890,7 +971,7 @@ mod tests {
     fn the_own_rate_is_only_learned_downward() {
         let mut run = Run::released_at_25();
         // 24 fps is at or above 22.5: the limit rises off the floor.
-        assert_eq!(run.ticks(21, 24, 4), Limit::TilesPerSecond(16.0));
+        assert_eq!(run.ticks(20, 24, 4), Limit::TilesPerSecond(16.0));
         assert_eq!(run.governor.threshold(), 22.5);
         // 22 fps is below it: cut to the floor, held 30 s, learned.
         assert_eq!(run.ticks(4, 22, 4), Limit::TilesPerSecond(16.0));
@@ -928,7 +1009,9 @@ mod tests {
     #[test]
     fn the_own_rate_is_forgotten_while_limiting_too() {
         let mut run = Run::released_at_25();
-        assert_eq!(run.ticks(20, 40, 4), Limit::TilesPerSecond(8.0));
+        // The raise comes first: 10 s on the raise clock at the 20th
+        // observation, which is 9.5 s after the first at 40 fps.
+        assert_eq!(run.ticks(20, 40, 4), Limit::TilesPerSecond(16.0));
         assert_eq!(run.governor.threshold(), 22.5, "9.5 s");
         assert_eq!(run.ticks(1, 40, 4), Limit::TilesPerSecond(16.0));
         assert_eq!(run.governor.threshold(), 30.0);
@@ -951,9 +1034,10 @@ mod tests {
     }
 
     /// A floor that helps is kept: at the floor X-Plane is back at 30 fps
-    /// or more, so no own rate is learned however long it lasts, the limit
+    /// or more between dips, so the mean there, 47 fps, is no own rate
+    /// below 30 fps, and none is recorded however long it lasts; the limit
     /// rises as ever, and 25 fps later cuts as ever. Catches: an own rate
-    /// learned from any 30 s at the floor.
+    /// recorded (and logged) from a floor hold that lowers no threshold.
     #[test]
     fn a_floor_that_helps_teaches_no_own_rate() {
         let mut run = Run::floored();
@@ -962,11 +1046,33 @@ mod tests {
             assert_eq!(run.ticks(7, 60, 4), Limit::TilesPerSecond(8.0));
             assert_eq!(run.ticks(5, 29, 4), Limit::TilesPerSecond(8.0));
         }
-        // The mean there, 47 fps, is above what 30 fps asks for.
+        assert!(run.governor.own_rate.is_none());
         assert_eq!(run.governor.threshold(), 30.0);
-        assert_eq!(run.ticks(21, 60, 4), Limit::TilesPerSecond(16.0));
+        assert_eq!(run.ticks(19, 60, 4), Limit::TilesPerSecond(8.0));
+        assert_eq!(run.ticks(1, 60, 4), Limit::TilesPerSecond(16.0));
         assert_eq!(run.ticks(4, 25, 4), Limit::TilesPerSecond(16.0));
         assert_eq!(run.ticks(1, 25, 4), Limit::TilesPerSecond(8.0));
+    }
+
+    /// A floor hold never raises the own rate. With 25 fps learned
+    /// (judged against 22.5), 30 s at the floor in rounds of 3.5 s at
+    /// 60 fps and 2.5 s at 20 fps (dips long enough to cut, so the limit
+    /// stays at the floor; runs too short to raise it or to forget the own
+    /// rate) end below 22.5 fps with a mean of 43 fps: not learned, 25 fps
+    /// is still its own rate, and 25 fps then raises the limit. Catches:
+    /// an own rate taken from any floor hold, which here would put the
+    /// threshold back at 30 fps and 25 fps below it again.
+    #[test]
+    fn a_floor_hold_never_raises_the_own_rate() {
+        let mut run = Run::released_at_25();
+        for _ in 0..5 {
+            assert_eq!(run.ticks(7, 60, 4), Limit::TilesPerSecond(8.0));
+            assert_eq!(run.ticks(5, 20, 4), Limit::TilesPerSecond(8.0));
+        }
+        assert_eq!(run.governor.own_rate, Some(25.0));
+        assert_eq!(run.governor.threshold(), 22.5);
+        assert_eq!(run.ticks(19, 25, 4), Limit::TilesPerSecond(8.0));
+        assert_eq!(run.ticks(1, 25, 4), Limit::TilesPerSecond(16.0));
     }
 
     /// X-Plane hovering at 29 and 30 fps with dips of 2 s and more is cut
