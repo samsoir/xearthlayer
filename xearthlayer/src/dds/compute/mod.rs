@@ -2,14 +2,18 @@
 //! of the GPUs XEarthLayer was given, from figures measured in the running
 //! session. See `docs/dev/compute-scheduling-design.md`.
 //!
-//! - [`RunningEstimate`]: `L`, `P` and `C`, following a change within about
-//!   ten tiles.
+//! - [`RunningEstimate`]: `L`, `H`, `P` and `C`, following a change within
+//!   about ten tiles, each with the time of its last sample.
 //! - [`GpuUnitLoad`]: what a GPU unit's worker and callers publish (tiles
-//!   waiting by lane, tiles in flight, `L`, `P`, busy time), and
-//!   [`Reservation`], one tile's place in its waiting count.
+//!   waiting by lane in the order they were decided, tiles in flight, `L`,
+//!   `H`, `P`, busy time), and [`Reservation`], one tile's place among the
+//!   waiting.
 //! - [`CpuUnitLoad`]: the CPU's `C`.
-//! - [`route`]: the decision, a pure function of a [`ScheduleView`];
-//!   [`still_sooner`], the check at the send.
+//! - [`route`]: the decision, a pure function of a [`ScheduleView`], a
+//!   GPU's expected finish being `L + H + P x ahead`; [`still_sooner`], the
+//!   check at the send, which counts only the tiles decided before the
+//!   tile's own; [`LATENCY_STALE_AFTER`], after which an `L` without a
+//!   sample is measured again by one demand tile.
 //! - [`Scheduler`]: decides under one lock, reserves, counts one record per
 //!   encoded tile.
 //! - [`ComputeSnapshot`]: what the dashboard reads every tick.
@@ -23,6 +27,7 @@ mod unit;
 pub use estimate::RunningEstimate;
 pub use route::{
     route, still_sooner, GpuView, Outcome, Route, RouteMode, RoutingRecord, ScheduleView, Unit,
+    LATENCY_STALE_AFTER,
 };
 pub use scheduler::{Decision, GpuTicket, Scheduler};
 pub use snapshot::{ComputeSnapshot, CpuUnitSnapshot, GpuUnitSnapshot, GpuUnitState};

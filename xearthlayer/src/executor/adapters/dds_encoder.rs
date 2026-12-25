@@ -676,7 +676,7 @@ mod tests {
     // Routed tiles (#475, #486)
     // ------------------------------------------------------------------
 
-    use crate::dds::compute::{Outcome, Reservation, RouteMode, Scheduler, Unit};
+    use crate::dds::compute::{Outcome, RouteMode, Scheduler, Unit};
     use crate::dds::gpu_channel::{
         start_gpu_unit, DemandChannel, GpuLane, GpuWorkerHandle, UnitSpec,
     };
@@ -942,24 +942,20 @@ mod tests {
         let _ = worker.stop(Duration::from_secs(5)).await;
     }
 
-    /// Routed to the GPU, but by the time the image is assembled five more
-    /// tiles wait there: the check at the send puts it on the CPU, ISPC's
-    /// bytes, counted `rerouted`. Catches: no check at the send, its own
-    /// reservation counted against it, the record or the stats missing.
+    /// Routed to the GPU, but by the time the image is assembled two tiles
+    /// are in flight there (10 + 10 x 2 against the CPU's 25): the check at
+    /// the send puts it on the CPU, ISPC's bytes, counted `rerouted`. Tiles
+    /// routed after it would not move it: they are not ahead of it.
+    /// Catches: no check at the send, the record or the stats missing.
     #[tokio::test]
     async fn a_tile_moved_off_the_gpu_at_the_send_is_the_ispc_encode() {
         let ms = Duration::from_millis;
         let (scheduler, mut worker, seen) = scheduled(RouteMode::Auto, ms(10), ms(25)).await;
-        let held: Arc<Mutex<Vec<Reservation>>> = Arc::default();
-        let (load, keep) = (Arc::clone(&scheduler.gpus()[0].load), Arc::clone(&held));
+        let load = Arc::clone(&scheduler.gpus()[0].load);
         let source = crate::dds::chunk_row::test_sources::Hooked {
             inner: NoiseSource::new(472),
             at_row: 15,
-            hook: Box::new(move || {
-                keep.lock()
-                    .unwrap()
-                    .extend((0..5).map(|_| load.reserve(GpuLane::Demand)));
-            }),
+            hook: Box::new(move || load.set_in_flight(2, std::time::Instant::now())),
         };
         let tile = TileBuild {
             source: Arc::new(source),
@@ -984,10 +980,9 @@ mod tests {
         assert_eq!(sample.rerouted, 1);
         assert_eq!(
             scheduler.gpus()[0].load.waiting(GpuLane::Demand),
-            5,
+            0,
             "its own place went back"
         );
-        drop(held);
         drop(scheduler);
         let _ = worker.stop(Duration::from_secs(5)).await;
     }

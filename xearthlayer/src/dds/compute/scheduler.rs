@@ -1,7 +1,8 @@
 //! The scheduler (#475): decides under one lock, so concurrent decisions
 //! see one another's reservations, reserves the tile's place on the GPU it
 //! chose, and counts one record per encoded tile. The decision itself is
-//! [`route`]; this holds the units' state it reads.
+//! [`route`]; this holds the units' state it reads, and is where the clock
+//! is read: a view carries the age of each GPU's `L`, never a time.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -84,13 +85,15 @@ impl Scheduler {
         &self.cpu
     }
 
-    fn views(&self) -> Vec<GpuView> {
+    fn views(&self, now: Instant) -> Vec<GpuView> {
         self.gpus
             .iter()
             .map(|gpu| GpuView {
                 healthy: !gpu.health().is_failed(),
                 ready: gpu.load.is_ready(),
                 latency: gpu.load.latency.get(),
+                latency_age: gpu.load.latency.age(now),
+                handoff: gpu.load.handoff.get(),
                 period: gpu.load.period.get(),
                 waiting: GpuLane::ALL.map(|lane| gpu.load.waiting(lane)),
                 in_flight: gpu.load.in_flight(),
@@ -98,30 +101,43 @@ impl Scheduler {
             .collect()
     }
 
-    fn turn(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.turn.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Reads the units at `now` under the scheduler's lock and gives `read`
+    /// the view: a decision or a check at the send, which therefore see one
+    /// another.
+    fn with_view<R>(&self, now: Instant, read: impl FnOnce(&ScheduleView<'_>) -> R) -> R {
+        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let gpus = self.views(now);
+        read(&ScheduleView {
+            mode: self.mode,
+            cpu: self.cpu.compress.get(),
+            gpus: &gpus,
+        })
     }
 
     /// Where a tile of `lane` goes, decided before it is assembled. A GPU's
     /// decision holds the tile's place in that GPU's waiting count until the
     /// worker takes the tile or the tile goes elsewhere.
     pub fn decide(self: &Arc<Self>, lane: GpuLane) -> Decision {
-        let _turn = self.turn();
-        let gpus = self.views();
-        let view = ScheduleView {
-            mode: self.mode,
-            cpu: self.cpu.compress.get(),
-            gpus: &gpus,
-        };
-        match route(&view, lane) {
+        self.decide_at(lane, Instant::now())
+    }
+
+    /// [`decide`](Self::decide) at `now`, which only the age of each GPU's
+    /// `L` is read against. The place is reserved inside the lock, so the
+    /// places' order is the decisions'.
+    fn decide_at(self: &Arc<Self>, lane: GpuLane, now: Instant) -> Decision {
+        self.with_view(now, |view| match route(view, lane) {
             Route::Cpu(outcome) => Decision::Cpu(outcome),
-            Route::Gpu(gpu) => Decision::Gpu(GpuTicket {
-                reservation: Some(self.gpus[gpu].load.reserve(lane)),
-                scheduler: Arc::clone(self),
-                gpu,
-                lane,
-            }),
-        }
+            Route::Gpu(gpu) => {
+                let reservation = self.gpus[gpu].load.reserve(lane);
+                Decision::Gpu(GpuTicket {
+                    sequence: reservation.sequence(),
+                    reservation: Some(reservation),
+                    scheduler: Arc::clone(self),
+                    gpu,
+                    lane,
+                })
+            }
+        })
     }
 
     /// One encoded tile's record. A tile the check at the send moved from
@@ -224,6 +240,9 @@ pub struct GpuTicket {
     gpu: usize,
     lane: GpuLane,
     reservation: Option<Reservation>,
+    /// The reservation's place in the order the GPU's tiles were decided,
+    /// kept here for the check at the send whoever holds the reservation.
+    sequence: u32,
 }
 
 impl std::fmt::Debug for GpuTicket {
@@ -254,16 +273,22 @@ impl GpuTicket {
         self.scheduler.gpus[self.gpu].channel(self.lane)
     }
 
-    /// At the send: whether the GPU still finishes first ([`still_sooner`]).
+    /// At the send: whether the GPU still finishes first ([`still_sooner`]),
+    /// counting the tiles decided before this one and still waiting, and the
+    /// tiles in flight. Tiles decided after it are not ahead of it.
     pub fn still_sooner(&self) -> bool {
-        let _turn = self.scheduler.turn();
-        let gpus = self.scheduler.views();
-        let view = ScheduleView {
-            mode: self.scheduler.mode,
-            cpu: self.scheduler.cpu.compress.get(),
-            gpus: &gpus,
-        };
-        still_sooner(&view, self.lane, self.gpu)
+        self.still_sooner_at(Instant::now())
+    }
+
+    /// [`still_sooner`](Self::still_sooner) at `now`, which only the age of
+    /// the GPU's `L` is read against.
+    fn still_sooner_at(&self, now: Instant) -> bool {
+        self.scheduler.with_view(now, |view| {
+            let before = self.scheduler.gpus[self.gpu]
+                .load
+                .waiting_before(self.sequence);
+            still_sooner(view, self.lane, self.gpu, before)
+        })
     }
 
     /// An upload slot on the GPU (#486).
@@ -411,6 +436,75 @@ mod tests {
         assert_eq!(on_gpu, 3);
     }
 
+    /// A3: the scheduler reads each GPU's `H` into the decision. 17 ms in
+    /// the worker beats a 22 ms CPU until the callers' 7 ms from slot to
+    /// worker is known.
+    /// Catches: `H` recorded and never read.
+    #[test]
+    fn the_recorded_hand_off_reaches_the_decision() {
+        let (gpu, _queues) = unit(0, 17, 17);
+        let scheduler = auto(vec![gpu], 22);
+        assert!(matches!(
+            scheduler.decide(GpuLane::Demand),
+            Decision::Gpu(_)
+        ));
+        scheduler.gpus()[0].load.record_handoff(ms(7));
+        assert!(matches!(
+            scheduler.decide(GpuLane::Demand),
+            Decision::Cpu(Outcome::CpuSooner)
+        ));
+        assert!(
+            matches!(scheduler.decide(GpuLane::Prefetch), Decision::Gpu(_)),
+            "prefetch is the GPU's whatever the figures"
+        );
+    }
+
+    /// A4: an `L` above `C` keeps demand off the GPU, so nothing samples it.
+    /// Thirty seconds after its last sample one demand tile goes there, one
+    /// at a time, stays there at the send, and the sample it brings is
+    /// believed for the next thirty.
+    /// Catches: the age of `L` not reaching the decision or the send.
+    #[test]
+    fn a_stale_latency_is_sampled_by_one_demand_tile() {
+        let (gpu, _queues) = unit(0, 50, 50);
+        let scheduler = auto(vec![gpu], 40);
+        let sampled = Instant::now();
+        scheduler.gpus()[0].load.latency.record_at(ms(50), sampled);
+        let after = |secs: u64| sampled + Duration::from_secs(secs);
+        assert!(matches!(
+            scheduler.decide_at(GpuLane::Demand, after(29)),
+            Decision::Cpu(Outcome::CpuSooner)
+        ));
+        let Decision::Gpu(ticket) = scheduler.decide_at(GpuLane::Demand, after(30)) else {
+            panic!("L is stale and nothing is ahead");
+        };
+        assert!(
+            matches!(
+                scheduler.decide_at(GpuLane::Demand, after(30)),
+                Decision::Cpu(Outcome::CpuSooner)
+            ),
+            "one tile samples it, the next sees that tile ahead"
+        );
+        assert!(ticket.still_sooner_at(after(31)));
+        scheduler.gpus()[0]
+            .load
+            .latency
+            .record_at(ms(50), after(31));
+        assert!(
+            !ticket.still_sooner_at(after(31)),
+            "sampled meanwhile, and still not sooner than the CPU"
+        );
+        drop(ticket);
+        assert!(matches!(
+            scheduler.decide_at(GpuLane::Demand, after(60)),
+            Decision::Cpu(Outcome::CpuSooner)
+        ));
+        assert!(matches!(
+            scheduler.decide_at(GpuLane::Demand, after(61)),
+            Decision::Gpu(_)
+        ));
+    }
+
     #[test]
     fn a_failed_gpu_leaves_the_schedule() {
         let (first, _q1) = unit(0, 10, 10);
@@ -423,25 +517,52 @@ mod tests {
         }
     }
 
-    /// The check at the send reads the units as they are then.
+    /// The check at the send reads the units as they are then, and counts
+    /// what the tile waits behind: the tiles decided before it and still
+    /// waiting, and the tiles in flight.
     #[test]
     fn the_check_at_the_send_reads_the_units_again() {
+        let (gpu, _queues) = unit(0, 10, 10);
+        let scheduler = auto(vec![gpu], 25);
+        let earlier = scheduler.gpus()[0].load.reserve(GpuLane::Demand);
+        let Decision::Gpu(ticket) = scheduler.decide(GpuLane::Demand) else {
+            panic!("10 + 10 x 1 beats 25");
+        };
+        assert!(ticket.still_sooner());
+        scheduler.gpus()[0].load.set_in_flight(1, Instant::now());
+        assert!(
+            !ticket.still_sooner(),
+            "one waiting before it and one in flight: 10 + 10 x 2 is past 25"
+        );
+        drop(earlier);
+        assert!(ticket.still_sooner(), "the tile before it has gone");
+        assert!(std::ptr::eq(
+            ticket.channel(),
+            &scheduler.gpus()[0].channels.demand
+        ));
+    }
+
+    /// B7: tiles decided after this one are not ahead of it. Each of them
+    /// counted this tile when it was decided; counted back against it, a
+    /// burst the GPU could take would turn its first tile to the CPU.
+    /// Catches: the check at the send leaving out only the tile's own place.
+    #[test]
+    fn tiles_decided_later_do_not_turn_a_routed_tile_back_at_the_send() {
         let (gpu, _queues) = unit(0, 10, 10);
         let scheduler = auto(vec![gpu], 25);
         let Decision::Gpu(ticket) = scheduler.decide(GpuLane::Demand) else {
             panic!("the GPU is sooner");
         };
-        assert!(ticket.still_sooner());
-        let others: Vec<_> = (0..3)
+        let later: Vec<_> = (0..3)
             .map(|_| scheduler.gpus()[0].load.reserve(GpuLane::Demand))
             .collect();
-        assert!(!ticket.still_sooner(), "10 + 10 x 3 is past 25");
-        drop(others);
+        assert!(
+            ticket.still_sooner(),
+            "three tiles routed after it wait behind it, not ahead"
+        );
+        assert_eq!(scheduler.gpus()[0].load.waiting(GpuLane::Demand), 4);
+        drop(later);
         assert!(ticket.still_sooner());
-        assert!(std::ptr::eq(
-            ticket.channel(),
-            &scheduler.gpus()[0].channels.demand
-        ));
     }
 
     /// Records count by unit, lane and outcome; the CPU's tiles are every

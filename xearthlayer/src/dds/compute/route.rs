@@ -1,18 +1,52 @@
 //! The routing decision (#475): one pure function from the scheduler's
 //! state to the unit that encodes a tile, tested state by state.
 //!
-//! A GPU's expected finish for a new tile is `L + P x ahead`, `ahead` being
-//! the tiles it must finish first: those in flight, the demand tiles
-//! routed to it and not yet taken, and for a prefetch tile the prefetch
-//! tiles routed to it too. A demand tile waits for no prefetch tile but the
-//! one the worker may have in flight, which `in_flight` counts: the worker
-//! never preempts (#421). `C` is one ISPC thread's time for a tile; the
-//! helpers a CPU build may borrow are not counted (decided 2026-12-15), so
-//! a GPU takes a tile whenever it is comparable.
+//! A GPU's expected finish for a new tile is `L + H + P x ahead`, each
+//! figure a running estimate of that unit:
+//!
+//! - `L`: the worker's process time for a lone tile, one begun with nothing
+//!   in flight. It is sampled only by that GPU's own tiles, so it can go
+//!   stale (below).
+//! - `H`: the caller's time before the worker has the tile, from its upload
+//!   slot granted to its request taken: the write of level 0 and the
+//!   hand-off. `L` leaves it out and the CPU route has no such step, so it
+//!   is the GPU's to carry; zero until a tile has given it a sample.
+//! - `P`: the time between finishes while the worker has more work.
+//! - `ahead`: the tiles the GPU must finish first: those in flight, the
+//!   demand tiles routed to it and not yet taken, and for a prefetch tile
+//!   the prefetch tiles routed to it too. A demand tile waits for no
+//!   prefetch tile but the one the worker may have in flight, which
+//!   `in_flight` counts: the worker never preempts (#421). At the decision
+//!   every tile routed there was decided before the new one. At the send,
+//!   only the tiles decided before this one are counted among the waiting.
+//!   Each tile decided after it counted this one when it was decided; were
+//!   they counted against it in turn, a burst the GPU could take would
+//!   turn its first tile away. A tile in flight is ahead whenever it was
+//!   decided: the worker is on it.
+//!
+//! `C` is one ISPC thread's compress time for a tile; the helpers a CPU
+//! build may borrow are not counted (decided 2026-12-15), so a GPU takes a
+//! tile whenever it is comparable. Decode is left out of both sides: both
+//! routes decode on the CPU.
+//!
+//! `L` at or above `C` keeps demand tiles off a GPU, and tiles kept off it
+//! give `L` no sample, so one slow tile could keep them off for as long as
+//! no prefetch tile ran there (a scene load, `--no-prefetch`). An `L` with
+//! no sample for [`LATENCY_STALE_AFTER`] is therefore not trusted: a demand
+//! tile goes to that GPU when nothing is ahead of it, as while `C` is
+//! unknown, and gives `L` a fresh sample.
 
 use std::time::Duration;
 
 use crate::dds::gpu_channel::GpuLane;
+
+/// How long a GPU's `L` stands without a sample before a demand tile is
+/// sent to measure it again. Long enough that the tile is rare: at most
+/// one demand tile in 30 s goes to a GPU the figures call slower, and it
+/// costs that tile the difference once. Short enough that a wrong `L` does
+/// not outlast a scene load, during which prefetch is paused and nothing
+/// else would sample it. Not a setting.
+pub const LATENCY_STALE_AFTER: Duration = Duration::from_secs(30);
 
 /// `texture.compressor`'s scheduling modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +67,12 @@ pub struct GpuView {
     pub ready: bool,
     /// `L`.
     pub latency: Option<Duration>,
+    /// How long ago `L` took its last sample, the start trial's seed
+    /// included; `None` when it has taken none.
+    pub latency_age: Option<Duration>,
+    /// `H`; `None` until a tile has been handed off, and counted as zero
+    /// until then.
+    pub handoff: Option<Duration>,
     /// `P`.
     pub period: Option<Duration>,
     /// Tiles routed to it and not yet taken, by lane (`GpuLane::index`).
@@ -42,21 +82,39 @@ pub struct GpuView {
 }
 
 impl GpuView {
-    /// Tiles a tile of `lane` waits behind. `reserved`: the tile is already
-    /// counted among the waiting (the check at the send), so it is left out.
-    pub fn ahead(&self, lane: GpuLane, reserved: bool) -> usize {
-        let waiting = match lane {
+    /// Tiles a tile of `lane` waits behind: the waiting tiles of the lanes
+    /// it waits for, and the tiles in flight.
+    pub fn ahead(&self, lane: GpuLane) -> usize {
+        let waiting: usize = match lane {
             GpuLane::Demand => self.waiting[GpuLane::Demand.index()],
             GpuLane::Prefetch => self.waiting.iter().sum(),
         };
-        (waiting + self.in_flight).saturating_sub(usize::from(reserved))
+        waiting + self.in_flight
     }
 
-    /// `L + P x ahead`; `None` without both figures.
-    pub fn expected_finish(&self, lane: GpuLane, reserved: bool) -> Option<Duration> {
+    /// `L + H + P x ahead`; `None` without `L` and `P`. `H` without a
+    /// sample counts as zero.
+    pub fn expected_finish(&self, lane: GpuLane) -> Option<Duration> {
         let (latency, period) = (self.latency?, self.period?);
-        let ahead = u32::try_from(self.ahead(lane, reserved)).unwrap_or(u32::MAX);
-        Some(latency.saturating_add(period.saturating_mul(ahead)))
+        let ahead = u32::try_from(self.ahead(lane)).unwrap_or(u32::MAX);
+        Some(
+            latency
+                .saturating_add(self.handoff.unwrap_or_default())
+                .saturating_add(period.saturating_mul(ahead)),
+        )
+    }
+
+    /// Whether `L` has gone [`LATENCY_STALE_AFTER`] without a sample.
+    pub fn latency_is_stale(&self) -> bool {
+        self.latency_age
+            .is_some_and(|age| age >= LATENCY_STALE_AFTER)
+    }
+
+    /// Whether a demand tile is sent here to sample a stale `L`: nothing is
+    /// ahead of it, so it is the lone tile `L` is taken from, and at most
+    /// one such tile is out at a time.
+    fn wants_a_latency_sample(&self) -> bool {
+        self.latency_is_stale() && self.ahead(GpuLane::Demand) == 0
     }
 }
 
@@ -130,10 +188,12 @@ pub enum Route {
 ///   healthy one, whose tiles wait for its trial.
 /// - `auto`, prefetch: the soonest ready GPU; the CPU only when none is.
 /// - `auto`, demand: the soonest ready GPU when its expected finish beats
-///   `C`, else the CPU. While `C` is not known yet (before the CPU's first
-///   sample) the soonest ready GPU takes the tile only when nothing is
-///   ahead of it, else the CPU, whose tiles give `C` its first sample: a
-///   start-up burst is not queued on one GPU.
+///   `C`. While `C` is not known yet (before the CPU's first sample) the
+///   soonest ready GPU takes the tile only when nothing is ahead of it: a
+///   start-up burst is not queued on one GPU. Failing that, the soonest
+///   ready GPU whose `L` is stale and which has nothing ahead of it takes
+///   the tile, to sample `L` again. Else the CPU, whose tiles give `C` its
+///   samples.
 ///
 /// A GPU is ready only once its start trial has seeded `L` and `P`, so a
 /// ready GPU without figures does not occur; were it to, it is left out.
@@ -146,44 +206,66 @@ pub fn route(view: &ScheduleView<'_>, lane: GpuLane) -> Route {
     let Some(first_healthy) = view.gpus.iter().position(|g| g.healthy) else {
         return Route::Cpu(Outcome::CpuFallback);
     };
-    let soonest = view
-        .gpus
-        .iter()
-        .enumerate()
-        .filter(|(_, g)| g.healthy && g.ready)
-        .filter_map(|(i, g)| g.expected_finish(lane, false).map(|finish| (finish, i)))
-        .min();
+    let ready = || {
+        view.gpus
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.healthy && g.ready)
+            .filter_map(|(i, g)| g.expected_finish(lane).map(|finish| (finish, i)))
+    };
+    let soonest = ready().min();
     match (view.mode, lane, soonest) {
         (RouteMode::Forced, _, Some((_, gpu))) => Route::Gpu(gpu),
         (RouteMode::Forced, _, None) => Route::Gpu(first_healthy),
         (RouteMode::Auto, GpuLane::Prefetch, Some((_, gpu))) => Route::Gpu(gpu),
-        (RouteMode::Auto, GpuLane::Demand, Some((finish, gpu)))
-            if view.cpu.map_or_else(
-                || view.gpus[gpu].ahead(lane, false) == 0,
-                |cpu| finish < cpu,
-            ) =>
-        {
-            Route::Gpu(gpu)
+        (RouteMode::Auto, GpuLane::Prefetch, None) => Route::Cpu(Outcome::CpuSooner),
+        (RouteMode::Auto, GpuLane::Demand, soonest) => {
+            let sooner = soonest.filter(|&(finish, gpu)| match view.cpu {
+                Some(cpu) => finish < cpu,
+                None => view.gpus[gpu].ahead(lane) == 0,
+            });
+            let to_sample = || {
+                ready()
+                    .filter(|&(_, gpu)| view.gpus[gpu].wants_a_latency_sample())
+                    .min()
+            };
+            match sooner.or_else(to_sample) {
+                Some((_, gpu)) => Route::Gpu(gpu),
+                None => Route::Cpu(Outcome::CpuSooner),
+            }
         }
-        (RouteMode::Auto, _, _) => Route::Cpu(Outcome::CpuSooner),
     }
 }
 
 /// At the send, after the image is assembled: whether a tile routed to
-/// `gpu` still goes there. Only an `auto` demand tile is checked again, its
-/// own reservation left out of `ahead`; with `C` unknown it stays only when
-/// nothing else is ahead (as `route` sends it); an unhealthy GPU is left to the send,
-/// which hands the tile back as a failure.
-pub fn still_sooner(view: &ScheduleView<'_>, lane: GpuLane, gpu: usize) -> bool {
+/// `gpu` still goes there. `before` is the tiles routed to that GPU before
+/// this one and not yet taken, by lane (`GpuLane::index`): they stand in
+/// for the view's `waiting`, which also counts this tile and those decided
+/// after it, none of them ahead of it.
+///
+/// Only an `auto` demand tile is checked again. It stays when the GPU's
+/// expected finish still beats `C`; with `C` unknown, or with `L` stale,
+/// when nothing is ahead of it (as `route` sends it). An unhealthy GPU is
+/// left to the send, which hands the tile back as a failure.
+pub fn still_sooner(
+    view: &ScheduleView<'_>,
+    lane: GpuLane,
+    gpu: usize,
+    before: [usize; 2],
+) -> bool {
     let Some(g) = view.gpus.get(gpu) else {
         return false;
     };
     if view.mode == RouteMode::Forced || lane == GpuLane::Prefetch || !g.healthy {
         return true;
     }
-    match (g.expected_finish(lane, true), view.cpu) {
-        (Some(finish), Some(cpu)) => finish < cpu,
-        (_, None) => g.ahead(lane, true) == 0,
+    let g = GpuView {
+        waiting: before,
+        ..*g
+    };
+    match (g.expected_finish(lane), view.cpu) {
+        (Some(finish), Some(cpu)) => finish < cpu || g.wants_a_latency_sample(),
+        (_, None) => g.ahead(lane) == 0,
         (None, Some(_)) => true,
     }
 }
@@ -197,15 +279,33 @@ mod tests {
     }
 
     /// A healthy, ready GPU with `L` and `P` in ms and `waiting` demand
-    /// tiles, nothing in flight.
+    /// tiles, nothing in flight, `L` sampled just now and no `H` yet.
     fn gpu(latency: u64, period: u64, waiting: usize) -> GpuView {
         GpuView {
             healthy: true,
             ready: true,
             latency: Some(ms(latency)),
+            latency_age: Some(Duration::ZERO),
+            handoff: None,
             period: Some(ms(period)),
             waiting: [waiting, 0],
             in_flight: 0,
+        }
+    }
+
+    /// `gpu` with `H` in ms.
+    fn handing_off(handoff: u64, gpu: GpuView) -> GpuView {
+        GpuView {
+            handoff: Some(ms(handoff)),
+            ..gpu
+        }
+    }
+
+    /// `gpu` with `L` last sampled `secs` seconds ago.
+    fn sampled_ago(secs: u64, gpu: GpuView) -> GpuView {
+        GpuView {
+            latency_age: Some(Duration::from_secs(secs)),
+            ..gpu
         }
     }
 
@@ -225,20 +325,240 @@ mod tests {
             ..gpu(10, 10, 0)
         };
         assert_eq!(
-            view.ahead(GpuLane::Demand, false),
+            view.ahead(GpuLane::Demand),
             3,
             "demand waits for no queued prefetch tile"
         );
-        assert_eq!(view.ahead(GpuLane::Prefetch, false), 6);
+        assert_eq!(view.ahead(GpuLane::Prefetch), 6);
+        assert_eq!(view.expected_finish(GpuLane::Demand), Some(ms(40)));
+        assert_eq!(GpuView::default().expected_finish(GpuLane::Demand), None);
+    }
+
+    /// A3: the GPU's side carries the caller's write and hand-off, `H`,
+    /// once: it is not a per-tile-ahead cost, and without a sample it is
+    /// zero.
+    #[test]
+    fn the_expected_finish_adds_the_hand_off_once() {
+        let view = GpuView {
+            waiting: [2, 0],
+            ..handing_off(7, gpu(10, 10, 0))
+        };
+        assert_eq!(view.expected_finish(GpuLane::Demand), Some(ms(37)));
         assert_eq!(
-            view.ahead(GpuLane::Demand, true),
-            2,
-            "its own reservation left out"
+            handing_off(7, gpu(10, 10, 0)).expected_finish(GpuLane::Demand),
+            Some(ms(17))
         );
-        assert_eq!(view.expected_finish(GpuLane::Demand, false), Some(ms(40)));
         assert_eq!(
-            GpuView::default().expected_finish(GpuLane::Demand, false),
-            None
+            gpu(10, 10, 0).expected_finish(GpuLane::Demand),
+            Some(ms(10)),
+            "no sample yet: zero"
+        );
+        let no_figures = GpuView {
+            handoff: Some(ms(7)),
+            ..GpuView::default()
+        };
+        assert_eq!(
+            no_figures.expected_finish(GpuLane::Demand),
+            None,
+            "H alone is no estimate"
+        );
+    }
+
+    /// A3: the three-leg flight's figures. The worker's 17 ms for a lone
+    /// tile beat a CPU at 22 ms, but the tile reached the worker 7 ms after
+    /// its slot was granted: 24 ms on the GPU against 22 on the CPU.
+    /// Catches: `L` alone compared with `C`.
+    #[test]
+    fn the_hand_off_moves_a_borderline_demand_tile_to_the_cpu() {
+        assert_eq!(
+            route(&auto(22, &[gpu(17, 17, 0)]), GpuLane::Demand),
+            Route::Gpu(0),
+            "by the worker's time alone the GPU is sooner"
+        );
+        assert_eq!(
+            route(
+                &auto(22, &[handing_off(7, gpu(17, 17, 0))]),
+                GpuLane::Demand
+            ),
+            Route::Cpu(Outcome::CpuSooner),
+            "17 + 7 does not beat 22"
+        );
+        assert_eq!(
+            route(
+                &auto(33, &[handing_off(7, gpu(17, 17, 0))]),
+                GpuLane::Demand
+            ),
+            Route::Gpu(0),
+            "17 + 7 beats 33"
+        );
+        assert!(!still_sooner(
+            &auto(22, &[handing_off(7, gpu(17, 17, 1))]),
+            GpuLane::Demand,
+            0,
+            [0, 0]
+        ));
+        assert!(still_sooner(
+            &auto(33, &[handing_off(7, gpu(17, 17, 1))]),
+            GpuLane::Demand,
+            0,
+            [0, 0]
+        ));
+    }
+
+    /// `H` is part of each GPU's finish, so it chooses between GPUs too.
+    #[test]
+    fn the_hand_off_counts_in_choosing_the_soonest_gpu() {
+        let gpus = [handing_off(9, gpu(10, 10, 0)), gpu(15, 15, 0)];
+        assert_eq!(route(&auto(40, &gpus), GpuLane::Demand), Route::Gpu(1));
+        assert_eq!(route(&auto(40, &gpus), GpuLane::Prefetch), Route::Gpu(1));
+    }
+
+    /// A4: `L` at or above `C` keeps demand tiles off the GPU, and only the
+    /// GPU's own tiles sample `L`. After 30 s without a sample one demand
+    /// tile goes there with nothing ahead of it; a fresh `L` is believed.
+    /// Catches: an `L` that can never come back down.
+    #[test]
+    fn a_stale_latency_above_c_sends_one_demand_tile_to_sample_it() {
+        assert_eq!(
+            route(
+                &auto(40, &[sampled_ago(29, gpu(50, 50, 0))]),
+                GpuLane::Demand
+            ),
+            Route::Cpu(Outcome::CpuSooner),
+            "sampled 29 s ago: believed"
+        );
+        assert_eq!(
+            route(&auto(40, &[gpu(50, 50, 0)]), GpuLane::Demand),
+            Route::Cpu(Outcome::CpuSooner),
+            "sampled just now: believed"
+        );
+        assert_eq!(
+            route(
+                &auto(40, &[sampled_ago(30, gpu(50, 50, 0))]),
+                GpuLane::Demand
+            ),
+            Route::Gpu(0),
+            "30 s without a sample"
+        );
+        assert_eq!(
+            route(
+                &auto(40, &[sampled_ago(3600, gpu(50, 50, 0))]),
+                GpuLane::Demand
+            ),
+            Route::Gpu(0)
+        );
+    }
+
+    /// The sampling tile is a lone tile, as `L`'s samples are, and one at a
+    /// time: with a tile waiting or in flight the GPU's figure stands.
+    #[test]
+    fn a_stale_latency_is_not_sampled_with_something_ahead() {
+        assert_eq!(
+            route(
+                &auto(40, &[sampled_ago(60, gpu(50, 50, 1))]),
+                GpuLane::Demand
+            ),
+            Route::Cpu(Outcome::CpuSooner),
+            "the tile sent to sample it is still waiting"
+        );
+        let in_flight = GpuView {
+            in_flight: 1,
+            ..sampled_ago(60, gpu(50, 50, 0))
+        };
+        assert_eq!(
+            route(&auto(40, &[in_flight]), GpuLane::Demand),
+            Route::Cpu(Outcome::CpuSooner)
+        );
+        let prefetch_queued = GpuView {
+            waiting: [0, 3],
+            ..sampled_ago(60, gpu(50, 50, 0))
+        };
+        assert_eq!(
+            route(&auto(40, &[prefetch_queued]), GpuLane::Demand),
+            Route::Gpu(0),
+            "queued prefetch tiles are not ahead of a demand tile"
+        );
+    }
+
+    /// Staleness changes nothing where `L` is not what keeps the tile off:
+    /// a failed or starting GPU, a GPU that is sooner anyway, a forced
+    /// route, a prefetch tile.
+    #[test]
+    fn a_stale_latency_changes_nothing_else() {
+        let stale = sampled_ago(60, gpu(50, 50, 0));
+        let failed = GpuView {
+            healthy: false,
+            ..stale
+        };
+        let starting = GpuView {
+            ready: false,
+            ..stale
+        };
+        assert_eq!(
+            route(&auto(40, &[failed]), GpuLane::Demand),
+            Route::Cpu(Outcome::CpuFallback)
+        );
+        assert_eq!(
+            route(&auto(40, &[starting]), GpuLane::Demand),
+            Route::Cpu(Outcome::CpuSooner)
+        );
+        assert_eq!(
+            route(&auto(40, &[stale, gpu(10, 10, 0)]), GpuLane::Demand),
+            Route::Gpu(1),
+            "a GPU that beats C takes the tile before a stale one"
+        );
+        assert_eq!(
+            route(&auto(40, &[gpu(45, 45, 0), stale]), GpuLane::Demand),
+            Route::Gpu(1),
+            "the stale GPU, not the sooner fresh one that does not beat C"
+        );
+        let both = [sampled_ago(60, gpu(60, 60, 0)), stale];
+        assert_eq!(
+            route(&auto(40, &both), GpuLane::Demand),
+            Route::Gpu(1),
+            "of two stale GPUs, the sooner"
+        );
+        assert_eq!(
+            route(&auto(40, &[stale]), GpuLane::Prefetch),
+            Route::Gpu(0),
+            "prefetch goes to the GPU as before"
+        );
+        let never = GpuView {
+            latency_age: None,
+            ..gpu(50, 50, 0)
+        };
+        assert_eq!(
+            route(&auto(40, &[never]), GpuLane::Demand),
+            Route::Cpu(Outcome::CpuSooner),
+            "no sample time is not a stale one"
+        );
+    }
+
+    /// The tile sent to sample a stale `L` is not turned back at the send,
+    /// where `L` still does not beat `C`: it stays while nothing is ahead
+    /// of it and `L` has had no sample meanwhile.
+    #[test]
+    fn the_check_at_the_send_keeps_the_tile_sent_to_sample_a_stale_latency() {
+        let stale = [sampled_ago(60, gpu(50, 50, 1))];
+        assert!(still_sooner(&auto(40, &stale), GpuLane::Demand, 0, [0, 0]));
+        assert!(
+            !still_sooner(&auto(40, &stale), GpuLane::Demand, 0, [1, 0]),
+            "a tile ahead of it: no lone sample"
+        );
+        let overtaken = [GpuView {
+            in_flight: 1,
+            ..stale[0]
+        }];
+        assert!(!still_sooner(
+            &auto(40, &overtaken),
+            GpuLane::Demand,
+            0,
+            [0, 0]
+        ));
+        let sampled_meanwhile = [gpu(50, 50, 1)];
+        assert!(
+            !still_sooner(&auto(40, &sampled_meanwhile), GpuLane::Demand, 0, [0, 0]),
+            "another tile sampled L, which still does not beat C"
         );
     }
 
@@ -359,8 +679,47 @@ mod tests {
 
     #[test]
     fn without_c_the_check_at_the_send_wants_nothing_else_ahead() {
-        assert!(still_sooner(&no_c(&[gpu(10, 10, 1)]), GpuLane::Demand, 0));
-        assert!(!still_sooner(&no_c(&[gpu(10, 10, 2)]), GpuLane::Demand, 0));
+        let gpus = [gpu(10, 10, 2)];
+        assert!(still_sooner(&no_c(&gpus), GpuLane::Demand, 0, [0, 0]));
+        assert!(!still_sooner(&no_c(&gpus), GpuLane::Demand, 0, [1, 0]));
+    }
+
+    /// B7: the view's waiting count holds this tile and the tiles decided
+    /// after it; only those decided before it are ahead of it. A 4 ms GPU
+    /// against a 25 ms CPU takes a burst of five; the first of them, at the
+    /// send, has the other four behind it.
+    /// Catches: every waiting tile but its own counted as ahead.
+    #[test]
+    fn tiles_decided_later_do_not_turn_a_routed_tile_back_at_the_send() {
+        let burst = [gpu(4, 6, 5)];
+        assert!(
+            still_sooner(&auto(25, &burst), GpuLane::Demand, 0, [0, 0]),
+            "the first of the burst: 4 + 6 x 0"
+        );
+        assert!(
+            still_sooner(&auto(25, &burst), GpuLane::Demand, 0, [3, 0]),
+            "the fourth: 4 + 6 x 3 = 22"
+        );
+        assert!(
+            !still_sooner(&auto(25, &burst), GpuLane::Demand, 0, [4, 0]),
+            "four decided before it: 4 + 6 x 4 = 28"
+        );
+        assert!(
+            still_sooner(&auto(25, &burst), GpuLane::Demand, 0, [0, 9]),
+            "prefetch tiles decided before a demand tile are not ahead of it"
+        );
+    }
+
+    /// A tile in flight is ahead of the tile at the send whenever it was
+    /// decided: the worker is on it.
+    #[test]
+    fn a_tile_in_flight_is_ahead_at_the_send() {
+        let busy = [GpuView {
+            in_flight: 2,
+            ..gpu(10, 10, 1)
+        }];
+        assert!(!still_sooner(&auto(25, &busy), GpuLane::Demand, 0, [0, 0]));
+        assert!(still_sooner(&auto(35, &busy), GpuLane::Demand, 0, [0, 0]));
     }
 
     /// The tile's own lane reaches `expected_finish`: queued prefetch tiles
@@ -375,30 +734,31 @@ mod tests {
     }
 
     /// `route` and the check at the send agree: the tile `route` sent to a
-    /// GPU stays there with only its own reservation added, and leaves when
-    /// one more tile has been routed.
+    /// GPU stays there while what was ahead of it at the decision still is,
+    /// and leaves when more is (a tile that overtook it is in flight too).
     #[test]
     fn the_check_at_the_send_agrees_with_the_route() {
         assert_eq!(
             route(&auto(25, &[gpu(10, 10, 1)]), GpuLane::Demand),
             Route::Gpu(0)
         );
-        assert!(still_sooner(
-            &auto(25, &[gpu(10, 10, 2)]),
-            GpuLane::Demand,
-            0
-        ));
-        assert!(!still_sooner(
-            &auto(25, &[gpu(10, 10, 3)]),
-            GpuLane::Demand,
-            0
-        ));
+        let reserved = [gpu(10, 10, 2)];
         assert!(
-            still_sooner(&auto(25, &[gpu(10, 10, 2)]), GpuLane::Demand, 0),
-            "20 with the reservation left out, 30 without"
+            still_sooner(&auto(25, &reserved), GpuLane::Demand, 0, [1, 0]),
+            "10 + 10 x 1, its own place left out"
         );
+        let overtaken = [GpuView {
+            in_flight: 1,
+            ..gpu(10, 10, 2)
+        }];
+        assert!(!still_sooner(
+            &auto(25, &overtaken),
+            GpuLane::Demand,
+            0,
+            [1, 0]
+        ));
         assert!(
-            !still_sooner(&auto(30, &[gpu(10, 10, 3)]), GpuLane::Demand, 0),
+            !still_sooner(&auto(30, &overtaken), GpuLane::Demand, 0, [1, 0]),
             "exactly C is not below C"
         );
     }
@@ -439,36 +799,38 @@ mod tests {
         );
     }
 
-    /// The check at the send leaves the tile's own reservation out: three
-    /// routed tiles of which this is one, at 10 + 10 x 2 = 30, no longer beat
-    /// a CPU at 25.
+    /// The check at the send is for `auto` demand tiles on a healthy GPU:
+    /// three tiles before this one, at 10 + 10 x 3 = 40, no longer beat a
+    /// CPU at 25, and every other tile stays where it was routed.
     #[test]
-    fn the_check_at_the_send_counts_the_others_only() {
-        let gpus = [gpu(10, 10, 1)];
+    fn the_check_at_the_send_is_for_auto_demand_tiles() {
+        let gpus = [gpu(10, 10, 4)];
         assert!(
-            still_sooner(&auto(25, &gpus), GpuLane::Demand, 0),
+            still_sooner(&auto(25, &gpus), GpuLane::Demand, 0, [0, 0]),
             "10 + 0 beats 25"
         );
-        let busier = [gpu(10, 10, 3)];
-        assert!(!still_sooner(&auto(25, &busier), GpuLane::Demand, 0));
+        assert!(!still_sooner(&auto(25, &gpus), GpuLane::Demand, 0, [3, 0]));
         let forced = ScheduleView {
             mode: RouteMode::Forced,
-            ..auto(25, &busier)
+            ..auto(25, &gpus)
         };
         assert!(
-            still_sooner(&forced, GpuLane::Demand, 0),
+            still_sooner(&forced, GpuLane::Demand, 0, [3, 0]),
             "gpu forces the GPU"
         );
-        assert!(still_sooner(&auto(25, &busier), GpuLane::Prefetch, 0));
+        assert!(still_sooner(&auto(25, &gpus), GpuLane::Prefetch, 0, [3, 0]));
         let failed = [GpuView {
             healthy: false,
-            ..gpu(10, 10, 3)
+            ..gpu(10, 10, 4)
         }];
         assert!(
-            still_sooner(&auto(25, &failed), GpuLane::Demand, 0),
+            still_sooner(&auto(25, &failed), GpuLane::Demand, 0, [3, 0]),
             "a failed GPU hands the tile back at the send"
         );
-        assert!(!still_sooner(&auto(25, &gpus), GpuLane::Demand, 4));
+        assert!(
+            !still_sooner(&auto(25, &gpus), GpuLane::Demand, 4, [0, 0]),
+            "no such GPU"
+        );
     }
 
     #[test]

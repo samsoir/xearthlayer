@@ -1,17 +1,26 @@
-//! Running estimates of a duration (#475): a GPU's `L` and `P`, the CPU's
-//! `C`, updated as tiles finish and read by every routing decision.
+//! Running estimates of a duration (#475): a GPU's `L`, `H` and `P`, the
+//! CPU's `C`, updated as tiles finish and read by every routing decision.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// A duration estimated from samples as they come: the first sample is
 /// taken as it is, and each later one moves the estimate a fifth of the way
 /// to it, so ten samples of a new level cover 89% of the step
-/// (1 - 0.8^10). Read and written from any thread, without a lock.
+/// (1 - 0.8^10). Read and written from any thread, the figure without a
+/// lock.
+///
+/// It also keeps when it last took a sample or a seed
+/// ([`age`](Self::age)): a figure nothing has sampled for a while may no
+/// longer be true, and the router treats a GPU's `L` so. That time sits
+/// behind a lock of its own, taken once per sample and once per reading.
 #[derive(Debug, Default)]
 pub struct RunningEstimate {
     /// Nanoseconds, at least one; 0 while there is no estimate.
     nanos: AtomicU64,
+    /// When the estimate last took a sample or a seed.
+    sampled: Mutex<Option<Instant>>,
 }
 
 impl RunningEstimate {
@@ -36,12 +45,23 @@ impl RunningEstimate {
     /// that came first is kept. A zero `value` is a failed measurement, not
     /// a real one, and is ignored: an empty estimate stays empty.
     pub fn seed(&self, value: Duration) {
+        self.seed_at(value, Instant::now());
+    }
+
+    /// [`seed`](Self::seed), the trial having ended at `at`. A seed that
+    /// fills the estimate is its first sample for [`age`](Self::age); one
+    /// that changes nothing leaves the age alone.
+    pub fn seed_at(&self, value: Duration, at: Instant) {
         if value.is_zero() {
             return;
         }
-        let _ =
-            self.nanos
-                .compare_exchange(0, nanos_of(value), Ordering::AcqRel, Ordering::Acquire);
+        let seeded = self
+            .nanos
+            .compare_exchange(0, nanos_of(value), Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        if seeded {
+            self.sampled_at(at);
+        }
     }
 
     /// Moves the estimate towards `sample` by [`WEIGHT`](Self::WEIGHT), or
@@ -49,6 +69,11 @@ impl RunningEstimate {
     /// failed measurement, not a real one, and is ignored: an empty estimate
     /// stays empty and an existing one keeps its value.
     pub fn record(&self, sample: Duration) {
+        self.record_at(sample, Instant::now());
+    }
+
+    /// [`record`](Self::record), the sample taken at `at`.
+    pub fn record_at(&self, sample: Duration, at: Instant) {
         if sample.is_zero() {
             return;
         }
@@ -63,6 +88,24 @@ impl RunningEstimate {
                     (moved.round() as u64).max(1)
                 })
             });
+        self.sampled_at(at);
+    }
+
+    /// How long before `now` the estimate last took a sample or a seed;
+    /// `None` while it has taken none. Zero samples and seeds that changed
+    /// nothing do not count.
+    pub fn age(&self, now: Instant) -> Option<Duration> {
+        let sampled = *self.sampled.lock().unwrap_or_else(PoisonError::into_inner);
+        sampled.map(|at| now.saturating_duration_since(at))
+    }
+
+    /// Notes a sample taken at `at`; an earlier time than the last one's
+    /// (two writers out of order) changes nothing.
+    fn sampled_at(&self, at: Instant) {
+        let mut sampled = self.sampled.lock().unwrap_or_else(PoisonError::into_inner);
+        if sampled.is_none_or(|last| at > last) {
+            *sampled = Some(at);
+        }
     }
 }
 
@@ -134,5 +177,41 @@ mod tests {
         e.record(Duration::ZERO);
         e.seed(Duration::ZERO);
         assert_eq!(e.get(), Some(ms(10)));
+    }
+
+    /// The age runs from the last sample, a seed that filled the estimate
+    /// included; what changes nothing (a zero sample, a seed over a figure)
+    /// does not make the figure younger.
+    #[test]
+    fn the_age_runs_from_the_last_sample() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let e = RunningEstimate::new();
+        assert_eq!(e.age(at(0)), None, "never sampled");
+        e.seed_at(ms(30), at(1));
+        assert_eq!(e.age(at(5)), Some(Duration::from_secs(4)));
+        e.seed_at(ms(5), at(6));
+        e.record_at(Duration::ZERO, at(7));
+        assert_eq!(e.age(at(8)), Some(Duration::from_secs(7)));
+        e.record_at(ms(20), at(10));
+        assert_eq!(e.age(at(40)), Some(Duration::from_secs(30)));
+        assert_eq!(e.age(at(9)), Some(Duration::ZERO), "a reading before it");
+        e.record_at(ms(20), at(2));
+        assert_eq!(
+            e.age(at(40)),
+            Some(Duration::from_secs(30)),
+            "an older sample arriving late"
+        );
+        let empty = RunningEstimate::new();
+        empty.record_at(Duration::ZERO, at(1));
+        assert_eq!(empty.age(at(2)), None);
+    }
+
+    #[test]
+    fn a_sample_recorded_now_is_fresh() {
+        let e = RunningEstimate::new();
+        e.record(ms(10));
+        let age = e.age(Instant::now()).expect("sampled");
+        assert!(age < Duration::from_secs(5), "{age:?}");
     }
 }
