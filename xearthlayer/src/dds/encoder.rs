@@ -8,9 +8,9 @@
 //! - the GPU backend, optional: a [`MipmapCompressor`] (GPU channel) that owns
 //!   the full mipmap pipeline; the encoder only handles DDS header assembly.
 //!   The CPU compressor is its fallback: an image the backend hands back
-//!   ([`ChainOutcome::Returned`]: a failed GPU, #420, or a busy one) is
-//!   encoded with it through the same in-place loop, so the file is byte for
-//!   byte the CPU compressor's.
+//!   ([`ChainOutcome::Returned`]: a failed GPU, or a tile that waited past
+//!   its deadline, #420) is encoded with it through the same in-place loop,
+//!   so the file is byte for byte the CPU compressor's.
 //!
 //! # Waiting without a thread (#422)
 //!
@@ -137,8 +137,8 @@ impl DdsEncoder {
     /// The backend receives the source image and returns compressed data
     /// for all mipmap levels. This avoids per-level channel round-trips
     /// for GPU-based compression. An image the backend does not take
-    /// ([`ChainOutcome::Returned`]: the GPU worker failed, is gone (#420)
-    /// or is busy)
+    /// ([`ChainOutcome::Returned`]: the GPU worker failed, is gone or gave
+    /// up on the queue, #420)
     /// is encoded with `fallback` as [`with_compressor`](Self::with_compressor)
     /// would encode it.
     pub fn with_mipmap_compressor(

@@ -462,17 +462,13 @@ mod tests {
     #[tokio::test]
     async fn each_lane_factory_encodes_on_its_own_gpu_channel() {
         use crate::dds::compute::{GpuUnit, GpuUnitLoad, RouteMode, Scheduler};
-        use crate::dds::gpu_channel::{gpu_lanes, DemandChannel, GpuEncodeReply, GpuTileTiming};
+        use crate::dds::gpu_channel::{gpu_lanes, GpuEncodeReply, GpuTileTiming};
         use crate::dds::gpu_health::SharedGpuHealth;
         use crate::executor::{TextureEncoderAsync, TileBuild};
         use tokio_util::sync::CancellationToken;
 
-        let (channels, mut queues) = gpu_lanes(
-            DemandChannel::SCHEDULED,
-            4,
-            SharedGpuHealth::new(),
-            CancellationToken::new(),
-        );
+        let (channels, mut queues) =
+            gpu_lanes(4, 4, SharedGpuHealth::new(), CancellationToken::new());
         let unit = GpuUnit {
             index: 0,
             adapter: crate::system::GpuAdapter {

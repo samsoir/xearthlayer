@@ -351,9 +351,8 @@ async fn sent_at_once(images: &[RgbaImage]) -> Option<(Vec<Vec<u8>>, u64)> {
         .collect();
     let overlapped: u64 = samples.iter().map(|s| s.overlapped).sum();
     eprintln!(
-        "{} tiles, {overlapped} begun behind another, busy {}",
-        samples.iter().map(|s| s.tiles()).sum::<u64>(),
-        samples.iter().map(|s| s.busy).sum::<u64>()
+        "{} tiles, {overlapped} begun behind another",
+        samples.iter().map(|s| s.tiles()).sum::<u64>()
     );
     shutdown.cancel();
     worker.wait(std::time::Duration::from_secs(10)).await;

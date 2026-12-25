@@ -111,14 +111,6 @@ pub struct EncoderComponents {
     pub scheduler: Arc<crate::dds::compute::Scheduler>,
 }
 
-/// The prefetch lane's GPU channel capacity (#421): its CPU pool, as no
-/// more of its encode tasks can run at once.
-fn prefetch_gpu_capacity(config: &ServiceConfig) -> usize {
-    crate::executor::LaneSizing::from_configured_share(config.prefetch_capacity_share())
-        .prefetch
-        .cpu
-}
-
 /// Both lanes' encoders on one scheduler (#475), `cpu` the CPU unit's
 /// compressor: ISPC whenever a GPU may hand a tile back, so a failed GPU's
 /// tiles are ISPC's bytes (#420).
@@ -219,14 +211,13 @@ fn scheduled_components(
         None if plan.gpus.is_empty() => GpuInventory::default(),
         None => return Err(missing("the detected GPUs", "gpu-detect")),
     };
-    let (mode, _) = routing_of(kind);
+    let mode = routing_of(kind);
     let tile = TrialTile::new(TILE_PIXELS);
 
     let started = start_units(
         plan,
         inventory.adapters(),
         kind,
-        prefetch_gpu_capacity(config),
         Some(&tile),
         |planned, health| {
             let handle = inventory
@@ -265,23 +256,18 @@ fn scheduled_components(
 }
 
 /// How a compressor's units are scheduled (#475): `gpu` forces every tile
-/// to a GPU and its demand channel waits, as before #502; `auto` routes
-/// each tile before its send, which never waits.
-fn routing_of(
-    kind: crate::system::CompressorKind,
-) -> (
-    crate::dds::compute::RouteMode,
-    crate::dds::gpu_channel::DemandChannel,
-) {
+/// to a GPU; `auto` routes each tile before its send. Either way a tile
+/// sent to a GPU waits for one of its upload slots, never for room in its
+/// channel (#486).
+fn routing_of(kind: crate::system::CompressorKind) -> crate::dds::compute::RouteMode {
     use crate::dds::compute::RouteMode;
-    use crate::dds::gpu_channel::DemandChannel;
     match kind {
-        crate::system::CompressorKind::Gpu => (RouteMode::Forced, DemandChannel::FORCED),
+        crate::system::CompressorKind::Gpu => RouteMode::Forced,
         // `ispc` and `software` have no GPU unit: the CPU alone, routed as
         // `auto` with nothing to route to.
         crate::system::CompressorKind::Auto
         | crate::system::CompressorKind::Ispc
-        | crate::system::CompressorKind::Software => (RouteMode::Auto, DemandChannel::SCHEDULED),
+        | crate::system::CompressorKind::Software => RouteMode::Auto,
     }
 }
 
@@ -397,8 +383,7 @@ struct StartedUnits {
 
 /// Starts one unit per GPU of `plan` (#475), each at its place among the
 /// units started, on the processor `open` makes for it with the unit's own
-/// health and `kind`'s demand channel ([`routing_of`]), with `trial`'s
-/// start trial when given. A GPU that cannot be started stops `gpu` with
+/// health, with `trial`'s start trial when given. A GPU that cannot be started stops `gpu` with
 /// an error naming it and why, the units already started stopped and
 /// their workers joined first ([`stop_gpu_worker`]); `auto` leaves it out
 /// with a WARN naming it and the error, and starts the others.
@@ -406,7 +391,6 @@ fn start_units<P: crate::dds::gpu_channel::PipelinedProcessor + 'static>(
     plan: &crate::system::UnitPlan,
     adapters: &[crate::system::GpuAdapter],
     kind: crate::system::CompressorKind,
-    prefetch_capacity: usize,
     trial: Option<&crate::dds::calibration::TrialTile>,
     mut open: impl FnMut(
         &crate::system::PlannedGpu,
@@ -417,7 +401,6 @@ fn start_units<P: crate::dds::gpu_channel::PipelinedProcessor + 'static>(
     use crate::dds::gpu_channel::{start_gpu_unit, GpuLane, UnitSpec};
     use crate::dds::gpu_health::SharedGpuHealth;
 
-    let (_, demand) = routing_of(kind);
     let shutdown = tokio_util::sync::CancellationToken::new();
     let mut started = StartedUnits::default();
     // A GPU that cannot be started: the units started so far are stopped
@@ -441,7 +424,7 @@ fn start_units<P: crate::dds::gpu_channel::PipelinedProcessor + 'static>(
         // Its place among the units started: the scheduler's index.
         let place = started.units.len();
         let health = SharedGpuHealth::new();
-        let mut spec = UnitSpec::new(place, adapter.clone(), demand, prefetch_capacity);
+        let mut spec = UnitSpec::new(place, adapter.clone());
         if let Some(tile) = trial {
             spec = spec.with_trial(StartTrial::new(tile.clone()));
         }
@@ -777,16 +760,12 @@ mod tests {
         assert!(warnings(&events).is_empty(), "{events:?}");
     }
 
-    /// `gpu` forces every tile to a GPU, whose demand channel waits as
-    /// before #502 (#475): checked without a GPU.
+    /// `gpu` forces every tile to a GPU (#475): checked without a GPU.
     #[test]
-    fn gpu_is_routed_forced_on_a_waiting_demand_channel() {
+    fn gpu_is_routed_forced() {
         assert_eq!(
             routing_of(crate::system::CompressorKind::Gpu),
-            (
-                crate::dds::compute::RouteMode::Forced,
-                crate::dds::gpu_channel::DemandChannel::FORCED
-            )
+            crate::dds::compute::RouteMode::Forced
         );
     }
 
@@ -817,7 +796,6 @@ mod tests {
             &plan,
             inventory.adapters(),
             crate::system::CompressorKind::Gpu,
-            4,
             None,
             |planned, _health| match planned.index {
                 0 => Ok(first.take().expect("opened once")),
@@ -929,7 +907,6 @@ mod tests {
                 &plan,
                 inventory.adapters(),
                 crate::system::CompressorKind::Auto,
-                4,
                 None,
                 |planned, _health| match planned.index {
                     0 => Err("test: the device cannot be opened".to_string()),
@@ -980,7 +957,6 @@ mod tests {
                 &plan,
                 inventory.adapters(),
                 crate::system::CompressorKind::Auto,
-                4,
                 None,
                 |_planned, _health| -> Result<SlottedProcessor, String> {
                     Err("test: the device cannot be opened".to_string())
@@ -998,15 +974,12 @@ mod tests {
         );
     }
 
-    /// `auto` routes each tile before its send, which never waits (#475).
+    /// `auto` routes each tile before its send (#475).
     #[test]
-    fn auto_is_routed_on_a_scheduled_demand_channel() {
+    fn auto_is_routed_tile_by_tile() {
         assert_eq!(
             routing_of(crate::system::CompressorKind::Auto),
-            (
-                crate::dds::compute::RouteMode::Auto,
-                crate::dds::gpu_channel::DemandChannel::SCHEDULED
-            )
+            crate::dds::compute::RouteMode::Auto
         );
     }
 
@@ -1060,7 +1033,6 @@ mod tests {
             &plan,
             inventory.adapters(),
             kind,
-            4,
             None,
             |_planned, _health| Ok(SlottedProcessor::new()),
         )
@@ -1068,7 +1040,7 @@ mod tests {
         let worker = started.workers.remove(0);
         let adapter = started.infos[0].adapter.clone();
         let scheduler = Arc::new(crate::dds::compute::Scheduler::new(
-            routing_of(kind).0,
+            routing_of(kind),
             started.units,
         ));
         (scheduler, worker, adapter)
@@ -1115,21 +1087,6 @@ mod tests {
             crate::dds::calibration::TrialTile::new(64)
         ));
         assert_eq!(alone.cpu().compress.get(), None);
-    }
-
-    /// The prefetch lane's GPU channel holds its CPU pool's worth of
-    /// requests (#421).
-    #[test]
-    fn the_prefetch_gpu_channel_is_sized_by_the_prefetch_cpu_pool() {
-        let config = ServiceConfig::builder()
-            .prefetch_capacity_share(0.2)
-            .build();
-        assert_eq!(
-            prefetch_gpu_capacity(&config),
-            crate::executor::LaneSizing::from_configured_share(0.2)
-                .prefetch
-                .cpu
-        );
     }
 
     /// Non-GPU encoders should not return a worker handle.

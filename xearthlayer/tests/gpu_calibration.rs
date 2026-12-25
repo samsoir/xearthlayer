@@ -83,12 +83,11 @@ fn fig(s: Option<LatencySummary>) -> String {
 
 fn print_stages(s: &GpuSample) {
     eprintln!(
-        "    tiles={} overlapped={} failed={} fallback={} busy={} depth_max={} kernel timing: {}",
+        "    tiles={} overlapped={} failed={} fallback={} depth_max={} kernel timing: {}",
         s.tiles(),
         s.overlapped,
         s.failed,
         s.fallback,
-        s.busy,
         s.depth_max,
         s.kernel_timing()
     );

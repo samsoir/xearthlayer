@@ -11,19 +11,44 @@
 //! CPU, its job was cancelled, the worker handed it back) frees the slot at
 //! once: the worker never unmapped it.
 //!
-//! #421's ordering holds through the claims: a freed slot goes to a demand
-//! caller first, and at most one slot is held for prefetch, so a demand tile
-//! waits behind one prefetch tile at most, as the worker's `next_begin`
-//! rule keeps it.
+//! # Demand first, and prefetch one tile ahead
+//!
+//! #421's ordering holds through the claims. A freed slot goes to a demand
+//! caller first. Prefetch may hold every slot, but only one of them claimed
+//! and not yet begun by the worker: the next prefetch tile is written while
+//! the one before is on the GPU, so the worker begins it the moment that one
+//! finishes, and no prefetch tile is written further ahead than that.
+//!
+//! With every slot held for prefetch, a demand caller waits for the slot of
+//! the prefetch tile in flight, and the written prefetch tile must not be
+//! begun ahead of it. So the slots publish whether a demand tile is coming
+//! ([`UploadSlots::demand_coming`]): a demand caller waits for a slot, or
+//! holds one the worker has not begun. While one is coming the worker takes
+//! no prefetch request, and it is woken when that changes, also when the
+//! demand tile never comes (its claim dropped, its caller gone, the slots
+//! closed). A demand tile still waits behind one prefetch tile at most: the
+//! one in flight when its caller asked. The written prefetch tile keeps its
+//! slot while it is held, so until the demand tiles pause, demand has the
+//! other slots only.
+//!
+//! # The queue-age valve at the grant
+//!
+//! A demand caller that waited for a slot past the worker's deadline
+//! ([`HangRule::waited_out`]) is answered [`ClaimRefused::WaitedOut`] when
+//! its turn for a slot comes, and the slot goes to the next waiter: its
+//! tile is the CPU's before it writes 64 MiB into a slot the worker would
+//! hand back. The worker gives its rule and clock with
+//! [`UploadSlots::judge_waits`].
 
 use std::collections::VecDeque;
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use image::RgbaImage;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
-use super::gpu_channel::GpuLane;
+use super::gpu_channel::{GpuLane, HangRule, SharedClock};
 use super::DdsError;
 
 /// The memory a slot's level 0 is written into: the mapped upload buffer in
@@ -39,47 +64,86 @@ enum Slot {
     Gone,
     /// Free, its memory ready to write.
     Free(Arc<dyn UploadTarget>),
-    /// Claimed by a caller of this lane, who holds a [`SlotClaim`].
+    /// Claimed by a caller of this lane, who holds a [`SlotClaim`]: being
+    /// written, or written and sent, and not begun by the worker.
     Claimed(GpuLane),
     /// Taken over by the worker with the tile of a caller of this lane, until
-    /// the worker publishes it again.
+    /// the worker publishes it again: the tile is begun.
     TakenOver(GpuLane),
 }
 
 impl Slot {
     /// The state's name: `gone`, `free`, `demand` or `prefetch` (the lane
-    /// holding it, claimed or taken over).
+    /// that claimed it), `demand begun` or `prefetch begun` (taken over).
     fn name(&self) -> &'static str {
         match self {
             Slot::Gone => "gone",
             Slot::Free(_) => "free",
-            Slot::Claimed(GpuLane::Demand) | Slot::TakenOver(GpuLane::Demand) => "demand",
-            Slot::Claimed(GpuLane::Prefetch) | Slot::TakenOver(GpuLane::Prefetch) => "prefetch",
+            Slot::Claimed(GpuLane::Demand) => "demand",
+            Slot::Claimed(GpuLane::Prefetch) => "prefetch",
+            Slot::TakenOver(GpuLane::Demand) => "demand begun",
+            Slot::TakenOver(GpuLane::Prefetch) => "prefetch begun",
         }
+    }
+
+    /// Whether a caller of `lane` holds it and the worker has not begun
+    /// its tile.
+    fn claimed_for(&self, lane: GpuLane) -> bool {
+        matches!(self, Slot::Claimed(by) if *by == lane)
     }
 }
 
-/// A caller waiting for a slot, and when it asked.
-type Waiter = (oneshot::Sender<Result<SlotClaim, String>>, Instant);
+/// Why a caller got no slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimRefused {
+    /// The slots are closed, for this reason: the GPU failed or its worker
+    /// stopped.
+    Closed(String),
+    /// The caller waited `waited` for a slot, past the worker's `deadline`
+    /// ([`HangRule::waited_out`]): its tile is the CPU's. Demand callers
+    /// only; the GPU is not at fault.
+    WaitedOut {
+        /// From the caller's asking to its turn for a slot.
+        waited: Duration,
+        /// The worker's deadline.
+        deadline: Duration,
+    },
+}
+
+/// A caller waiting for a slot.
+struct Waiter {
+    /// Its name in the queue, for the caller to leave by.
+    id: u64,
+    /// When it asked: what the valve judges, and what its claim carries.
+    asked_at: Instant,
+    answer: oneshot::Sender<Result<SlotClaim, ClaimRefused>>,
+}
+
+/// The worker's queue-age valve (#420), applied at the grant.
+struct Valve {
+    rule: HangRule,
+    /// The worker's clock, which the callers' `asked_at` is read on.
+    clock: SharedClock,
+}
 
 struct Table {
     slots: Vec<Slot>,
     /// By lane (`GpuLane::index`), oldest first.
     waiting: [VecDeque<Waiter>; 2],
+    /// The next waiter's id.
+    next_waiter: u64,
     closed: Option<String>,
+    /// `None` until the worker gives it: no wait is judged.
+    valve: Option<Valve>,
 }
 
 impl Table {
-    /// Whether a caller of `lane` may hold a slot now: demand always,
-    /// prefetch only while no slot is held for prefetch.
+    /// Whether a caller of `lane` may claim a slot now: demand always,
+    /// prefetch only while no slot is claimed for prefetch and not begun.
+    /// A prefetch slot the worker took over does not count: its tile is in
+    /// flight, and the next one is written meanwhile.
     fn allows(&self, lane: GpuLane) -> bool {
-        lane == GpuLane::Demand
-            || !self.slots.iter().any(|s| {
-                matches!(
-                    s,
-                    Slot::Claimed(GpuLane::Prefetch) | Slot::TakenOver(GpuLane::Prefetch)
-                )
-            })
+        lane == GpuLane::Demand || !self.slots.iter().any(|s| s.claimed_for(GpuLane::Prefetch))
     }
 
     /// The first free slot, taken for `lane`, and its memory.
@@ -93,11 +157,86 @@ impl Table {
             }
         }
     }
+
+    /// Whether a demand tile is coming to the worker: a demand caller
+    /// holds a slot the worker has not begun (being written, or sent and
+    /// queued), or waits for one. Never once the slots are closed: no
+    /// tile comes through them any more. The one place this is decided.
+    ///
+    /// A waiting caller counts only while some slot is not a written
+    /// prefetch tile's: that slot comes to it without the worker's help
+    /// (its tile finishes, or its claim is sent or dropped). When every
+    /// slot is claimed for prefetch and not begun, which takes a unit of
+    /// one slot, the caller's slot is freed only by the worker beginning
+    /// that prefetch tile, so holding it for the caller would hold both
+    /// for good.
+    fn demand_coming(&self) -> bool {
+        if self.closed.is_some() {
+            return false;
+        }
+        let waits = !self.waiting[GpuLane::Demand.index()].is_empty();
+        let all_written_prefetch = self.slots.iter().all(|s| s.claimed_for(GpuLane::Prefetch));
+        self.slots.iter().any(|s| s.claimed_for(GpuLane::Demand))
+            || (waits && !all_written_prefetch)
+    }
+
+    /// The valve's answer for a waiter of `lane` whose turn for a slot has
+    /// come: refused when the lane has a deadline and its wait is past it.
+    fn waited_out(&self, lane: GpuLane, asked_at: Instant) -> Option<ClaimRefused> {
+        if !lane.has_deadline() {
+            return None;
+        }
+        let valve = self.valve.as_ref()?;
+        let waited = valve.clock.now().saturating_duration_since(asked_at);
+        valve
+            .rule
+            .waited_out(waited)
+            .then_some(ClaimRefused::WaitedOut {
+                waited,
+                deadline: valve.rule.deadline,
+            })
+    }
+}
+
+/// The table, locked. When the lock is given up, whether a demand tile is
+/// coming is published if it changed: every change to the table is made
+/// through this guard, so no path can leave the worker holding a prefetch
+/// tile for a demand tile that is no longer coming.
+struct Locked<'a> {
+    table: MutexGuard<'a, Table>,
+    coming: &'a watch::Sender<bool>,
+}
+
+impl Deref for Locked<'_> {
+    type Target = Table;
+
+    fn deref(&self) -> &Table {
+        &self.table
+    }
+}
+
+impl DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut Table {
+        &mut self.table
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        // Published under the table's lock, so the values are published in
+        // the order the table took them.
+        let now = self.table.demand_coming();
+        self.coming
+            .send_if_modified(|was| std::mem::replace(was, now) != now);
+    }
 }
 
 /// A GPU unit's upload slots, shared by its worker and its callers.
 pub struct UploadSlots {
     table: Mutex<Table>,
+    /// Whether a demand tile is coming ([`Table::demand_coming`]), for the
+    /// worker to read and to wait on.
+    coming: watch::Sender<bool>,
 }
 
 impl UploadSlots {
@@ -107,13 +246,46 @@ impl UploadSlots {
             table: Mutex::new(Table {
                 slots: (0..count).map(|_| Slot::Gone).collect(),
                 waiting: Default::default(),
+                next_waiter: 0,
                 closed: None,
+                valve: None,
             }),
+            coming: watch::Sender::new(false),
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, Table> {
-        self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> Locked<'_> {
+        Locked {
+            table: self.table.lock().unwrap_or_else(PoisonError::into_inner),
+            coming: &self.coming,
+        }
+    }
+
+    /// How many slots there are: the most requests that can hold one, so
+    /// what each of the worker's channels must hold.
+    pub fn count(&self) -> usize {
+        self.lock().slots.len()
+    }
+
+    /// Whether a demand tile is coming to the worker: a demand caller
+    /// holds a slot the worker has not begun, or waits for one that will
+    /// come to it without the worker beginning a prefetch tile. The worker
+    /// takes no prefetch request while it reads `true`, and waits on the
+    /// receiver's change, which every way the answer can change reaches: a
+    /// claim, a claim dropped unused, a tile begun, a waiter gone, the
+    /// close.
+    pub fn demand_coming(&self) -> watch::Receiver<bool> {
+        self.coming.subscribe()
+    }
+
+    /// The worker's queue-age valve (#420): from now on a waiter of a lane
+    /// with a deadline whose turn for a slot comes after it waited past
+    /// `rule`'s deadline on `clock` is refused
+    /// ([`ClaimRefused::WaitedOut`]) and the slot goes to the next waiter.
+    /// `clock` must be the clock the callers' `asked_at` is read on. The
+    /// worker gives it before it publishes its first slot.
+    pub fn judge_waits(&self, rule: HangRule, clock: SharedClock) {
+        self.lock().valve = Some(Valve { rule, clock });
     }
 
     /// A slot for a tile of `lane`, whose caller asked at `asked_at` (the
@@ -121,20 +293,24 @@ impl UploadSlots {
     /// allows it, else after the callers before it.
     ///
     /// Callers are queued at the future's first poll, so "before it" is by
-    /// arrival, not by `asked_at`: pass `Instant::now()` as `asked_at`.
+    /// arrival, not by `asked_at`: pass the current instant as `asked_at`.
+    /// A caller that drops the future leaves the queue at once.
     ///
     /// # Errors
     ///
-    /// The slots are closed: the GPU failed or its worker stopped.
+    /// The slots are closed (the GPU failed or its worker stopped), or the
+    /// caller waited past the worker's deadline ([`judge_waits`]).
+    ///
+    /// [`judge_waits`]: Self::judge_waits
     pub async fn claim(
         self: &Arc<Self>,
         lane: GpuLane,
         asked_at: Instant,
-    ) -> Result<SlotClaim, String> {
-        let answer = {
+    ) -> Result<SlotClaim, ClaimRefused> {
+        let (answer, mut waiting) = {
             let mut table = self.lock();
             if let Some(reason) = &table.closed {
-                return Err(reason.clone());
+                return Err(ClaimRefused::Closed(reason.clone()));
             }
             if table.waiting[lane.index()].is_empty() && table.allows(lane) {
                 if let Some((index, target)) = table.take_free(lane) {
@@ -147,13 +323,36 @@ impl UploadSlots {
                     });
                 }
             }
-            let (tx, rx) = oneshot::channel();
-            table.waiting[lane.index()].push_back((tx, asked_at));
-            rx
+            let id = table.next_waiter;
+            table.next_waiter += 1;
+            let (answer, rx) = oneshot::channel();
+            table.waiting[lane.index()].push_back(Waiter {
+                id,
+                asked_at,
+                answer,
+            });
+            let waiting = Waiting {
+                slots: self,
+                lane,
+                id: Some(id),
+            };
+            (rx, waiting)
         };
-        answer
-            .await
-            .unwrap_or_else(|_| Err("the GPU's upload slots are gone".to_string()))
+        let answered = answer.await;
+        // Answered: the table took the waiter out before it answered.
+        waiting.id = None;
+        answered.unwrap_or_else(|_| {
+            Err(ClaimRefused::Closed(
+                "the GPU's upload slots are gone".to_string(),
+            ))
+        })
+    }
+
+    /// The caller named `id` stopped waiting for a slot of `lane` before it
+    /// was answered: it is out of the queue, so it no longer counts as a
+    /// demand tile coming.
+    fn leave(&self, lane: GpuLane, id: u64) {
+        self.lock().waiting[lane.index()].retain(|waiter| waiter.id != id);
     }
 
     /// The worker: slot `index` is free, `target` its memory, ready to
@@ -196,8 +395,9 @@ impl UploadSlots {
     }
 
     /// Hands free slots to the waiters: the oldest demand caller first, then
-    /// the oldest prefetch caller the lane rule allows. A waiter that left
-    /// gives the slot to the next.
+    /// the oldest prefetch caller the lane rule allows. A waiter the valve
+    /// refuses is answered without a slot, and a waiter that left gives the
+    /// slot to the next.
     fn serve(self: &Arc<Self>, table: &mut Table) {
         loop {
             let lane = if !table.waiting[GpuLane::Demand.index()].is_empty() {
@@ -212,18 +412,25 @@ impl UploadSlots {
             let Some((index, target)) = table.take_free(lane) else {
                 return;
             };
-            let Some((tx, asked_at)) = table.waiting[lane.index()].pop_front() else {
+            let Some(waiter) = table.waiting[lane.index()].pop_front() else {
                 table.slots[index] = Slot::Free(target);
                 return;
             };
+            if let Some(refused) = table.waited_out(lane, waiter.asked_at) {
+                // Its tile is the CPU's, before it writes the slot the
+                // worker would hand back: the slot goes to the next waiter.
+                table.slots[index] = Slot::Free(target);
+                let _ = waiter.answer.send(Err(refused));
+                continue;
+            }
             let claim = SlotClaim {
                 slots: Arc::clone(self),
                 index,
                 lane,
                 target: Some(target),
-                asked_at,
+                asked_at: waiter.asked_at,
             };
-            if let Err(Ok(mut unsent)) = tx.send(Ok(claim)) {
+            if let Err(Ok(mut unsent)) = waiter.answer.send(Ok(claim)) {
                 // The caller left: its slot goes to the next waiter. Taken
                 // out of the claim first, so its drop does not lock the table.
                 if let Some(target) = unsent.target.take() {
@@ -234,7 +441,8 @@ impl UploadSlots {
     }
 
     /// The worker's end (#420, #464): every waiter and every later claim is
-    /// answered with `reason`, and the free slots are dropped.
+    /// answered with `reason`, the free slots are dropped, and no demand
+    /// tile is coming any more.
     pub fn close(&self, reason: &str) {
         let mut table = self.lock();
         if table.closed.is_some() {
@@ -247,16 +455,35 @@ impl UploadSlots {
             }
         }
         for queue in &mut table.waiting {
-            for (tx, _) in queue.drain(..) {
-                let _ = tx.send(Err(reason.to_string()));
+            for waiter in queue.drain(..) {
+                let _ = waiter
+                    .answer
+                    .send(Err(ClaimRefused::Closed(reason.to_string())));
             }
         }
     }
 
-    /// Each slot as `gone`, `free`, `demand` or `prefetch`, for tests.
+    /// Each slot by [`Slot::name`], for tests.
     #[cfg(test)]
     pub(crate) fn states(&self) -> Vec<&'static str> {
         self.lock().slots.iter().map(Slot::name).collect()
+    }
+}
+
+/// A caller in the queue for a slot: dropped before its answer came (its
+/// job was cancelled), it leaves the queue.
+struct Waiting<'a> {
+    slots: &'a UploadSlots,
+    lane: GpuLane,
+    /// `None` once answered.
+    id: Option<u64>,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            self.slots.leave(self.lane, id);
+        }
     }
 }
 
@@ -298,11 +525,13 @@ impl SlotClaim {
         }
     }
 
-    /// The worker takes the slot with its tile: it stays held until the
-    /// worker publishes it again, not freed by this claim.
+    /// The worker takes the slot with its tile, which is begun: it stays
+    /// held until the worker publishes it again, not freed by this claim. A
+    /// prefetch tile begun makes room for the next prefetch claim.
     pub fn take_over(mut self) -> usize {
         self.target = None;
-        let mut table = self.slots.lock();
+        let slots = Arc::clone(&self.slots);
+        let mut table = slots.lock();
         debug_assert!(
             matches!(table.slots[self.index], Slot::Claimed(_)),
             "upload slot {} taken over while {}",
@@ -310,6 +539,7 @@ impl SlotClaim {
             table.slots[self.index].name()
         );
         table.slots[self.index] = Slot::TakenOver(self.lane);
+        slots.serve(&mut table);
         self.index
     }
 }
@@ -337,6 +567,36 @@ mod tests {
     use futures::FutureExt;
 
     use super::test_slots::VecTarget;
+    use crate::dds::gpu_channel::Clock;
+
+    /// A clock the test moves.
+    struct TestClock(Mutex<Instant>);
+
+    impl TestClock {
+        fn new() -> Arc<Self> {
+            Arc::new(Self(Mutex::new(Instant::now())))
+        }
+
+        fn advance(&self, by: Duration) {
+            *self.0.lock().unwrap() += by;
+        }
+    }
+
+    impl Clock for TestClock {
+        fn now(&self) -> Instant {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    /// A one second deadline for a slot's wait.
+    const RULE: HangRule = HangRule {
+        deadline: Duration::from_secs(1),
+        misses: 3,
+    };
+
+    fn closed(reason: &str) -> ClaimRefused {
+        ClaimRefused::Closed(reason.to_string())
+    }
 
     /// Two slots, both published.
     fn two_free() -> (Arc<UploadSlots>, [Arc<VecTarget>; 2]) {
@@ -378,7 +638,7 @@ mod tests {
     fn a_slot_taken_over_stays_held_until_published() {
         let (slots, targets) = two_free();
         let index = now_claim(&slots, GpuLane::Demand).unwrap().take_over();
-        assert_eq!(slots.states(), vec!["demand", "free"]);
+        assert_eq!(slots.states(), vec!["demand begun", "free"]);
         slots.publish(index, targets[index].clone());
         assert_eq!(slots.states(), vec!["free", "free"]);
     }
@@ -411,10 +671,10 @@ mod tests {
         assert_eq!(demand.now_or_never().unwrap().unwrap().index(), 0);
     }
 
-    /// Catches: two slots held for prefetch, which would make a demand tile
-    /// wait behind two prefetch tiles (#421).
+    /// Catches: two prefetch tiles written ahead of the worker, which would
+    /// make a demand tile wait behind two prefetch tiles (#421).
     #[test]
-    fn at_most_one_slot_is_held_for_prefetch() {
+    fn at_most_one_slot_is_claimed_for_prefetch_and_not_begun() {
         let (slots, _) = two_free();
         let first = now_claim(&slots, GpuLane::Prefetch).expect("free");
         let mut second = Box::pin(slots.claim(GpuLane::Prefetch, Instant::now()));
@@ -427,13 +687,43 @@ mod tests {
         drop(demand);
         assert!(
             (&mut second).now_or_never().is_none(),
-            "still one held for prefetch"
+            "still one claimed for prefetch"
         );
         drop(first);
         assert_eq!(
             second.now_or_never().unwrap().unwrap().lane(),
             GpuLane::Prefetch
         );
+    }
+
+    /// The A1 rule: the next prefetch tile is written while the one before
+    /// is in flight, and no more than one is written ahead. Catches:
+    /// prefetch held to one slot (the GPU idles while the next tile is
+    /// written), and two prefetch slots claimed and not begun.
+    #[test]
+    fn prefetch_claims_a_second_slot_only_while_its_first_is_in_flight() {
+        let (slots, targets) = two_free();
+        let first = now_claim(&slots, GpuLane::Prefetch).expect("free");
+        let mut second = Box::pin(slots.claim(GpuLane::Prefetch, Instant::now()));
+        assert!(
+            (&mut second).now_or_never().is_none(),
+            "one prefetch slot is claimed and not begun"
+        );
+        let index = first.take_over();
+        let second = second
+            .now_or_never()
+            .expect("served when the first is begun")
+            .unwrap();
+        assert_eq!((second.index(), second.lane()), (1, GpuLane::Prefetch));
+        let mut third = Box::pin(slots.claim(GpuLane::Prefetch, Instant::now()));
+        assert!((&mut third).now_or_never().is_none(), "both slots are held");
+        slots.publish(index, targets[index].clone());
+        assert!(
+            (&mut third).now_or_never().is_none(),
+            "a slot is free, but the second is still claimed and not begun"
+        );
+        second.take_over();
+        assert_eq!(third.now_or_never().unwrap().unwrap().index(), 0);
     }
 
     #[test]
@@ -463,17 +753,17 @@ mod tests {
         slots.close("GPU device lost: test");
         assert_eq!(
             prefetch_waiting.now_or_never().unwrap().unwrap_err(),
-            "GPU device lost: test"
+            closed("GPU device lost: test")
         );
         assert_eq!(
             waiting.now_or_never().unwrap().unwrap_err(),
-            "GPU device lost: test"
+            closed("GPU device lost: test")
         );
         let later = slots
             .claim(GpuLane::Prefetch, Instant::now())
             .now_or_never()
             .unwrap();
-        assert_eq!(later.unwrap_err(), "GPU device lost: test");
+        assert_eq!(later.unwrap_err(), closed("GPU device lost: test"));
         drop(_a);
         assert_eq!(
             slots.states(),
@@ -547,7 +837,7 @@ mod tests {
             .claim(GpuLane::Demand, Instant::now())
             .now_or_never()
             .unwrap();
-        assert_eq!(later.unwrap_err(), "stopped");
+        assert_eq!(later.unwrap_err(), closed("stopped"));
     }
 
     #[test]
@@ -558,13 +848,219 @@ mod tests {
         assert_eq!(slots.states(), vec!["gone"]);
     }
 
+    // ---------------------------------------------------------------------
+    // Whether a demand tile is coming
+    // ---------------------------------------------------------------------
+
+    /// Whether a demand tile is coming now, and whether that changed since
+    /// the receiver was last read.
+    fn coming(rx: &mut watch::Receiver<bool>) -> (bool, bool) {
+        let changed = rx.has_changed().expect("the slots are alive");
+        (*rx.borrow_and_update(), changed)
+    }
+
+    /// Catches: a demand claim that is being written, or was sent and is
+    /// not begun, not counted (the worker would begin a prefetch tile ahead
+    /// of it), and a begun demand tile still counted (the worker would hold
+    /// the prefetch tile behind it for good).
     #[test]
-    fn a_taken_over_prefetch_slot_counts_as_held_for_prefetch() {
+    fn a_demand_tile_is_coming_from_its_claim_until_the_worker_begins_it() {
         let (slots, _) = two_free();
-        let _index = now_claim(&slots, GpuLane::Prefetch).unwrap().take_over();
-        assert_eq!(slots.states(), vec!["prefetch", "free"]);
-        let mut second = Box::pin(slots.claim(GpuLane::Prefetch, Instant::now()));
+        let mut rx = slots.demand_coming();
+        assert_eq!(coming(&mut rx), (false, false));
+        let prefetch = now_claim(&slots, GpuLane::Prefetch).unwrap();
+        assert_eq!(coming(&mut rx), (false, false), "prefetch is not demand");
+        let demand = now_claim(&slots, GpuLane::Demand).unwrap();
+        assert_eq!(coming(&mut rx), (true, true));
+        prefetch.take_over();
+        assert_eq!(coming(&mut rx), (true, false));
+        demand.take_over();
+        assert_eq!(coming(&mut rx), (false, true), "begun: no longer coming");
+    }
+
+    /// Catches: the worker not told when a claimed demand tile never comes.
+    #[test]
+    fn a_demand_claim_dropped_unsent_is_no_longer_coming() {
+        let (slots, _) = two_free();
+        let mut rx = slots.demand_coming();
+        let demand = now_claim(&slots, GpuLane::Demand).unwrap();
+        assert_eq!(coming(&mut rx), (true, true));
+        drop(demand);
+        assert_eq!(coming(&mut rx), (false, true));
+    }
+
+    /// Both slots held by prefetch, one tile in flight and one written:
+    /// a demand caller waiting for a slot is coming, until it leaves.
+    /// Catches: a waiting caller not counted (the written prefetch tile
+    /// would be begun ahead of it), and one that left still counted until a
+    /// slot is next freed (the worker would hold the prefetch tile for a
+    /// caller that is gone).
+    #[test]
+    fn a_demand_caller_waiting_is_coming_until_it_leaves() {
+        let (slots, _) = two_free();
+        let mut rx = slots.demand_coming();
+        now_claim(&slots, GpuLane::Prefetch).unwrap().take_over();
+        let _written = now_claim(&slots, GpuLane::Prefetch).unwrap();
+        assert_eq!(slots.states(), vec!["prefetch begun", "prefetch"]);
+        let mut waiter = Box::pin(slots.claim(GpuLane::Demand, Instant::now()));
+        assert!((&mut waiter).now_or_never().is_none());
+        assert_eq!(coming(&mut rx), (true, true));
+        let mut second = Box::pin(slots.claim(GpuLane::Demand, Instant::now()));
         assert!((&mut second).now_or_never().is_none());
+        drop(waiter);
+        assert_eq!(coming(&mut rx), (true, false), "another still waits");
+        drop(second);
+        assert_eq!(coming(&mut rx), (false, true));
+    }
+
+    /// With every slot a written prefetch tile's (one slot), only the
+    /// worker beginning that tile frees a slot for the waiting demand
+    /// caller, so the tile is not held for it. Catches: the worker and the
+    /// caller waiting for each other.
+    #[test]
+    fn a_demand_caller_waiting_on_written_prefetch_tiles_alone_holds_nothing() {
+        let slots = UploadSlots::new(1);
+        let target = Arc::new(VecTarget::default());
+        slots.publish(0, target.clone());
+        let mut rx = slots.demand_coming();
+        let written = now_claim(&slots, GpuLane::Prefetch).unwrap();
+        let mut waiter = Box::pin(slots.claim(GpuLane::Demand, Instant::now()));
+        assert!((&mut waiter).now_or_never().is_none());
+        assert_eq!(
+            coming(&mut rx),
+            (false, false),
+            "the worker begins the tile"
+        );
+        let index = written.take_over();
+        assert_eq!(
+            coming(&mut rx),
+            (true, true),
+            "its slot comes to the caller"
+        );
+        slots.publish(index, target);
+        let claim = waiter.now_or_never().expect("served").unwrap();
+        assert_eq!(coming(&mut rx), (true, false));
+        drop(claim);
+        assert_eq!(coming(&mut rx), (false, true));
+    }
+
+    /// Catches: a waiter served and then dropped, whose claim is freed by
+    /// its drop, leaving a demand tile coming.
+    #[test]
+    fn a_demand_waiter_served_and_then_dropped_is_no_longer_coming() {
+        let (slots, _) = two_free();
+        let mut rx = slots.demand_coming();
+        let a = now_claim(&slots, GpuLane::Prefetch).unwrap();
+        let b = now_claim(&slots, GpuLane::Demand).unwrap();
+        let mut waiter = Box::pin(slots.claim(GpuLane::Demand, Instant::now()));
+        assert!((&mut waiter).now_or_never().is_none());
+        drop(a); // serves `waiter`, which never polls again
+        b.take_over();
+        assert_eq!(coming(&mut rx), (true, true), "the served claim");
+        drop(waiter);
+        assert_eq!(coming(&mut rx), (false, true));
+        assert_eq!(slots.states(), vec!["free", "demand begun"]);
+    }
+
+    /// Catches: closed slots still saying a demand tile is coming, for a
+    /// claim that can no longer be sent.
+    #[test]
+    fn closing_ends_the_demand_tile_coming() {
+        let (slots, _) = two_free();
+        let mut rx = slots.demand_coming();
+        let _held = now_claim(&slots, GpuLane::Demand).unwrap();
+        let _other = now_claim(&slots, GpuLane::Demand).unwrap();
+        let mut waiter = Box::pin(slots.claim(GpuLane::Demand, Instant::now()));
+        assert!((&mut waiter).now_or_never().is_none());
+        assert_eq!(coming(&mut rx), (true, true));
+        slots.close("stopped");
+        assert_eq!(coming(&mut rx), (false, true));
+    }
+
+    // ---------------------------------------------------------------------
+    // The queue-age valve at the grant
+    // ---------------------------------------------------------------------
+
+    /// Catches: a demand caller past the deadline given the slot (it writes
+    /// 64 MiB for a tile the worker hands back), and its slot lost instead
+    /// of going to the next waiter.
+    #[test]
+    fn a_demand_waiter_past_the_deadline_is_refused_and_the_next_gets_the_slot() {
+        let (slots, targets) = two_free();
+        let clock = TestClock::new();
+        slots.judge_waits(RULE, clock.clone());
+        let a = now_claim(&slots, GpuLane::Demand).unwrap();
+        let _b = now_claim(&slots, GpuLane::Demand).unwrap();
+        let mut late = Box::pin(slots.claim(GpuLane::Demand, clock.now()));
+        assert!((&mut late).now_or_never().is_none());
+        clock.advance(RULE.deadline + Duration::from_millis(1));
+        let mut fresh = Box::pin(slots.claim(GpuLane::Demand, clock.now()));
+        assert!((&mut fresh).now_or_never().is_none());
+        drop(a);
+        assert_eq!(
+            late.now_or_never().unwrap().unwrap_err(),
+            ClaimRefused::WaitedOut {
+                waited: RULE.deadline + Duration::from_millis(1),
+                deadline: RULE.deadline,
+            }
+        );
+        let served = fresh.now_or_never().expect("the next waiter").unwrap();
+        assert_eq!(served.index(), 0);
+        assert!(
+            targets[0].0.lock().unwrap().is_empty(),
+            "nothing was written for the refused caller"
+        );
+    }
+
+    /// Catches: `>=` for `>` (the worker's valve hands back past the
+    /// deadline, not at it).
+    #[test]
+    fn a_demand_waiter_at_the_deadline_gets_its_slot() {
+        let (slots, _) = two_free();
+        let clock = TestClock::new();
+        slots.judge_waits(RULE, clock.clone());
+        let a = now_claim(&slots, GpuLane::Demand).unwrap();
+        let _b = now_claim(&slots, GpuLane::Demand).unwrap();
+        let mut waiter = Box::pin(slots.claim(GpuLane::Demand, clock.now()));
+        assert!((&mut waiter).now_or_never().is_none());
+        clock.advance(RULE.deadline);
+        drop(a);
+        assert_eq!(waiter.now_or_never().unwrap().unwrap().index(), 0);
+    }
+
+    /// Prefetch has no deadline (#421): it waits for the GPU however long.
+    #[test]
+    fn a_prefetch_waiter_past_the_deadline_gets_its_slot() {
+        let (slots, _) = two_free();
+        let clock = TestClock::new();
+        slots.judge_waits(RULE, clock.clone());
+        let a = now_claim(&slots, GpuLane::Demand).unwrap();
+        let _b = now_claim(&slots, GpuLane::Demand).unwrap();
+        let mut waiter = Box::pin(slots.claim(GpuLane::Prefetch, clock.now()));
+        assert!((&mut waiter).now_or_never().is_none());
+        clock.advance(RULE.deadline * 10);
+        drop(a);
+        assert_eq!(waiter.now_or_never().unwrap().unwrap().index(), 0);
+    }
+
+    /// Without the worker's rule no wait is judged.
+    #[test]
+    fn no_wait_is_judged_before_the_worker_gives_its_rule() {
+        let (slots, _) = two_free();
+        let a = now_claim(&slots, GpuLane::Demand).unwrap();
+        let _b = now_claim(&slots, GpuLane::Demand).unwrap();
+        let now = Instant::now();
+        let long_ago = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
+        let mut waiter = Box::pin(slots.claim(GpuLane::Demand, long_ago));
+        assert!((&mut waiter).now_or_never().is_none());
+        drop(a);
+        assert_eq!(waiter.now_or_never().unwrap().unwrap().index(), 0);
+    }
+
+    #[test]
+    fn the_slots_say_how_many_they_are() {
+        assert_eq!(UploadSlots::new(2).count(), 2);
+        assert_eq!(UploadSlots::new(3).count(), 3);
     }
 
     #[test]
@@ -643,13 +1139,32 @@ pub(crate) mod test_slots {
         Worker,
     }
 
+    /// What [`SlottedProcessor`] did, by the tile's width.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Step {
+        Begin(u32),
+        Finish(u32),
+        Abandon(u32),
+    }
+
     /// Depth two, a slot per tile in flight: records how each tile's level
-    /// 0 arrived, publishes a slot again when its tile is finished or
-    /// abandoned, and leaves the payload zeros.
+    /// 0 arrived and each begin, finish and abandon by the tile's width,
+    /// publishes a slot again when its tile is finished or abandoned, and
+    /// leaves the payload zeros.
     pub(crate) struct SlottedProcessor {
         slots: Arc<UploadSlots>,
         targets: [Arc<VecTarget>; 2],
         seen: Arc<Mutex<Vec<Level0>>>,
+        steps: Arc<Mutex<Vec<Step>>>,
+        /// The width of the tile begun on each slot.
+        widths: [u32; 2],
+        /// Each finish reports its tile's width on the first handle, then
+        /// waits for a message on the second (a dropped sender lets every
+        /// finish through).
+        finish_gate: Option<(
+            tokio::sync::mpsc::UnboundedSender<u32>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
         publishing: Publishing,
         abandon_panics: bool,
         /// Publishes targets whose `write` fails.
@@ -688,6 +1203,9 @@ pub(crate) mod test_slots {
                 slots: UploadSlots::new(2),
                 targets: Default::default(),
                 seen: Arc::default(),
+                steps: Arc::default(),
+                widths: [0; 2],
+                finish_gate: None,
                 publishing: Publishing::Works,
                 abandon_panics: false,
                 failing_writes: false,
@@ -745,6 +1263,27 @@ pub(crate) mod test_slots {
             (self, entered_rx, release_tx)
         }
 
+        /// Gated: each finish reports its tile's width as it reaches the
+        /// gate (the receiver), then waits for one message on the sender. A
+        /// tile at the gate is in flight: begun and not finished.
+        pub(crate) fn gate_finishes(
+            mut self,
+        ) -> (
+            Self,
+            std::sync::mpsc::Sender<()>,
+            tokio::sync::mpsc::UnboundedReceiver<u32>,
+        ) {
+            let (open, gate) = std::sync::mpsc::channel();
+            let (finishing, reached) = tokio::sync::mpsc::unbounded_channel();
+            self.finish_gate = Some((finishing, gate));
+            (self, open, reached)
+        }
+
+        /// Each begin, finish and abandon, in order, by the tile's width.
+        pub(crate) fn steps(&self) -> Arc<Mutex<Vec<Step>>> {
+            Arc::clone(&self.steps)
+        }
+
         /// Whether the processor has been dropped (not leaked).
         pub(crate) fn dropped(&self) -> Arc<std::sync::atomic::AtomicBool> {
             Arc::clone(&self.dropped)
@@ -778,7 +1317,7 @@ pub(crate) mod test_slots {
 
         fn begin(
             &mut self,
-            _image: &RgbaImage,
+            image: &RgbaImage,
             _format: DdsFormat,
             _levels: usize,
             _payload_len: usize,
@@ -787,6 +1326,7 @@ pub(crate) mod test_slots {
         ) -> Result<Option<usize>, DdsError> {
             self.pass_gate();
             self.seen.lock().unwrap().push(Level0::Worker);
+            self.steps.lock().unwrap().push(Step::Begin(image.width()));
             Ok(None)
         }
 
@@ -804,13 +1344,15 @@ pub(crate) mod test_slots {
             let index = slot.take_over();
             let matches = *self.targets[index].0.lock().unwrap() == *image.as_raw();
             self.seen.lock().unwrap().push(Level0::Caller { matches });
+            self.widths[index] = image.width();
+            self.steps.lock().unwrap().push(Step::Begin(image.width()));
             Ok(Some(index))
         }
 
         fn finish(
             &mut self,
             tile: Option<usize>,
-            _image: RgbaImage,
+            image: RgbaImage,
             _deadline: Instant,
             _timing: &mut GpuTileTiming,
             _payload: &mut [u8],
@@ -818,6 +1360,11 @@ pub(crate) mod test_slots {
             if let Some(f) = &self.on_finish {
                 f();
             }
+            if let Some((finishing, gate)) = &self.finish_gate {
+                let _ = finishing.send(image.width());
+                let _ = gate.recv();
+            }
+            self.steps.lock().unwrap().push(Step::Finish(image.width()));
             if let Some(index) = tile {
                 self.republish(index);
             }
@@ -827,6 +1374,10 @@ pub(crate) mod test_slots {
         fn abandon(&mut self, tile: Option<usize>) {
             assert!(!self.abandon_panics, "test: abandon panicked");
             if let Some(index) = tile {
+                self.steps
+                    .lock()
+                    .unwrap()
+                    .push(Step::Abandon(self.widths[index]));
                 self.republish(index);
             }
         }

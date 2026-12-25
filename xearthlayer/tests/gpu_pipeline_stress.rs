@@ -184,9 +184,8 @@ mod gpu_stress {
             }
         };
 
-        // Each burst goes on the prefetch lane, whose channel waits when
-        // full, so every tile is the GPU's; the demand lane would hand a
-        // tile to ISPC when its one slot is full. The worker never has two
+        // Each burst goes on the prefetch lane; a send waits for room in
+        // its channel, so every tile is the GPU's. The worker never has two
         // prefetch tiles in flight, so the burst's last tile goes on the
         // demand lane: the worker normally begins it beside a prefetch
         // tile, so the bursts keep using both resource sets (#425); the

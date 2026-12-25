@@ -225,7 +225,9 @@ async fn encode_on_its_gpu<X: BlockingExecutor>(
                 "GPU worker shut down: {reason}"
             ))));
         }
-        SlotOutcome::Refused(_) => {
+        // A slot refused by a failed GPU, or a demand tile that waited past
+        // the deadline for one (nothing written): the CPU's.
+        SlotOutcome::Refused(_) | SlotOutcome::WaitedOut => {
             drop(ticket);
             if cancel.is_cancelled() {
                 return Ok(Err(skipped()));
@@ -677,9 +679,7 @@ mod tests {
     // ------------------------------------------------------------------
 
     use crate::dds::compute::{Outcome, RouteMode, Scheduler, Unit};
-    use crate::dds::gpu_channel::{
-        start_gpu_unit, DemandChannel, GpuLane, GpuWorkerHandle, UnitSpec,
-    };
+    use crate::dds::gpu_channel::{start_gpu_unit, GpuLane, GpuWorkerHandle, UnitSpec};
     use crate::dds::gpu_health::SharedGpuHealth;
     use crate::dds::gpu_upload::test_slots::{Level0, SlottedProcessor};
     use crate::dds::{layout, DdsHeader, TILE_PIXELS};
@@ -712,7 +712,7 @@ mod tests {
         cpu: Duration,
     ) -> (Arc<Scheduler>, GpuWorkerHandle, Arc<Mutex<Vec<Level0>>>) {
         let seen = processor.seen();
-        let spec = UnitSpec::new(0, test_adapter(), DemandChannel::SCHEDULED, 4);
+        let spec = UnitSpec::new(0, test_adapter());
         let (unit, worker) = start_gpu_unit(
             processor,
             spec,

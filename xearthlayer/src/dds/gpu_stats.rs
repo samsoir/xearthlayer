@@ -93,15 +93,10 @@ pub struct GpuSample {
     pub failed: u64,
     /// Images the GPU did not take, handed back for the encoder's fallback
     /// to encode on the CPU (#420): the GPU had failed, its worker was not
-    /// running, the worker handed its queue back, or a request waited past
-    /// the deadline in the queue (`HangRule::waited_out`). Neither tiles
-    /// nor failures.
+    /// running, the worker handed its queue back, or a demand tile waited
+    /// past the deadline (`HangRule::waited_out`), for an upload slot or
+    /// in the queue. Neither tiles nor failures.
     pub fallback: u64,
-    /// Demand tiles the GPU did not take because its one-request channel
-    /// was full (`GPU busy`), handed back at once for the encoder's
-    /// fallback. No failure and no fallback in the sense above: the GPU is
-    /// healthy and simply busy.
-    pub busy: u64,
     /// Demand tiles routed to this GPU that the check before the send moved
     /// to the CPU, because it was by then expected to finish first (#475).
     pub rerouted: u64,
@@ -154,7 +149,6 @@ impl GpuSample {
         self.tiles() == 0
             && self.failed == 0
             && self.fallback == 0
-            && self.busy == 0
             && self.rerouted == 0
             && self.cancelled == 0
             && self.depth_max == 0
@@ -169,7 +163,6 @@ pub struct GpuEncodeStats {
     window: Mutex<StageWindows>,
     failed: AtomicU64,
     fallback: AtomicU64,
-    busy: AtomicU64,
     rerouted: AtomicU64,
     device: std::sync::OnceLock<String>,
     cancelled: AtomicU64,
@@ -227,20 +220,16 @@ impl GpuEncodeStats {
         let _ = self.device.set(device.to_string());
     }
 
-    /// Records one demand tile handed back because the channel was full.
-    pub fn record_busy(&self) {
-        self.busy.fetch_add(1, Ordering::Relaxed);
-    }
-
     /// Records one request whose job was cancelled before its tile started
     /// (#422).
     pub fn record_cancelled(&self) {
         self.cancelled.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Requests in the channel now: buffered, waiting in their send on a
-    /// full channel, and in progress. The channel's own
-    /// `max_capacity() - capacity()` sees only the buffered ones.
+    /// Requests in the channel now: buffered and in progress (and, for a
+    /// request without an upload slot, waiting in its send for room). The
+    /// channel's own `max_capacity() - capacity()` sees only the buffered
+    /// ones.
     ///
     /// It counts callers, not requests: a caller that leaves on a cancel
     /// (#422) stops counting at once, though its request may still be
@@ -267,7 +256,6 @@ impl GpuEncodeStats {
         let depth_max = self.depth_peak.swap(depth_now, Ordering::Relaxed);
         let failed = self.failed.swap(0, Ordering::Relaxed);
         let fallback = self.fallback.swap(0, Ordering::Relaxed);
-        let busy = self.busy.swap(0, Ordering::Relaxed);
         let rerouted = self.rerouted.swap(0, Ordering::Relaxed);
         let cancelled = self.cancelled.swap(0, Ordering::Relaxed);
         let mut w = self.window.lock().ok()?;
@@ -285,7 +273,6 @@ impl GpuEncodeStats {
             overlapped: std::mem::take(&mut w.overlapped),
             failed,
             fallback,
-            busy,
             rerouted,
             cancelled,
             depth_now,
@@ -326,7 +313,6 @@ impl GpuEncodeStats {
             overlapped = s.overlapped,
             failed = s.failed,
             fallback = s.fallback,
-            busy = s.busy,
             rerouted = s.rerouted,
             cancelled = s.cancelled,
             health = if health.is_failed() {
@@ -605,16 +591,6 @@ mod tests {
     }
 
     #[test]
-    fn busy_tiles_are_counted_apart_from_fallbacks_and_make_a_sample_not_idle() {
-        let stats = GpuEncodeStats::default();
-        stats.record_busy();
-        stats.record_busy();
-        let s = stats.take_sample().expect("a busy hand-back is not idle");
-        assert_eq!((s.tiles(), s.failed, s.fallback, s.busy), (0, 0, 0, 2));
-        assert!(stats.take_sample().is_none());
-    }
-
-    #[test]
     fn a_sample_of_failures_only_is_not_idle() {
         let stats = GpuEncodeStats::default();
         stats.record_failed();
@@ -691,7 +667,6 @@ mod tests {
             ("overlapped", "0"),
             ("failed", "0"),
             ("fallback", "0"),
-            ("busy", "0"),
             ("cancelled", "0"),
             ("health", "\"healthy\""),
             ("depth_now", "0"),
@@ -775,14 +750,11 @@ mod tests {
             .iter()
             .find(|e| e.get("message").map(String::as_str) == Some("GPU encode sample"))
             .expect("a sample line");
-        for (field, value) in [
-            ("tiles", "0"),
-            ("fallback", "1"),
-            ("busy", "0"),
-            ("health", "\"failed\""),
-        ] {
+        for (field, value) in [("tiles", "0"), ("fallback", "1"), ("health", "\"failed\"")] {
             assert_eq!(line.get(field).map(String::as_str), Some(value), "{field}");
         }
+        // The full-channel policy is gone, and its count with it.
+        assert!(!line.contains_key("busy"));
     }
 
     #[test]

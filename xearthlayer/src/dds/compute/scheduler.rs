@@ -329,7 +329,7 @@ impl GpuTicket {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dds::gpu_channel::{gpu_lanes, DemandChannel, WorkerQueues};
+    use crate::dds::gpu_channel::{gpu_lanes, WorkerQueues};
     use crate::dds::gpu_health::SharedGpuHealth;
     use crate::system::{GpuAdapter, GpuKind};
 
@@ -340,12 +340,7 @@ mod tests {
     /// A ready unit with `L` and `P`, on channels no worker reads (the
     /// queues are returned to keep them open).
     fn unit(index: usize, latency: u64, period: u64) -> (GpuUnit, WorkerQueues) {
-        let (channels, queues) = gpu_lanes(
-            DemandChannel::SCHEDULED,
-            4,
-            SharedGpuHealth::new(),
-            CancellationToken::new(),
-        );
+        let (channels, queues) = gpu_lanes(4, 4, SharedGpuHealth::new(), CancellationToken::new());
         let unit = GpuUnit {
             index,
             adapter: GpuAdapter {
