@@ -610,6 +610,84 @@ mod tests {
         let _ = run.await;
     }
 
+    /// A tile job of the tile-generation group whose one task holds its
+    /// group permit until released.
+    struct RunningTileJob(Arc<Notify>);
+
+    impl crate::executor::Job for RunningTileJob {
+        fn id(&self) -> crate::executor::JobId {
+            crate::executor::JobId::new("running-tile")
+        }
+        fn name(&self) -> &str {
+            "RunningTileJob"
+        }
+        fn error_policy(&self) -> crate::executor::ErrorPolicy {
+            crate::executor::ErrorPolicy::FailFast
+        }
+        fn priority(&self) -> crate::executor::Priority {
+            crate::executor::Priority::PREFETCH
+        }
+        fn concurrency_group(&self) -> Option<&str> {
+            Some(crate::executor::TILE_GENERATION_GROUP)
+        }
+        fn create_tasks(&self) -> Vec<Box<dyn crate::executor::Task>> {
+            vec![Box::new(RunningTask(Arc::clone(&self.0)))]
+        }
+        fn on_complete(&self, _result: &crate::executor::JobResult) -> crate::executor::JobStatus {
+            crate::executor::JobStatus::Succeeded
+        }
+    }
+
+    /// A tile job held for its group's permit spends no token: the token
+    /// that came due while the group was full admits it the moment the
+    /// permit is free, with no time passing. Catches: a token taken before
+    /// the permit is known, and lost when there is none.
+    #[tokio::test(start_paused = true)]
+    async fn a_tile_job_held_for_its_permit_spends_no_token() {
+        let (_rate_tx, rate_rx) = tokio::sync::watch::channel(Some(1.0));
+        let (executor, submitter) = JobExecutor::new(
+            ExecutorConfig {
+                job_concurrency_limits: crate::executor::JobConcurrencyLimits::empty()
+                    .with_group(crate::executor::TILE_GENERATION_GROUP, 1),
+                ..ExecutorConfig::default()
+            }
+            .with_admission_rate(rate_rx),
+        );
+        let counts = executor.job_counts.clone();
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(executor.run(shutdown.clone()));
+
+        let release = Arc::new(Notify::new());
+        let running = submitter.submit(RunningTileJob(Arc::clone(&release)));
+        settle("the first tile waits for a token", || counts.waiting() == 1).await;
+        tokio::time::advance(std::time::Duration::from_millis(1000)).await;
+        settle("the first token admits it", || counts.admitted_tiles() == 1).await;
+
+        let next = submitter.submit(TileJob(1));
+        settle("the next tile waits", || counts.waiting() == 1).await;
+        // A token comes due while the group's one permit is held: the pass
+        // it wakes holds the tile for the permit.
+        tokio::time::advance(std::time::Duration::from_millis(1000)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(counts.admitted_tiles(), 1, "the group is full");
+
+        release.notify_one();
+        settle("the first tile finishes", || {
+            running.status() == crate::executor::JobStatus::Succeeded
+        })
+        .await;
+        settle("the kept token admits the next at once", || {
+            next.status() == crate::executor::JobStatus::Succeeded
+        })
+        .await;
+        assert_eq!(counts.admitted_tiles(), 2);
+
+        shutdown.cancel();
+        let _ = run.await;
+    }
+
     /// Without a rate every tile job is admitted at once and counted.
     #[tokio::test(start_paused = true)]
     async fn without_a_rate_tiles_are_admitted_and_counted() {

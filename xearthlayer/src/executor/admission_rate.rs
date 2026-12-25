@@ -74,18 +74,22 @@ impl TokenBucket {
         self.rate = rate;
     }
 
-    /// Takes a token at `now` if there is one; always `true` without a rate.
-    pub fn try_take(&mut self, now: Instant) -> bool {
+    /// Admits through `admit` with a token at `now`: `admit` runs only when
+    /// a token is there (always without a rate), and the token is taken only
+    /// when it returns `Some`. One step, so a job held for something else
+    /// (its group's permit) spends no token, and a job held for a token
+    /// takes nothing `admit` would hand out.
+    pub fn take_with<T>(&mut self, now: Instant, admit: impl FnOnce() -> Option<T>) -> Option<T> {
         if self.rate.is_none() {
-            return true;
+            return admit();
         }
         self.refill(now);
-        if self.tokens >= 1.0 - EPSILON {
-            self.tokens = (self.tokens - 1.0).max(0.0);
-            true
-        } else {
-            false
+        if self.tokens < 1.0 - EPSILON {
+            return None;
         }
+        let admitted = admit()?;
+        self.tokens = (self.tokens - 1.0).max(0.0);
+        Some(admitted)
     }
 
     /// How long from `now` until a token is there, at most
@@ -132,11 +136,6 @@ impl AdmissionControl {
         });
     }
 
-    /// The rate set.
-    pub fn rate(&self) -> Option<f64> {
-        *self.rate.borrow()
-    }
-
     /// Tile jobs the lane has admitted since it started.
     pub fn admitted_tiles(&self) -> u64 {
         self.counts.admitted_tiles()
@@ -151,11 +150,16 @@ mod tests {
         Duration::from_millis(n)
     }
 
+    /// Takes a token for a job that needs nothing else.
+    fn take(bucket: &mut TokenBucket, now: Instant) -> bool {
+        bucket.take_with(now, || Some(())).is_some()
+    }
+
     #[test]
     fn an_open_bucket_admits_everything() {
         let t0 = Instant::now();
         let mut bucket = TokenBucket::new(None, t0);
-        assert!((0..1000).all(|_| bucket.try_take(t0)));
+        assert!((0..1000).all(|_| take(&mut bucket, t0)));
         assert_eq!(bucket.wait(t0), None);
     }
 
@@ -165,15 +169,38 @@ mod tests {
     fn a_rate_admits_one_job_a_token() {
         let t0 = Instant::now();
         let mut bucket = TokenBucket::new(Some(2.0), t0);
-        assert!(!bucket.try_take(t0));
+        assert!(!take(&mut bucket, t0));
         assert_eq!(bucket.wait(t0), Some(ms(500)));
-        assert!(!bucket.try_take(t0 + ms(499)));
-        assert!(bucket.try_take(t0 + ms(500)));
-        assert!(!bucket.try_take(t0 + ms(500)));
-        assert!(bucket.try_take(t0 + ms(1000)));
+        assert!(!take(&mut bucket, t0 + ms(499)));
+        assert!(take(&mut bucket, t0 + ms(500)));
+        assert!(!take(&mut bucket, t0 + ms(500)));
+        assert!(take(&mut bucket, t0 + ms(1000)));
         let mut cut = TokenBucket::new(None, t0);
         cut.set_rate(Some(1.0), t0 + ms(5000));
-        assert!(!cut.try_take(t0 + ms(5000)), "no token saved while open");
+        assert!(!take(&mut cut, t0 + ms(5000)), "no token saved while open");
+    }
+
+    /// A token is taken only for what is admitted: no admission is tried
+    /// without a token, and one that fails (a full group) keeps it.
+    /// Catches: a token spent on a job held for its permit, a permit taken
+    /// for a job held for a token.
+    #[test]
+    fn a_token_is_taken_only_for_what_is_admitted() {
+        let t0 = Instant::now();
+        let mut bucket = TokenBucket::new(Some(1.0), t0);
+        let mut asked = false;
+        let admitted = bucket.take_with(t0, || {
+            asked = true;
+            Some(())
+        });
+        assert_eq!(admitted, None);
+        assert!(!asked, "no token: nothing asked");
+        let t1 = t0 + ms(1000);
+        assert_eq!(bucket.take_with(t1, || None::<()>), None);
+        assert!(take(&mut bucket, t1), "the token was kept");
+        assert!(!take(&mut bucket, t1));
+        let mut open = TokenBucket::new(None, t0);
+        assert_eq!(open.take_with(t0, || None::<()>), None, "open: as admitted");
     }
 
     /// Tokens pile up for one second of the rate at most, and a slow rate
@@ -183,9 +210,9 @@ mod tests {
         let t0 = Instant::now();
         let mut fast = TokenBucket::new(Some(4.0), t0);
         let later = t0 + ms(60_000);
-        assert_eq!((0..5).filter(|_| fast.try_take(later)).count(), 4);
+        assert_eq!((0..5).filter(|_| take(&mut fast, later)).count(), 4);
         let mut slow = TokenBucket::new(Some(0.5), t0);
-        assert_eq!((0..3).filter(|_| slow.try_take(later)).count(), 1);
+        assert_eq!((0..3).filter(|_| take(&mut slow, later)).count(), 1);
         assert_eq!(slow.wait(later), Some(ms(2000)));
     }
 
@@ -196,12 +223,12 @@ mod tests {
         let mut bucket = TokenBucket::new(Some(1.0), t0);
         bucket.set_rate(Some(10.0), t0 + ms(500));
         assert!(
-            bucket.try_take(t0 + ms(550)),
+            take(&mut bucket, t0 + ms(550)),
             "0.5 earned at 1/s, 0.5 at 10/s"
         );
         assert_eq!(bucket.rate(), Some(10.0));
         bucket.set_rate(None, t0 + ms(600));
-        assert!(bucket.try_take(t0 + ms(600)));
+        assert!(take(&mut bucket, t0 + ms(600)));
     }
 
     /// A rate that is not a positive number admits everything: a governor
@@ -211,7 +238,7 @@ mod tests {
         let t0 = Instant::now();
         for rate in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             let mut bucket = TokenBucket::new(Some(rate), t0);
-            assert!(bucket.try_take(t0), "{rate}");
+            assert!(take(&mut bucket, t0), "{rate}");
         }
     }
 
@@ -222,7 +249,7 @@ mod tests {
         let t0 = Instant::now();
         for rate in [1e-20, 1e-300, f64::MIN_POSITIVE, 1e-6] {
             let mut bucket = TokenBucket::new(Some(rate), t0);
-            assert!(!bucket.try_take(t0), "{rate}");
+            assert!(!take(&mut bucket, t0), "{rate}");
             assert_eq!(bucket.wait(t0), Some(TokenBucket::MAX_WAIT), "{rate}");
         }
         let bucket = TokenBucket::new(Some(1.0), t0);
@@ -240,7 +267,7 @@ mod tests {
         let _ = rx.borrow_and_update();
         control.set_rate(Some(4.0));
         assert!(!rx.has_changed().unwrap());
-        assert_eq!(control.rate(), Some(4.0));
+        assert_eq!(*rx.borrow(), Some(4.0));
         assert_eq!(control.admitted_tiles(), 0);
     }
 }

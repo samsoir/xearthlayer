@@ -27,12 +27,54 @@ fn rate_limited(job: &dyn Job) -> bool {
     job.concurrency_group() == Some(TILE_GENERATION_GROUP)
 }
 
+/// A job the admission decision lets in, with its group's permit when it
+/// has a group.
+struct Admitted {
+    permit: Option<OwnedSemaphorePermit>,
+}
+
 impl JobExecutor {
-    /// Takes the admission rate's token a tile job needs (#475); any other
-    /// job needs none.
-    pub(crate) fn takes_admission_token(&mut self, submitted: &SubmittedJob) -> bool {
-        !rate_limited(submitted.job.as_ref())
-            || self.admission_bucket.try_take(tokio::time::Instant::now())
+    /// The admission decision (#475), the one statement of it for a new job
+    /// and for a waiting one, the gate aside (the callers hold every job
+    /// while it is paused): a job with no group is admitted; a job with a
+    /// group needs its group's permit; a tile job needs a token from the
+    /// admission rate too. The token is looked at before the permit is
+    /// taken and taken after it, so a job held for a token takes no permit
+    /// and a job held for its permit spends no token. `now` is read once by
+    /// the caller, once per pass over the waiting jobs.
+    fn try_admit(&mut self, job: &dyn Job, now: tokio::time::Instant) -> Option<Admitted> {
+        let Some(group) = job.concurrency_group() else {
+            return Some(Admitted { permit: None });
+        };
+        let limits = &self.config.job_concurrency_limits;
+        let permit = || limits.try_acquire(group);
+        let permit = if rate_limited(job) {
+            self.admission_bucket.take_with(now, permit)
+        } else {
+            permit()
+        };
+        permit.map(|permit| Admitted {
+            permit: Some(permit),
+        })
+    }
+
+    /// Puts a new job in the waiting heap, behind the jobs of its priority
+    /// already there; a later pass of [`Self::start_waiting_jobs`] admits it.
+    fn hold(&mut self, submitted: SubmittedJob) {
+        let sequence = self.waiting_sequence;
+        self.waiting_sequence += 1;
+        debug!(
+            job_id = %submitted.job_id,
+            group = ?submitted.job.concurrency_group(),
+            priority = ?submitted.priority,
+            sequence,
+            waiting_count = self.waiting_for_permit.len(),
+            "Job held for admission"
+        );
+        self.waiting_for_permit.push(WaitingJob {
+            submitted,
+            sequence,
+        });
     }
 
     /// Whether a tile job waits in the heap: for a token, a group permit or
@@ -45,8 +87,8 @@ impl JobExecutor {
 
     /// Whether a new tile job must queue behind the tile jobs already
     /// waiting (#475): under a rate, a token that comes due goes to the
-    /// oldest, not to a job submitted in the same turn. Without a rate the
-    /// submission path is as before.
+    /// oldest, not to a job submitted in the same turn. Without a rate a new
+    /// job is decided at once.
     fn queues_behind_waiting_tiles(&self, submitted: &SubmittedJob) -> bool {
         self.admission_bucket.rate().is_some()
             && rate_limited(submitted.job.as_ref())
@@ -94,7 +136,8 @@ impl JobExecutor {
 
     /// Handles a newly submitted job.
     ///
-    /// Acquires a concurrency permit if needed, or queues the job for later.
+    /// Starts it when [`Self::try_admit`] lets it in, or holds it for a
+    /// later pass.
     pub(crate) async fn handle_job_submission(&mut self, submitted: SubmittedJob) {
         let job_id = submitted.job_id.clone();
         let name = submitted.name.clone();
@@ -117,60 +160,14 @@ impl JobExecutor {
         // start_waiting_jobs admits it once the gate clears. Under a rate a
         // tile job queues there behind the tile jobs already waiting (#475).
         if self.admission_paused() || self.queues_behind_waiting_tiles(&submitted) {
-            let seq = self.waiting_sequence;
-            self.waiting_sequence += 1;
-            self.waiting_for_permit.push(WaitingJob {
-                submitted,
-                sequence: seq,
-            });
+            self.hold(submitted);
             return;
         }
 
-        // Try to acquire concurrency permit (non-blocking to avoid deadlock)
-        let concurrency_permit = if let Some(group) = submitted.job.concurrency_group() {
-            match self.config.job_concurrency_limits.try_acquire(group) {
-                Some(permit) => {
-                    debug!(job_id = %job_id, group = %group, "Acquired concurrency permit");
-                    Some(permit)
-                }
-                None => {
-                    let seq = self.waiting_sequence;
-                    self.waiting_sequence += 1;
-                    debug!(
-                        job_id = %job_id,
-                        group = %group,
-                        priority = ?priority,
-                        sequence = seq,
-                        waiting_count = self.waiting_for_permit.len(),
-                        "No concurrency permit available, queueing job"
-                    );
-                    self.waiting_for_permit.push(WaitingJob {
-                        submitted,
-                        sequence: seq,
-                    });
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-
-        // A tile job needs the admission rate's token too (#475): without
-        // one it waits with the others, and the executor wakes when the
-        // next is due or the rate changes. GC jobs need none.
-        if !self.takes_admission_token(&submitted) {
-            drop(concurrency_permit);
-            let seq = self.waiting_sequence;
-            self.waiting_sequence += 1;
-            self.waiting_for_permit.push(WaitingJob {
-                submitted,
-                sequence: seq,
-            });
-            return;
+        match self.try_admit(submitted.job.as_ref(), tokio::time::Instant::now()) {
+            Some(admitted) => self.start_job_with_permit(submitted, admitted.permit).await,
+            None => self.hold(submitted),
         }
-
-        self.start_job_with_permit(submitted, concurrency_permit)
-            .await;
     }
 
     /// Handles a completed task.
@@ -461,69 +458,39 @@ impl JobExecutor {
         }
     }
 
-    /// Starts jobs that were waiting for concurrency permits.
+    /// Starts the waiting jobs the admission decision lets in.
     ///
-    /// Iterates the priority-ordered heap (highest priority first) and tries
-    /// each job's concurrency group. Jobs whose group is full are set aside
-    /// and re-added after the pass. This ensures:
+    /// Takes the heap in priority order (highest first, oldest first within
+    /// a priority) and puts each job [`Self::try_admit`] holds back after
+    /// the pass, with its place kept. This ensures:
     /// 1. ON_DEMAND jobs are tried before PREFETCH (priority ordering)
-    /// 2. A full group doesn't block jobs in OTHER groups (skip-and-continue)
+    /// 2. A full group, or no token, doesn't block jobs in OTHER groups
+    ///    (skip-and-continue): GC jobs pass waiting tile jobs
+    /// 3. A token that comes due goes to the oldest waiting tile job
     pub(crate) async fn start_waiting_jobs(&mut self) {
         if self.admission_paused() {
             return;
         }
 
-        let mut blocked = Vec::new();
+        let now = tokio::time::Instant::now();
+        let mut held = Vec::new();
 
         while let Some(waiting) = self.waiting_for_permit.pop() {
-            let group_name = waiting.submitted.job.concurrency_group().map(String::from);
-
-            let Some(group) = group_name else {
-                // No concurrency group — start immediately
-                self.start_job_with_permit(waiting.submitted, None).await;
-                continue;
-            };
-
-            // Out of tokens, a tile job is set aside before its group permit
-            // is taken, so a pass with none acquires and drops no permit.
-            if rate_limited(waiting.submitted.job.as_ref())
-                && self
-                    .admission_bucket
-                    .wait(tokio::time::Instant::now())
-                    .is_some()
-            {
-                blocked.push(waiting);
-                continue;
-            }
-
-            match self.config.job_concurrency_limits.try_acquire(&group) {
-                Some(permit) => {
-                    if !self.takes_admission_token(&waiting.submitted) {
-                        drop(permit);
-                        blocked.push(waiting);
-                        continue;
-                    }
-                    let job_id = waiting.submitted.job_id.clone();
+            match self.try_admit(waiting.submitted.job.as_ref(), now) {
+                Some(admitted) => {
                     debug!(
-                        job_id = %job_id,
-                        group = %group,
-                        remaining_waiting = self.waiting_for_permit.len() + blocked.len(),
-                        "Starting waiting job (acquired permit)"
+                        job_id = %waiting.submitted.job_id,
+                        remaining_waiting = self.waiting_for_permit.len() + held.len(),
+                        "Starting waiting job"
                     );
-                    self.start_job_with_permit(waiting.submitted, Some(permit))
+                    self.start_job_with_permit(waiting.submitted, admitted.permit)
                         .await;
                 }
-                None => {
-                    // Group is full — set aside and try the next job
-                    blocked.push(waiting);
-                }
+                None => held.push(waiting),
             }
         }
 
-        // Re-add blocked jobs back to the heap
-        for waiting in blocked {
-            self.waiting_for_permit.push(waiting);
-        }
+        self.waiting_for_permit.extend(held);
     }
 
     /// Starts a job with an optional concurrency permit.
