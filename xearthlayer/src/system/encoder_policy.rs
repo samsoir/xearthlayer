@@ -7,11 +7,13 @@
 //! renderer, and no Apple-native BCn encoder to make the contention worth
 //! it. A single-GPU PC is the same case with a different driver.
 //!
-//! [`EncoderPolicy`] is the one place that rule lives. It is pure: it takes a
-//! [`HardwareProfile`] built from the adapters wgpu already enumerated, so
-//! applying it never costs a second enumeration (which can take ~30 s), and
-//! it is injected rather than `#[cfg]`-gated, so every platform's behaviour
-//! is tested on every platform.
+//! [`EncoderPolicy`] is the one place that rule lives: it plans the GPUs
+//! `gpu` and `auto` encode on, and warns on each that is, or may be, the
+//! GPU X-Plane renders with. It is pure: it takes a [`HardwareProfile`]
+//! built from the adapters wgpu already enumerated, so applying it never
+//! costs a second enumeration (which can take ~30 s), and it is injected
+//! rather than `#[cfg]`-gated, so every platform's behaviour is tested on
+//! every platform.
 
 use std::fmt;
 
@@ -90,54 +92,48 @@ impl HardwareProfile {
     pub fn new(adapters: Vec<GpuAdapter>) -> Self {
         Self { adapters }
     }
-
-    /// The host has exactly one GPU, so X-Plane renders on it and any GPU
-    /// encoding competes with the simulator for its execution units and
-    /// memory bandwidth. True for every Apple Silicon Mac (one unified GPU,
-    /// which Metal reports as integrated) and for a PC with a lone
-    /// integrated or lone discrete GPU. A software rasteriser or a virtual
-    /// adapter is not a render GPU, so it does not count.
-    pub fn shares_render_gpu(&self) -> bool {
-        matches!(
-            self.adapters.as_slice(),
-            [only] if matches!(only.kind, GpuKind::Integrated | GpuKind::Discrete)
-        )
-    }
-
-    /// The GPUs the setup wizard may offer for encoding. None when the one
-    /// GPU is shared with the sim; otherwise all of them, because with two
-    /// or more there is no telling from here which one X-Plane renders on,
-    /// and the wizard says so.
-    pub fn encoding_candidates(&self) -> &[GpuAdapter] {
-        if self.adapters.len() < 2 {
-            &[]
-        } else {
-            &self.adapters
-        }
-    }
 }
 
-/// The policy's answer: the backend to use and, when honouring a choice
-/// that will contend with the sim, a warning for the log and dashboard.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EncoderDecision {
-    pub backend: CompressorKind,
-    pub warning: Option<String>,
+/// How #203's warning on a GPU that is, or may be, X-Plane's is worded:
+/// the remedy that fits the mode, and whether it carries
+/// [`XPLANE_GPU_HINT`].
+#[derive(Debug, Clone, Copy)]
+struct SharedGpuWording {
+    /// `auto`, which encodes on X-Plane's GPU only when `gpu.devices`
+    /// names it; else `gpu`, the comparison mode.
+    auto: bool,
+    /// The plan carries the hint on no other line, so this warning, on a
+    /// GPU that only may be X-Plane's, does.
+    hint: bool,
 }
 
 /// #203's warning for encoding on `gpu`, the GPU X-Plane renders with
 /// (`known`), or one that may be (#487: several discrete GPUs and no
-/// `gpu.xplane_device`), worded as the guess it is.
-fn shared_gpu_warning(gpu: &GpuAdapter, known: bool) -> String {
+/// `gpu.xplane_device`), worded as the guess it is, with the remedy for the
+/// mode: under `auto`, to take the GPU out of `gpu.devices`; under `gpu`,
+/// ISPC or prewarming only. A GPU that may be X-Plane's also says how to
+/// tell XEarthLayer which GPU is ([`XPLANE_GPU_HINT`]) when no other line
+/// of the plan does.
+fn shared_gpu_warning(gpu: &GpuAdapter, known: bool, wording: SharedGpuWording) -> String {
     let whose = if known {
         "the GPU X-Plane renders with: encoding will compete with the simulator for it"
     } else {
         "which may be the GPU X-Plane renders with: if it is, encoding will compete \
          with the simulator for it"
     };
+    let remedy = if wording.auto {
+        "Take it out of gpu.devices to leave it to X-Plane"
+    } else {
+        "Set texture.compressor = ispc to encode on the CPU, or keep gpu only for \
+         prewarming while X-Plane is closed"
+    };
+    let end = if !known && wording.hint {
+        format!("; {XPLANE_GPU_HINT}")
+    } else {
+        ".".to_string()
+    };
     format!(
-        "GPU encoding is on {} ({}), {whose}. Set texture.compressor = ispc to \
-         encode on the CPU, or keep gpu only for prewarming while X-Plane is closed.",
+        "GPU encoding is on {} ({}), {whose}. {remedy}{end}",
         gpu.name,
         gpu.kind.display().to_lowercase()
     )
@@ -310,14 +306,30 @@ fn resolution_warnings(
         .collect()
 }
 
-/// `found`, each with #203's warning when it is, or may be, X-Plane's.
-fn planned(adapters: &[GpuAdapter], xplane: &XplaneGpu, found: &[usize]) -> Vec<PlannedGpu> {
+/// `found`, each with #203's warning when it is, or may be, X-Plane's,
+/// worded for `kind` (`gpu` or `auto`); `warnings` are the plan's other
+/// lines, so [`XPLANE_GPU_HINT`] is given once.
+fn planned(
+    adapters: &[GpuAdapter],
+    xplane: &XplaneGpu,
+    found: &[usize],
+    kind: CompressorKind,
+    warnings: &[String],
+) -> Vec<PlannedGpu> {
+    let wording = SharedGpuWording {
+        auto: kind == CompressorKind::Auto,
+        hint: !warnings.iter().any(|w| w.contains(XPLANE_GPU_HINT)),
+    };
     found
         .iter()
         .map(|&index| PlannedGpu {
             index,
             warning: xplane.may_be(index).then(|| {
-                shared_gpu_warning(&adapters[index], matches!(xplane, XplaneGpu::Known { .. }))
+                shared_gpu_warning(
+                    &adapters[index],
+                    matches!(xplane, XplaneGpu::Known { .. }),
+                    wording,
+                )
             }),
         })
         .collect()
@@ -345,11 +357,9 @@ pub fn plan_gpus(
         .map_err(|e| e.to_string())
 }
 
-/// Selects an encoder backend from the host profile and the user's
-/// explicit preference, if any.
+/// Plans what an encoder backend encodes on, from the host profile and
+/// the `[gpu]` settings.
 pub trait EncoderPolicy: Send + Sync {
-    fn select(&self, hw: &HardwareProfile, user_pref: Option<CompressorKind>) -> EncoderDecision;
-
     /// The GPUs `kind` encodes on (#475, #487), from `hw`, the GPU X-Plane
     /// renders with (`gpu.xplane_device`) and `gpu.devices`; `apple` when
     /// the host is a Mac, where the `[gpu]` settings are not read.
@@ -368,30 +378,14 @@ pub trait EncoderPolicy: Send + Sync {
     ) -> Result<UnitPlan, GpuSelectError>;
 }
 
-/// The shipped rules: honour an explicit preference, warn when it is `gpu`
-/// on a shared-GPU host, and choose ISPC when there is no preference. GPU
-/// is never auto-selected.
+/// The shipped rules: the CPU encoders plan no GPU; `gpu` and `auto` leave
+/// X-Plane's GPU alone unless `gpu.devices` names it, and warn on each GPU
+/// encoded on that is, or may be, X-Plane's. `auto` is never the default:
+/// ISPC is, chosen where the compressor is read.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DefaultEncoderPolicy;
 
 impl EncoderPolicy for DefaultEncoderPolicy {
-    fn select(&self, hw: &HardwareProfile, user_pref: Option<CompressorKind>) -> EncoderDecision {
-        match user_pref {
-            Some(CompressorKind::Gpu) if hw.shares_render_gpu() => EncoderDecision {
-                backend: CompressorKind::Gpu,
-                warning: Some(shared_gpu_warning(&hw.adapters[0], true)),
-            },
-            Some(backend) => EncoderDecision {
-                backend,
-                warning: None,
-            },
-            None => EncoderDecision {
-                backend: CompressorKind::Ispc,
-                warning: None,
-            },
-        }
-    }
-
     fn plan_units(
         &self,
         hw: &HardwareProfile,
@@ -436,7 +430,7 @@ impl EncoderPolicy for DefaultEncoderPolicy {
                     "texture.compressor = auto has no GPU to encode on: encoding on the CPU"
                         .to_string()
                 });
-                let gpus = planned(adapters, &xplane, &resolution.found);
+                let gpus = planned(adapters, &xplane, &resolution.found, kind, &warnings);
                 Ok(UnitPlan {
                     xplane,
                     gpus,
@@ -455,7 +449,7 @@ impl EncoderPolicy for DefaultEncoderPolicy {
                     index,
                     assumed: true,
                 };
-                let gpus = planned(adapters, &xplane, &[index]);
+                let gpus = planned(adapters, &xplane, &[index], kind, &[]);
                 Ok(UnitPlan {
                     xplane,
                     gpus,
@@ -486,7 +480,7 @@ impl EncoderPolicy for DefaultEncoderPolicy {
                     &resolution.skipped,
                     fallback,
                 );
-                let gpus = planned(adapters, &xplane, &found);
+                let gpus = planned(adapters, &xplane, &found, kind, &warnings);
                 Ok(UnitPlan {
                     xplane,
                     gpus,
@@ -546,75 +540,6 @@ mod tests {
         assert_eq!(CompressorKind::parse("auto"), Some(CompressorKind::Auto));
         assert_eq!(CompressorKind::parse("cuda"), None);
         assert_eq!(CompressorKind::parse(""), None);
-    }
-
-    #[test]
-    fn a_lone_gpu_is_shared_with_the_sim_whatever_its_kind() {
-        assert!(apple_silicon().shares_render_gpu());
-        assert!(lone_discrete().shares_render_gpu());
-        assert!(!igpu_and_dgpu().shares_render_gpu());
-        assert!(!HardwareProfile::default().shares_render_gpu());
-    }
-
-    #[test]
-    fn a_lone_software_or_virtual_adapter_is_not_a_render_gpu() {
-        let llvmpipe = HardwareProfile::new(vec![adapter("llvmpipe (LLVM 17)", GpuKind::Cpu)]);
-        assert!(!llvmpipe.shares_render_gpu());
-        let virtio = HardwareProfile::new(vec![adapter("virtio-gpu", GpuKind::Virtual)]);
-        assert!(!virtio.shares_render_gpu());
-    }
-
-    #[test]
-    fn the_wizard_is_offered_gpus_only_when_there_are_at_least_two() {
-        assert!(apple_silicon().encoding_candidates().is_empty());
-        assert!(lone_discrete().encoding_candidates().is_empty());
-        assert!(HardwareProfile::default().encoding_candidates().is_empty());
-        assert_eq!(igpu_and_dgpu().encoding_candidates().len(), 2);
-    }
-
-    #[test]
-    fn no_preference_selects_ispc_and_never_gpu() {
-        for hw in [
-            apple_silicon(),
-            lone_discrete(),
-            igpu_and_dgpu(),
-            HardwareProfile::default(),
-        ] {
-            let decision = DefaultEncoderPolicy.select(&hw, None);
-            assert_eq!(decision.backend, CompressorKind::Ispc, "{hw:?}");
-            assert_eq!(decision.warning, None, "{hw:?}");
-        }
-    }
-
-    #[test]
-    fn gpu_on_a_shared_gpu_host_is_honoured_with_a_warning_naming_the_gpu() {
-        let decision = DefaultEncoderPolicy.select(&apple_silicon(), Some(CompressorKind::Gpu));
-        assert_eq!(
-            decision.backend,
-            CompressorKind::Gpu,
-            "the choice is honoured"
-        );
-        let warning = decision.warning.expect("a shared GPU warns");
-        assert!(warning.contains("Apple M2 Max"), "names the GPU: {warning}");
-        assert!(
-            warning.contains("texture.compressor = ispc"),
-            "says how to fix it: {warning}"
-        );
-
-        let decision = DefaultEncoderPolicy.select(&lone_discrete(), Some(CompressorKind::Gpu));
-        assert!(decision.warning.is_some(), "a lone discrete GPU warns too");
-    }
-
-    #[test]
-    fn gpu_with_a_second_gpu_present_is_honoured_silently() {
-        let decision = DefaultEncoderPolicy.select(&igpu_and_dgpu(), Some(CompressorKind::Gpu));
-        assert_eq!(
-            decision,
-            EncoderDecision {
-                backend: CompressorKind::Gpu,
-                warning: None,
-            }
-        );
     }
 
     fn plan(
@@ -837,11 +762,67 @@ mod tests {
                     .to_string()
             ]
         );
-        let selected = DefaultEncoderPolicy
-            .select(&lone_discrete(), Some(CompressorKind::Gpu))
-            .warning
-            .unwrap();
-        assert_eq!(Some(selected.as_str()), lone.gpus[0].warning.as_deref());
+    }
+
+    /// Two discrete GPUs, no `xplane_device` and `devices = RTX 4090`: the
+    /// GPU named may be X-Plane's. Under either mode its warning says how to
+    /// tell XEarthLayer which GPU renders X-Plane (`config gpu`), the one
+    /// line of the plan that does; under `auto` its advice is to take the
+    /// GPU out of `gpu.devices`, never to keep `gpu` for prewarming, which
+    /// is advice about the `gpu` mode.
+    #[test]
+    fn a_gpu_that_may_be_x_planes_says_how_to_tell_and_advises_for_its_mode() {
+        let hw = HardwareProfile::new(vec![
+            adapter("NVIDIA GeForce RTX 5090", GpuKind::Discrete),
+            adapter("NVIDIA GeForce RTX 4090", GpuKind::Discrete),
+        ]);
+        let devices = crate::system::parse_gpu_devices("RTX 4090").unwrap();
+        let warning = |kind| {
+            let plan = DefaultEncoderPolicy
+                .plan_units(&hw, kind, "", &devices, false)
+                .unwrap();
+            assert_eq!(indices(&plan), vec![1], "{kind}");
+            let all = plan.all_warnings();
+            assert_eq!(
+                all.iter().filter(|w| w.contains(XPLANE_GPU_HINT)).count(),
+                1,
+                "{kind}: the hint once: {all:?}"
+            );
+            plan.gpus[0].warning.clone().expect("may be X-Plane's")
+        };
+        assert_eq!(
+            warning(CompressorKind::Auto),
+            format!(
+                "GPU encoding is on NVIDIA GeForce RTX 4090 (discrete), which may be the GPU \
+                 X-Plane renders with: if it is, encoding will compete with the simulator for \
+                 it. Take it out of gpu.devices to leave it to X-Plane; {XPLANE_GPU_HINT}"
+            )
+        );
+        assert_eq!(
+            warning(CompressorKind::Gpu),
+            format!(
+                "GPU encoding is on NVIDIA GeForce RTX 4090 (discrete), which may be the GPU \
+                 X-Plane renders with: if it is, encoding will compete with the simulator for \
+                 it. Set texture.compressor = ispc to encode on the CPU, or keep gpu only for \
+                 prewarming while X-Plane is closed; {XPLANE_GPU_HINT}"
+            )
+        );
+    }
+
+    /// Under `auto` X-Plane's GPU is encoded on only when `gpu.devices`
+    /// names it: the advice is to take it out, not to keep `gpu` for
+    /// prewarming.
+    #[test]
+    fn auto_on_x_planes_named_gpu_advises_taking_it_out_of_gpu_devices() {
+        let plan = auto(&igpu_and_dgpu(), "", "RTX 4070", false);
+        assert_eq!(
+            plan.gpus[0].warning.as_deref(),
+            Some(
+                "GPU encoding is on NVIDIA GeForce RTX 4070 (discrete), the GPU X-Plane \
+                 renders with: encoding will compete with the simulator for it. Take it out \
+                 of gpu.devices to leave it to X-Plane."
+            )
+        );
     }
 
     /// An integrated GPU beside several discrete ones is what `gpu` encodes
@@ -1053,17 +1034,6 @@ mod tests {
             error.contains("Tesla") && error.contains("AMD Radeon 780M"),
             "{error}"
         );
-    }
-
-    #[test]
-    fn cpu_backends_are_honoured_silently_everywhere() {
-        for kind in [CompressorKind::Ispc, CompressorKind::Software] {
-            for hw in [apple_silicon(), lone_discrete(), igpu_and_dgpu()] {
-                let decision = DefaultEncoderPolicy.select(&hw, Some(kind));
-                assert_eq!(decision.backend, kind);
-                assert_eq!(decision.warning, None);
-            }
-        }
     }
 
     /// `xplane_device` that matches several GPUs (a keyword, a part of two

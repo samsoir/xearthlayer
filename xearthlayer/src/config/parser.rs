@@ -475,10 +475,15 @@ fn checked(key: ConfigKey, value: &str) -> Result<String, ConfigFileError> {
 /// the new one unless the file sets it, renamed as `MovedKey::renamed` says
 /// (`integrated` arrives as `auto`). An empty old value moves
 /// nothing (an empty list is no `gpu.devices`; 0.5.1 took it to match the
-/// first adapter, which no file writes on purpose), and on a Mac a move into
-/// the `[gpu]` section is dropped with the section.
+/// first adapter, which no file writes on purpose), a value that cannot
+/// move as one entry (a GPU name holding a comma) is dropped, the new key
+/// keeping its default, and on a Mac a move into the `[gpu]` section is
+/// dropped with the section.
 fn apply_moves(ini: &Ini, config: &mut ConfigFile, apple: bool) -> Result<(), ConfigFileError> {
     for moved in moved_values(ini, apple) {
+        let Some(becomes) = &moved.becomes else {
+            continue;
+        };
         let (section, key) = moved
             .from
             .split_once('.')
@@ -493,7 +498,7 @@ fn apply_moves(ini: &Ini, config: &mut ConfigFile, apple: bool) -> Result<(), Co
             .to
             .parse()
             .map_err(|e: ConfigKeyError| invalid(e.to_string()))?;
-        to.set_on(config, &moved.becomes, apple)
+        to.set_on(config, becomes, apple)
             .map_err(|e| invalid(e.to_string()))?;
     }
     Ok(())

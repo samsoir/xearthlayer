@@ -221,9 +221,8 @@ impl fmt::Display for GpuAdapter {
     }
 }
 
-/// The adapter the encoder selected, with every adapter the host offered,
-/// so an [`EncoderPolicy`](super::EncoderPolicy) can judge the choice
-/// without enumerating again (#203).
+/// The adapter the encoder selected, with every adapter the host offered
+/// (#203).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuSelection {
     pub adapter: GpuAdapter,
@@ -326,9 +325,9 @@ fn implicit_layers_setting(current: Option<&std::ffi::OsStr>) -> Option<&'static
 
 /// Enumerate all GPU adapters as live `wgpu::Adapter` handles.
 ///
-/// Most callers should prefer [`enumerate`] which returns metadata-only
-/// `GpuAdapter` records. Use this when you need the live adapter to
-/// call `request_device` on (e.g., the DDS GPU compressor).
+/// Most callers take the adapters from a [`GpuInventory`], which the
+/// `gpu-detect` preflight check detects once through this, described and
+/// openable. Use this when you need the live adapters themselves.
 ///
 /// **This is blocking and slow** (see module docs). Returns an empty
 /// vector if no adapters are visible.
@@ -352,11 +351,6 @@ pub fn enumerate_raw() -> Vec<wgpu::Adapter> {
     // A panic mid-enumeration leaves the instance as valid as before.
     let instance = INSTANCE.lock().unwrap_or_else(PoisonError::into_inner);
     pollster::block_on(instance.enumerate_adapters(PROBE_BACKENDS))
-}
-
-/// Enumerate all GPU adapters as metadata-only [`GpuAdapter`] records.
-pub fn enumerate() -> Vec<GpuAdapter> {
-    enumerate_raw().iter().map(GpuAdapter::from_wgpu).collect()
 }
 
 /// The GPU adapters this host offers, enumerated once (#475): each one
@@ -508,17 +502,6 @@ fn list_adapters(adapters: &[GpuAdapter]) -> String {
         .join("\n")
 }
 
-/// The index of the adapter `selector` names by [`find_adapter`]'s rule,
-/// which 0.5.1's `texture.gpu_device` used (#487): the first of a kind for
-/// `integrated` and `discrete`, else the adapter named exactly, else the
-/// first whose name contains it. Production selects through
-/// [`matching_adapters`], [`xplane_gpu`] and [`resolve_gpus`]; this is
-/// 0.5.1's rule, kept for the migration tests that check a 0.5.1 file still
-/// selects the GPU it selected then.
-pub fn select_adapter(adapters: &[GpuAdapter], selector: &str) -> Option<usize> {
-    select_index(adapters, selector)
-}
-
 /// The prefix of a selector that names an adapter by its PCI address (#487).
 pub const PCI_SELECTOR_PREFIX: &str = "pci:";
 
@@ -592,7 +575,7 @@ pub fn check_gpu_selector(selector: &str) -> Result<(), String> {
 ///   an `RTX 4070 Ti`.
 ///
 /// X-Plane's GPU is all of them ([`xplane_gpu`]); a `gpu.devices` entry and
-/// 0.5.1's rule ([`select_adapter`]) take the first.
+/// 0.5.1's `texture.gpu_device` took the first.
 pub fn matching_adapters(adapters: &[GpuAdapter], selector: &str) -> Vec<usize> {
     let selector = selector.trim();
     if selector.is_empty() {
@@ -1559,15 +1542,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn select_adapter_is_find_adapters_rule() {
-        let host = igpu_and_dgpu();
-        assert_eq!(select_adapter(&host, "discrete"), Some(1));
-        assert_eq!(select_adapter(&host, "integrated"), Some(0));
-        assert_eq!(select_adapter(&host, "rtx"), Some(1));
-        assert_eq!(select_adapter(&host, "Tesla"), None);
-    }
-
     fn at(name: &str, kind: GpuKind, pci_bus: &str) -> GpuAdapter {
         GpuAdapter {
             pci_bus: pci_bus.to_string(),
@@ -2194,7 +2168,6 @@ mod tests {
                 matching_adapters(&twins, selector).is_empty(),
                 "{selector:?}"
             );
-            assert_eq!(select_adapter(&twins, selector), None, "{selector:?}");
         }
     }
 }

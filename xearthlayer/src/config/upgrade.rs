@@ -305,6 +305,10 @@ pub struct MovedKey {
     /// Old values (matched ignoring case) that arrive as another, each a
     /// value `to` accepts.
     pub renamed: &'static [(&'static str, &'static str)],
+    /// `from` held one entry of what `to` lists, separated by commas: a
+    /// value holding a comma (a GPU name such as llvmpipe's) would arrive
+    /// as several entries, so it is dropped and `to` keeps its default.
+    pub into_list: bool,
 }
 
 /// Settings that moved.
@@ -321,6 +325,11 @@ pub const MOVED_KEYS: &[MovedKey] = &[
         from: "texture.gpu_device",
         to: "gpu.devices",
         renamed: &[("integrated", "auto")],
+        // 0.5.1's `gpu_device` was one selector; `gpu.devices` is a list.
+        // Without the adapters (the configuration is read before any
+        // enumeration) a name with a comma cannot be rewritten as one
+        // entry, its `pci:` address being unknown here.
+        into_list: true,
     },
 ];
 
@@ -331,17 +340,28 @@ pub struct MovedValue {
     pub to: &'static str,
     /// The value the file holds.
     pub value: String,
-    /// The value it arrives as: `value`, or its rename.
-    pub becomes: String,
+    /// The value it arrives as: `value`, or its rename. `None` when it
+    /// cannot move ([`MovedKey::into_list`]): it is dropped, and `to` keeps
+    /// its default.
+    pub becomes: Option<String>,
 }
 
 impl MovedValue {
     /// One line for the user: what their file said and what it now says.
     pub fn describe(&self) -> String {
-        format!(
-            "{} = {} is now {} = {}",
-            self.from, self.value, self.to, self.becomes
-        )
+        match &self.becomes {
+            Some(becomes) => format!(
+                "{} = {} is now {} = {becomes}",
+                self.from, self.value, self.to
+            ),
+            None => format!(
+                "{from} = {value} is dropped: {to} separates its entries with commas, so the \
+                 value cannot move as one; {to} keeps its default",
+                from = self.from,
+                value = self.value,
+                to = self.to
+            ),
+        }
     }
 }
 
@@ -353,8 +373,9 @@ fn ini_value<'a>(ini: &'a Ini, key: &str) -> Option<&'a str> {
 
 /// The moves `ini` holds on a Mac (`apple`) or another platform: a
 /// non-empty old value whose new key the file does not set and the
-/// platform reads. The one statement of the rule: the parser applies these
-/// and `config upgrade` reports them.
+/// platform reads; one that cannot move as one entry of a list
+/// ([`MovedKey::into_list`]) is reported dropped. The one statement of the
+/// rule: the parser applies these and `config upgrade` reports them.
 pub(super) fn moved_values(ini: &Ini, apple: bool) -> Vec<MovedValue> {
     MOVED_KEYS
         .iter()
@@ -366,11 +387,13 @@ pub(super) fn moved_values(ini: &Ini, apple: bool) -> Vec<MovedValue> {
                     from: moved.from,
                     to: moved.to,
                     value: value.to_string(),
-                    becomes: moved
-                        .renamed
-                        .iter()
-                        .find(|(old, _)| old.eq_ignore_ascii_case(value))
-                        .map_or_else(|| value.to_string(), |(_, new)| (*new).to_string()),
+                    becomes: (!(moved.into_list && value.contains(','))).then(|| {
+                        moved
+                            .renamed
+                            .iter()
+                            .find(|(old, _)| old.eq_ignore_ascii_case(value))
+                            .map_or_else(|| value.to_string(), |(_, new)| (*new).to_string())
+                    }),
                 },
             )
         })
@@ -1363,7 +1386,7 @@ disk_io_concurrent = 64
             from: "texture.gpu_device",
             to: "gpu.devices",
             value: "Integrated".to_string(),
-            becomes: "auto".to_string(),
+            becomes: Some("auto".to_string()),
         };
         assert_eq!(
             analyze_config_on(&path, false).unwrap().moved_values,
@@ -1404,7 +1427,7 @@ disk_io_concurrent = 64
             from: "texture.gpu_device",
             to: "gpu.devices",
             value: "discrete".to_string(),
-            becomes: "discrete".to_string(),
+            becomes: Some("discrete".to_string()),
         };
         let analysis = analyze_config_on(&path, false).unwrap();
         assert!(analysis
@@ -1432,6 +1455,46 @@ disk_io_concurrent = 64
             !analyze_config_on(&path, false).unwrap().needs_upgrade,
             "upgraded once"
         );
+    }
+
+    /// A 0.5.1 `gpu_device` naming a GPU whose name holds a comma
+    /// (llvmpipe's) is one selector, and `gpu.devices` would read it as two
+    /// entries matching nothing, which stops a `gpu` run. It cannot move as
+    /// one entry, so it is dropped: the file still loads, `gpu.devices`
+    /// keeps its default, and `config upgrade` says so.
+    #[test]
+    fn a_gpu_device_holding_a_comma_is_dropped_not_split() {
+        let dir = TempDir::new().unwrap();
+        let name = "llvmpipe (LLVM 15.0.7, 256 bits)";
+        let path = file_0_5_1(&dir, &format!("gpu_device = {name}\n"));
+        assert_eq!(
+            ConfigFile::load_from_on(&path, false).unwrap().gpu.devices,
+            "auto",
+            "read so before the upgrade"
+        );
+        let moved = MovedValue {
+            from: "texture.gpu_device",
+            to: "gpu.devices",
+            value: name.to_string(),
+            becomes: None,
+        };
+        let analysis = analyze_config_on(&path, false).unwrap();
+        assert_eq!(analysis.moved_values, vec![moved.clone()]);
+        assert_eq!(
+            moved.describe(),
+            format!(
+                "texture.gpu_device = {name} is dropped: gpu.devices separates its entries \
+                 with commas, so the value cannot move as one; gpu.devices keeps its default"
+            )
+        );
+        let result = upgrade_config_on(&path, false, false).unwrap();
+        assert_eq!(result.moved_values, vec![moved]);
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            written.contains("devices = auto\n") && !written.contains("llvmpipe"),
+            "{written}"
+        );
+        assert!(!analyze_config_on(&path, false).unwrap().needs_upgrade);
     }
 
     #[test]
@@ -1481,8 +1544,8 @@ disk_io_concurrent = 64
     #[test]
     fn a_0_5_1_gpu_file_selects_the_same_gpu() {
         use crate::system::{
-            parse_gpu_devices, select_adapter, CompressorKind, DefaultEncoderPolicy, EncoderPolicy,
-            GpuAdapter, GpuKind, HardwareProfile,
+            matching_adapters, parse_gpu_devices, CompressorKind, DefaultEncoderPolicy,
+            EncoderPolicy, GpuAdapter, GpuKind, HardwareProfile,
         };
         let gpu = |name: &str, kind| GpuAdapter {
             name: name.to_string(),
@@ -1504,7 +1567,8 @@ disk_io_concurrent = 64
         let dir = TempDir::new().unwrap();
         for hw in &hosts {
             for value in ["integrated", "discrete", "NVIDIA", "Radeon"] {
-                let Some(chosen) = select_adapter(&hw.adapters, value) else {
+                // 0.5.1's rule: the first adapter the selector matches.
+                let Some(&chosen) = matching_adapters(&hw.adapters, value).first() else {
                     continue;
                 };
                 let path = file_0_5_1(&dir, &format!("gpu_device = {value}\n"));

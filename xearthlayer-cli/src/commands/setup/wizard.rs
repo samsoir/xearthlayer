@@ -26,8 +26,7 @@ use xearthlayer::config::{
 };
 use xearthlayer::provider::catalog::{find as find_provider, PROVIDERS};
 use xearthlayer::system::{
-    DefaultEncoderPolicy, EncoderPolicy, GpuInventory, GpuKind, SystemInfo, MIN_DISK_CACHE_BYTES,
-    MIN_MEMORY_CACHE_BYTES,
+    GpuInventory, GpuKind, SystemInfo, MIN_DISK_CACHE_BYTES, MIN_MEMORY_CACHE_BYTES,
 };
 
 use crate::commands::gpu_choice::{ask_gpus, gpu_question, ispc_choice, EncodingChoice};
@@ -886,7 +885,7 @@ fn prompt_memory_cache_size(
 /// encode on (#487). With two real GPUs or more it asks which one renders
 /// X-Plane, saved as `gpu.xplane_device`, then offers the others; any chosen
 /// make `auto` over the CPU and them. One GPU or none (a software rasteriser
-/// is not a GPU), or a Mac: ISPC, the policy's default, and no GPU question
+/// is not a GPU), or a Mac: ISPC, the default, and no GPU question
 /// (a Mac's `[gpu]` section is not written). The GPUs are the ones the
 /// `gpu-detect` preflight check detected (#475): the wizard never enumerates.
 /// The X-Plane question starts on the GPU `xplane_device`, the configured
@@ -922,8 +921,6 @@ fn step_encoding_on(
         .ok_or_else(|| CliError::Config(crate::preflight::gpu::NOT_DETECTED.to_string()))?
         .profile()
         .clone();
-    let policy = DefaultEncoderPolicy;
-
     let Some(real) = gpu_question(&hw) else {
         match hw.adapters.iter().find(|a| a.kind != GpuKind::Cpu) {
             None => println!(
@@ -938,11 +935,7 @@ fn step_encoding_on(
                 .cyan()
             ),
         }
-        let decision = policy.select(&hw, None);
-        return Ok(EncodingChoice {
-            compressor: decision.backend.config_value().to_string(),
-            ..ispc_choice(String::new())
-        });
+        return Ok(ispc_choice(String::new()));
     };
 
     println!("Multiple GPUs detected.");
@@ -1011,6 +1004,33 @@ mod tests {
     fn a_mac_asks_nothing() {
         let choice = step_encoding_on(&ColorfulTheme::default(), None, "", true).unwrap();
         assert_eq!(choice, ispc_choice(String::new()));
+    }
+
+    /// One real GPU or none (a software rasteriser is not a GPU): ISPC, the
+    /// default, and no question.
+    #[test]
+    fn one_gpu_or_none_encodes_with_ispc_and_asks_nothing() {
+        use xearthlayer::system::{GpuAdapter, HardwareProfile};
+        let gpu = |name: &str, kind| GpuAdapter {
+            name: name.to_string(),
+            kind,
+            backend: "vulkan".to_string(),
+            pci_bus: String::new(),
+        };
+        for adapters in [
+            vec![],
+            vec![gpu("llvmpipe (LLVM 17)", GpuKind::Cpu)],
+            vec![gpu("NVIDIA GeForce RTX 4070", GpuKind::Discrete)],
+            vec![
+                gpu("AMD Radeon 780M", GpuKind::Integrated),
+                gpu("llvmpipe (LLVM 17)", GpuKind::Cpu),
+            ],
+        ] {
+            let inventory = GpuInventory::described(HardwareProfile::new(adapters));
+            let choice =
+                step_encoding_on(&ColorfulTheme::default(), Some(&inventory), "", false).unwrap();
+            assert_eq!(choice, ispc_choice(String::new()));
+        }
     }
 
     #[test]

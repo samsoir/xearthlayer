@@ -7,8 +7,8 @@
 
 use clap::Subcommand;
 use xearthlayer::config::{
-    analyze_config, config_file_path, upgrade_config, ConfigKey, MovedValue, MOVED_KEYS,
-    SENSITIVE_VALUE_MASK,
+    analyze_config, config_file_path, upgrade_config, ConfigKey, ConfigKeyError, MovedValue,
+    MOVED_KEYS, SENSITIVE_VALUE_MASK,
 };
 use xearthlayer::preflight::BootstrapContext;
 
@@ -87,10 +87,7 @@ fn parse_key(key: &str) -> Result<ConfigKey, CliError> {
 
 /// Get a configuration value.
 fn run_get(key: &str) -> Result<(), CliError> {
-    let config_key = parse_key(key)?;
-
-    let config = super::common::load_config()?;
-    let value = config_key.get(&config);
+    let value = get_in(&config_file_path(), key, cfg!(target_os = "macos"))?;
 
     if value.is_empty() {
         println!("(not set)");
@@ -99,6 +96,21 @@ fn run_get(key: &str) -> Result<(), CliError> {
     }
 
     Ok(())
+}
+
+/// `key`'s value in the configuration file at `path`, on a Mac (`apple`)
+/// or another platform. A key that does not apply there (the `[gpu]` keys
+/// on a Mac, `ConfigKey::applies_on`) is refused as `config set` refuses
+/// it, rather than answered with a default nothing reads.
+fn get_in(path: &std::path::Path, key: &str, apple: bool) -> Result<String, CliError> {
+    let config_key = parse_key(key)?;
+    if !config_key.applies_on(apple) {
+        return Err(CliError::Config(
+            ConfigKeyError::NotOnThisPlatform(config_key.name().to_string()).to_string(),
+        ));
+    }
+    let config = super::common::load_config_from(path)?;
+    Ok(config_key.get(&config))
 }
 
 /// Set a configuration value.
@@ -113,10 +125,16 @@ fn run_set(key: &str, value: &str) -> Result<(), CliError> {
 /// Set `key` to `value` in the configuration file at `path`. A file that does
 /// not parse is left as it is (#401).
 fn set_in(path: &std::path::Path, key: &str, value: &str) -> Result<(), CliError> {
+    set_in_on(path, key, value, cfg!(target_os = "macos"))
+}
+
+/// [`set_in`] on a Mac (`apple`) or another platform: a key that does not
+/// apply there is refused (`ConfigKey::set_on`).
+fn set_in_on(path: &std::path::Path, key: &str, value: &str, apple: bool) -> Result<(), CliError> {
     let config_key = parse_key(key)?;
     let mut config = super::common::load_config_from(path)?;
     config_key
-        .set(&mut config, value)
+        .set_on(&mut config, value, apple)
         .map_err(|e| CliError::Config(e.to_string()))?;
     config.save_to(path)?;
     Ok(())
@@ -347,6 +365,29 @@ mod tests {
         assert!(parse_key("gpu.devices").is_ok());
     }
 
+    /// On a Mac `config get` refuses the `[gpu]` keys as `config set` does
+    /// (`ConfigKey::applies_on`), rather than print a default nothing reads;
+    /// elsewhere, and for every other key, it answers.
+    #[test]
+    fn get_refuses_a_key_that_does_not_apply_on_this_platform() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.ini");
+        std::fs::write(&path, "[gpu]\ndevices = RTX 4090\n").unwrap();
+        for key in ["gpu.devices", "gpu.xplane_device"] {
+            let refused = get_in(&path, key, true).unwrap_err().to_string();
+            let set_refused = set_in_on(&path, key, "discrete", true)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.contains(key) && refused.contains("macOS"),
+                "{refused}"
+            );
+            assert_eq!(refused, set_refused, "get refuses as set does");
+        }
+        assert_eq!(get_in(&path, "gpu.devices", false).unwrap(), "RTX 4090");
+        assert_eq!(get_in(&path, "texture.compressor", true).unwrap(), "ispc");
+    }
+
     /// `config upgrade` suggests `config gpu` after a GPU setting moved, and
     /// only then (#487).
     #[test]
@@ -355,7 +396,7 @@ mod tests {
             from: "texture.gpu_device",
             to,
             value: "integrated".to_string(),
-            becomes: "auto".to_string(),
+            becomes: Some("auto".to_string()),
         };
         assert!(moved_hint(&[moved("gpu.devices")])
             .is_some_and(|h| h.contains("xearthlayer config gpu")));

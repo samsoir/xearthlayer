@@ -1075,11 +1075,12 @@ mod gpu_tests {
         // created; a host without a GPU has nothing to test.
         const THREADS: usize = 8;
         const ROUNDS: usize = 4;
-        let adapters = crate::system::enumerate_gpus();
+        let inventory = crate::system::GpuInventory::detect();
+        let adapters = inventory.adapters();
         let Some(first) = adapters.first() else {
             return;
         };
-        let device = first.config_value(&adapters);
+        let device = first.config_value(adapters);
         let start = std::sync::Barrier::new(THREADS);
         std::thread::scope(|scope| {
             for thread in 0..THREADS {
@@ -1090,7 +1091,7 @@ mod gpu_tests {
                         if thread % 2 == 0 {
                             let _ = create_gpu_resources(device, &SharedGpuHealth::new());
                         } else {
-                            let _ = crate::system::enumerate_gpus();
+                            let _ = crate::system::GpuInventory::detect();
                         }
                     }
                 });
