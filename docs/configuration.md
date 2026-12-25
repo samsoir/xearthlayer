@@ -227,7 +227,9 @@ Only Vulkan, Metal and DX12 adapters are listed. The OpenGL backend is not
 probed, because initialising it opens an X11 connection that XEarthLayer never
 uses and whose failure messages are written straight to the terminal. GPU
 encoding needs compute shaders in any case, so a host whose only adapter is
-OpenGL falls back to the `ispc` compressor, which is the right outcome for it.
+OpenGL has no GPU to encode on: `auto` says so and encodes on the CPU, and
+`gpu` stops the startup with "No GPU adapters available". Use `auto` or `ispc`
+on such a host.
 
 For the same reason XEarthLayer removes `DISPLAY` and `WAYLAND_DISPLAY` from
 its own environment at startup: some Vulkan drivers and layers open the display

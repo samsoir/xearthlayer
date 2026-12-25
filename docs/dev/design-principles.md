@@ -395,41 +395,32 @@ pub trait TileCacheAll {
 
 Depend on abstractions (traits) rather than concrete implementations. High-level modules should not depend on low-level modules.
 
-**Example:**
+**Example** (`dds/encoder.rs`):
 ```rust
 // GOOD: Depend on trait abstraction
-pub struct TileCache<P: ImageryProvider, E: DdsEncoder> {
-    provider: P,      // Injected dependency (trait)
-    encoder: E,       // Injected dependency (trait)
-    storage: HashMap<TileCoord, Arc<Tile>>,
+pub struct DdsEncoder {
+    format: DdsFormat,
+    cpu: Arc<dyn ImageCompressor>, // Injected dependency (trait)
+    // ...
 }
 
-impl<P: ImageryProvider, E: DdsEncoder> TileCache<P, E> {
-    pub fn new(provider: P, encoder: E) -> Self {
-        Self {
-            provider,
-            encoder,
-            storage: HashMap::new(),
-        }
+impl DdsEncoder {
+    pub fn with_compressor(mut self, compressor: Arc<dyn ImageCompressor>) -> Self {
+        self.cpu = compressor;
+        self
     }
 }
 
 // Easy to inject different implementations
-let cache = TileCache::new(
-    BingProvider::new(),
-    IspcDdsEncoder::new()
-);
+let ispc = DdsEncoder::new(DdsFormat::BC1).with_compressor(Arc::new(IspcCompressor));
+let software = DdsEncoder::new(DdsFormat::BC1).with_compressor(Arc::new(SoftwareCompressor));
 
 // Easy to inject mocks for testing
-let test_cache = TileCache::new(
-    MockProvider::new(),
-    MockEncoder::new()
-);
+let test_encoder = DdsEncoder::new(DdsFormat::BC1).with_compressor(Arc::new(FakeCompressor)); // a test's own ImageCompressor
 
 // BAD: Direct dependency on concrete types
-pub struct TileCache {
-    provider: BingProvider,  // Tightly coupled!
-    encoder: IspcDdsEncoder, // Can't substitute!
+pub struct DdsEncoder {
+    cpu: IspcCompressor, // Can't substitute!
 }
 ```
 
@@ -570,7 +561,7 @@ Test interactions between components.
 #[test]
 fn test_fuse_to_cache_integration() {
     let provider = BingProvider::new();
-    let encoder = IspcDdsEncoder::new();
+    let encoder = DdsEncoder::new(DdsFormat::BC1); // ISPC by default
     let cache = TileCache::new(provider, encoder);
     let fuse = FuseFilesystem::new(cache);
 
@@ -610,11 +601,11 @@ Ensure performance targets are met.
 ```rust
 #[bench]
 fn bench_dds_encoding(b: &mut Bencher) {
-    let encoder = IspcDdsEncoder::new();
-    let rgba_data = vec![0u8; 4096 * 4096 * 4]; // 4096x4096 RGBA
+    let encoder = DdsEncoder::new(DdsFormat::BC1); // ISPC by default
+    let image = RgbaImage::new(4096, 4096);
 
     b.iter(|| {
-        encoder.encode(&rgba_data, 4096, 4096)
+        encoder.encode(image.clone())
     });
 }
 ```
@@ -655,14 +646,14 @@ src/
 ### Dependency Flow
 
 ```
-main.rs
+service/builder.rs
   ↓ (creates concrete implementations)
-FuseFilesystem<TileCache<BingProvider, IspcEncoder>>
-  ↓ (depends on trait)
-TileCache (generic over ImageryProvider + DdsEncoder)
+DdsEncoder { cpu: Arc<dyn ImageCompressor>, scheduler }
+  ↓ (injected into the executor through its port)
+BuildAndCacheDdsTask<E: TextureEncoderAsync, ...>
   ↓ (depends on traits)
-ImageryProvider trait ← BingProvider, NaipProvider, etc.
-DdsEncoder trait      ← IspcEncoder, StbEncoder, etc.
+ChunkProvider trait   ← AsyncProviderAdapter (Bing, GO2, Google, Apple, ...)
+ImageCompressor trait ← IspcCompressor, SoftwareCompressor
 ```
 
 ### Public vs Private
@@ -732,9 +723,9 @@ fn get_cached_tile(&self, key: &TileCoord) -> Arc<Tile> {
 
 ### Async vs Sync
 
-- **FUSE operations**: Sync (blocking) - required by FUSE API
+- **FUSE operations**: Async (fuse3 on tokio) - concurrent DDS requests
 - **HTTP downloads**: Async (tokio) - concurrent chunk fetching
-- **DDS encoding**: Sync (CPU-bound) - use rayon for parallelism
+- **DDS encoding**: Sync (CPU-bound) - on tokio's blocking pool under the executor's CPU permits; a GPU encode is awaited
 
 ### Memory Management
 

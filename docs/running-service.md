@@ -239,19 +239,13 @@ Subsequent visits load instantly from cache:
 
 XEarthLayer downloads and encodes multiple tiles in parallel:
 
-- Default: 8 worker threads
+- Tiles encoded at once: about 1.25 per logical core (at least the core count plus 2)
 - Each tile: 256 chunk downloads
 
-Configure in `~/.config/xearthlayer/config.ini`:
-
-```ini
-[generation]
-threads = 8
-```
-
 How many chunks and tiles run at once is derived from the host's logical core
-count and is not configurable. See the `[executor]` section of
-[configuration.md](configuration.md) for what is.
+count and is not configurable (the old `[generation] threads` setting was never
+read and is removed by `xearthlayer config upgrade`). See the `[executor]`
+section of [configuration.md](configuration.md) for what is.
 
 ## Caching
 

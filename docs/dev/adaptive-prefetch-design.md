@@ -268,11 +268,14 @@ on top, scaled by `prefetch.capacity_share` (default 0.35, range 0.05 to 0.50).
 | Network pool | 60 | 21 | `ceil(demand network x share)` |
 | Disk I/O pool | 64 | 23 | `ceil(demand disk_io x share)` |
 | `tile_generation` group | 512 | 70 | `2 x (prefetch cpu + prefetch network)` |
-| HTTP semaphore | 1,024 | 1,024 | `DEFAULT_MAX_CONCURRENT_HTTP`, not scaled |
+| HTTP semaphore | 768 | 768 | `DEFAULT_MAX_CONCURRENT_HTTP` (1,024) scaled by `network.connections` (`high` 75%), not by the share |
 
-The figures are for a 32 core machine at the default share. The share scales only
-the pools whose work competes with X-Plane for cores: encoding, and the TLS and
-JPEG decoding network tasks do. HTTP connections are not scaled. A connection
+The figures are for a 32 core machine at the default share and the default
+`network.connections = high` (1,024 HTTP permits per lane at `max`). The share
+scales only the pools whose work competes with X-Plane for cores: decoding and
+encoding (the build task, on the CPU pool) and the TLS of the network tasks
+(which read only a chunk's header, never its pixels). HTTP connections are not
+scaled by the share. A connection
 waiting on the network costs the simulator nothing, and prefetch downloads are
 bound by connections in flight: on a 5 Gbit link, a prewarm with 359 permits
 (the share applied to 1,024) moved about 2,000 chunks/s at about 180 ms per

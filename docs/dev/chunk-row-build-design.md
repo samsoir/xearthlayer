@@ -140,17 +140,18 @@ pub trait ChunkRowSource: Send + Sync {
 }
 ```
 
-- `DdsEncoder::chunk_row_build(source, stop) -> ChunkRowBuild` starts a
-  build with the encoder's CPU compressor. It checks the format and level
-  count, and allocates the file with its header, before any chunk row is
-  filled.
+- `DdsEncoder::chunk_row_build(source, stop) -> Result<ChunkRowBuild,
+  DdsError>` starts a build with the encoder's CPU compressor. It checks the
+  format and level count, and allocates the file with its header, before
+  any chunk row is filled.
 - `ChunkRowBuild::helper()` makes a `ChunkRowHelper` (`Send + 'static`),
   made before the build runs.
 - `ChunkRowBuild::run()` (blocking) is the owner: it takes chunk rows from a
   shared counter until none is left, builds each straight into the file,
   then places the rows its helpers built, then builds levels 7 to 12. It
-  answers `ChunkRowOutcome::Built(BuiltTile { dds, fill, compress })` or
-  `ChunkRowOutcome::Stopped`.
+  answers `Ok(ChunkRowOutcome::Built(BuiltTile { dds, fill, compress }))`,
+  `Ok(ChunkRowOutcome::Stopped)`, or the compressor's error (also a
+  helper's, or a helper gone with a chunk row unbuilt).
 - `ChunkRowHelper::run()` (blocking) takes chunk rows from the same counter
   and builds each into a buffer of its own (a blocking closure is
   `'static`, so it cannot borrow the owner's file), sending each finished
@@ -206,20 +207,32 @@ each summed over every thread that worked on the tile.
 - The default `encode_tile` assembles the whole image on the blocking
   executor and hands it to `encode`, releasing any helpers at once. Every
   encoder that implements only `encode_blocking` keeps working unchanged.
-- `DdsEncoder` with no GPU backend runs the chunk-row build: the owner on
-  one blocking thread under the task's CPU permit, one helper per lent
-  permit on threads of their own. The blocking executor starts a closure
+- `DdsEncoder` with a scheduler, which every encoder the service builds
+  has (the `ispc` and `software` ones on a scheduler with no GPU), asks it
+  for the tile's unit first (`Scheduler::decide`, #475). The CPU route is
+  the chunk-row build below. The GPU route returns the lent permits at once,
+  assembles the whole image on a blocking thread, claims an upload slot,
+  writes level 0 into it under the task's CPU permit and sends it (#486);
+  the GPU builds its own mip chain from level 0, and an image it hands
+  back, a slot refused, a write that fails, or a tile the CPU is by then
+  expected to finish sooner is encoded on the CPU from the canvas, the same
+  bytes. See
+  [Compute Scheduling](compute-scheduling-design.md). `uses_build_helpers`
+  is true.
+- `DdsEncoder` without a scheduler and with no GPU backend runs the
+  chunk-row build: the owner on one blocking thread under the task's CPU
+  permit, one helper per lent permit on threads of their own. The blocking executor starts a closure
   only when its future is first polled, so the owner and its helpers are
   driven together (`futures::join!`). `join!` also waits for a helper
   closure that has not started yet, so on a saturated blocking pool a
   finished tile can wait for a thread to run a helper that then finds no
   row left; the wait is bounded by the blocking pool's headroom, as one
   thread per CPU permit is already counted. `uses_build_helpers` is true.
-- `DdsEncoder` with a GPU backend assembles the whole image and encodes it
-  as before (#422): the GPU builds its own mip chain from level 0, and an
-  image it hands back is encoded on the CPU from the canvas, the same bytes.
-  `uses_build_helpers` is false. Decoding chunk rows straight into a GPU
-  upload slot belongs with #486.
+- `DdsEncoder` without a scheduler and with a GPU backend
+  (`with_mipmap_compressor`, which only tests and measurements set)
+  assembles the whole image and encodes it as one (#422): the GPU builds its
+  own mip chain from level 0, and an image it hands back is encoded on the
+  CPU from the canvas, the same bytes. `uses_build_helpers` is false.
 
 ### The build task
 
@@ -353,9 +366,11 @@ On the GPU path the canvas is still built, as the GPU's input.
 
 ## Out of scope
 
-- Decoding chunk rows straight into the GPU's upload buffer (#486).
-- Choosing between the CPU and a GPU per tile (the compute scheduler,
-  #475 phases 3 to 5).
+- Decoding chunk rows straight into the GPU's upload slot: the GPU route
+  assembles the canvas, then writes it into the slot (#486).
+- Choosing between the CPU and a GPU per tile: the compute scheduler
+  (#475, [Compute Scheduling](compute-scheduling-design.md)), which hands
+  every tile it routes to the CPU to this build.
 - Helpers on the prefetch lane.
 
 ## Related

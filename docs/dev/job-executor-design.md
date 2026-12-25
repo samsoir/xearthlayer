@@ -191,7 +191,10 @@ impl Default for ResourcePoolConfig {
 never takes more than the pool holds, so a busy lane lends nothing. Only the
 demand lane's build task borrows (`DEMAND_BUILD_HELPERS` = 4, through
 `with_build_helpers`; the prefetch lane's factory lends none), and only when the
-encoder `uses_build_helpers` (the CPU encoders, not the GPU). A lent permit is a
+encoder `uses_build_helpers`: every encoder the service builds, since each has
+the compute scheduler (#475), and without a scheduler only an encoder with no GPU
+backend. The permits are borrowed before the scheduler decides the tile's unit; a
+tile routed to a GPU returns them at once, unused. A lent permit is a
 real permit, so the dashboard counts it as CPU in use, and the tokio blocking
 pool, capped at one thread per CPU and disk permit plus headroom (#227), has a
 thread for it. `join!` also waits for a helper closure that has not started yet,
@@ -1280,12 +1283,17 @@ impl Task for BuildAndCacheDdsTask<..> {
         let source = Arc::new(TileChunks::new(chunks));
 
         // Idle CPU permits of the lane, never waited for (#450); only for an
-        // encoder that builds by chunk row (`uses_build_helpers`).
-        let helpers = ctx.try_borrow_cpu(self.build_helpers);
+        // encoder that can use them (`uses_build_helpers`).
+        let helpers = if self.build_helpers > 0 && encoder.uses_build_helpers() {
+            ctx.try_borrow_cpu(self.build_helpers)
+        } else {
+            Vec::new()
+        };
 
-        // The encode port (TextureEncoderAsync on DdsEncoder, #446): the CPU
-        // path decodes and compresses a chunk row at a time, the owner and
-        // the helpers on blocking threads; a GPU encoder is awaited (#422).
+        // The encode port (TextureEncoderAsync on DdsEncoder, #446): the
+        // compute scheduler picks the tile's unit (#475); the CPU route
+        // decodes and compresses a chunk row at a time, the owner and the
+        // helpers on blocking threads; the GPU route is awaited (#422, #486).
         // The executor's shutdown stops the build between rows; a job's
         // cancel does not (#385).
         let build = TileBuild { source, helpers, stop: ctx.shutdown_token().clone() };
@@ -1311,15 +1319,22 @@ and the three were deleted in #383.
 
 The task encodes through the executor's encode port, `TextureEncoderAsync`
 (`executor/traits.rs`), which `DdsEncoder` implements in
-`executor/adapters/dds_encoder.rs` (#446): `encode` awaits
-`DdsEncoder::encode_awaiting`, so a GPU encode parks no thread, and runs what is
-left for the CPU (`encode_on_cpu`: the whole encode on ISPC or software, or an
-image the GPU handed back) on the task's blocking executor, under its CPU
-permit. Nothing sits between the task and the encoder: the `texture/` module and
-its adapter were deleted in #446. See `dds-implementation.md`, "Encoder layers".
-The build task itself calls `encode_tile` (#449): without a GPU the tile is built
-a chunk row at a time (`chunk-row-build-design.md`), with one `encode_canvas`
-assembles the image and `encode` runs as above.
+`executor/adapters/dds_encoder.rs` (#446). Nothing sits between the task and the
+encoder: the `texture/` module and its adapter were deleted in #446. See
+`dds-implementation.md`, "Encoder layers". The build task calls `encode_tile`
+(#449). Every encoder the service builds has the compute scheduler (#475), which
+decides the tile's unit first (`Scheduler::decide`): the CPU route builds the
+tile a chunk row at a time (`chunk-row-build-design.md`); the GPU route
+assembles the image on a blocking thread, writes level 0 into an upload slot of
+that GPU under the task's CPU permit (#486) and awaits the GPU through
+`DdsEncoder::encode_on_gpu`, so the wait parks no thread. An image the GPU hands
+back, one whose slot is refused or cannot be written, or one the CPU is by then
+expected to finish sooner (checked once the image is assembled) is encoded on the CPU
+(`encode_on_cpu`, ISPC) on the task's blocking executor, under its CPU permit.
+See `compute-scheduling-design.md`. An encoder without a scheduler (tests and
+measurements only) builds by chunk row when it has no GPU backend; with a GPU
+backend it assembles the image (`encode_canvas`) and runs `encode`, which awaits
+`DdsEncoder::encode_awaiting` and runs what is left for the CPU the same way.
 
 `TileChunks` decodes each chunk through `chunk_image::decode_into` into one
 reusable 256 KiB `ChunkPixels` per fill and copies it into the build's buffer
@@ -1359,7 +1374,8 @@ xearthlayer/src/
 │   ├── context.rs              # TaskContext for task execution (get_output, take_output)
 │   ├── traits.rs               # The ports: ChunkProvider, TextureEncoderAsync, caches, BlockingExecutor
 │   ├── adapters/               # The ports' implementations (dds_encoder.rs: TextureEncoderAsync on DdsEncoder)
-│   ├── executor.rs             # JobExecutor and ExecutorSubmitter
+│   ├── core.rs                 # JobExecutor
+│   ├── submitter.rs            # JobSubmitter
 │   ├── handle.rs               # JobHandle and JobStatus
 │   ├── policy.rs               # ErrorPolicy, RetryPolicy, Priority
 │   ├── client.rs               # DdsClient trait, ChannelDdsClient
@@ -1379,15 +1395,17 @@ xearthlayer/src/
 │   ├── mod.rs
 │   ├── download_chunks.rs      # DownloadChunksTask
 │   ├── build_and_cache_dds.rs  # BuildAndCacheDdsTask (assemble, encode, cache)
+│   ├── tile_chunks.rs          # TileChunks: the chunks as chunk rows (ChunkRowSource)
+│   ├── chunk_image.rs          # What a usable chunk is: check_header, decode, decode_into
 │   ├── cache_gc_batch.rs       # CacheGcBatchTask
 │   └── cached_tile_probe.rs    # CachedTileProbeTask (prefetch lane admission re-check)
 │
-├── fuse/fuse3/
-│   └── shared.rs               # DdsRequestor trait (supports DdsClient)
-│
-└── prefetch/
-    └── radial.rs               # RadialPrefetcher (supports DdsClient)
+└── fuse/fuse3/
+    └── shared.rs               # DdsRequestor trait (supports DdsClient)
 ```
+
+Prefetch submits through `PrefetchLane` (`runtime/lane.rs`); the
+`RadialPrefetcher` of Phase 4 is gone.
 
 ## Migration Path
 
@@ -1415,16 +1433,25 @@ xearthlayer/src/
 4. ✅ Update FUSE `DdsRequestor` trait with optional DdsClient support
 5. ✅ Update `RadialPrefetcher` with optional DdsClient support
 
-### Phase 5: Wire Up & Remove Legacy (Next)
+### Phase 5: Wire Up & Remove Legacy ✅
 
-1. Wire up `XEarthLayerRuntime` in the service layer
-2. Decouple traits from pipeline module (see Technical Debt below)
-3. Remove legacy pipeline stages and DdsHandler
-4. Integration testing with X-Plane
+1. ✅ Wire up `XEarthLayerRuntime` in the service layer (`service/runtime_builder.rs`)
+2. ✅ Decouple traits from pipeline module (see Technical Debt below)
+3. ✅ Remove legacy pipeline stages (the `pipeline/` module is gone; the
+   `DdsHandler` type alias is still exported by `fuse/support/types.rs`)
+4. ✅ Integration testing with X-Plane
 
-### Technical Debt: Pipeline Module Dependencies
+### Technical Debt: Pipeline Module Dependencies (resolved)
 
-The executor/jobs/tasks modules currently depend on traits defined in `pipeline/`:
+Resolved: the `pipeline/` module no longer exists. The core traits
+(`ChunkProvider`, `TextureEncoderAsync`, `MemoryCache`, `DiskCache`,
+`BlockingExecutor`) live in `executor/traits.rs`, `ChunkResults` in
+`executor/chunk_results.rs`, `RequestCoalescer` in `fuse/coalesce.rs` (the
+executor has its own `DaemonCoalescer` in `executor/daemon.rs`), and
+`DiskIoProfile` was removed in v0.4.7 (#227). The record below is what the
+plan was.
+
+The executor/jobs/tasks modules depended on traits defined in `pipeline/`:
 
 | Module | Dependencies |
 |--------|--------------|

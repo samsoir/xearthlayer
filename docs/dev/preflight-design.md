@@ -289,27 +289,29 @@ constraints described above.
 
 | # | Check | Purpose |
 |---|-------|---------|
-| 1 | `first-run` | No configuration and no packages means a fresh install |
-| 2 | `load-config` | Loads the configuration, contributes it |
-| 3 | `log-startup` | Writes the version banner to the log |
-| 4 | `config-upgrade` | Warns when settings are missing or deprecated |
-| 5 | `packages-installed` | Resolves the install location, requires it exists |
-| 6 | `resolve-custom-scenery` | Resolves X-Plane's Custom Scenery path |
-| 7 | `custom-scenery-exists` | Requires that path to exist |
-| 8 | `xworld-pro-detect` | `run` only. Contributes the X-World Pro detection to the context when `packages.xworld_pro` is on; with it off, hints when X-World Pro is installed |
-| 9 | `xworld-pro-order` | Setting on: every enabled XEL entry that will load must come after every enabled X-World Pro layer that resolves (the topmost XEL entry and the lowest layer are named); reads the detection |
-| 10 | `xworld-pro-setup` | Setting on: warnings only (ortho library, mesh variants, install links, broken entries); reads the detection |
-| 11 | `airport-icao` | Validates `--airport`, only when one was given |
-| 12 | `macfuse-available` | Requires macFUSE, macOS only |
-| 13 | `mount-volume-ownership` | Refuses a Custom Scenery drive that ignores ownership, where fskitd cannot mount; macOS only (#369) |
-| 14 | `no-running-instance` | Refuses a second concurrent instance |
-| 15 | `gpu-detect` | Enumerates the GPU adapters once and contributes them (`GpuInventory`); `run` when the session's compressor is `gpu` or `auto` (on macOS only `gpu`), `setup` and `config gpu` except on macOS, and `diagnostics` (#475) |
-| 16 | `gpu-selection` | `run` with `gpu` or `auto`: plans X-Plane's GPU and the GPUs XEarthLayer encodes on (`UnitPlan`), contributes it and logs the startup line; stops the run on what cannot run, warns on the rest (#475, #487) |
-| 17 | `prefetch-governor` | `run` while prefetch runs: chooses the prefetch governor (`GovernorChoice::FrameRate`) and contributes it; never warns, a frame rate not yet arrived being the governor's normal state (#475) |
+| 1 | `layout-migration` | Moves a pre-0.5.0 installation onto the platform-native layout (copies `config.ini`, pins the rest); first, because `first-run` reads the configuration at the resolver's path |
+| 2 | `first-run` | No configuration and no packages means a fresh install |
+| 3 | `load-config` | Loads the configuration, contributes it |
+| 4 | `log-startup` | Writes the version banner to the log |
+| 5 | `fd-limit` | Raises the soft file descriptor limit to the hard limit; best effort, never fatal |
+| 6 | `config-upgrade` | Warns when settings are missing or deprecated |
+| 7 | `packages-installed` | Resolves the install location, requires it exists |
+| 8 | `resolve-custom-scenery` | Resolves X-Plane's Custom Scenery path |
+| 9 | `custom-scenery-exists` | Requires that path to exist |
+| 10 | `xworld-pro-detect` | `run` only. Contributes the X-World Pro detection to the context when `packages.xworld_pro` is on; with it off, hints when X-World Pro is installed |
+| 11 | `xworld-pro-order` | Setting on: every enabled XEL entry that will load must come after every enabled X-World Pro layer that resolves (the topmost XEL entry and the lowest layer are named); reads the detection |
+| 12 | `xworld-pro-setup` | Setting on: warnings only (ortho library, mesh variants, install links, broken entries); reads the detection |
+| 13 | `airport-icao` | Validates `--airport`, only when one was given |
+| 14 | `macfuse-available` | Requires macFUSE, macOS only |
+| 15 | `mount-volume-ownership` | Refuses a Custom Scenery drive that ignores ownership, where fskitd cannot mount; macOS only (#369) |
+| 16 | `no-running-instance` | Refuses a second concurrent instance |
+| 17 | `gpu-detect` | Enumerates the GPU adapters once and contributes them (`GpuInventory`); `run` when the session's compressor is `gpu` or `auto` (on macOS only `gpu`), `setup` and `config gpu` except on macOS, and `diagnostics` (#475) |
+| 18 | `gpu-selection` | `run` with `gpu` or `auto`: plans X-Plane's GPU and the GPUs XEarthLayer encodes on (`UnitPlan`), contributes it and logs the startup line; stops the run on what cannot run, warns on the rest (#475, #487) |
+| 19 | `prefetch-governor` | `run` while prefetch runs: chooses the prefetch governor (`GovernorChoice::FrameRate`) and contributes it; never warns, a frame rate not yet arrived being the governor's normal state (#475) |
 
 Two positions are themselves load-bearing.
 
-**`log-startup` is third.** It is an action rather than a test, and it is in the
+**`log-startup` is fourth.** It is an action rather than a test, and it is in the
 registry because its position is what matters: after the configuration loads,
 and before anything that can reject the run. A failed startup is exactly when a
 support log needs to record which build produced it. Moving it behind the
@@ -396,8 +398,10 @@ The readers: `run` passes the inventory and the plan to `ServiceConfig`
 opens the planned GPUs and never enumerates or selects; the setup wizard's GPU
 step and `xearthlayer diagnostics` read the inventory. Creating a GPU's device
 and starting its worker is construction, not a check: a failure stops `gpu`,
-and `auto` warns and leaves that GPU out. The start trial is a measurement
-after the mount, not a check. A run that `gpu-selection` refuses leaves its
+and `auto` warns and leaves that GPU out. The start trial is a measurement,
+not a check: each GPU's worker runs it on its own thread before its first tile,
+from the moment the service starts while the ortho mount is being built (under
+`auto` the CPU encodes meanwhile; under `gpu` tiles wait for it). A run that `gpu-selection` refuses leaves its
 instance lock like any finished run, cleared as stale (by its PID) on the next
 start.
 
