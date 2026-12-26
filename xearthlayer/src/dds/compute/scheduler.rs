@@ -2,7 +2,7 @@
 //! see one another's reservations, reserves the tile's place on the GPU it
 //! chose, and counts one record per encoded tile. The decision itself is
 //! [`route`]; this holds the units' state it reads, and is where the clock
-//! is read: a view carries the age of each GPU's `L`, never a time.
+//! is read: a view carries the age of each GPU's `L` and `H`, never a time.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -93,6 +93,7 @@ impl Scheduler {
                 latency: gpu.load.latency.get(),
                 latency_age: gpu.load.latency.age(now),
                 handoff: gpu.load.handoff.get(),
+                handoff_age: gpu.load.handoff.age(now),
                 period: gpu.load.period.get(),
                 waiting: GpuLane::ALL.map(|lane| gpu.load.waiting(lane)),
                 in_flight: gpu.load.in_flight(),
@@ -131,9 +132,9 @@ impl Scheduler {
         self.decide_at(lane, Instant::now())
     }
 
-    /// [`decide`](Self::decide) at `now`, which only the age of each GPU's
-    /// `L` is read against. The place is reserved inside the lock, so the
-    /// places' order is the decisions'.
+    /// [`decide`](Self::decide) at `now`, which only the ages of each GPU's
+    /// `L` and `H` are read against. The place is reserved inside the lock,
+    /// so the places' order is the decisions'.
     fn decide_at(self: &Arc<Self>, lane: GpuLane, now: Instant) -> Decision {
         self.with_view(now, |view| match route(view, lane) {
             Route::Cpu(outcome) => Decision::Cpu(outcome),
@@ -286,8 +287,8 @@ impl GpuTicket {
         self.still_sooner_at(Instant::now())
     }
 
-    /// [`still_sooner`](Self::still_sooner) at `now`, which only the age of
-    /// the GPU's `L` is read against.
+    /// [`still_sooner`](Self::still_sooner) at `now`, which only the ages
+    /// of the GPU's `L` and `H` are read against.
     fn still_sooner_at(&self, now: Instant) -> bool {
         // Only an `auto` demand tile is judged; the count of the tiles
         // before it is a walk under the scheduler's lock, so it is not made
@@ -493,6 +494,62 @@ mod tests {
         latency.record_at(ms(10), after(31));
         drop(ticket);
         assert_eq!(latency.get(), Some(ms(10)));
+        assert!(matches!(
+            scheduler.decide_at(GpuLane::Demand, after(32)),
+            Decision::Gpu(_)
+        ));
+    }
+
+    /// The flight's lock-out: `C` 33 ms, `L` 17 ms, `H` 6 ms. One demand
+    /// tile's request taken 300 ms after its grant takes `H` to 64.8 ms,
+    /// and 17 + 64.8 keeps demand on the CPU, so nothing samples `H`
+    /// again; prefetch tiles keep `L` fresh. Thirty seconds after `H`'s
+    /// last sample one demand tile goes to the GPU, its 6 ms hand-off is
+    /// taken whole, and demand comes back.
+    /// Catches: `H` averaged however late, or its age not reaching the
+    /// decision.
+    #[test]
+    fn a_stale_hand_off_is_sampled_and_demand_comes_back() {
+        let (gpu, _queues) = unit(0, 17, 17);
+        let scheduler = auto(vec![gpu], 33);
+        let load = &scheduler.gpus()[0].load;
+        let sampled = Instant::now();
+        let after = |secs: u64| sampled + Duration::from_secs(secs);
+        load.handoff.record_at(ms(6), sampled);
+        load.handoff.record_at(ms(300), sampled);
+        assert_eq!(load.handoff.get(), Some(Duration::from_micros(64_800)));
+        for secs in [10, 20, 29] {
+            load.latency.record_at(ms(17), after(secs));
+            assert!(
+                matches!(
+                    scheduler.decide_at(GpuLane::Demand, after(secs)),
+                    Decision::Cpu(Outcome::CpuSooner)
+                ),
+                "at {secs} s"
+            );
+            assert!(
+                matches!(
+                    scheduler.decide_at(GpuLane::Prefetch, after(secs)),
+                    Decision::Gpu(_)
+                ),
+                "prefetch flows to the GPU"
+            );
+        }
+        load.latency.record_at(ms(17), after(30));
+        let Decision::Gpu(ticket) = scheduler.decide_at(GpuLane::Demand, after(30)) else {
+            panic!("H is stale and nothing is ahead");
+        };
+        assert!(
+            matches!(
+                scheduler.decide_at(GpuLane::Demand, after(30)),
+                Decision::Cpu(Outcome::CpuSooner)
+            ),
+            "one tile samples it, the next sees that tile ahead"
+        );
+        assert!(ticket.still_sooner_at(after(31)), "kept at the send");
+        load.handoff.record_at(ms(6), after(31));
+        drop(ticket);
+        assert_eq!(load.handoff.get(), Some(ms(6)));
         assert!(matches!(
             scheduler.decide_at(GpuLane::Demand, after(32)),
             Decision::Gpu(_)

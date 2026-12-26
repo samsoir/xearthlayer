@@ -4,8 +4,8 @@
 //!
 //! - [`RunningEstimate`]: `L`, `H`, `P` and `C`, following a change within
 //!   about ten tiles, each with the time of its last sample; a sample that
-//!   comes after `L` has gone [`LATENCY_STALE_AFTER`] without one makes it
-//!   the lower of that sample and the average.
+//!   comes after `L` or `H` has gone [`LATENCY_STALE_AFTER`] without one
+//!   makes that figure the lower of the sample and the average.
 //! - [`GpuUnitLoad`]: what a GPU unit's worker and callers publish (tiles
 //!   waiting by lane in the order they were decided, tiles in flight, `L`,
 //!   `H`, `P`, busy time), and [`Reservation`], one tile's place among the
@@ -14,9 +14,9 @@
 //! - [`route`]: the decision, a pure function of a [`ScheduleView`], a
 //!   GPU's expected finish being `L + H + P x ahead`; [`still_sooner`], the
 //!   check at the send, which counts only the tiles decided before the
-//!   tile's own; [`LATENCY_STALE_AFTER`], after which an `L` without a
-//!   sample is measured again by one demand tile, whose sample may lower
-//!   it at once.
+//!   tile's own; [`LATENCY_STALE_AFTER`], after which an `L` or an `H`
+//!   without a sample is measured again by one demand tile, whose sample
+//!   may lower it at once (an `H` never sampled is not stale).
 //! - [`Scheduler`]: decides under one lock, reserves, counts one record per
 //!   encoded tile.
 //! - [`ComputeSnapshot`]: what the dashboard reads every tick.

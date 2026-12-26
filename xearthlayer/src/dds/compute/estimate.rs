@@ -1,8 +1,8 @@
 //! Running estimates of a duration (#475): a GPU's `L`, `H` and `P`, the
 //! CPU's `C`, updated as tiles finish and read by every routing decision.
-//! `L` alone may be lowered at once: a sample that comes after it has gone
-//! unsampled for [`LATENCY_STALE_AFTER`](super::LATENCY_STALE_AFTER) makes
-//! it the lower of that sample and the average.
+//! `L` and `H` may be lowered at once: a sample that comes after one has
+//! gone unsampled for [`LATENCY_STALE_AFTER`](super::LATENCY_STALE_AFTER)
+//! makes it the lower of that sample and the average.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -16,18 +16,19 @@ use std::time::{Duration, Instant};
 ///
 /// It also keeps when it last took a sample or a seed
 /// ([`age`](Self::age)): a figure nothing has sampled for a while may no
-/// longer be true, and the router treats a GPU's `L` so. That time sits
-/// behind a lock of its own, taken once per sample and once per reading.
+/// longer be true, and the router treats a GPU's `L` and `H` so. That time
+/// sits behind a lock of its own, taken once per sample and once per
+/// reading.
 ///
 /// An estimate built with
 /// [`lowered_at_once_after`](Self::lowered_at_once_after) may be lowered at
 /// once by a late sample: one that comes that long or longer after its last
 /// sample or seed makes the estimate the lower of that sample and the
 /// average, so a lower one is taken whole and a higher one is averaged as
-/// any other. A GPU's `L` is built so, because a figure that is too high
-/// keeps demand tiles away and so goes unsampled; one 1 s outlier takes
-/// 10 ms to 208 ms, and averaging would need about ten late samples, 30 s
-/// apart, to undo it. A late sample is not believed whole when it is
+/// any other. A GPU's `L` and `H` are built so, because a figure that is
+/// too high keeps demand tiles away and so goes unsampled; one 1 s outlier
+/// takes 10 ms to 208 ms, and averaging would need about ten late samples,
+/// 30 s apart, to undo it. A late sample is not believed whole when it is
 /// higher: one slow tile after a quiet spell (an idle GPU at low clocks)
 /// would send the rest of a burst to the CPU, and the start trial's seed
 /// would fall to the first tile. A figure too low corrects itself by

@@ -46,15 +46,19 @@ pub struct GpuUnitLoad {
     /// average ([`RunningEstimate::lowered_at_once_after`]): an `L` too high
     /// keeps demand tiles away, and the one the router sends to measure a
     /// stale `L` brings it down at once; a higher late sample is averaged.
-    /// `H` and `P` average every sample.
     pub latency: RunningEstimate,
     /// `H`: the caller's time before the worker has the tile, from its
     /// upload slot granted to its request taken (the write of level 0 and
-    /// the hand-off), of tiles that did not wait for a slot. `L` leaves it
-    /// out, and a tile built on the CPU has no such step, so the router
-    /// adds it to the GPU's side ([`record_handoff`](Self::record_handoff)).
+    /// the hand-off), of demand tiles whose slot was granted as they asked
+    /// and whose request reached an idle worker. `L` leaves it out, and a
+    /// tile built on the CPU has no such step, so the router adds it to the
+    /// GPU's side ([`record_handoff`](Self::record_handoff)). Built as `L`
+    /// is, and for the same reason: an `H` too high keeps demand tiles
+    /// away, prefetch tiles never sample it, and the one the router sends
+    /// to measure a stale `H` brings it down at once.
     pub handoff: RunningEstimate,
-    /// `P`: the time between finishes while the worker had more work.
+    /// `P`: the time between finishes while the worker had more work. It
+    /// averages every sample: prefetch tiles keep it sampled.
     pub period: RunningEstimate,
     busy: Mutex<Busy>,
     /// The tiles' process times summed, by lane: the dashboard splits the
@@ -73,7 +77,7 @@ impl Default for GpuUnitLoad {
             in_flight: AtomicUsize::default(),
             ready: AtomicBool::default(),
             latency: RunningEstimate::lowered_at_once_after(LATENCY_STALE_AFTER),
-            handoff: RunningEstimate::new(),
+            handoff: RunningEstimate::lowered_at_once_after(LATENCY_STALE_AFTER),
             period: RunningEstimate::new(),
             busy: Mutex::default(),
             tile_nanos: Default::default(),
@@ -251,14 +255,14 @@ impl GpuUnit {
 mod tests {
     use super::*;
 
-    /// A GPU's `L` takes whole a sample that comes [`LATENCY_STALE_AFTER`]
-    /// or more after its last one when it is lower than the average would
-    /// be, and averages a higher one; `P` and `H` average every sample,
-    /// however late.
+    /// A GPU's `L` and `H` take whole a sample that comes
+    /// [`LATENCY_STALE_AFTER`] or more after their last one when it is
+    /// lower than the average would be, and average a higher one; `P`
+    /// averages every sample, however late.
     /// Catches: the lowering rule on the wrong figure, on none, or applied
     /// to a higher sample.
     #[test]
-    fn only_l_takes_a_late_lower_sample_whole() {
+    fn l_and_h_take_a_late_lower_sample_whole() {
         let t0 = Instant::now();
         let late = t0 + LATENCY_STALE_AFTER;
         let ms = Duration::from_millis;
@@ -271,8 +275,8 @@ mod tests {
             }
         }
         assert_eq!(lower.latency.get(), Some(ms(5)));
+        assert_eq!(lower.handoff.get(), Some(ms(5)));
         assert_eq!(lower.period.get(), Some(ms(9)));
-        assert_eq!(lower.handoff.get(), Some(ms(9)));
         for estimate in [&higher.latency, &higher.period, &higher.handoff] {
             assert_eq!(estimate.get(), Some(ms(12)));
         }
@@ -329,7 +333,7 @@ mod tests {
     }
 
     /// `H` is the callers' figure: nothing until a tile was handed off,
-    /// then a running estimate as `L` is.
+    /// the first sample taken as it is, then a running estimate as `L` is.
     #[test]
     fn the_hand_off_time_is_a_running_estimate() {
         let load = GpuUnitLoad::new();

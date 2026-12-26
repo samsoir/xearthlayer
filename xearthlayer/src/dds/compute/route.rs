@@ -10,7 +10,9 @@
 //! - `H`: the caller's time before the worker has the tile, from its upload
 //!   slot granted to its request taken: the write of level 0 and the
 //!   hand-off. `L` leaves it out and the CPU route has no such step, so it
-//!   is the GPU's to carry; zero until a tile has given it a sample.
+//!   is the GPU's to carry; zero until a tile has given it a sample. Only a
+//!   demand tile whose slot was granted as it asked and whose request
+//!   reached an idle worker samples it, so it can go stale too (below).
 //! - `P`: the time between finishes while the worker has more work.
 //! - `ahead`: the tiles the GPU must finish first: those in flight, the
 //!   demand tiles routed to it and not yet taken, and for a prefetch tile
@@ -31,26 +33,33 @@
 //! tile whenever it is comparable. Decode is left out of both sides: both
 //! routes decode on the CPU.
 //!
-//! `L` at or above `C` keeps demand tiles off a GPU, and tiles kept off it
-//! give `L` no sample, so one slow tile could keep them off for as long as
-//! no prefetch tile ran there (a scene load, `--no-prefetch`). An `L` with
-//! no sample for [`LATENCY_STALE_AFTER`] is therefore not trusted: a demand
-//! tile goes to that GPU when nothing is ahead of it, as while `C` is
-//! unknown, and gives `L` a fresh sample. A late sample makes `L` the lower
-//! of that sample and the average (`GpuUnitLoad::latency`), so one sample
-//! undoes an `L` too high, while a higher late sample is averaged as any
-//! other; an `L` too low corrects itself, tiles going to that GPU.
+//! `L + H` at or above `C` keeps demand tiles off a GPU, and tiles kept off
+//! it give `L` and `H` no sample: one slow tile could keep them off for as
+//! long as no prefetch tile ran there (a scene load, `--no-prefetch`) for
+//! `L`, and for as long as only prefetch tiles ran there for `H`, which
+//! prefetch tiles never sample. `L` and `H` are therefore not trusted once
+//! either has had no sample for [`LATENCY_STALE_AFTER`]: a demand tile
+//! goes to that GPU when nothing is ahead of it, as while `C` is unknown,
+//! and gives both a fresh sample, `H` when its slot is granted as it asks
+//! and its request reaches an idle worker. An `H` that has never had a
+//! sample is not stale: it counts as zero. A late sample makes `L` or `H`
+//! the lower of that sample and the average (`GpuUnitLoad::latency` and
+//! `handoff`), so one sample undoes a figure too high, while a higher late
+//! sample is averaged as any other; a figure too low corrects itself, tiles
+//! going to that GPU. `P` averages every sample.
 
 use std::time::Duration;
 
 use crate::dds::gpu_channel::{CpuWhy, GpuLane, TileEnd};
 
-/// How long a GPU's `L` stands without a sample before a demand tile is
-/// sent to measure it again. Long enough that the tile is rare: at most
-/// one demand tile in 30 s goes to a GPU the figures call slower, and it
-/// costs that tile the difference once. Short enough that a wrong `L` does
-/// not outlast a scene load, during which prefetch is paused and nothing
-/// else would sample it. Not a setting.
+/// How long a GPU's `L` or `H` stands without a sample before a demand
+/// tile is sent to measure them again, and after which a sample lower
+/// than the average is taken whole. Long enough that the tile is rare: at
+/// most one demand tile in 30 s goes to a GPU the figures call slower, and
+/// it costs that tile the difference once. Short enough that a wrong `L`
+/// does not outlast a scene load, during which prefetch is paused and
+/// nothing else would sample it, and that a wrong `H` does not outlast 30 s
+/// of prefetch, which never samples it. Not a setting.
 pub const LATENCY_STALE_AFTER: Duration = Duration::from_secs(30);
 
 /// `texture.compressor`'s scheduling modes.
@@ -78,6 +87,9 @@ pub struct GpuView {
     /// `H`; `None` until a tile has been handed off, and counted as zero
     /// until then.
     pub handoff: Option<Duration>,
+    /// How long ago `H` took its last sample; `None` when it has taken
+    /// none, which is not a stale `H`.
+    pub handoff_age: Option<Duration>,
     /// `P`.
     pub period: Option<Duration>,
     /// Tiles routed to it and not yet taken, by lane (`GpuLane::index`).
@@ -109,17 +121,20 @@ impl GpuView {
         )
     }
 
-    /// Whether `L` has gone [`LATENCY_STALE_AFTER`] without a sample.
-    pub fn latency_is_stale(&self) -> bool {
-        self.latency_age
-            .is_some_and(|age| age >= LATENCY_STALE_AFTER)
+    /// Whether `L` or `H` has gone [`LATENCY_STALE_AFTER`] without a
+    /// sample. A figure that has never had one is not stale.
+    pub fn latency_or_handoff_is_stale(&self) -> bool {
+        [self.latency_age, self.handoff_age]
+            .into_iter()
+            .flatten()
+            .any(|age| age >= LATENCY_STALE_AFTER)
     }
 
-    /// Whether a demand tile is sent here to sample a stale `L`: nothing is
-    /// ahead of it, so it is the lone tile `L` is taken from, and at most
-    /// one such tile is out at a time.
-    fn wants_a_latency_sample(&self) -> bool {
-        self.latency_is_stale() && self.ahead(GpuLane::Demand) == 0
+    /// Whether a demand tile is sent here for a sample of a stale `L` or
+    /// `H`: nothing is ahead of it, so it is the lone tile both are taken
+    /// from, and at most one such tile is out at a time.
+    fn wants_a_sample_of_l_or_h(&self) -> bool {
+        self.latency_or_handoff_is_stale() && self.ahead(GpuLane::Demand) == 0
     }
 }
 
@@ -226,9 +241,9 @@ pub enum Route {
 ///   `C`. While `C` is not known yet (before the CPU's first sample) the
 ///   soonest ready GPU takes the tile only when nothing is ahead of it: a
 ///   start-up burst is not queued on one GPU. Failing that, the soonest
-///   ready GPU whose `L` is stale and which has nothing ahead of it takes
-///   the tile, to sample `L` again. Else the CPU, whose tiles give `C` its
-///   samples.
+///   ready GPU whose `L` or `H` is stale and which has nothing ahead of it
+///   takes the tile, for a sample of `L` and `H`. Else the CPU, whose tiles
+///   give `C` its samples.
 ///
 /// A GPU is ready only once its start trial has seeded `L` and `P`, so a
 /// ready GPU without figures does not occur; were it to, it is left out.
@@ -261,7 +276,7 @@ pub fn route(view: &ScheduleView<'_>, lane: GpuLane) -> Route {
             });
             let to_sample = || {
                 ready()
-                    .filter(|&(_, gpu)| view.gpus[gpu].wants_a_latency_sample())
+                    .filter(|&(_, gpu)| view.gpus[gpu].wants_a_sample_of_l_or_h())
                     .min()
             };
             match sooner.or_else(to_sample) {
@@ -286,9 +301,9 @@ pub fn checked_at_the_send(mode: RouteMode, lane: GpuLane) -> bool {
 /// after it, none of them ahead of it.
 ///
 /// Only an `auto` demand tile is checked again. It stays when the GPU's
-/// expected finish still beats `C`; with `C` unknown, or with `L` stale,
-/// when nothing is ahead of it (as `route` sends it). An unhealthy GPU is
-/// left to the send, which hands the tile back as a failure.
+/// expected finish still beats `C`; with `C` unknown, or with `L` or `H`
+/// stale, when nothing is ahead of it (as `route` sends it). An unhealthy
+/// GPU is left to the send, which hands the tile back as a failure.
 pub fn still_sooner(
     view: &ScheduleView<'_>,
     lane: GpuLane,
@@ -306,7 +321,7 @@ pub fn still_sooner(
         ..*g
     };
     match (g.expected_finish(lane), view.cpu) {
-        (Some(finish), Some(cpu)) => finish < cpu || g.wants_a_latency_sample(),
+        (Some(finish), Some(cpu)) => finish < cpu || g.wants_a_sample_of_l_or_h(),
         (_, None) => g.ahead(lane) == 0,
         (None, Some(_)) => true,
     }
@@ -359,16 +374,26 @@ mod tests {
             latency: Some(ms(latency)),
             latency_age: Some(Duration::ZERO),
             handoff: None,
+            handoff_age: None,
             period: Some(ms(period)),
             waiting: [waiting, 0],
             in_flight: 0,
         }
     }
 
-    /// `gpu` with `H` in ms.
+    /// `gpu` with `H` in ms, sampled just now.
     fn handing_off(handoff: u64, gpu: GpuView) -> GpuView {
         GpuView {
             handoff: Some(ms(handoff)),
+            handoff_age: Some(Duration::ZERO),
+            ..gpu
+        }
+    }
+
+    /// `gpu` with `H` last sampled `secs` seconds ago.
+    fn handed_off_ago(secs: u64, gpu: GpuView) -> GpuView {
+        GpuView {
+            handoff_age: Some(Duration::from_secs(secs)),
             ..gpu
         }
     }
@@ -518,6 +543,90 @@ mod tests {
                 GpuLane::Demand
             ),
             Route::Gpu(0)
+        );
+    }
+
+    /// `H` goes stale as `L` does: an `H` too high keeps demand tiles off
+    /// the GPU, and only demand tiles sample it. With `L` kept fresh by
+    /// prefetch tiles, an `H` with no sample for 30 s sends one demand tile
+    /// there, nothing ahead of it. The flight's figures: `C` 33 ms, `L` 17
+    /// ms, `H` 64.8 ms after one 300 ms hand-off.
+    /// Catches: the sampling rule reading `L`'s age alone.
+    #[test]
+    fn a_stale_hand_off_that_keeps_demand_off_sends_one_tile_to_sample_it() {
+        let locked_out = handing_off(65, gpu(17, 17, 0));
+        assert_eq!(
+            route(&auto(33, &[locked_out]), GpuLane::Demand),
+            Route::Cpu(Outcome::CpuSooner),
+            "both sampled just now: believed"
+        );
+        assert_eq!(
+            route(
+                &auto(33, &[handed_off_ago(29, locked_out)]),
+                GpuLane::Demand
+            ),
+            Route::Cpu(Outcome::CpuSooner),
+            "H sampled 29 s ago: believed"
+        );
+        assert_eq!(
+            route(
+                &auto(33, &[handed_off_ago(30, locked_out)]),
+                GpuLane::Demand
+            ),
+            Route::Gpu(0),
+            "a fresh L and an H 30 s without a sample"
+        );
+        assert_eq!(
+            route(
+                &auto(33, &[handed_off_ago(30, gpu(17, 17, 1))]),
+                GpuLane::Demand
+            ),
+            Route::Cpu(Outcome::CpuSooner),
+            "the sampling tile is a lone one"
+        );
+    }
+
+    /// A stale `L` is sampled whatever `H`'s age: a fresh `H` does not
+    /// make a stale `L` trusted.
+    #[test]
+    fn a_stale_latency_is_sampled_beside_a_fresh_hand_off() {
+        let stale_l = sampled_ago(30, handing_off(20, gpu(50, 50, 0)));
+        assert_eq!(route(&auto(40, &[stale_l]), GpuLane::Demand), Route::Gpu(0));
+    }
+
+    /// An `H` that has never had a sample is not a stale one: it counts as
+    /// zero, and its first sample will be taken as it is.
+    #[test]
+    fn an_unsampled_hand_off_sends_no_tile_to_sample_it() {
+        let never = gpu(50, 50, 0);
+        assert_eq!((never.handoff, never.handoff_age), (None, None));
+        assert_eq!(
+            route(&auto(40, &[never]), GpuLane::Demand),
+            Route::Cpu(Outcome::CpuSooner)
+        );
+        assert!(!still_sooner(
+            &auto(40, &[never]),
+            GpuLane::Demand,
+            0,
+            [0, 0]
+        ));
+    }
+
+    /// The tile sent to sample a stale `H` is kept at the send while
+    /// nothing is ahead of it and `H` has had no sample meanwhile, as the
+    /// one sent for a stale `L` is.
+    #[test]
+    fn the_check_at_the_send_keeps_the_tile_sent_to_sample_a_stale_hand_off() {
+        let stale = [handed_off_ago(60, handing_off(65, gpu(17, 17, 1)))];
+        assert!(still_sooner(&auto(33, &stale), GpuLane::Demand, 0, [0, 0]));
+        assert!(
+            !still_sooner(&auto(33, &stale), GpuLane::Demand, 0, [1, 0]),
+            "a tile ahead of it: no lone sample"
+        );
+        let sampled_meanwhile = [handing_off(65, gpu(17, 17, 1))];
+        assert!(
+            !still_sooner(&auto(33, &sampled_meanwhile), GpuLane::Demand, 0, [0, 0]),
+            "another tile sampled H, which still does not beat C"
         );
     }
 
