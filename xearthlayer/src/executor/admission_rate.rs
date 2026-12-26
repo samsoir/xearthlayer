@@ -104,6 +104,15 @@ impl TokenBucket {
         })
     }
 
+    /// The instant a token is there, at most [`Self::MAX_WAIT`] after the
+    /// bucket was last refilled; `None` when one was there then, or there
+    /// is no rate. An instant and not a wait read from a fresh clock: a
+    /// token that has come due since is still due, so a timer set for it
+    /// fires at once rather than not being set.
+    pub fn due(&self) -> Option<Instant> {
+        self.wait(self.at).map(|wait| self.at + wait)
+    }
+
     /// The rate, tokens a second; `None` when it admits everything.
     pub fn rate(&self) -> Option<f64> {
         self.rate
@@ -178,6 +187,26 @@ mod tests {
         let mut cut = TokenBucket::new(None, t0);
         cut.set_rate(Some(1.0), t0 + ms(5000));
         assert!(!take(&mut cut, t0 + ms(5000)), "no token saved while open");
+    }
+
+    /// A token is due at an instant, not after a wait read from a fresh
+    /// clock: read after it has passed it is still the same instant, so a
+    /// timer set for it fires at once. A bucket refilled with a token there
+    /// (a job held for its permit) has none due.
+    #[test]
+    fn a_token_is_due_at_an_instant_that_stays_due() {
+        let t0 = Instant::now();
+        let mut bucket = TokenBucket::new(Some(2.0), t0);
+        assert_eq!(bucket.due(), Some(t0 + ms(500)));
+        assert!(take(&mut bucket, t0 + ms(500)));
+        assert_eq!(bucket.due(), Some(t0 + ms(1000)));
+        assert_eq!(bucket.take_with(t0 + ms(1000), || None::<()>), None);
+        assert_eq!(bucket.due(), None, "a token is there");
+        assert_eq!(TokenBucket::new(None, t0).due(), None);
+        assert_eq!(
+            TokenBucket::new(Some(1e-20), t0).due(),
+            Some(t0 + TokenBucket::MAX_WAIT)
+        );
     }
 
     /// A token is taken only for what is admitted: no admission is tried

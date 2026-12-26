@@ -181,14 +181,10 @@ impl JobExecutor {
 
         loop {
             self.update_activity_timestamp();
-            if self.admission_rate_changed() {
-                // Read here, the change is marked seen and its select arm
-                // will not fire: admit what the new rate allows now, or an
-                // open lane (no timer armed) would wait for an unrelated
-                // event.
-                self.refresh_admission_rate();
-                self.start_waiting_jobs().await;
-            }
+            // A change read here is marked seen and its select arm will not
+            // fire: admit what it allows now, or an open lane (no timer
+            // armed) would wait for an unrelated event.
+            self.catch_up_admission().await;
             let token_due = self.admission_token_due();
 
             tokio::select! {
@@ -200,6 +196,10 @@ impl JobExecutor {
                 }
 
                 Some(submitted) = self.job_receiver.recv() => {
+                    // A rate or gate change that arrived with the submission
+                    // is caught up first, so the new job is decided after
+                    // the jobs the change lets in.
+                    self.catch_up_admission().await;
                     self.handle_job_submission(submitted).await;
                 }
 
@@ -220,7 +220,7 @@ impl JobExecutor {
                     self.refresh_admission_rate();
                 }
 
-                _ = sleep_for(token_due) => {
+                _ = sleep_until(token_due) => {
                     // A token is due for a waiting tile job: the loop tail
                     // admits it.
                 }
@@ -342,10 +342,10 @@ async fn rate_changed(
     }
 }
 
-/// Resolves after `due`; never without one.
-async fn sleep_for(due: Option<std::time::Duration>) {
+/// Resolves at `due`, at once when it has passed; never without one.
+async fn sleep_until(due: Option<tokio::time::Instant>) {
     match due {
-        Some(due) => tokio::time::sleep(due).await,
+        Some(due) => tokio::time::sleep_until(due).await,
         None => std::future::pending().await,
     }
 }
@@ -683,6 +683,151 @@ mod tests {
         })
         .await;
         assert_eq!(counts.admitted_tiles(), 2);
+
+        shutdown.cancel();
+        let _ = run.await;
+    }
+
+    /// A token that came due after the pass that held its tile job, but
+    /// before the loop arms its timer, still wakes the loop: the timer is
+    /// armed for the instant the token is due, which has passed, so it
+    /// fires at once. Here the bucket is refilled at T as the job is held,
+    /// the token is due at T + 1 s, and the loop first waits at T + 2 s.
+    /// Catches: a wait read from a fresh clock that finds the token there,
+    /// arms nothing and leaves the job waiting for an unrelated event.
+    #[tokio::test(start_paused = true)]
+    async fn a_token_due_before_the_loop_waits_still_wakes_it() {
+        let (_rate_tx, rate_rx) = tokio::sync::watch::channel(Some(1.0));
+        let (mut executor, submitter) = rated_executor(rate_rx);
+        let counts = executor.job_counts.clone();
+
+        let tile = submitter.submit(TileJob(0));
+        let submitted = executor.job_receiver.recv().await.unwrap();
+        executor.handle_job_submission(submitted).await;
+        assert_eq!(executor.waiting_for_permit.len(), 1, "held for a token");
+
+        tokio::time::advance(std::time::Duration::from_millis(2000)).await;
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(executor.run(shutdown.clone()));
+        settle("the due token admits the tile", || {
+            tile.status() == crate::executor::JobStatus::Succeeded
+        })
+        .await;
+        assert_eq!(counts.admitted_tiles(), 1);
+
+        shutdown.cancel();
+        let _ = run.await;
+    }
+
+    /// A job whose one task holds its permit until released, with its own
+    /// id and the group it names.
+    struct HoldingJob {
+        id: &'static str,
+        group: Option<&'static str>,
+        release: Arc<Notify>,
+    }
+
+    impl crate::executor::Job for HoldingJob {
+        fn id(&self) -> crate::executor::JobId {
+            crate::executor::JobId::new(self.id)
+        }
+        fn name(&self) -> &str {
+            "HoldingJob"
+        }
+        fn error_policy(&self) -> crate::executor::ErrorPolicy {
+            crate::executor::ErrorPolicy::FailFast
+        }
+        fn priority(&self) -> crate::executor::Priority {
+            crate::executor::Priority::PREFETCH
+        }
+        fn concurrency_group(&self) -> Option<&str> {
+            self.group
+        }
+        fn create_tasks(&self) -> Vec<Box<dyn crate::executor::Task>> {
+            vec![Box::new(RunningTask(Arc::clone(&self.release)))]
+        }
+        fn on_complete(&self, _result: &crate::executor::JobResult) -> crate::executor::JobStatus {
+            crate::executor::JobStatus::Succeeded
+        }
+    }
+
+    /// A job submitted in the turn the gate opens does not overtake the jobs
+    /// of its group the gate held: the oldest takes the group's one permit.
+    /// The executor is parked in its select when both arrive, and the
+    /// biased select takes the submission first. Catches: a newcomer
+    /// decided before the held jobs it competes with.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_submitted_as_the_gate_opens_waits_behind_the_held_ones() {
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);
+        let (executor, submitter) = JobExecutor::new(
+            ExecutorConfig {
+                job_concurrency_limits: crate::executor::JobConcurrencyLimits::empty()
+                    .with_group(crate::executor::TILE_GENERATION_GROUP, 1),
+                ..ExecutorConfig::default()
+            }
+            .with_admission_gate(gate_rx),
+        );
+        let counts = executor.job_counts.clone();
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(executor.run(shutdown.clone()));
+
+        let release = Arc::new(Notify::new());
+        let oldest = submitter.submit(HoldingJob {
+            id: "oldest",
+            group: Some(crate::executor::TILE_GENERATION_GROUP),
+            release: Arc::clone(&release),
+        });
+        let _second = submitter.submit(TileJob(1));
+        settle("both held by the gate", || counts.waiting() == 2).await;
+
+        gate_tx.send_replace(false);
+        let newcomer = submitter.submit(TileJob(2));
+        settle("the oldest runs", || {
+            oldest.status() == crate::executor::JobStatus::Running
+        })
+        .await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_ne!(newcomer.status(), crate::executor::JobStatus::Succeeded);
+        assert_eq!(counts.admitted_tiles(), 1, "the oldest alone");
+        assert_eq!(counts.waiting(), 2, "the second and the newcomer wait");
+
+        release.notify_one();
+        shutdown.cancel();
+        let _ = run.await;
+    }
+
+    /// A job naming a group that is not configured has no limit and starts
+    /// at once, while a job of a full configured group waits. Catches: an
+    /// unconfigured group read as a full one, which held its jobs forever.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_of_an_unconfigured_group_starts_at_once() {
+        let (executor, submitter) = JobExecutor::new(ExecutorConfig {
+            job_concurrency_limits: crate::executor::JobConcurrencyLimits::empty()
+                .with_group("configured", 1),
+            ..ExecutorConfig::default()
+        });
+        let counts = executor.job_counts.clone();
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(executor.run(shutdown.clone()));
+
+        let release = Arc::new(Notify::new());
+        let job = |id, group| HoldingJob {
+            id,
+            group: Some(group),
+            release: Arc::clone(&release),
+        };
+        let first = submitter.submit(job("first", "configured"));
+        let full = submitter.submit(job("full", "configured"));
+        let unconfigured = submitter.submit(job("unconfigured", "nowhere"));
+        settle("the unconfigured group's job runs", || {
+            unconfigured.status() == crate::executor::JobStatus::Running
+        })
+        .await;
+        assert_eq!(first.status(), crate::executor::JobStatus::Running);
+        assert_eq!(full.status(), crate::executor::JobStatus::Pending);
+        assert_eq!((counts.running(), counts.waiting()), (2, 1));
 
         shutdown.cancel();
         let _ = run.await;

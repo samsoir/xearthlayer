@@ -172,7 +172,7 @@ pub use queue::{PriorityQueue, QueuedTask};
 
 // Job concurrency limits
 pub use concurrency::{
-    default_tile_generation_limit, JobConcurrencyLimits, FALLBACK_CPU_COUNT,
+    default_tile_generation_limit, GroupPermit, JobConcurrencyLimits, FALLBACK_CPU_COUNT,
     TILE_GENERATION_CPU_MULTIPLIER, TILE_GENERATION_GROUP, TILE_GENERATION_MIN_LIMIT,
 };
 

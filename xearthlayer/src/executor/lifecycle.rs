@@ -7,7 +7,7 @@
 //! - Waiting queue management for concurrency limits
 
 use super::active_job::{ActiveJob, TaskCompletion};
-use super::concurrency::TILE_GENERATION_GROUP;
+use super::concurrency::{GroupPermit, TILE_GENERATION_GROUP};
 use super::config::DEFAULT_SIGNAL_CHANNEL_CAPACITY;
 use super::core::JobExecutor;
 use super::handle::JobStatus;
@@ -19,7 +19,7 @@ use super::telemetry::TelemetryEvent;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, trace, warn};
 
 /// Whether `job` is held by the admission rate (#475): the tile jobs, which
 /// declare the tile-generation group; cache GC jobs declare none.
@@ -36,26 +36,30 @@ struct Admitted {
 impl JobExecutor {
     /// The admission decision (#475), the one statement of it for a new job
     /// and for a waiting one, the gate aside (the callers hold every job
-    /// while it is paused): a job with no group is admitted; a job with a
-    /// group needs its group's permit; a tile job needs a token from the
-    /// admission rate too. The token is looked at before the permit is
-    /// taken and taken after it, so a job held for a token takes no permit
-    /// and a job held for its permit spends no token. `now` is read once by
-    /// the caller, once per pass over the waiting jobs.
+    /// while it is paused): a job with no group, or naming a group that is
+    /// not configured, is admitted; a job of a configured group needs one
+    /// of its permits; a tile job needs a token from the admission rate
+    /// too. The token is looked at before the permit is taken and taken
+    /// after it, so a job held for a token takes no permit and a job held
+    /// for its permit spends no token. `now` is read once by the caller,
+    /// once per pass over the waiting jobs.
     fn try_admit(&mut self, job: &dyn Job, now: tokio::time::Instant) -> Option<Admitted> {
         let Some(group) = job.concurrency_group() else {
             return Some(Admitted { permit: None });
         };
         let limits = &self.config.job_concurrency_limits;
-        let permit = || limits.try_acquire(group);
-        let permit = if rate_limited(job) {
-            self.admission_bucket.take_with(now, permit)
-        } else {
-            permit()
+        let admit = || match limits.try_acquire(group) {
+            GroupPermit::Unlimited => Some(Admitted { permit: None }),
+            GroupPermit::Acquired(permit) => Some(Admitted {
+                permit: Some(permit),
+            }),
+            GroupPermit::Full => None,
         };
-        permit.map(|permit| Admitted {
-            permit: Some(permit),
-        })
+        if rate_limited(job) {
+            self.admission_bucket.take_with(now, admit)
+        } else {
+            admit()
+        }
     }
 
     /// Puts a new job in the waiting heap, behind the jobs of its priority
@@ -63,7 +67,8 @@ impl JobExecutor {
     fn hold(&mut self, submitted: SubmittedJob) {
         let sequence = self.waiting_sequence;
         self.waiting_sequence += 1;
-        debug!(
+        // Trace, not debug: a gated prefetch cycle holds hundreds of tiles.
+        trace!(
             job_id = %submitted.job_id,
             group = ?submitted.job.concurrency_group(),
             priority = ?submitted.priority,
@@ -95,14 +100,59 @@ impl JobExecutor {
             && self.tile_job_waiting()
     }
 
-    /// How long until a token is due for a tile job waiting for one; `None`
-    /// without a rate (checked first, so an open lane never scans the
-    /// waiting jobs), when none waits, or when a token is there.
-    pub(crate) fn admission_token_due(&self) -> Option<Duration> {
+    /// The instant a token is due for a tile job waiting for one: the
+    /// executor's timer is set for it. An instant, so a token that came due
+    /// after the pass that held the job, and before the timer is set, still
+    /// wakes the loop at once ([`super::TokenBucket::due`]). `None` without
+    /// a rate (checked first, so an open lane never scans the waiting
+    /// jobs), while the gate is paused (its opening wakes the loop, and a
+    /// paused pass refills nothing, so a due instant that had passed would
+    /// fire on every turn), when no tile job waits, or when a token was
+    /// there at the last pass (the job waits for its permit, whose release
+    /// wakes the loop).
+    pub(crate) fn admission_token_due(&self) -> Option<tokio::time::Instant> {
         self.admission_bucket.rate()?;
-        self.tile_job_waiting()
-            .then(|| self.admission_bucket.wait(tokio::time::Instant::now()))
-            .flatten()
+        if self.admission_paused() || !self.tile_job_waiting() {
+            return None;
+        }
+        self.admission_bucket.due()
+    }
+
+    /// Catches up with a change of the admission rate or gate before
+    /// anything else is decided: reads the change, marking it seen, and
+    /// runs a pass over the waiting jobs, so what it allows is admitted now
+    /// and a job submitted in the same turn does not overtake the jobs it
+    /// held. Called at the top of every loop and before a submission is
+    /// handled, because the biased select takes a submission ahead of the
+    /// rate and gate arms.
+    pub(crate) async fn catch_up_admission(&mut self) {
+        let rate_changed = self.admission_rate_changed();
+        if rate_changed {
+            self.refresh_admission_rate();
+        }
+        let gate_changed = self.admission_gate_changed();
+        if gate_changed {
+            self.mark_admission_gate_seen();
+        }
+        if rate_changed || gate_changed {
+            self.start_waiting_jobs().await;
+        }
+    }
+
+    /// Whether the admission gate has changed since it was last read.
+    fn admission_gate_changed(&self) -> bool {
+        self.config
+            .admission_gate
+            .as_ref()
+            .is_some_and(|gate| gate.has_changed().unwrap_or(false))
+    }
+
+    /// Marks the admission gate's value seen; [`Self::admission_paused`]
+    /// reads the value itself.
+    fn mark_admission_gate_seen(&mut self) {
+        if let Some(gate) = self.config.admission_gate.as_mut() {
+            gate.borrow_and_update();
+        }
     }
 
     /// Whether the admission rate has changed since it was last read: an
@@ -466,7 +516,8 @@ impl JobExecutor {
     /// 1. ON_DEMAND jobs are tried before PREFETCH (priority ordering)
     /// 2. A full group, or no token, doesn't block jobs in OTHER groups
     ///    (skip-and-continue): GC jobs pass waiting tile jobs
-    /// 3. A token that comes due goes to the oldest waiting tile job
+    /// 3. A token that comes due goes to the first waiting tile job in heap
+    ///    order: the highest priority, then the oldest
     pub(crate) async fn start_waiting_jobs(&mut self) {
         if self.admission_paused() {
             return;
@@ -480,6 +531,7 @@ impl JobExecutor {
                 Some(admitted) => {
                     debug!(
                         job_id = %waiting.submitted.job_id,
+                        group = ?waiting.submitted.job.concurrency_group(),
                         remaining_waiting = self.waiting_for_permit.len() + held.len(),
                         "Starting waiting job"
                     );

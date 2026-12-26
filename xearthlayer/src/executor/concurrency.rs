@@ -8,17 +8,16 @@
 //! # Example
 //!
 //! ```ignore
-//! use xearthlayer::executor::JobConcurrencyLimits;
+//! use xearthlayer::executor::{GroupPermit, JobConcurrencyLimits};
 //!
 //! // Default limits scale with CPU count
 //! let limits = JobConcurrencyLimits::new();
 //!
 //! // Acquire a slot for a tile generation job
-//! let permit = limits.try_acquire("tile_generation");
-//! if permit.is_some() {
-//!     // Job can run
-//! } else {
-//!     // At capacity, job must wait
+//! match limits.try_acquire("tile_generation") {
+//!     GroupPermit::Acquired(permit) => { /* run, holding the permit */ }
+//!     GroupPermit::Unlimited => { /* not configured: run, no permit */ }
+//!     GroupPermit::Full => { /* at capacity: wait */ }
 //! }
 //! ```
 
@@ -69,6 +68,20 @@ pub fn default_tile_generation_limit() -> usize {
         .map(|p| p.get())
         .unwrap_or(FALLBACK_CPU_COUNT);
     (cpus * TILE_GENERATION_CPU_MULTIPLIER).max(TILE_GENERATION_MIN_LIMIT)
+}
+
+/// What [`JobConcurrencyLimits::try_acquire`] found for a group: three
+/// answers, so a group with no limit is never read as a full one.
+#[derive(Debug)]
+pub enum GroupPermit {
+    /// The group is not configured: it has no limit, and a job in it needs
+    /// no permit.
+    Unlimited,
+    /// One of the group's permits, held for the job's life and dropped when
+    /// it completes.
+    Acquired(OwnedSemaphorePermit),
+    /// Every permit of the group is in use.
+    Full,
 }
 
 /// Manages concurrent execution limits for job groups.
@@ -129,17 +142,18 @@ impl JobConcurrencyLimits {
         self.groups.get(group).map(|s| s.available_permits())
     }
 
-    /// Attempts to acquire a permit for the given group.
-    ///
-    /// Returns `Some(permit)` if a slot is available, `None` if at capacity.
-    /// The permit must be held for the duration of the job and dropped when
-    /// the job completes.
-    ///
-    /// If the group doesn't exist, returns `None` (unlimited).
-    pub fn try_acquire(&self, group: &str) -> Option<OwnedSemaphorePermit> {
-        self.groups
-            .get(group)
-            .and_then(|sem| sem.clone().try_acquire_owned().ok())
+    /// Attempts to acquire a permit for the given group, without waiting:
+    /// [`GroupPermit::Acquired`] when a slot is free, [`GroupPermit::Full`]
+    /// at capacity, and [`GroupPermit::Unlimited`] when the group is not
+    /// configured.
+    pub fn try_acquire(&self, group: &str) -> GroupPermit {
+        match self.groups.get(group) {
+            None => GroupPermit::Unlimited,
+            Some(sem) => sem
+                .clone()
+                .try_acquire_owned()
+                .map_or(GroupPermit::Full, GroupPermit::Acquired),
+        }
     }
 
     /// Acquires a permit for the given group, waiting if necessary.
@@ -237,10 +251,16 @@ mod tests {
         assert_eq!(limits.available("custom"), Some(10));
     }
 
+    /// A group that is not configured has no limit, which is not a full
+    /// group: the two answers are told apart.
     #[test]
     fn test_try_acquire_unknown_group() {
-        let limits = JobConcurrencyLimits::empty();
-        assert!(limits.try_acquire("unknown").is_none());
+        let limits = JobConcurrencyLimits::empty().with_group("test", 0);
+        assert!(matches!(
+            limits.try_acquire("unknown"),
+            GroupPermit::Unlimited
+        ));
+        assert!(matches!(limits.try_acquire("test"), GroupPermit::Full));
     }
 
     #[test]
@@ -248,16 +268,16 @@ mod tests {
         let limits = JobConcurrencyLimits::empty().with_group("test", 2);
 
         let permit1 = limits.try_acquire("test");
-        assert!(permit1.is_some());
+        assert!(matches!(permit1, GroupPermit::Acquired(_)));
         assert_eq!(limits.available("test"), Some(1));
 
         let permit2 = limits.try_acquire("test");
-        assert!(permit2.is_some());
+        assert!(matches!(permit2, GroupPermit::Acquired(_)));
         assert_eq!(limits.available("test"), Some(0));
 
         // Third should fail
         let permit3 = limits.try_acquire("test");
-        assert!(permit3.is_none());
+        assert!(matches!(permit3, GroupPermit::Full));
 
         // Drop one permit
         drop(permit1);
@@ -265,7 +285,7 @@ mod tests {
 
         // Now we can acquire again
         let permit4 = limits.try_acquire("test");
-        assert!(permit4.is_some());
+        assert!(matches!(permit4, GroupPermit::Acquired(_)));
     }
 
     #[tokio::test]
