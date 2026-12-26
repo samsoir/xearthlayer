@@ -140,7 +140,6 @@ mod tests {
     fn unit(index: usize, latency: u64, period: u64) -> (GpuUnit, WorkerQueues) {
         let (channels, queues) = gpu_lanes(4, 4, SharedGpuHealth::new(), CancellationToken::new());
         let unit = GpuUnit {
-            index,
             adapter: GpuAdapter {
                 name: format!("Test GPU {index}"),
                 kind: GpuKind::Discrete,

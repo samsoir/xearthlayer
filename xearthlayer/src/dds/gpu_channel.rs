@@ -7,7 +7,7 @@
 //! compresses every level and copies the blocks out in one submission
 //! per tile ([`WgpuTileProcessor`]).
 //!
-//! The worker is split in two (#419): the loop ([`spawn_tile_worker`]:
+//! The worker is split in two (#419): the loop (`try_spawn_unit_worker`:
 //! receive, shutdown, `catch_unwind`, drain, reply, the loop's own timing)
 //! is generic over a [`PipelinedProcessor`], which begins and finishes
 //! each tile's work (a [`TileProcessor`] does a tile in one call). The
@@ -501,9 +501,9 @@ mod inner {
     /// and when the processor returns. The channel and its worker must share
     /// one clock.
     ///
-    /// Production uses [`SystemClock`], the default of
-    /// [`spawn_tile_worker`] and [`GpuEncoderChannel::new`]. Tests give both
-    /// a clock they advance themselves ([`spawn_tile_worker_with_clock`],
+    /// Production uses [`SystemClock`], the default of [`UnitSpec::new`]
+    /// and [`GpuEncoderChannel::new`]. Tests give both a clock they
+    /// advance themselves ([`spawn_tile_worker_with_clock`],
     /// [`GpuEncoderChannel::with_clock`]), so a tile is late, or a request
     /// waited out, because the test said so and never because the machine
     /// was slow.
@@ -681,9 +681,11 @@ mod inner {
             (request, reply)
         }
 
-        /// The same request, counted in its unit's waiting tiles until the
-        /// worker takes it (#475).
-        pub fn with_reservation(mut self, reservation: Reservation) -> Self {
+        /// Tests only: the same request, counted in its unit's waiting
+        /// tiles until the worker takes it (#475). The channel sets the
+        /// place itself (`encode_chain`).
+        #[cfg(test)]
+        pub(super) fn with_reservation(mut self, reservation: Reservation) -> Self {
             self.reservation = Some(reservation);
             self
         }
@@ -698,7 +700,7 @@ mod inner {
 
     /// What a scheduled tile carries to its GPU besides its image (#475).
     #[derive(Default)]
-    pub struct RequestExtras {
+    pub(super) struct RequestExtras {
         /// Its place in the unit's waiting tiles.
         pub reservation: Option<Reservation>,
         /// The slot level 0 was written into (#486).
@@ -740,6 +742,17 @@ mod inner {
             self.0
                 .compare_exchange(Self::QUEUED, by, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
+        }
+    }
+
+    /// An image as a `Debug` line shows it, by its size: its pixels would
+    /// fill the screen. What every reply and end that carries an image
+    /// prints of it.
+    struct ImageSize<'a>(&'a RgbaImage);
+
+    impl std::fmt::Debug for ImageSize<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}x{}", self.0.width(), self.0.height())
         }
     }
 
@@ -785,56 +798,12 @@ mod inner {
         pub reservation: Option<Reservation>,
     }
 
-    /// What one request sent to the worker came to, as
-    /// [`GpuEncoderChannel::send_tile`] reads it before it ends the tile
-    /// ([`TileEnd`]).
-    pub enum ChainOutcome {
-        /// The DDS file the request carried, every level compressed back to
-        /// back after the header, largest first.
-        Compressed(Vec<u8>),
-        /// The GPU did not take the image, so it comes back unchanged for
-        /// the CPU: its worker has failed, is gone, or gave up on the queue
-        /// (#420).
-        Returned {
-            /// The source image, as it was given.
-            image: RgbaImage,
-            /// Why the GPU did not take it.
-            reason: String,
-        },
-        /// The job was cancelled before the worker started on the image, so
-        /// it was not encoded: it is not paid for yet (#422). That includes
-        /// an image the GPU would otherwise hand back, as the CPU encode is
-        /// not paid for either.
-        Cancelled,
-    }
-
-    impl std::fmt::Debug for ChainOutcome {
-        /// The image by its size: its pixels would fill the screen.
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            match self {
-                Self::Compressed(data) => f
-                    .debug_tuple("Compressed")
-                    .field(&format_args!("{} bytes", data.len()))
-                    .finish(),
-                Self::Returned { image, reason } => f
-                    .debug_struct("Returned")
-                    .field(
-                        "image",
-                        &format_args!("{}x{}", image.width(), image.height()),
-                    )
-                    .field("reason", reason)
-                    .finish(),
-                Self::Cancelled => f.write_str("Cancelled"),
-            }
-        }
-    }
-
     /// What one send of a tile came to ([`GpuEncoderChannel::send_tile`]
     /// sends again after a yield).
-    pub enum TileOutcome {
-        /// The worker's answer, or the channel's own (a failed GPU, a
-        /// closed channel, a cancel).
-        Answered(ChainOutcome),
+    pub(super) enum TileOutcome {
+        /// The tile's end: by the worker's answer, or by the channel's own
+        /// (a failed GPU, a closed channel, a cancel).
+        Answered(TileEnd),
         /// The tile gave its upload slot to a demand tile, before it was
         /// sent or while it was queued.
         Yielded(YieldedTile),
@@ -847,11 +816,7 @@ mod inner {
                 Self::Answered(outcome) => f.debug_tuple("Answered").field(outcome).finish(),
                 Self::Yielded(tile) => f
                     .debug_tuple("Yielded")
-                    .field(&format_args!(
-                        "{}x{}",
-                        tile.image.width(),
-                        tile.image.height()
-                    ))
+                    .field(&ImageSize(&tile.image))
                     .finish(),
             }
         }
@@ -877,20 +842,13 @@ mod inner {
                     .finish(),
                 Self::Returned { image, reason } => f
                     .debug_struct("Returned")
-                    .field(
-                        "image",
-                        &format_args!("{}x{}", image.width(), image.height()),
-                    )
+                    .field("image", &ImageSize(image))
                     .field("reason", reason)
                     .finish(),
                 Self::Cancelled => f.write_str("Cancelled"),
                 Self::Yielded(tile) => f
                     .debug_tuple("Yielded")
-                    .field(&format_args!(
-                        "{}x{}",
-                        tile.image.width(),
-                        tile.image.height()
-                    ))
+                    .field(&ImageSize(&tile.image))
                     .finish(),
             }
         }
@@ -907,7 +865,7 @@ mod inner {
     /// `deadline` (the loop's [`HangRule`]), as [`WgpuTileProcessor`] does by
     /// giving its poll what remains of it; the loop counts a call
     /// that ends at or past it as a miss either way, and an error in time as
-    /// one too. A panic is caught by the loop (see [`spawn_tile_worker`]).
+    /// one too. A panic is caught by the loop (see `try_spawn_unit_worker`).
     ///
     /// Every `TileProcessor` is a [`PipelinedProcessor`] of depth one: the
     /// loop runs each tile start to end before it takes the next, as before
@@ -1350,10 +1308,7 @@ mod inner {
                     .finish(),
                 Self::Cpu { image, why } => f
                     .debug_struct("Cpu")
-                    .field(
-                        "image",
-                        &format_args!("{}x{}", image.width(), image.height()),
-                    )
+                    .field("image", &ImageSize(image))
                     .field("why", why)
                     .finish(),
                 Self::Cancelled => f.write_str("Cancelled"),
@@ -1371,7 +1326,7 @@ mod inner {
 
     /// What [`GpuEncoderChannel::claim_slot`] came to (#486).
     #[derive(Debug)]
-    pub enum SlotOutcome {
+    pub(crate) enum SlotOutcome {
         /// A slot: write level 0 into it, then send it with the tile.
         Claimed(SlotClaim),
         /// This GPU's worker writes level 0 itself.
@@ -1442,13 +1397,17 @@ mod inner {
             self.shutdown.is_cancelled()
         }
 
-        /// An upload slot for a tile of `lane` (#486), waiting for one while
-        /// the GPU's slots are held, demand first. The wait is the tile's
-        /// wait for the GPU: the queue-age valve judges it from here, first
-        /// when the tile's turn for a slot comes (`WaitedOut`), then when
-        /// the worker takes its request. Nothing is counted here:
+        /// An upload slot for a tile of the channel's lane (#486), waiting
+        /// for one while the GPU's slots are held, demand first. The wait is
+        /// the tile's wait for the GPU: the queue-age valve judges it from
+        /// here, first when the tile's turn for a slot comes (`WaitedOut`),
+        /// then when the worker takes its request. Nothing is counted here:
         /// [`send_tile`](Self::send_tile) counts what the tile comes to.
-        pub async fn claim_slot(&self, lane: GpuLane, cancel: &CancellationToken) -> SlotOutcome {
+        ///
+        /// The first step of `send_tile`, and nothing else in production
+        /// calls it: it is visible in the crate for the tests that hold a
+        /// GPU's slots.
+        pub(crate) async fn claim_slot(&self, cancel: &CancellationToken) -> SlotOutcome {
             let Some(slots) = &self.slots else {
                 return SlotOutcome::NoSlots;
             };
@@ -1459,7 +1418,7 @@ mod inner {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => SlotOutcome::Cancelled,
-                claimed = slots.claim(lane, asked_at) => match claimed {
+                claimed = slots.claim(self.lane, asked_at) => match claimed {
                     Ok(slot) => SlotOutcome::Claimed(slot),
                     Err(ClaimRefused::Closed(reason)) => SlotOutcome::Refused(reason),
                     Err(ClaimRefused::WaitedOut { waited, deadline }) => {
@@ -1706,17 +1665,8 @@ mod inner {
                 output,
                 reservation,
             } = tile;
-            let ended = |outcome: ChainOutcome| {
-                Ok(Pass::Ended(Ok(match outcome {
-                    ChainOutcome::Compressed(file) => TileEnd::Encoded(file),
-                    ChainOutcome::Returned { image, reason } => TileEnd::Cpu {
-                        image,
-                        why: CpuWhy::HandedBack(reason),
-                    },
-                    ChainOutcome::Cancelled => TileEnd::Cancelled,
-                })))
-            };
-            let slot = match self.claim_slot(self.lane, cancel).await {
+            let ended = |end: TileEnd| Ok(Pass::Ended(Ok(end)));
+            let slot = match self.claim_slot(cancel).await {
                 SlotOutcome::Claimed(slot) => Some(slot),
                 SlotOutcome::NoSlots => None,
                 SlotOutcome::Cancelled => return ended(self.cancelled()),
@@ -2020,7 +1970,7 @@ mod inner {
                 total_us = us(total),
                 "GPU encode: tile stages"
             );
-            result.map(|file| TileOutcome::Answered(ChainOutcome::Compressed(file)))
+            result.map(|file| TileOutcome::Answered(TileEnd::Encoded(file)))
         }
 
         /// A tile that waited for its GPU (its turn to be assembled, or an
@@ -2039,9 +1989,9 @@ mod inner {
         /// A job cancelled before the GPU started its tile: counted, and
         /// nothing encoded. One half of the cancel rule
         /// ([`is_the_cpus`](Self::is_the_cpus) is the other).
-        fn cancelled(&self) -> ChainOutcome {
+        fn cancelled(&self) -> TileEnd {
             self.stats.record_cancelled();
-            ChainOutcome::Cancelled
+            TileEnd::Cancelled
         }
 
         /// Whether a tile the GPU did not take is the CPU's, counted. The
@@ -2067,19 +2017,22 @@ mod inner {
             }
         }
 
-        /// An image the GPU did not take, answered and counted by the
-        /// cancel rule ([`is_the_cpus`](Self::is_the_cpus)): `Returned`
-        /// for the CPU, a `fallback`, or `Cancelled`.
+        /// An image the GPU did not take, ended and counted by the cancel
+        /// rule ([`is_the_cpus`](Self::is_the_cpus)): the CPU's, handed
+        /// back for `reason`, a `fallback`, or `Cancelled`.
         fn handed_back(
             &self,
             image: RgbaImage,
             reason: String,
             cancel: &CancellationToken,
-        ) -> ChainOutcome {
+        ) -> TileEnd {
             if self.is_the_cpus(cancel) {
-                ChainOutcome::Returned { image, reason }
+                TileEnd::Cpu {
+                    image,
+                    why: CpuWhy::HandedBack(reason),
+                }
             } else {
-                ChainOutcome::Cancelled
+                TileEnd::Cancelled
             }
         }
     }
@@ -2867,6 +2820,35 @@ mod inner {
             PipelinedProcessor::finish(self, tile, image, deadline, timing, payload)
         }
 
+        /// Plans a tile and begins it on `set`, which is busy from then
+        /// on: what [`PipelinedProcessor::begin`] and
+        /// [`PipelinedProcessor::begin_written`] share, whoever wrote
+        /// level 0. A tile that cannot be planned or begun leaves the set
+        /// without its resources ([`discard`](Self::discard)) and not busy.
+        #[allow(clippy::too_many_arguments)] // a tile's parts, and the loop's
+        fn begin_planned(
+            &mut self,
+            set: usize,
+            source: Level0Source<'_>,
+            format: DdsFormat,
+            levels: usize,
+            payload_len: usize,
+            deadline: Instant,
+            timing: &mut GpuTileTiming,
+        ) -> Result<WgpuTile, DdsError> {
+            let planned = plan_tile(source.dimensions(), format, levels, payload_len);
+            match planned.and_then(|tile| self.begin_on(set, source, &tile, deadline, timing)) {
+                Ok(submitted) => {
+                    self.busy[set] = true;
+                    Ok(WgpuTile { set, submitted })
+                }
+                Err(e) => {
+                    self.discard(set);
+                    Err(e)
+                }
+            }
+        }
+
         /// Drops set `set`'s resources: the next tile on it makes fresh
         /// ones.
         fn discard(&mut self, set: usize) {
@@ -2962,19 +2944,8 @@ mod inner {
             let set = free_set(self.busy).ok_or_else(|| {
                 DdsError::CompressionFailed("every GPU resource set is in use".to_string())
             })?;
-            let planned = plan_tile(image.dimensions(), format, levels, payload_len);
-            match planned.and_then(|tile| {
-                self.begin_on(set, Level0Source::Image(image), &tile, deadline, timing)
-            }) {
-                Ok(submitted) => {
-                    self.busy[set] = true;
-                    Ok(WgpuTile { set, submitted })
-                }
-                Err(e) => {
-                    self.discard(set);
-                    Err(e)
-                }
-            }
+            let source = Level0Source::Image(image);
+            self.begin_planned(set, source, format, levels, payload_len, deadline, timing)
         }
 
         /// Drops `image` (it went to the GPU in `begin`), waits for the
@@ -3024,26 +2995,14 @@ mod inner {
             let set = slot.take_over();
             debug_assert!(!self.busy[set], "a published set holds no tile");
             let (width, height) = image.dimensions();
-            let planned = plan_tile((width, height), format, levels, payload_len);
-            match planned.and_then(|tile| {
-                self.begin_on(
-                    set,
-                    Level0Source::Written { width, height },
-                    &tile,
-                    deadline,
-                    timing,
-                )
-            }) {
-                Ok(submitted) => {
-                    self.busy[set] = true;
-                    Ok(WgpuTile { set, submitted })
-                }
-                Err(e) => {
-                    self.discard(set);
-                    self.release(set);
-                    Err(e)
-                }
+            let source = Level0Source::Written { width, height };
+            let begun =
+                self.begin_planned(set, source, format, levels, payload_len, deadline, timing);
+            if begun.is_err() {
+                // The set the slot was is published again, as after a tile.
+                self.release(set);
             }
+            begun
         }
 
         fn upload_slots(&self) -> Option<Arc<UploadSlots>> {
@@ -3373,7 +3332,7 @@ mod inner {
         }
     }
 
-    /// The worker loop, on the worker's thread; [`spawn_tile_worker`] says
+    /// The worker loop, on the worker's thread; [`try_spawn_unit_worker`] says
     /// what ends it and how each request is answered.
     ///
     /// When the GPU failed by a hang or a panic, the processor is leaked
@@ -4517,6 +4476,30 @@ mod inner {
         }
     }
 
+    /// What a GPU unit's worker shares with the scheduler (#475).
+    pub(super) struct UnitWorker {
+        /// The unit's load: tiles waiting and in flight, `L`, `P`, busy time.
+        pub load: Arc<GpuUnitLoad>,
+        /// The unit's name in the log.
+        pub device: String,
+        /// The start trial to run before the first tile (#475), `None` for
+        /// a worker that is ready at once; taken by the worker for the
+        /// trial, so its tile is freed once the trial ends.
+        pub trial: Option<StartTrial>,
+    }
+
+    impl UnitWorker {
+        /// A worker no scheduler reads, with a load of its own: what
+        /// [`spawn_tile_worker_with_clock`] gives the loop.
+        pub(super) fn detached() -> Self {
+            Self {
+                load: Arc::new(GpuUnitLoad::new()),
+                device: "GPU".to_string(),
+                trial: None,
+            }
+        }
+    }
+
     /// Spawn the worker loop around `processor` on a thread of its own,
     /// named [`WORKER_THREAD`] (#423): out of the runtime's blocking pool,
     /// where it would hold a thread for the session. It reads `queues`: a
@@ -4580,91 +4563,20 @@ mod inner {
     /// failed by a hang or a panic, when it is leaked so that its drop
     /// cannot pin the thread (see `run_worker_loop`).
     ///
-    /// The loop reads the time on [`SystemClock`]; see
-    /// [`spawn_tile_worker_with_clock`].
+    /// The loop reads the time on `clock`: it measures each request's queue
+    /// wait from its `sent_at` and each tile's time on it, and gives the
+    /// processor its deadline on it. The requests' senders must stamp
+    /// `sent_at` on the same clock ([`GpuEncoderChannel::with_clock`]).
+    ///
+    /// The loop publishes its load to `unit` as it begins and finishes
+    /// tiles (#475). With `unit.trial` the worker runs the start trial
+    /// before it takes the first request (kernel kept, `L` and `P` seeded,
+    /// unit marked ready); without one the unit is ready at once.
     ///
     /// # Errors
     ///
     /// The OS refused a thread.
-    pub fn try_spawn_tile_worker<P: PipelinedProcessor + 'static>(
-        processor: P,
-        queues: impl Into<WorkerQueues>,
-        shutdown: CancellationToken,
-        health: SharedGpuHealth,
-        rule: HangRule,
-    ) -> std::io::Result<GpuWorkerHandle> {
-        try_spawn_tile_worker_with_clock(
-            processor,
-            queues,
-            shutdown,
-            health,
-            rule,
-            Arc::new(SystemClock),
-        )
-    }
-
-    /// What a GPU unit's worker shares with the scheduler (#475).
-    pub struct UnitWorker {
-        /// The unit's load: tiles waiting and in flight, `L`, `P`, busy time.
-        pub load: Arc<GpuUnitLoad>,
-        /// The unit's name in the log.
-        pub device: String,
-        /// The start trial to run before the first tile (#475), `None` for
-        /// a worker that is ready at once; taken by the worker for the
-        /// trial, so its tile is freed once the trial ends.
-        pub trial: Option<StartTrial>,
-    }
-
-    impl UnitWorker {
-        /// A worker no scheduler reads, with a load of its own: what the
-        /// spawn functions without a unit give the loop.
-        pub fn detached() -> Self {
-            Self {
-                load: Arc::new(GpuUnitLoad::new()),
-                device: "GPU".to_string(),
-                trial: None,
-            }
-        }
-    }
-
-    /// [`try_spawn_tile_worker`] on `clock`: the loop measures each
-    /// request's queue wait from its `sent_at` and each tile's time on it,
-    /// and gives the processor its deadline on it. The requests' senders
-    /// must stamp `sent_at` on the same clock
-    /// ([`GpuEncoderChannel::with_clock`]).
-    ///
-    /// # Errors
-    ///
-    /// The OS refused a thread.
-    pub fn try_spawn_tile_worker_with_clock<P: PipelinedProcessor + 'static>(
-        processor: P,
-        queues: impl Into<WorkerQueues>,
-        shutdown: CancellationToken,
-        health: SharedGpuHealth,
-        rule: HangRule,
-        clock: SharedClock,
-    ) -> std::io::Result<GpuWorkerHandle> {
-        try_spawn_unit_worker(
-            processor,
-            queues,
-            shutdown,
-            health,
-            rule,
-            clock,
-            UnitWorker::detached(),
-        )
-    }
-
-    /// [`try_spawn_tile_worker_with_clock`] for a GPU unit (#475): the loop
-    /// publishes its load to `unit` as it begins and finishes tiles. With
-    /// `unit.trial` the worker runs the start trial before it takes the
-    /// first request (kernel kept, `L` and `P` seeded, unit marked ready);
-    /// without one the unit is ready at once.
-    ///
-    /// # Errors
-    ///
-    /// The OS refused a thread.
-    pub fn try_spawn_unit_worker<P: PipelinedProcessor + 'static>(
+    pub(super) fn try_spawn_unit_worker<P: PipelinedProcessor + 'static>(
         processor: P,
         queues: impl Into<WorkerQueues>,
         shutdown: CancellationToken,
@@ -4690,21 +4602,36 @@ mod inner {
         })
     }
 
-    /// [`try_spawn_tile_worker`], panicking if the OS refuses a thread: for
-    /// tests.
-    pub fn spawn_tile_worker<P: PipelinedProcessor + 'static>(
+    /// The worker loop around `processor` on [`SystemClock`], for a worker no
+    /// scheduler reads ([`spawn_tile_worker_with_clock`]): tests only.
+    #[cfg(test)]
+    pub(super) fn spawn_tile_worker<P: PipelinedProcessor + 'static>(
         processor: P,
         queues: impl Into<WorkerQueues>,
         shutdown: CancellationToken,
         health: SharedGpuHealth,
         rule: HangRule,
     ) -> GpuWorkerHandle {
-        try_spawn_tile_worker(processor, queues, shutdown, health, rule)
-            .expect("the OS starts the GPU worker's thread")
+        spawn_tile_worker_with_clock(
+            processor,
+            queues,
+            shutdown,
+            health,
+            rule,
+            Arc::new(SystemClock),
+        )
     }
 
-    /// [`try_spawn_tile_worker_with_clock`], panicking if the OS refuses a
-    /// thread: for tests.
+    /// The worker loop around `processor` on `clock`, on a thread of its
+    /// own, for a worker no scheduler reads (a load of its own, no start
+    /// trial): what the tests that drive the loop start, here and under
+    /// `tests/`. A GPU unit's worker is started by [`start_gpu_unit`]. The
+    /// loop is the one a unit runs (`try_spawn_unit_worker` says when it
+    /// ends).
+    ///
+    /// # Panics
+    ///
+    /// The OS refused a thread.
     pub fn spawn_tile_worker_with_clock<P: PipelinedProcessor + 'static>(
         processor: P,
         queues: impl Into<WorkerQueues>,
@@ -4713,18 +4640,24 @@ mod inner {
         rule: HangRule,
         clock: SharedClock,
     ) -> GpuWorkerHandle {
-        try_spawn_tile_worker_with_clock(processor, queues, shutdown, health, rule, clock)
-            .expect("the OS starts the GPU worker's thread")
+        try_spawn_unit_worker(
+            processor,
+            queues,
+            shutdown,
+            health,
+            rule,
+            clock,
+            UnitWorker::detached(),
+        )
+        .expect("the OS starts the GPU worker's thread")
     }
 
     /// A GPU unit (#475): its adapter, its worker's two channels and its
     /// load. Started by [`start_gpu_unit`]. The session's units are held by
     /// the unit registry (`dds::units::ComputeUnits`), in whose list a
-    /// unit's place is its number; the scheduler is given each unit's
-    /// health and load only.
+    /// unit's place is its number, the scheduler's too: the unit carries
+    /// none. The scheduler is given each unit's health and load only.
     pub struct GpuUnit {
-        /// Its place among the GPUs `gpu.devices` selects, from 0.
-        pub index: usize,
         pub adapter: crate::system::GpuAdapter,
         pub channels: GpuEncoderChannels,
         pub load: Arc<GpuUnitLoad>,
@@ -4747,8 +4680,6 @@ mod inner {
 
     /// What a GPU unit is started with (#475).
     pub struct UnitSpec {
-        /// Its place among the GPUs `gpu.devices` selects, from 0.
-        pub index: usize,
         pub adapter: crate::system::GpuAdapter,
         /// Run before its first tile; `None`: ready at once.
         pub trial: Option<StartTrial>,
@@ -4759,9 +4690,8 @@ mod inner {
 
     impl UnitSpec {
         /// No trial, the default rule, the system clock.
-        pub fn new(index: usize, adapter: crate::system::GpuAdapter) -> Self {
+        pub fn new(adapter: crate::system::GpuAdapter) -> Self {
             Self {
-                index,
                 adapter,
                 trial: None,
                 rule: HangRule::default(),
@@ -4832,7 +4762,6 @@ mod inner {
         )?;
         Ok((
             GpuUnit {
-                index: spec.index,
                 adapter: spec.adapter,
                 channels,
                 load,
@@ -4944,7 +4873,7 @@ mod tests {
         assert_eq!(slots, 2);
         let (unit, mut worker) = start_gpu_unit(
             processor,
-            UnitSpec::new(0, test_adapter()),
+            UnitSpec::new(test_adapter()),
             CancellationToken::new(),
             SharedGpuHealth::new(),
         )
@@ -4961,7 +4890,7 @@ mod tests {
     async fn a_unit_without_slots_keeps_the_waiting_channels_capacity() {
         let (unit, mut worker) = start_gpu_unit(
             SoftwareProcessor,
-            UnitSpec::new(0, test_adapter()),
+            UnitSpec::new(test_adapter()),
             CancellationToken::new(),
             SharedGpuHealth::new(),
         )
@@ -5012,14 +4941,14 @@ mod tests {
         let seen = processor.seen();
         let adapter = test_adapter();
         let health = SharedGpuHealth::new();
-        let spec = UnitSpec::new(1, adapter.clone());
+        let spec = UnitSpec::new(adapter.clone());
         let (unit, worker) =
             start_gpu_unit(processor, spec, CancellationToken::new(), health.clone()).unwrap();
-        assert_eq!((unit.index, &unit.adapter), (1, &adapter));
+        assert_eq!(&unit.adapter, &adapter);
         waits_for("the unit is ready", || unit.load.is_ready()).await;
         for lane in GpuLane::ALL {
             let channel = unit.channel(lane);
-            let slot = claimed(channel, lane).await;
+            let slot = claimed(channel).await;
             let image = varied(8, 4);
             slot.write(&image).unwrap();
             let outcome = channel
@@ -5034,7 +4963,7 @@ mod tests {
                 .await
                 .map(answered)
                 .unwrap();
-            assert!(matches!(outcome, ChainOutcome::Compressed(_)), "{lane:?}");
+            assert!(matches!(outcome, TileEnd::Encoded(_)), "{lane:?}");
         }
         assert_eq!(seen.lock().unwrap().len(), 2);
         assert!(unit.load.latency.get().is_some());
@@ -5607,7 +5536,7 @@ mod tests {
 
     /// The worker's answer to a tile sent with a slot; panics on a tile
     /// that yielded its slot.
-    fn answered(outcome: TileOutcome) -> ChainOutcome {
+    fn answered(outcome: TileOutcome) -> TileEnd {
         match outcome {
             TileOutcome::Answered(outcome) => outcome,
             TileOutcome::Yielded(_) => panic!("expected an answer, the tile yielded its slot"),
@@ -5658,7 +5587,7 @@ mod tests {
         mipmap_count: usize,
         output: Vec<u8>,
         cancel: CancellationToken,
-    ) -> futures::future::BoxFuture<'_, Result<ChainOutcome, DdsError>> {
+    ) -> futures::future::BoxFuture<'_, Result<TileEnd, DdsError>> {
         Box::pin(async move {
             let tile = TileForGpu {
                 image,
@@ -5673,18 +5602,14 @@ mod tests {
                 Ok(end) => end?,
                 Err(never) => match never {},
             };
-            Ok(match end {
-                TileEnd::Encoded(file) => ChainOutcome::Compressed(file),
-                TileEnd::Cpu {
-                    image,
-                    why: CpuWhy::HandedBack(reason),
-                } => ChainOutcome::Returned { image, reason },
-                TileEnd::Cpu {
-                    why: CpuWhy::Sooner,
-                    ..
-                } => unreachable!("only the check at the send moves a tile to the CPU"),
-                TileEnd::Cancelled => ChainOutcome::Cancelled,
-            })
+            if let TileEnd::Cpu {
+                why: CpuWhy::Sooner,
+                ..
+            } = &end
+            {
+                unreachable!("only the check at the send moves a tile to the CPU");
+            }
+            Ok(end)
         })
     }
 
@@ -5696,7 +5621,7 @@ mod tests {
         format: DdsFormat,
         mipmap_count: usize,
         output: Vec<u8>,
-    ) -> Result<ChainOutcome, DdsError> {
+    ) -> Result<TileEnd, DdsError> {
         pollster::block_on(submit_chain(
             channel,
             image,
@@ -5707,13 +5632,13 @@ mod tests {
         ))
     }
 
-    fn compressed(outcome: Result<ChainOutcome, DdsError>) -> Result<Vec<u8>, DdsError> {
+    fn compressed(outcome: Result<TileEnd, DdsError>) -> Result<Vec<u8>, DdsError> {
         outcome.map(|outcome| match outcome {
-            ChainOutcome::Compressed(data) => data,
-            ChainOutcome::Returned { reason, .. } => {
-                panic!("expected the GPU's chain, the image was handed back: {reason}")
+            TileEnd::Encoded(data) => data,
+            TileEnd::Cpu { why, .. } => {
+                panic!("expected the GPU's chain, the image was handed back: {why:?}")
             }
-            ChainOutcome::Cancelled => panic!("expected the GPU's chain, it was cancelled"),
+            TileEnd::Cancelled => panic!("expected the GPU's chain, it was cancelled"),
         })
     }
 
@@ -6906,10 +6831,7 @@ mod tests {
             .await
             .expect("the caller leaves while the worker is held")
             .unwrap();
-        assert!(
-            matches!(outcome, Ok(ChainOutcome::Cancelled)),
-            "{outcome:?}"
-        );
+        assert!(matches!(outcome, Ok(TileEnd::Cancelled)), "{outcome:?}");
 
         drop(open);
         processed(reply_of(busy).await).0.unwrap();
@@ -6988,10 +6910,7 @@ mod tests {
             cancel,
         )
         .await;
-        assert!(
-            matches!(outcome, Ok(ChainOutcome::Cancelled)),
-            "{outcome:?}"
-        );
+        assert!(matches!(outcome, Ok(TileEnd::Cancelled)), "{outcome:?}");
         assert!(rx.try_recv().is_err(), "nothing was sent");
 
         let _full = one(&tx, &clock, 4);
@@ -7009,7 +6928,7 @@ mod tests {
             "waiting for a slot"
         );
         cancel.cancel();
-        assert!(matches!(caller.await, Ok(ChainOutcome::Cancelled)));
+        assert!(matches!(caller.await, Ok(TileEnd::Cancelled)));
         assert_eq!(rx.try_recv().unwrap().image.width(), 4);
         assert!(
             rx.try_recv().is_err(),
@@ -7085,10 +7004,7 @@ mod tests {
             .unwrap();
         cancel.cancel();
         let outcome = caller.await;
-        assert!(
-            matches!(outcome, Ok(ChainOutcome::Cancelled)),
-            "{outcome:?}"
-        );
+        assert!(matches!(outcome, Ok(TileEnd::Cancelled)), "{outcome:?}");
 
         // The GPU failed: nothing is sent, and the job is cancelled.
         channel.health().fail("device lost");
@@ -7101,10 +7017,7 @@ mod tests {
             cancel,
         )
         .await;
-        assert!(
-            matches!(outcome, Ok(ChainOutcome::Cancelled)),
-            "{outcome:?}"
-        );
+        assert!(matches!(outcome, Ok(TileEnd::Cancelled)), "{outcome:?}");
         assert!(rx.try_recv().is_err(), "never sent");
 
         let s = channel.stats().take_sample().expect("a busy sample");
@@ -8207,7 +8120,10 @@ mod tests {
         .await
         .expect("an answer within the guard");
         match outcome {
-            Ok(ChainOutcome::Returned { image, reason }) => (image, reason),
+            Ok(TileEnd::Cpu {
+                image,
+                why: CpuWhy::HandedBack(reason),
+            }) => (image, reason),
             other => panic!("expected the image back, got {other:?}"),
         }
     }
@@ -8267,7 +8183,7 @@ mod tests {
     fn submit(
         channel: &GpuEncoderChannel,
         width: u32,
-    ) -> futures::future::BoxFuture<'_, Result<ChainOutcome, DdsError>> {
+    ) -> futures::future::BoxFuture<'_, Result<TileEnd, DdsError>> {
         submit_with(channel, width, CancellationToken::new())
     }
 
@@ -8275,7 +8191,7 @@ mod tests {
         channel: &GpuEncoderChannel,
         width: u32,
         cancel: CancellationToken,
-    ) -> futures::future::BoxFuture<'_, Result<ChainOutcome, DdsError>> {
+    ) -> futures::future::BoxFuture<'_, Result<TileEnd, DdsError>> {
         submit_chain(
             channel,
             RgbaImage::new(width, 4),
@@ -8294,7 +8210,7 @@ mod tests {
         width: u32,
         slot: crate::dds::gpu_upload::SlotClaim,
         cancel: CancellationToken,
-    ) -> futures::future::BoxFuture<'_, Result<ChainOutcome, DdsError>> {
+    ) -> futures::future::BoxFuture<'_, Result<TileEnd, DdsError>> {
         let tile = submit_lending(channel, width, slot, cancel);
         Box::pin(async move { tile.await.map(answered) })
     }
@@ -8319,9 +8235,7 @@ mod tests {
     }
 
     /// The outcome of a submission that must be ready on its first poll.
-    fn at_once(
-        fut: futures::future::BoxFuture<'_, Result<ChainOutcome, DdsError>>,
-    ) -> ChainOutcome {
+    fn at_once(fut: futures::future::BoxFuture<'_, Result<TileEnd, DdsError>>) -> TileEnd {
         futures::FutureExt::now_or_never(fut)
             .expect("answered on the first poll")
             .expect("no error")
@@ -8354,7 +8268,10 @@ mod tests {
             ))
         });
         match outcome {
-            ChainOutcome::Returned { image, reason } => {
+            TileEnd::Cpu {
+                image,
+                why: CpuWhy::HandedBack(reason),
+            } => {
                 assert_eq!((image.width(), reason.as_str()), (8, CHANNEL_FULL));
             }
             other => panic!("expected the image back, got {other:?}"),
@@ -8424,7 +8341,7 @@ mod tests {
             let cancel = CancellationToken::new();
             cancel.cancel();
             let outcome = at_once(submit_with(&channel, 8, cancel));
-            assert!(matches!(outcome, ChainOutcome::Cancelled), "full: {full}");
+            assert!(matches!(outcome, TileEnd::Cancelled), "full: {full}");
             assert!(!channel.health().is_failed());
             let sample = channel.stats().take_sample().expect("the cancel");
             assert_eq!(sample.cancelled, 1, "full: {full}");
@@ -8451,7 +8368,7 @@ mod tests {
             .await
             .expect("the cancelled caller leaves within the guard")
             .unwrap();
-        assert!(matches!(outcome, ChainOutcome::Cancelled), "{outcome:?}");
+        assert!(matches!(outcome, TileEnd::Cancelled), "{outcome:?}");
         assert_eq!(rx.try_recv().unwrap().image.width(), 4);
         assert!(rx.try_recv().is_err(), "tile 8 was never sent");
     }
@@ -8483,7 +8400,7 @@ mod tests {
             .await
             .expect("the cancelled caller leaves within the guard")
             .unwrap();
-        assert!(matches!(outcome, ChainOutcome::Cancelled), "{outcome:?}");
+        assert!(matches!(outcome, TileEnd::Cancelled), "{outcome:?}");
 
         // Tile 6 is queued behind the skipped tile 5: the next tile the
         // worker starts is 6.
@@ -8495,7 +8412,7 @@ mod tests {
                 .await
                 .expect("answered within the guard")
                 .unwrap();
-            assert!(matches!(outcome, ChainOutcome::Compressed(_)), "{name}");
+            assert!(matches!(outcome, TileEnd::Encoded(_)), "{name}");
         }
         assert_eq!(next_start(&mut starts).await, 6, "tile 5 was skipped");
 
@@ -8540,10 +8457,7 @@ mod tests {
             .await
             .expect("the outcome within the guard")
             .unwrap();
-        assert!(
-            matches!(outcome, ChainOutcome::Compressed(_)),
-            "{outcome:?}"
-        );
+        assert!(matches!(outcome, TileEnd::Encoded(_)), "{outcome:?}");
         let sample = channel.stats().take_sample().expect("the tile");
         assert_eq!((sample.tiles(), sample.fallback), (1, 0));
     }
@@ -8729,9 +8643,9 @@ mod tests {
         let levels = layout::full_chain_levels(width, height) as usize;
         let file = file(width, height, levels);
         match compress_chain(channel, image, DdsFormat::BC1, levels, file)? {
-            ChainOutcome::Compressed(file) => Ok(file),
-            ChainOutcome::Returned { image, .. } => Ok(ispc_encode(image)),
-            ChainOutcome::Cancelled => panic!("nothing cancels these tiles"),
+            TileEnd::Encoded(file) => Ok(file),
+            TileEnd::Cpu { image, .. } => Ok(ispc_encode(image)),
+            TileEnd::Cancelled => panic!("nothing cancels these tiles"),
         }
     }
 
@@ -11133,11 +11047,8 @@ mod tests {
         (channel, worker, seen, slots, health, shutdown)
     }
 
-    async fn claimed(
-        channel: &GpuEncoderChannel,
-        lane: GpuLane,
-    ) -> crate::dds::gpu_upload::SlotClaim {
-        match tokio::time::timeout(GUARD, channel.claim_slot(lane, &CancellationToken::new()))
+    async fn claimed(channel: &GpuEncoderChannel) -> crate::dds::gpu_upload::SlotClaim {
+        match tokio::time::timeout(GUARD, channel.claim_slot(&CancellationToken::new()))
             .await
             .expect("a slot within the guard")
         {
@@ -11161,7 +11072,7 @@ mod tests {
         let clock = FakeClock::new();
         let (channel, worker, seen, _slots, _) = slotted(&clock);
         let image = varied(8, 4);
-        let slot = claimed(&channel, GpuLane::Demand).await;
+        let slot = claimed(&channel).await;
         slot.write(&image).unwrap();
         let outcome = channel
             .submit_tile(
@@ -11175,10 +11086,7 @@ mod tests {
             .await
             .map(answered)
             .unwrap();
-        assert!(
-            matches!(outcome, ChainOutcome::Compressed(_)),
-            "{outcome:?}"
-        );
+        assert!(matches!(outcome, TileEnd::Encoded(_)), "{outcome:?}");
         assert_eq!(
             *seen.lock().unwrap(),
             vec![Level0::Caller { matches: true }]
@@ -11190,9 +11098,7 @@ mod tests {
     #[tokio::test]
     async fn a_channel_without_slots_says_so() {
         let (tx, _rx) = mpsc::channel(CHANNEL_CAPACITY);
-        let outcome = handle(tx)
-            .claim_slot(GpuLane::Demand, &CancellationToken::new())
-            .await;
+        let outcome = handle(tx).claim_slot(&CancellationToken::new()).await;
         assert!(matches!(outcome, SlotOutcome::NoSlots), "{outcome:?}");
     }
 
@@ -11205,7 +11111,7 @@ mod tests {
         let clock = FakeClock::new();
         let (channel, worker, seen, slots, _) = slotted(&clock);
         let image = varied(8, 4);
-        let slot = claimed(&channel, GpuLane::Demand).await;
+        let slot = claimed(&channel).await;
         slot.write(&image).unwrap();
         clock.advance(LATE);
         let outcome = channel
@@ -11221,7 +11127,13 @@ mod tests {
             .map(answered)
             .unwrap();
         assert!(
-            matches!(outcome, ChainOutcome::Returned { .. }),
+            matches!(
+                outcome,
+                TileEnd::Cpu {
+                    why: CpuWhy::HandedBack(_),
+                    ..
+                }
+            ),
             "{outcome:?}"
         );
         assert!(seen.lock().unwrap().is_empty(), "never begun");
@@ -11237,10 +11149,10 @@ mod tests {
     async fn a_failed_gpu_refuses_the_callers_waiting_for_a_slot() {
         let clock = FakeClock::new();
         let (channel, worker, _, _slots, health) = slotted(&clock);
-        let _a = claimed(&channel, GpuLane::Demand).await;
-        let _b = claimed(&channel, GpuLane::Demand).await;
+        let _a = claimed(&channel).await;
+        let _b = claimed(&channel).await;
         let cancel = CancellationToken::new();
-        let mut third = Box::pin(channel.claim_slot(GpuLane::Demand, &cancel));
+        let mut third = Box::pin(channel.claim_slot(&cancel));
         assert!(futures::poll!(&mut third).is_pending());
         health.fail("test: the device was lost");
         let outcome = tokio::time::timeout(GUARD, third).await.expect("answered");
@@ -11249,7 +11161,7 @@ mod tests {
             "{outcome:?}"
         );
         assert!(matches!(
-            channel.claim_slot(GpuLane::Demand, &cancel).await,
+            channel.claim_slot(&cancel).await,
             SlotOutcome::Refused(_)
         ));
         loop_ends(worker).await;
@@ -11259,17 +11171,17 @@ mod tests {
     async fn a_cancel_while_waiting_for_a_slot_leaves() {
         let clock = FakeClock::new();
         let (channel, worker, _, _slots, _) = slotted(&clock);
-        let a = claimed(&channel, GpuLane::Demand).await;
-        let _b = claimed(&channel, GpuLane::Demand).await;
+        let a = claimed(&channel).await;
+        let _b = claimed(&channel).await;
         let cancel = CancellationToken::new();
-        let mut third = Box::pin(channel.claim_slot(GpuLane::Demand, &cancel));
+        let mut third = Box::pin(channel.claim_slot(&cancel));
         assert!(futures::poll!(&mut third).is_pending());
         cancel.cancel();
         let outcome = tokio::time::timeout(GUARD, third).await.expect("answered");
         assert!(matches!(outcome, SlotOutcome::Cancelled), "{outcome:?}");
         // The slot the cancelled caller was waiting for is not lost.
         drop(a);
-        let _again = claimed(&channel, GpuLane::Demand).await;
+        let _again = claimed(&channel).await;
         drop(channel);
         loop_ends(worker).await;
     }
@@ -11291,14 +11203,18 @@ mod tests {
         let shutdown = CancellationToken::new();
         let slots = processor.upload_slots().expect("slotted");
         let mut worker = spawn_with(processor, rx, shutdown.clone(), health.clone(), &clock);
-        let channel = Arc::new(
-            GpuEncoderChannel::new(tx, health.clone(), shutdown)
+        let on_slots = |sender, shutdown| {
+            GpuEncoderChannel::new(sender, health.clone(), shutdown)
                 .with_clock(clock.shared())
-                .with_upload_slots(Some(slots)),
-        );
+                .with_upload_slots(Some(Arc::clone(&slots)))
+        };
+        // The prefetch lane's handle on the same slots: its callers wait
+        // for a slot with no deadline.
+        let prefetch = on_slots(raw.clone(), shutdown.clone()).on_lane(GpuLane::Prefetch);
+        let channel = Arc::new(on_slots(tx, shutdown));
         let mut tiles = Vec::new();
         for n in 0..2 {
-            let slot = claimed(&channel, GpuLane::Demand).await;
+            let slot = claimed(&channel).await;
             let image = varied(8, 4);
             slot.write(&image).unwrap();
             let sender = Arc::clone(&channel);
@@ -11330,9 +11246,9 @@ mod tests {
         // fourth is still waiting when the worker unwinds in `abandon`.
         // Prefetch callers: they have no deadline, so the valve does not
         // answer them when the late tile's slot is freed.
-        let mut third = Box::pin(channel.claim_slot(GpuLane::Prefetch, &cancel));
+        let mut third = Box::pin(prefetch.claim_slot(&cancel));
         assert!(futures::poll!(&mut third).is_pending());
-        let mut fourth = Box::pin(channel.claim_slot(GpuLane::Prefetch, &cancel));
+        let mut fourth = Box::pin(prefetch.claim_slot(&cancel));
         assert!(futures::poll!(&mut fourth).is_pending());
         release.send(()).unwrap();
         let outcome = tokio::time::timeout(GUARD, fourth).await.expect("answered");
@@ -11352,10 +11268,10 @@ mod tests {
         let clock = FakeClock::new();
         let (channel, worker, _, _slots, health, shutdown) =
             slotted_with(&clock, SlottedProcessor::new());
-        let _a = claimed(&channel, GpuLane::Demand).await;
-        let _b = claimed(&channel, GpuLane::Demand).await;
+        let _a = claimed(&channel).await;
+        let _b = claimed(&channel).await;
         let cancel = CancellationToken::new();
-        let mut third = Box::pin(channel.claim_slot(GpuLane::Demand, &cancel));
+        let mut third = Box::pin(channel.claim_slot(&cancel));
         assert!(futures::poll!(&mut third).is_pending());
         shutdown.cancel();
         let outcome = tokio::time::timeout(GUARD, third).await.expect("answered");
@@ -11377,9 +11293,7 @@ mod tests {
         let processor = SlottedProcessor::new().publishing(Publishing::Fails);
         let dropped = processor.dropped();
         let (channel, worker, _, _slots, health, _) = slotted_with(&clock, processor);
-        let outcome = channel
-            .claim_slot(GpuLane::Demand, &CancellationToken::new())
-            .await;
+        let outcome = channel.claim_slot(&CancellationToken::new()).await;
         assert!(
             matches!(&outcome, SlotOutcome::Refused(r)
                 if r.starts_with("GPU upload slots could not be made")),
@@ -11401,9 +11315,7 @@ mod tests {
         let processor = SlottedProcessor::new().publishing(Publishing::Panics);
         let dropped = processor.dropped();
         let (channel, worker, _, _slots, health, _) = slotted_with(&clock, processor);
-        let outcome = channel
-            .claim_slot(GpuLane::Demand, &CancellationToken::new())
-            .await;
+        let outcome = channel.claim_slot(&CancellationToken::new()).await;
         assert!(
             matches!(&outcome, SlotOutcome::Refused(r)
                 if r.starts_with("GPU upload slots panicked")),
@@ -11456,7 +11368,7 @@ mod tests {
             let slots = processor.upload_slots().expect("slotted");
             let health = SharedGpuHealth::new();
             let shutdown = CancellationToken::new();
-            let spec = UnitSpec::new(0, test_adapter()).with_clock(clock.shared());
+            let spec = UnitSpec::new(test_adapter()).with_clock(clock.shared());
             let (unit, worker) =
                 start_gpu_unit(processor, spec, shutdown.clone(), health.clone()).unwrap();
             waits_for("the unit is ready", || unit.load.is_ready()).await;
@@ -11501,10 +11413,9 @@ mod tests {
     /// its request sent (the future polled once). The reply is the future's.
     async fn sent(
         channel: &GpuEncoderChannel,
-        lane: GpuLane,
         width: u32,
-    ) -> futures::future::BoxFuture<'_, Result<ChainOutcome, DdsError>> {
-        let slot = claimed(channel, lane).await;
+    ) -> futures::future::BoxFuture<'_, Result<TileEnd, DdsError>> {
+        let slot = claimed(channel).await;
         sent_with(channel, width, slot, CancellationToken::new())
     }
 
@@ -11515,7 +11426,7 @@ mod tests {
         width: u32,
         slot: crate::dds::gpu_upload::SlotClaim,
         cancel: CancellationToken,
-    ) -> futures::future::BoxFuture<'_, Result<ChainOutcome, DdsError>> {
+    ) -> futures::future::BoxFuture<'_, Result<TileEnd, DdsError>> {
         let mut tile = submit_slotted(channel, width, slot, cancel);
         assert!(
             futures::FutureExt::now_or_never(&mut tile).is_none(),
@@ -11526,13 +11437,13 @@ mod tests {
 
     async fn encoded_within_the_guard(
         name: &str,
-        tile: futures::future::BoxFuture<'_, Result<ChainOutcome, DdsError>>,
+        tile: futures::future::BoxFuture<'_, Result<TileEnd, DdsError>>,
     ) {
         let outcome = tokio::time::timeout(GUARD, tile)
             .await
             .unwrap_or_else(|_| panic!("{name}: no answer within the guard"));
         assert!(
-            matches!(outcome, Ok(ChainOutcome::Compressed(_))),
+            matches!(outcome, Ok(TileEnd::Encoded(_))),
             "{name}: {outcome:?}"
         );
     }
@@ -11551,12 +11462,12 @@ mod tests {
         let (rig, open, mut finishing) = GatedUnit::start(&clock).await;
         let prefetch = rig.unit.channel(GpuLane::Prefetch);
 
-        let tile4 = sent(prefetch, GpuLane::Prefetch, 4).await;
+        let tile4 = sent(prefetch, 4).await;
         assert_eq!(next_start(&mut finishing).await, 4, "tile 4 in flight");
-        let tile8 = sent(prefetch, GpuLane::Prefetch, 8).await;
+        let tile8 = sent(prefetch, 8).await;
         assert_eq!(rig.slots.states(), vec!["prefetch begun", "prefetch sent"]);
         let cancel = CancellationToken::new();
-        let mut third = Box::pin(prefetch.claim_slot(GpuLane::Prefetch, &cancel));
+        let mut third = Box::pin(prefetch.claim_slot(&cancel));
         assert!(
             futures::poll!(&mut third).is_pending(),
             "one prefetch tile is written ahead, not two"
@@ -11630,7 +11541,7 @@ mod tests {
     /// A slot for a demand tile, on the first poll.
     fn demand_slot_at_once(channel: &GpuEncoderChannel) -> crate::dds::gpu_upload::SlotClaim {
         let token = CancellationToken::new();
-        let outcome = futures::FutureExt::now_or_never(channel.claim_slot(GpuLane::Demand, &token));
+        let outcome = futures::FutureExt::now_or_never(channel.claim_slot(&token));
         match outcome {
             Some(SlotOutcome::Claimed(slot)) => slot,
             other => panic!("expected a slot at once, got {other:?}"),
@@ -11661,9 +11572,9 @@ mod tests {
             rig.unit.channel(GpuLane::Prefetch),
         );
 
-        let tile4 = sent(prefetch, GpuLane::Prefetch, 4).await;
+        let tile4 = sent(prefetch, 4).await;
         assert_eq!(next_start(&mut finishing).await, 4, "tile 4 in flight");
-        let ahead = claimed(prefetch, GpuLane::Prefetch).await;
+        let ahead = claimed(prefetch).await;
         let tile8 = lent(prefetch, 8, ahead, CancellationToken::new());
         assert_eq!(rig.slots.states(), vec!["prefetch begun", "prefetch sent"]);
 
@@ -11686,7 +11597,7 @@ mod tests {
         // It claims again once the unit has no demand tile: while tile 12
         // is in flight it waits, though a slot is free.
         let cancel = CancellationToken::new();
-        let mut again = Box::pin(prefetch.claim_slot(GpuLane::Prefetch, &cancel));
+        let mut again = Box::pin(prefetch.claim_slot(&cancel));
         assert!(futures::poll!(&mut again).is_pending());
         drop(open);
         encoded_within_the_guard("tile 4", tile4).await;
@@ -11740,11 +11651,11 @@ mod tests {
             rig.unit.channel(GpuLane::Prefetch),
         );
 
-        let tile4 = sent(prefetch, GpuLane::Prefetch, 4).await;
+        let tile4 = sent(prefetch, 4).await;
         assert_eq!(next_start(&mut finishing).await, 4, "tile 4 in flight");
-        let writing = claimed(prefetch, GpuLane::Prefetch).await;
+        let writing = claimed(prefetch).await;
         let cancel = CancellationToken::new();
-        let mut waiting = Box::pin(demand.claim_slot(GpuLane::Demand, &cancel));
+        let mut waiting = Box::pin(demand.claim_slot(&cancel));
         assert!(
             futures::poll!(&mut waiting).is_pending(),
             "the slot is under a write"
@@ -11777,7 +11688,7 @@ mod tests {
         encoded_within_the_guard("tile 4", tile4).await;
         encoded_within_the_guard("tile 12", tile12).await;
         // The unit has no demand tile now: tile 8 claims again.
-        let tile8 = sent(prefetch, GpuLane::Prefetch, 8).await;
+        let tile8 = sent(prefetch, 8).await;
         encoded_within_the_guard("tile 8", tile8).await;
         assert_eq!(
             rig.steps(),
@@ -11819,7 +11730,7 @@ mod tests {
         );
         let token = CancellationToken::new();
 
-        let tile4 = sent(prefetch, GpuLane::Prefetch, 4).await;
+        let tile4 = sent(prefetch, 4).await;
         assert_eq!(next_start(&mut finishing).await, 4, "tile 4 in flight");
         let mut tile8 = sending(prefetch, tile_for(8), &token, &Inline);
         assert!(futures::poll!(&mut tile8).is_pending());
@@ -11833,7 +11744,7 @@ mod tests {
             first,
             CancellationToken::new(),
         )];
-        let mut next = Box::pin(demand.claim_slot(GpuLane::Demand, &token));
+        let mut next = Box::pin(demand.claim_slot(&token));
         assert!(futures::poll!(&mut next).is_pending());
 
         open.send(()).unwrap(); // tile 4 finishes
@@ -11858,7 +11769,7 @@ mod tests {
                 futures::poll!(&mut tile8).is_pending(),
                 "the prefetch tile waits out the run"
             );
-            next = Box::pin(demand.claim_slot(GpuLane::Demand, &token));
+            next = Box::pin(demand.claim_slot(&token));
             if k + 1 < DEMAND.len() {
                 assert!(futures::poll!(&mut next).is_pending());
             }
@@ -11895,13 +11806,13 @@ mod tests {
         cancel: CancellationToken,
     ) -> (
         crate::dds::gpu_upload::SlotClaim,
-        futures::future::BoxFuture<'a, Result<ChainOutcome, DdsError>>,
+        futures::future::BoxFuture<'a, Result<TileEnd, DdsError>>,
         futures::future::BoxFuture<'a, Result<TileOutcome, DdsError>>,
     ) {
         let prefetch = rig.unit.channel(GpuLane::Prefetch);
-        let tile4 = sent(prefetch, GpuLane::Prefetch, 4).await;
+        let tile4 = sent(prefetch, 4).await;
         assert_eq!(next_start(finishing).await, 4, "tile 4 in flight");
-        let ahead = claimed(prefetch, GpuLane::Prefetch).await;
+        let ahead = claimed(prefetch).await;
         let tile8 = lent(prefetch, 8, ahead, cancel);
         let demand = demand_slot_at_once(rig.unit.channel(GpuLane::Demand));
         assert_eq!(rig.slots.states(), vec!["prefetch begun", "demand"]);
@@ -11923,7 +11834,7 @@ mod tests {
         yielded_within_the_guard("tile 8", tile8).await;
 
         let cancel = CancellationToken::new();
-        let mut again = Box::pin(prefetch.claim_slot(GpuLane::Prefetch, &cancel));
+        let mut again = Box::pin(prefetch.claim_slot(&cancel));
         assert!(
             futures::poll!(&mut again).is_pending(),
             "a slot is free, but a demand tile is coming"
@@ -11936,7 +11847,7 @@ mod tests {
         assert_eq!(prefetch.queued(), 0);
         assert_eq!(begins(&rig.steps(), 8), 0);
         // The slots are whole: a prefetch tile claims and is encoded.
-        encoded_within_the_guard("tile 16", sent(prefetch, GpuLane::Prefetch, 16).await).await;
+        encoded_within_the_guard("tile 16", sent(prefetch, 16).await).await;
         rig.shutdown.cancel();
         rig.ends().await;
     }
@@ -11956,7 +11867,7 @@ mod tests {
         yielded_within_the_guard("tile 8", tile8).await;
 
         let cancel = CancellationToken::new();
-        let mut again = Box::pin(prefetch.claim_slot(GpuLane::Prefetch, &cancel));
+        let mut again = Box::pin(prefetch.claim_slot(&cancel));
         assert!(futures::poll!(&mut again).is_pending());
         rig.health.fail("test: the device was lost");
         let outcome = tokio::time::timeout(GUARD, again).await.expect("answered");
@@ -12013,7 +11924,10 @@ mod tests {
         encoded_within_the_guard("tile 4, finished", tile4).await;
         let outcome = tokio::time::timeout(GUARD, tile8).await.expect("answered");
         match outcome {
-            Ok(TileOutcome::Answered(ChainOutcome::Returned { image, reason })) => {
+            Ok(TileOutcome::Answered(TileEnd::Cpu {
+                image,
+                why: CpuWhy::HandedBack(reason),
+            })) => {
                 assert_eq!(
                     (image.width(), reason.as_str()),
                     (8, "test: the device was lost")
@@ -12043,12 +11957,12 @@ mod tests {
         cancel: CancellationToken,
     ) -> (
         crate::dds::gpu_upload::SlotClaim,
-        futures::future::BoxFuture<'a, Result<ChainOutcome, DdsError>>,
+        futures::future::BoxFuture<'a, Result<TileEnd, DdsError>>,
     ) {
         let prefetch = rig.unit.channel(GpuLane::Prefetch);
-        let slot = claimed(prefetch, GpuLane::Prefetch).await;
+        let slot = claimed(prefetch).await;
         let idles = rig.idles();
-        let demand = claimed(rig.unit.channel(GpuLane::Demand), GpuLane::Demand).await;
+        let demand = claimed(rig.unit.channel(GpuLane::Demand)).await;
         waits_for("the worker sees the demand tile coming", || {
             rig.idles() > idles
         })
@@ -12098,11 +12012,11 @@ mod tests {
             rig.unit.channel(GpuLane::Prefetch),
         );
 
-        let tile4 = sent(prefetch, GpuLane::Prefetch, 4).await;
+        let tile4 = sent(prefetch, 4).await;
         assert_eq!(next_start(&mut finishing).await, 4, "tile 4 in flight");
-        let writing = claimed(prefetch, GpuLane::Prefetch).await;
+        let writing = claimed(prefetch).await;
         let cancel = CancellationToken::new();
-        let mut waiting = Box::pin(demand.claim_slot(GpuLane::Demand, &cancel));
+        let mut waiting = Box::pin(demand.claim_slot(&cancel));
         assert!(futures::poll!(&mut waiting).is_pending());
         cancel.cancel();
         let outcome = tokio::time::timeout(GUARD, waiting)
@@ -12151,7 +12065,10 @@ mod tests {
         rig.health.fail("test: the device was lost");
         let outcome = tokio::time::timeout(GUARD, tile8).await.expect("answered");
         match outcome {
-            Ok(ChainOutcome::Returned { image, reason }) => {
+            Ok(TileEnd::Cpu {
+                image,
+                why: CpuWhy::HandedBack(reason),
+            }) => {
                 assert_eq!(
                     (image.width(), reason.as_str()),
                     (8, "test: the device was lost")
@@ -12181,10 +12098,7 @@ mod tests {
 
         cancel.cancel();
         let outcome = tokio::time::timeout(GUARD, tile8).await.expect("answered");
-        assert!(
-            matches!(outcome, Ok(ChainOutcome::Cancelled)),
-            "{outcome:?}"
-        );
+        assert!(matches!(outcome, Ok(TileEnd::Cancelled)), "{outcome:?}");
         assert_eq!(
             rig.slots.states(),
             vec!["free", "demand"],
@@ -12468,7 +12382,7 @@ mod tests {
     async fn without_upload_slots_the_operation_sends_the_image_to_the_worker() {
         let (unit, mut worker) = start_gpu_unit(
             SoftwareProcessor,
-            UnitSpec::new(0, test_adapter()),
+            UnitSpec::new(test_adapter()),
             CancellationToken::new(),
             SharedGpuHealth::new(),
         )
@@ -12515,10 +12429,7 @@ mod tests {
         let clock = FakeClock::new();
         let (rig, _open, _finishing) = GatedUnit::start(&clock).await;
         let demand = rig.unit.channel(GpuLane::Demand);
-        let held = [
-            claimed(demand, GpuLane::Demand).await,
-            claimed(demand, GpuLane::Demand).await,
-        ];
+        let held = [claimed(demand).await, claimed(demand).await];
         let cancel = CancellationToken::new();
         let mut waiting: Vec<_> = [12, 16, 20]
             .into_iter()
@@ -12560,10 +12471,7 @@ mod tests {
         let clock = FakeClock::new();
         let (rig, _open, _finishing) = GatedUnit::start(&clock).await;
         let demand = rig.unit.channel(GpuLane::Demand);
-        let _held = [
-            claimed(demand, GpuLane::Demand).await,
-            claimed(demand, GpuLane::Demand).await,
-        ];
+        let _held = [claimed(demand).await, claimed(demand).await];
         let token = CancellationToken::new();
         let mut tile = sending(demand, tile_for(12), &token, &Inline);
         assert!(futures::poll!(&mut tile).is_pending());
@@ -12638,13 +12546,13 @@ mod tests {
         let clock = FakeClock::new();
         let (rig, _open, _finishing) = GatedUnit::start(&clock).await;
         let demand = rig.unit.channel(GpuLane::Demand);
-        let first = claimed(demand, GpuLane::Demand).await;
-        let _second = claimed(demand, GpuLane::Demand).await;
+        let first = claimed(demand).await;
+        let _second = claimed(demand).await;
         let token = CancellationToken::new();
         let mut late = sending(demand, tile_for(12), &token, &Inline);
         assert!(futures::poll!(&mut late).is_pending());
         clock.advance(LATE);
-        let mut next = Box::pin(demand.claim_slot(GpuLane::Demand, &token));
+        let mut next = Box::pin(demand.claim_slot(&token));
         assert!(futures::poll!(&mut next).is_pending());
 
         drop(first);
@@ -12675,10 +12583,7 @@ mod tests {
         let clock = FakeClock::new();
         let (rig, _open, _finishing) = GatedUnit::start(&clock).await;
         let demand = rig.unit.channel(GpuLane::Demand);
-        let _held = [
-            claimed(demand, GpuLane::Demand).await,
-            claimed(demand, GpuLane::Demand).await,
-        ];
+        let _held = [claimed(demand).await, claimed(demand).await];
         let token = CancellationToken::new();
         let mut tile = sending(demand, tile_for(12), &token, &Inline);
         assert!(futures::poll!(&mut tile).is_pending());
@@ -12793,8 +12698,8 @@ mod tests {
         let (rig, open, _finishing) = GatedUnit::start(&clock).await;
         drop(open);
         let demand = rig.unit.channel(GpuLane::Demand);
-        let first = claimed(demand, GpuLane::Demand).await;
-        let _second = claimed(demand, GpuLane::Demand).await;
+        let first = claimed(demand).await;
+        let _second = claimed(demand).await;
         let token = CancellationToken::new();
         let port = Taking(clock.clone(), Duration::from_millis(5));
         let mut tile = sending(demand, tile_for(12), &token, &port);
@@ -12934,7 +12839,7 @@ mod tests {
         assert_eq!(rig.slots.states(), vec!["prefetch begun", "prefetch"]);
 
         let cancel = CancellationToken::new();
-        let mut waiting = Box::pin(demand.claim_slot(GpuLane::Demand, &cancel));
+        let mut waiting = Box::pin(demand.claim_slot(&cancel));
         assert!(futures::poll!(&mut waiting).is_pending());
         write.send(()).unwrap(); // the write may start: it does not
         let slot = slot_given_up_by(&mut tile8, waiting).await;
@@ -12981,7 +12886,7 @@ mod tests {
             assert!(futures::poll!(&mut tile8).is_pending());
             at_the_gate(&mut reached).await;
             let cancel = CancellationToken::new();
-            let mut waiting = Box::pin(demand.claim_slot(GpuLane::Demand, &cancel));
+            let mut waiting = Box::pin(demand.claim_slot(&cancel));
             assert!(futures::poll!(&mut waiting).is_pending(), "round {round}");
             write.send(()).unwrap();
             // The seal is refused: the demand caller gets the slot.
@@ -13025,7 +12930,7 @@ mod tests {
         let mut tile8 = sending(prefetch, tile_for(8), &cancel, &port);
         assert!(futures::poll!(&mut tile8).is_pending());
         at_the_gate(&mut reached).await;
-        let mut waiting = Box::pin(demand.claim_slot(GpuLane::Demand, &token));
+        let mut waiting = Box::pin(demand.claim_slot(&token));
         assert!(futures::poll!(&mut waiting).is_pending());
         write.send(()).unwrap();
         let slot = slot_given_up_by(&mut tile8, waiting).await;
@@ -13116,7 +13021,7 @@ mod tests {
         let (rig, _open, _finishing) = GatedUnit::start(&clock).await;
         let rig = Arc::new(rig);
         let prefetch = rig.unit.channel(GpuLane::Prefetch);
-        let slot = claimed(prefetch, GpuLane::Prefetch).await;
+        let slot = claimed(prefetch).await;
         // The worker reads its clock when it has taken a request and
         // before it admits it: there, two demand callers claim, the first
         // the free slot, the second the request's.
@@ -13250,10 +13155,7 @@ mod tests {
         let clock = FakeClock::new();
         let (rig, _open, _finishing) = GatedUnit::start(&clock).await;
         let demand = rig.unit.channel(GpuLane::Demand);
-        let held = [
-            claimed(demand, GpuLane::Demand).await,
-            claimed(demand, GpuLane::Demand).await,
-        ];
+        let held = [claimed(demand).await, claimed(demand).await];
         let token = CancellationToken::new();
         let tile = TileForGpu {
             reservation: Some(rig.unit.load.reserve(GpuLane::Demand)),
@@ -13330,7 +13232,7 @@ mod tests {
         assert!(futures::poll!(&mut tile8).is_pending());
         at_the_gate(&mut reached).await;
         let idles = rig.idles();
-        let coming = claimed(demand, GpuLane::Demand).await;
+        let coming = claimed(demand).await;
         waits_for("the worker sees the demand tile coming", || {
             rig.idles() > idles
         })

@@ -471,7 +471,6 @@ mod tests {
         let (channels, mut queues) =
             gpu_lanes(4, 4, SharedGpuHealth::new(), CancellationToken::new());
         let unit = GpuUnit {
-            index: 0,
             adapter: crate::system::GpuAdapter {
                 name: "Test GPU".to_string(),
                 kind: crate::system::GpuKind::Integrated,

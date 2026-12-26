@@ -43,10 +43,10 @@ pub use encoder_policy::{
 };
 pub use filesystem::{fs_info, is_immutable_os, FilesystemInfo};
 pub use gpu::{
-    check_gpu_selector, disown_display, enumerate_raw as enumerate_gpus_raw,
-    exclude_implicit_vulkan_layers, matching_adapters, pane_names, parse_gpu_devices, resolve_gpus,
-    xplane_gpu, GpuAdapter, GpuDevices, GpuInventory, GpuKind, GpuResolution, GpuSelectError,
-    XplaneGpu, GPU_DEVICES_AUTO, PANE_NAME_CHARS, PCI_SELECTOR_PREFIX,
+    check_gpu_selector, disown_display, exclude_implicit_vulkan_layers, matching_adapters,
+    pane_names, parse_gpu_devices, resolve_gpus, xplane_gpu, GpuAdapter, GpuDevices, GpuInventory,
+    GpuKind, GpuResolution, GpuSelectError, XplaneGpu, GPU_DEVICES_AUTO, PANE_NAME_CHARS,
+    PCI_SELECTOR_PREFIX,
 };
 pub use hardware::{detect_cpu_cores, detect_total_memory, StorageType, SystemInfo};
 pub use macfuse::{

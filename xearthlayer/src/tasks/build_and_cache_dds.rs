@@ -1443,7 +1443,6 @@ mod tests {
         };
         let (no_prefetch, _) = tokio::sync::mpsc::channel(1);
         let unit = GpuUnit {
-            index: 0,
             adapter: crate::system::GpuAdapter {
                 name: "Test GPU".to_string(),
                 kind: crate::system::GpuKind::Integrated,

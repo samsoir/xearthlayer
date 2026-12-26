@@ -428,7 +428,7 @@ fn start_units<P: crate::dds::gpu_channel::PipelinedProcessor + 'static>(
         // and in the scheduler.
         let place = started.units.len();
         let health = SharedGpuHealth::new();
-        let mut spec = UnitSpec::new(place, adapter.clone());
+        let mut spec = UnitSpec::new(adapter.clone());
         if let Some(tile) = trial {
             spec = spec.with_trial(StartTrial::new(tile.clone()));
         }
@@ -922,10 +922,6 @@ mod tests {
         });
         let mut started = result.expect("auto carries on");
         assert_eq!(started.units.len(), 1);
-        assert_eq!(
-            started.units[0].index, 0,
-            "its place among the units started"
-        );
         assert_eq!(started.units[0].adapter.name, "NVIDIA GeForce RTX 4070");
         assert_eq!(started.infos.len(), 1);
         let warned = warnings(&events);

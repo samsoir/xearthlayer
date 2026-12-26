@@ -647,7 +647,7 @@ mod tests {
         clock: Option<crate::dds::gpu_channel::SharedClock>,
     ) -> (Arc<ComputeUnits>, GpuWorkerHandle, Arc<Mutex<Vec<Level0>>>) {
         let seen = processor.seen();
-        let spec = UnitSpec::new(0, test_adapter());
+        let spec = UnitSpec::new(test_adapter());
         let spec = match clock {
             Some(clock) => spec.with_clock(clock),
             None => spec,
@@ -1225,7 +1225,7 @@ mod tests {
         fn demand_slot(&self) -> SlotClaim {
             let channel = self.units.gpus()[0].channel(GpuLane::Demand);
             let token = CancellationToken::new();
-            match futures::FutureExt::now_or_never(channel.claim_slot(GpuLane::Demand, &token)) {
+            match futures::FutureExt::now_or_never(channel.claim_slot(&token)) {
                 Some(SlotOutcome::Claimed(slot)) => slot,
                 other => panic!("expected a slot at once, got {other:?}"),
             }
@@ -1444,7 +1444,7 @@ mod tests {
         let token = CancellationToken::new();
         let mut held = Vec::new();
         for _ in 0..2 {
-            match futures::FutureExt::now_or_never(channel.claim_slot(GpuLane::Demand, &token)) {
+            match futures::FutureExt::now_or_never(channel.claim_slot(&token)) {
                 Some(SlotOutcome::Claimed(slot)) => held.push(slot),
                 other => panic!("expected a slot at once, got {other:?}"),
             }

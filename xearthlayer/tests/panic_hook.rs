@@ -159,7 +159,7 @@ fn a_gpu_worker_panic_is_reported_and_tiles_fall_back_to_the_cpu() {
         let _guard = runtime.enter();
         start_gpu_unit(
             LosesTheDevice,
-            UnitSpec::new(0, adapter).with_clock(clock),
+            UnitSpec::new(adapter).with_clock(clock),
             CancellationToken::new(),
             health.clone(),
         )

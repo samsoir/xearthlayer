@@ -103,7 +103,7 @@ async fn a_gpu_failure_logs_one_warning_however_many_tiles_fall_back() {
     };
     let (unit, mut worker) = start_gpu_unit(
         Panics,
-        UnitSpec::new(0, adapter).with_clock(clock),
+        UnitSpec::new(adapter).with_clock(clock),
         CancellationToken::new(),
         health.clone(),
     )

@@ -12,11 +12,10 @@ use super::adapter::GpuAdapter;
 /// initialising GL on Linux opens the X display. See the test below.
 const PROBE_BACKENDS: wgpu::Backends = wgpu::Backends::PRIMARY;
 
-/// Enumerate all GPU adapters as live `wgpu::Adapter` handles.
-///
-/// Most callers take the adapters from a [`GpuInventory`], which the
-/// `gpu-detect` preflight check detects once through this, described and
-/// openable. Use this when you need the live adapters themselves.
+/// Enumerate all GPU adapters as live `wgpu::Adapter` handles: what
+/// [`GpuInventory::detect`] enumerates with, and nothing else. Every reader
+/// takes the adapters from a `GpuInventory`, which the `gpu-detect`
+/// preflight check detects once, described and openable.
 ///
 /// **This is blocking and slow** (see module docs). Returns an empty
 /// vector if no adapters are visible.
@@ -28,7 +27,7 @@ const PROBE_BACKENDS: wgpu::Backends = wgpu::Backends::PRIMARY;
 /// enumerating one instance concurrently (the same in the NVIDIA driver's
 /// `vkGetPhysicalDeviceProperties2`), and enumerating a fresh instance while
 /// another instance's device was in use (the loader's `dlclose` of an ICD).
-pub fn enumerate_raw() -> Vec<wgpu::Adapter> {
+fn enumerate_raw() -> Vec<wgpu::Adapter> {
     static INSTANCE: LazyLock<Mutex<wgpu::Instance>> = LazyLock::new(|| {
         // No display handle: this is a headless compute probe, and wgpu 30
         // makes the choice explicit instead of defaulting it.
@@ -56,7 +55,7 @@ pub struct GpuInventory {
 }
 
 impl GpuInventory {
-    /// Enumerates the adapters on the probe backends ([`enumerate_raw`]).
+    /// Enumerates the adapters on the probe backends (`enumerate_raw`).
     /// Blocking, and slow on some hosts (see the module documentation): the
     /// one enumeration a process makes.
     pub fn detect() -> Self {

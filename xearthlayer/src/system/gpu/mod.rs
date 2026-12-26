@@ -24,7 +24,7 @@ mod xplane;
 
 pub use adapter::{pane_names, GpuAdapter, GpuKind, PANE_NAME_CHARS};
 pub use environment::{disown_display, exclude_implicit_vulkan_layers};
-pub use inventory::{enumerate_raw, GpuInventory};
+pub use inventory::GpuInventory;
 pub use selector::{
     check_gpu_selector, matching_adapters, parse_gpu_devices, GpuDevices, GpuSelectError,
     GPU_DEVICES_AUTO, PCI_SELECTOR_PREFIX,

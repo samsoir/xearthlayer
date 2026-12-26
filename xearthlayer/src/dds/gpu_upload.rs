@@ -769,13 +769,16 @@ impl SentSlot {
 }
 
 impl SlotClaim {
-    /// The slot: the worker's resource set.
-    pub fn index(&self) -> usize {
+    /// Tests only: the slot, the worker's resource set. The worker learns
+    /// it when it takes the slot over ([`take_over`](Self::take_over)).
+    #[cfg(test)]
+    pub(crate) fn index(&self) -> usize {
         self.index
     }
 
-    /// The lane it was claimed for.
-    pub fn lane(&self) -> GpuLane {
+    /// Tests only: the lane it was claimed for.
+    #[cfg(test)]
+    pub(crate) fn lane(&self) -> GpuLane {
         self.lane
     }
 

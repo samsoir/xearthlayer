@@ -64,7 +64,7 @@ pub fn start_unit(
     let adapters = gpu.inventory.adapters();
     let processor = WgpuTileProcessor::new(device, queue, kernel.unwrap_or_default())
         .with_upload_slots(tile, health.clone());
-    let mut spec = UnitSpec::new(0, adapters[gpu.index].clone());
+    let mut spec = UnitSpec::new(adapters[gpu.index].clone());
     if kernel.is_none() {
         spec = spec.with_trial(StartTrial::new(TrialTile::new(tile)));
     }
