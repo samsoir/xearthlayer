@@ -333,7 +333,7 @@ fn resolution_warnings(
 /// `found`, each with #203's warning when it is, or may be, X-Plane's,
 /// worded for `kind` (`gpu` or `auto`); `warnings` are the plan's other
 /// lines, so [`XPLANE_GPU_HINT`] is given once: on the first GPU that may
-/// be X-Plane's when none of them carries it.
+/// be X-Plane's when no line of `warnings` carries it.
 fn planned(
     adapters: &[GpuAdapter],
     xplane: &XplaneGpu,

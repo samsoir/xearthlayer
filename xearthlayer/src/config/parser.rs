@@ -1249,6 +1249,38 @@ max_retries = 5
         assert_eq!(config.texture.compressor, CompressorKind::Auto);
     }
 
+    /// A compressor the encoder does not know stops the load, naming the
+    /// key and the four it knows; nothing else refuses one since the
+    /// setting became a `CompressorKind`.
+    #[test]
+    fn an_unknown_compressor_is_refused() {
+        let error = load_on("[texture]\ncompressor = cuda\n", false)
+            .err()
+            .expect("refused");
+        match error {
+            ConfigFileError::InvalidValue {
+                section,
+                key,
+                value,
+                reason,
+            } => {
+                assert_eq!(section, "texture");
+                assert_eq!(key, "compressor");
+                assert_eq!(value, "cuda");
+                assert_eq!(reason, "must be one of: software, ispc, gpu, auto");
+            }
+            other => panic!("expected InvalidValue, got {other:?}"),
+        }
+    }
+
+    /// The compressor is read whatever its case, as every enumerated
+    /// setting is.
+    #[test]
+    fn the_compressor_is_read_whatever_its_case() {
+        let config = load_on("[texture]\ncompressor = GPU\n", false).unwrap();
+        assert_eq!(config.texture.compressor, CompressorKind::Gpu);
+    }
+
     #[test]
     fn the_gpu_section_is_read() {
         let config = load_on(
