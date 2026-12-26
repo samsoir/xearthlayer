@@ -8,15 +8,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use tokio_util::sync::CancellationToken;
-
 use super::route::{
     checked_at_the_send, route, still_sooner, GpuView, Outcome, Route, RouteMode, RoutingRecord,
     ScheduleView, Unit,
 };
 use super::snapshot::{ComputeSnapshot, CpuUnitSnapshot, GpuUnitSnapshot, GpuUnitState};
 use super::unit::{CpuUnitLoad, GpuUnit, Reservation};
-use crate::dds::gpu_channel::{GpuEncoderChannel, GpuLane, SlotOutcome};
+use crate::dds::gpu_channel::{GpuEncoderChannel, GpuLane};
 
 /// Records of one unit, by lane and outcome.
 type Counts = [[AtomicU64; 3]; 2];
@@ -152,8 +150,9 @@ impl Scheduler {
         })
     }
 
-    /// One encoded tile's record. A tile the check at the send moved from
-    /// GPU `n` to the CPU is also counted `rerouted` on that GPU's lane.
+    /// One encoded tile's record. For a tile sent to a GPU the outcome is
+    /// [`Outcome::of`] its end on that GPU's channel, which has counted the
+    /// same end in the lane's `GPU encode sample`.
     pub fn record(&self, record: RoutingRecord) {
         let slot = match record.unit {
             Unit::Cpu => 0,
@@ -161,11 +160,6 @@ impl Scheduler {
         };
         if let Some(counts) = self.counts.get(slot) {
             counts[record.lane.index()][record.outcome.index()].fetch_add(1, Ordering::Relaxed);
-        }
-        if let (Unit::Gpu(gpu), Outcome::CpuSooner) = (record.unit, record.outcome) {
-            if let Some(unit) = self.gpus.get(gpu) {
-                unit.channel(record.lane).stats().record_rerouted();
-            }
         }
     }
 
@@ -254,7 +248,7 @@ pub struct GpuTicket {
     reservation: Option<Reservation>,
     /// The reservation's place in the order the GPU's tiles were decided,
     /// kept here for the check at the send whoever holds the reservation.
-    sequence: u32,
+    sequence: u64,
 }
 
 impl std::fmt::Debug for GpuTicket {
@@ -315,21 +309,9 @@ impl GpuTicket {
             .read_view(now, |view| still_sooner(view, self.lane, self.gpu, before))
     }
 
-    /// An upload slot on the GPU (#486).
-    pub async fn claim_slot(&self, cancel: &CancellationToken) -> SlotOutcome {
-        self.channel().claim_slot(self.lane, cancel).await
-    }
-
     /// The tile's place, for the request to carry to the worker.
     pub fn take_reservation(&mut self) -> Option<Reservation> {
         self.reservation.take()
-    }
-
-    /// The tile's place again, when its request came back without the
-    /// worker taking the tile (#486, a tile that yielded its upload slot):
-    /// it is still routed to this GPU, and its next request carries it.
-    pub fn keep_reservation(&mut self, reservation: Option<Reservation>) {
-        self.reservation = reservation;
     }
 }
 
@@ -339,6 +321,7 @@ mod tests {
     use crate::dds::gpu_channel::{gpu_lanes, WorkerQueues};
     use crate::dds::gpu_health::SharedGpuHealth;
     use crate::system::{GpuAdapter, GpuKind};
+    use tokio_util::sync::CancellationToken;
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
@@ -626,8 +609,7 @@ mod tests {
     }
 
     /// Records count by unit, lane and outcome; the CPU's tiles are every
-    /// tile that ended on it; a tile moved off a GPU at the send is that
-    /// GPU's `rerouted`.
+    /// tile that ended on it.
     #[test]
     fn records_count_the_tiles_each_unit_encoded() {
         let (gpu, _queues) = unit(0, 10, 10);
@@ -655,12 +637,6 @@ mod tests {
             scheduler.records(Unit::Cpu, GpuLane::Demand, Outcome::CpuFallback),
             0
         );
-        let sample = scheduler.gpus()[0]
-            .channel(GpuLane::Demand)
-            .stats()
-            .take_sample()
-            .expect("rerouted makes a sample");
-        assert_eq!(sample.rerouted, 1);
     }
 
     #[test]

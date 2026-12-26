@@ -13,8 +13,8 @@
 //! upload slot (#486); with a legacy GPU backend as one assembled image.
 
 use crate::dds::compute::{Decision, GpuTicket, Outcome, RoutingRecord, Scheduler, Unit};
-use crate::dds::gpu_channel::SlotOutcome;
-use crate::dds::{assemble_canvas, AwaitedEncode, ChunkRowOutcome, DdsEncoder, GpuEncode};
+use crate::dds::gpu_channel::{BlockingWork, TileEnd};
+use crate::dds::{assemble_canvas, AwaitedEncode, ChunkRowOutcome, DdsEncoder};
 use crate::executor::{
     encode_canvas, BlockingExecutor, EncodedTile, ExecutorError, TextureEncodeError,
     TextureEncoderAsync, TileBuild,
@@ -150,42 +150,25 @@ fn skipped() -> TextureEncodeError {
 }
 
 /// A tile routed to a GPU (#475, #486). Lent permits go back at once: the
-/// GPU route has no helpers. The image is assembled on a blocking thread;
-/// if the CPU is by then expected to finish first, it is encoded there.
-/// Otherwise the tile claims an upload slot, writes level 0 into it on a
-/// blocking thread under the task's CPU permit, and is sent. An image the
-/// GPU hands back, a slot refused or a write that fails is encoded on the
-/// CPU: ISPC's bytes.
+/// GPU route has no helpers. The image is assembled on a blocking thread,
+/// then handed to `DdsEncoder::encode_on_gpu`: the check at the send, and
+/// the GPU channel's one operation (`GpuEncoderChannel::send_tile`), which
+/// claims an upload slot, writes level 0 into it on a blocking thread under
+/// the task's CPU permit, sends, and claims again for a prefetch tile that
+/// lent its slot to demand.
 ///
-/// One record per tile that is encoded, on whichever unit. A tile whose job
-/// is cancelled, or that fails (a GPU worker shut down, an encode error),
-/// records nothing: no encode was paid for, and its reservation is returned
-/// when the ticket drops.
+/// The channel decides and counts what the tile comes to, the cancel rule
+/// included; this maps that end:
 ///
-/// The cancel rule: a fallback after a GPU refused the tile or its slot
-/// could not be written encodes nothing for a job already cancelled (that
-/// CPU encode is not paid for yet, as for a hand-back), and records nothing.
-/// The check at the send keeps encoding (#385): that tile is being built for
-/// the cache.
+/// - encoded on the GPU: the file;
+/// - the CPU's (moved at the send, or handed back): encoded here at once,
+///   ISPC's bytes, with nothing more to check;
+/// - cancelled before anything was paid for: an encode skipped;
+/// - failed (a GPU worker shut down, an encode error): the error.
 ///
-/// A slot that cannot be written fails its GPU's health: a set whose mapped
-/// buffer is broken would go back to Free with the same target, and every
-/// tile routed there would detour through a canvas and an ISPC encode
-/// without ever tripping the health. The tile itself goes to ISPC.
-///
-/// Every request sent on a slotted channel carries its slot: `claim_slot`
-/// answers `NoSlots` only for a channel with no slots, and `Claimed` is the
-/// only other way to reach the send. A `Refused` or `Cancelled` claim, or a
-/// failed write, never reaches the send.
-///
-/// A prefetch tile written ahead lends its slot to demand (#486): when a
-/// demand tile takes it before the GPU begins the tile, the send answers
-/// `Yielded` and the tile starts again from the claim, which waits until no
-/// demand tile is coming. The tile keeps its ticket and its image, is not
-/// encoded on the CPU, and records nothing until it is encoded. Its job's
-/// cancel and the executor's shutdown end the wait as they end any claim,
-/// and a GPU that fails meanwhile refuses the claim, which sends the tile
-/// to the CPU.
+/// One record per tile that is encoded, on whichever unit, its outcome
+/// [`Outcome::of`] the tile's end. A tile whose job is cancelled, or that
+/// fails, records nothing: no encode was paid for.
 async fn encode_on_its_gpu<X: BlockingExecutor>(
     encoder: &Arc<DdsEncoder>,
     ticket: GpuTicket,
@@ -195,11 +178,6 @@ async fn encode_on_its_gpu<X: BlockingExecutor>(
 ) -> Result<Result<EncodedTile, TextureEncodeError>, ExecutorError> {
     let (gpu, lane) = (ticket.gpu(), ticket.lane());
     let scheduler = Arc::clone(ticket.scheduler());
-    let record_of = |outcome| RoutingRecord {
-        unit: Unit::Gpu(gpu),
-        lane,
-        outcome,
-    };
     let TileBuild {
         source,
         helpers,
@@ -212,130 +190,63 @@ async fn encode_on_its_gpu<X: BlockingExecutor>(
         .await?;
     let decode = started.elapsed();
 
-    if !ticket.still_sooner() {
-        drop(ticket);
-        return on_the_cpu_instead(
-            encoder,
-            &scheduler,
-            image,
-            record_of(Outcome::CpuSooner),
-            decode,
-            blocking,
-        )
-        .await;
-    }
     let started = Instant::now();
-    let (mut ticket, mut image) = (ticket, image);
-    // Claim, write, send; again from the claim for a tile that yielded its
-    // slot to a demand tile.
-    loop {
-        let slot = match ticket.claim_slot(cancel).await {
-            SlotOutcome::Claimed(slot) => Some(slot),
-            SlotOutcome::NoSlots => None,
-            SlotOutcome::Cancelled => return Ok(Err(skipped())),
-            SlotOutcome::Refused(reason) if ticket.channel().is_shut_down() => {
-                return Ok(Err(TextureEncodeError::new(format!(
-                    "GPU worker shut down: {reason}"
-                ))));
+    let end = match encoder
+        .encode_on_gpu(ticket, image, cancel, &OnBlockingPool(blocking))
+        .await?
+    {
+        Ok(end) => end,
+        Err(e) => return Ok(Err(e.into())),
+    };
+    let record = Outcome::of(&end).map(|outcome| RoutingRecord {
+        unit: Unit::Gpu(gpu),
+        lane,
+        outcome,
+    });
+    match end {
+        TileEnd::Encoded(dds) => {
+            if let Some(record) = record {
+                scheduler.record(record);
             }
-            // A slot refused by a failed GPU, or a demand tile that waited
-            // past the deadline for one (nothing written): the CPU's.
-            SlotOutcome::Refused(_) | SlotOutcome::WaitedOut => {
-                drop(ticket);
-                if cancel.is_cancelled() {
-                    return Ok(Err(skipped()));
-                }
-                return on_the_cpu_instead(
-                    encoder,
-                    &scheduler,
-                    image,
-                    record_of(Outcome::CpuFallback),
-                    decode,
-                    blocking,
-                )
-                .await;
-            }
-        };
-        let (written_image, slot) = match slot {
-            None => (image, None),
-            Some(slot) => {
-                let (image, slot, written) = blocking
-                    .execute_blocking(move || {
-                        let written = slot.write(&image);
-                        (image, slot, written)
-                    })
-                    .await?;
-                if let Err(e) = written {
-                    warn!(error = %e, gpu, "Level 0 could not be written into the GPU's upload slot");
-                    drop(slot);
-                    drop(ticket);
-                    scheduler.gpus()[gpu]
-                        .health()
-                        .fail(format!("an upload slot could not be written: {e}"));
-                    if cancel.is_cancelled() {
-                        return Ok(Err(skipped()));
-                    }
-                    return on_the_cpu_instead(
-                        encoder,
-                        &scheduler,
-                        image,
-                        record_of(Outcome::CpuFallback),
-                        decode,
-                        blocking,
-                    )
-                    .await;
-                }
-                (image, Some(slot))
-            }
-        };
-        let awaited = match encoder
-            .encode_on_gpu(ticket, written_image, slot, cancel)
-            .await
-        {
-            // Its slot went to a demand tile: nothing was encoded and
-            // nothing failed. It claims again, behind demand.
-            Ok(GpuEncode::Yielded {
-                image: again,
-                ticket: its,
-            }) => {
-                (ticket, image) = (its, again);
-                continue;
-            }
-            Ok(GpuEncode::Done(awaited)) => awaited,
-            Err(e) => return Ok(Err(e.into())),
-        };
-        return match awaited {
-            AwaitedEncode::Encoded(dds) => {
-                scheduler.record(record_of(Outcome::Gpu));
-                Ok(Ok(EncodedTile {
-                    dds,
-                    decode,
-                    encode: started.elapsed(),
-                }))
-            }
-            AwaitedEncode::Cpu(image) => {
-                on_the_cpu_instead(
-                    encoder,
-                    &scheduler,
-                    image,
-                    record_of(Outcome::CpuFallback),
-                    decode,
-                    blocking,
-                )
-                .await
-            }
-            AwaitedEncode::Cancelled => Ok(Err(skipped())),
-        };
+            Ok(Ok(EncodedTile {
+                dds,
+                decode,
+                encode: started.elapsed(),
+            }))
+        }
+        TileEnd::Cpu { image, .. } => {
+            on_the_cpu_instead(encoder, &scheduler, image, record, decode, blocking).await
+        }
+        TileEnd::Cancelled => Ok(Err(skipped())),
+    }
+}
+
+/// The executor's blocking pool as the GPU channel's port for a caller's
+/// CPU work: the write of level 0 runs there, under the task's CPU permit.
+struct OnBlockingPool<'a, X>(&'a X);
+
+impl<X: BlockingExecutor> BlockingWork for OnBlockingPool<'_, X> {
+    type Error = ExecutorError;
+
+    fn run<R>(
+        &self,
+        work: impl FnOnce() -> R + Send + 'static,
+    ) -> futures::future::BoxFuture<'static, Result<R, ExecutorError>>
+    where
+        R: Send + 'static,
+    {
+        self.0.execute_blocking(work)
     }
 }
 
 /// An image assembled for a GPU, encoded on the CPU after all (#475): what
-/// `ispc` makes, byte for byte. Its encode time is a sample of `C`.
+/// `ispc` makes, byte for byte. Its encode time is a sample of `C`, and
+/// `record` is made once it is encoded.
 async fn on_the_cpu_instead<X: BlockingExecutor>(
     encoder: &Arc<DdsEncoder>,
     scheduler: &Scheduler,
     image: RgbaImage,
-    record: RoutingRecord,
+    record: Option<RoutingRecord>,
     decode: Duration,
     blocking: &X,
 ) -> Result<Result<EncodedTile, TextureEncodeError>, ExecutorError> {
@@ -350,7 +261,9 @@ async fn on_the_cpu_instead<X: BlockingExecutor>(
     Ok(match encoded {
         Ok(dds) => {
             scheduler.record_cpu_compress(encode);
-            scheduler.record(record);
+            if let Some(record) = record {
+                scheduler.record(record);
+            }
             Ok(EncodedTile {
                 dds,
                 decode,

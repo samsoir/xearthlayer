@@ -24,14 +24,10 @@ struct Busy {
 /// they were decided.
 #[derive(Debug, Default)]
 struct Waiting {
-    /// The next reservation's place in that order. 32 bits keep a
-    /// [`Reservation`] at two words inside every request to the worker (the
-    /// assertion after `Reservation` says why), and are 497 days of tiles
-    /// at 100 a second; were it ever to wrap, the check at the send would
-    /// misjudge what is ahead of a few tiles, an estimate either way.
-    next: u32,
+    /// The next reservation's place in that order.
+    next: u64,
     /// The places of the reservations alive, by lane.
-    by_lane: [BTreeSet<u32>; 2],
+    by_lane: [BTreeSet<u64>; 2],
 }
 
 /// A GPU unit's load, written by its worker and its callers, read by the
@@ -105,7 +101,7 @@ impl GpuUnitLoad {
     pub fn reserve(self: &Arc<Self>, lane: GpuLane) -> Reservation {
         let mut waiting = self.waiting_tiles();
         let sequence = waiting.next;
-        waiting.next = waiting.next.wrapping_add(1);
+        waiting.next += 1;
         waiting.by_lane[lane.index()].insert(sequence);
         Reservation {
             load: Arc::clone(self),
@@ -123,14 +119,14 @@ impl GpuUnitLoad {
     /// yet taken, by lane (`GpuLane::index`): what that tile's check at the
     /// send counts. Its own place and the tiles decided after it are left
     /// out.
-    pub fn waiting_before(&self, sequence: u32) -> [usize; 2] {
+    pub fn waiting_before(&self, sequence: u64) -> [usize; 2] {
         let waiting = self.waiting_tiles();
         GpuLane::ALL.map(|lane| waiting.by_lane[lane.index()].range(..sequence).count())
     }
 
-    /// A caller: a tile that did not wait for an upload slot took `took`
-    /// from its slot granted to its request taken by the worker. A sample of
-    /// `H`.
+    /// The worker: a demand tile that did not wait for an upload slot took
+    /// `took` from its slot granted to its request taken by a worker it
+    /// found idle (`gpu_channel::samples_handoff`). A sample of `H`.
     pub fn record_handoff(&self, took: Duration) {
         self.handoff.record(took);
     }
@@ -197,7 +193,7 @@ impl GpuUnitLoad {
 pub struct Reservation {
     load: Arc<GpuUnitLoad>,
     lane: GpuLane,
-    sequence: u32,
+    sequence: u64,
 }
 
 impl Reservation {
@@ -208,17 +204,10 @@ impl Reservation {
 
     /// Its place in the order the unit's reservations were made, both lanes
     /// together: a lower one was decided before it.
-    pub fn sequence(&self) -> u32 {
+    pub fn sequence(&self) -> u64 {
         self.sequence
     }
 }
-
-/// A reservation rides in every request to the worker, and the request
-/// rides in two enums of `gpu_channel.rs` (`Taken` and `Woken`). A `u64`
-/// sequence makes it three words, which takes the request past clippy's
-/// `large_enum_variant` threshold in both; hence the `u32`, kept two words
-/// here.
-const _: () = assert!(std::mem::size_of::<Reservation>() <= 2 * std::mem::size_of::<usize>());
 
 impl Drop for Reservation {
     fn drop(&mut self) {

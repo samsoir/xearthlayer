@@ -95,9 +95,11 @@ pub struct GpuSample {
     pub failed: u64,
     /// Images the GPU did not take, handed back for the encoder's fallback
     /// to encode on the CPU (#420): the GPU had failed, its worker was not
-    /// running, the worker handed its queue back, or a demand tile waited
-    /// past the deadline (`HangRule::waited_out`), for an upload slot or
-    /// in the queue. Neither tiles nor failures.
+    /// running, the worker handed its queue back, an upload slot was
+    /// refused or could not be written, or a demand tile waited past the
+    /// deadline (`HangRule::waited_out`), for an upload slot or in the
+    /// queue. Counted only when the CPU encode follows: a job cancelled by
+    /// then is `cancelled`. Neither tiles nor failures.
     pub fallback: u64,
     /// Prefetch tiles written ahead whose upload slot went to a demand tile
     /// before the worker began them (#486): each claims a slot again and is
@@ -107,16 +109,17 @@ pub struct GpuSample {
     /// Demand tiles routed to this GPU that the check before the send moved
     /// to the CPU, because it was by then expected to finish first (#475).
     pub rerouted: u64,
-    /// Requests whose job was cancelled before the worker started the tile
-    /// (#422): the caller left, the worker skipped it, or its image came
-    /// back to a job already cancelled, which encodes it on neither the GPU
-    /// nor the CPU. Not encoded, and neither tiles, failures nor
+    /// Tiles whose job was cancelled before the worker started them (#422):
+    /// while they waited for an upload slot or to claim one again, the
+    /// caller left its queued request, the worker skipped it, or its image
+    /// came back to a job already cancelled, which encodes it on neither
+    /// the GPU nor the CPU. Not encoded, and neither tiles, failures nor
     /// fallbacks.
     pub cancelled: u64,
-    /// Requests in the channel when the sample closed (see
-    /// [`GpuEncodeStats::depth`]).
+    /// Tiles on their way through the channel when the sample closed (see
+    /// [`GpuEncodeStats::depth`]): the backlog.
     pub depth_now: usize,
-    /// The most requests in the channel at once during the sample.
+    /// The most tiles on their way at once during the sample.
     pub depth_max: usize,
 }
 
@@ -241,22 +244,25 @@ impl GpuEncodeStats {
         self.cancelled.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Requests in the channel now: buffered and in progress (and, for a
-    /// request without an upload slot, waiting in its send for room). The
-    /// channel's own `max_capacity() - capacity()` sees only the buffered
-    /// ones.
+    /// Tiles on their way through the channel now: waiting for an upload
+    /// slot, being written, queued, in progress, and waiting to claim a
+    /// slot again after yielding one (and, for a request without an upload
+    /// slot, waiting in its send for room). The backlog: the channel's own
+    /// `max_capacity() - capacity()` sees only the queued ones, which never
+    /// pass the slot count.
     ///
     /// It counts callers, not requests: a caller that leaves on a cancel
     /// (#422) stops counting at once, though its request may still be
-    /// buffered until the worker takes and drops it. So it can read lower
+    /// queued until the worker takes and drops it. So it can read lower
     /// than the channel's own count while cancelled requests wait to be
     /// taken.
     pub fn depth(&self) -> usize {
         self.depth.load(Ordering::Relaxed)
     }
 
-    /// Counts one request into the channel until the guard drops: raised
-    /// before the send, lowered once the reply (or the failure) is back.
+    /// Counts one tile into the channel until the guard drops: raised when
+    /// its caller first asks for a slot (`GpuEncoderChannel::send_tile`),
+    /// lowered when the tile ends, however it ends.
     pub fn enter(&self) -> DepthGuard<'_> {
         let now = self.depth.fetch_add(1, Ordering::Relaxed) + 1;
         self.depth_peak.fetch_max(now, Ordering::Relaxed);

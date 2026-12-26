@@ -26,8 +26,7 @@ use crate::dds::compressor::{
     compress_level_into, default_compressor, ChainOutcome, ImageCompressor, MipmapCompressor,
 };
 use crate::dds::compute::{GpuTicket, Scheduler};
-use crate::dds::gpu_channel::{GpuLane, RequestExtras, TileOutcome, YieldedTile};
-use crate::dds::gpu_upload::SlotClaim;
+use crate::dds::gpu_channel::{BlockingWork, GpuLane, TileEnd, TileForGpu};
 use crate::dds::layout;
 use crate::dds::mipmap::MipmapStream;
 use crate::dds::types::{DdsError, DdsFormat, DdsHeader};
@@ -48,39 +47,6 @@ pub enum AwaitedEncode {
     /// before the CPU took over an image it handed back: nothing was
     /// encoded, as nothing is paid for yet.
     Cancelled,
-}
-
-/// What [`DdsEncoder::encode_on_gpu`] came to (#475, #486).
-pub enum GpuEncode {
-    /// Answered, as [`DdsEncoder::encode_awaiting`] answers.
-    Done(AwaitedEncode),
-    /// The tile gave its upload slot to a demand tile before the GPU began
-    /// it (#486), a prefetch tile written ahead only. Nothing was encoded
-    /// and nothing failed: with the same ticket, claim a slot again, write
-    /// level 0 again and send again.
-    Yielded {
-        /// The image, as it was sent.
-        image: RgbaImage,
-        /// The tile's ticket, its place on the GPU kept.
-        ticket: GpuTicket,
-    },
-}
-
-impl std::fmt::Debug for GpuEncode {
-    /// A yielded image by its size: its pixels would fill the screen.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Done(awaited) => f.debug_tuple("Done").field(awaited).finish(),
-            Self::Yielded { image, ticket } => f
-                .debug_struct("Yielded")
-                .field(
-                    "image",
-                    &format_args!("{}x{}", image.width(), image.height()),
-                )
-                .field("ticket", ticket)
-                .finish(),
-        }
-    }
 }
 
 impl std::fmt::Debug for AwaitedEncode {
@@ -301,7 +267,9 @@ impl DdsEncoder {
                     "MipmapCompressor handed the image back"
                 );
                 // Handed back unencoded: for a cancelled job the CPU encode
-                // is not paid for yet either.
+                // is not paid for yet either. Asked here for a backend that
+                // does not ask itself; the GPU channel has already answered
+                // `Cancelled` (`GpuEncoderChannel::handed_back`).
                 Ok(if cancel.is_cancelled() {
                     AwaitedEncode::Cancelled
                 } else {
@@ -363,54 +331,51 @@ impl DdsEncoder {
             .map(|(scheduler, lane)| (scheduler, *lane))
     }
 
-    /// Sends `image` to the GPU `ticket` names (#475), with its place there
-    /// and, when its caller wrote level 0 into it, its upload `slot`
-    /// (#486), and awaits it: the file, the image back for the CPU, or
-    /// `Cancelled`, as [`encode_awaiting`](Self::encode_awaiting) answers;
-    /// or the image and the ticket back, for a prefetch tile whose slot
-    /// went to a demand tile ([`GpuEncode::Yielded`]).
-    pub async fn encode_on_gpu(
+    /// Encodes `image` on the GPU `ticket` names (#475, #486): the check at
+    /// the send, then the one operation of that GPU's channel
+    /// ([`GpuEncoderChannel::send_tile`]), which claims the upload slot,
+    /// writes level 0 through `blocking`, sends, and decides and counts what
+    /// the tile comes to. The encoder gives the tile its level count and
+    /// its file, and checks the file the GPU returns. A [`TileEnd::Cpu`] is
+    /// for [`encode_on_cpu`](Self::encode_on_cpu), with nothing more to
+    /// check.
+    ///
+    /// # Errors
+    ///
+    /// The outer error is `blocking`'s; the inner one the tile's.
+    ///
+    /// [`GpuEncoderChannel::send_tile`]: crate::dds::gpu_channel::GpuEncoderChannel::send_tile
+    pub async fn encode_on_gpu<B: BlockingWork>(
         &self,
         mut ticket: GpuTicket,
         image: RgbaImage,
-        slot: Option<SlotClaim>,
         cancel: &CancellationToken,
-    ) -> Result<GpuEncode, DdsError> {
+        blocking: &B,
+    ) -> Result<Result<TileEnd, DdsError>, B::Error> {
         let (width, height) = image.dimensions();
-        let count = self.levels_for(width, height)?;
-        let output = self.file_buffer(width, height, count);
-        let extras = RequestExtras {
+        let count = match self.levels_for(width, height) {
+            Ok(count) => count,
+            Err(e) => return Ok(Err(e)),
+        };
+        if !ticket.still_sooner() {
+            // The ticket drops here, and the tile's place with it, before
+            // the CPU encode.
+            return Ok(Ok(ticket.channel().moved_at_the_send(image)));
+        }
+        let tile = TileForGpu {
+            image,
+            format: self.format,
+            mipmap_count: count,
+            output: self.file_buffer(width, height, count),
             reservation: ticket.take_reservation(),
-            slot,
         };
         let channel = ticket.channel();
-        let outcome = match channel
-            .submit_tile(image, self.format, count, output, cancel.clone(), extras)
-            .await?
-        {
-            TileOutcome::Answered(outcome) => outcome,
-            TileOutcome::Yielded(YieldedTile { image, reservation }) => {
-                ticket.keep_reservation(reservation);
-                return Ok(GpuEncode::Yielded { image, ticket });
-            }
-        };
-        Ok(GpuEncode::Done(match outcome {
-            ChainOutcome::Compressed(file) => AwaitedEncode::Encoded(self.backend_file(
-                channel.name(),
-                width,
-                height,
-                count,
-                file,
-            )?),
-            ChainOutcome::Returned { image, reason } => {
-                debug!(gpu = ticket.gpu(), reason = %reason, "GPU unit handed the tile back");
-                if cancel.is_cancelled() {
-                    AwaitedEncode::Cancelled
-                } else {
-                    AwaitedEncode::Cpu(image)
-                }
-            }
-            ChainOutcome::Cancelled => AwaitedEncode::Cancelled,
+        let end = channel.send_tile(tile, cancel, blocking).await?;
+        Ok(end.and_then(|end| match end {
+            TileEnd::Encoded(file) => self
+                .backend_file(channel.name(), width, height, count, file)
+                .map(TileEnd::Encoded),
+            other => Ok(other),
         }))
     }
 
