@@ -31,7 +31,8 @@
 //! `C` is one ISPC thread's compress time for a tile; the helpers a CPU
 //! build may borrow are not counted (decided 2026-12-15), so a GPU takes a
 //! tile whenever it is comparable. Decode is left out of both sides: both
-//! routes decode on the CPU.
+//! routes decode on the CPU, a chunk row at a time on the tile's thread and
+//! the helpers lent to it.
 //!
 //! `L + H` at or above `C` keeps demand tiles off a GPU, and tiles kept off
 //! it give `L` and `H` no sample: one slow tile could keep them off for as

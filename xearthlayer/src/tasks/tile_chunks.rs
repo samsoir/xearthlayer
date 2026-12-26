@@ -184,6 +184,29 @@ mod tests {
     use crate::dds::assemble_canvas;
     use crate::tasks::chunk_image::test_chunks::{error_page, jpeg};
 
+    /// A canvas assembled by an owner and one, two or four helpers (the
+    /// GPU route, #475) is the reference's, magenta included, and lists the
+    /// same rejects in the same order, whichever thread fills which row.
+    /// Catches: rejects listed in fill order, a row decoded twice, a
+    /// failed chunk's magenta lost.
+    #[test]
+    fn a_canvas_assembled_with_helpers_matches_the_reference_and_its_rejects() {
+        use crate::dds::chunk_row::test_sources::canvas_with_helpers;
+        use std::sync::Arc;
+
+        let (want, want_rejected) = reference_canvas(&corpus_chunks());
+        assert!(!want_rejected.is_empty(), "the corpus has unusable chunks");
+        for helpers in [0, 1, 2, 4] {
+            let tile = Arc::new(TileChunks::new(corpus_chunks()));
+            let canvas = canvas_with_helpers(Arc::clone(&tile) as Arc<dyn ChunkRowSource>, helpers);
+            assert!(
+                canvas.image.as_raw() == want.as_raw(),
+                "canvas bytes differ from the reference with {helpers} helpers"
+            );
+            assert_eq!(tile.rejected(), want_rejected, "{helpers} helpers");
+        }
+    }
+
     fn assert_fills_as_the_reference_does(chunks: ChunkResults) {
         let (want, want_rejected) = reference_canvas(&chunks);
         let tile = TileChunks::new(chunks);

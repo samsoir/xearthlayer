@@ -8,16 +8,18 @@
 //!
 //! `encode_tile` (#449, #450, #475) builds a tile from its chunk rows:
 //! routed by the compute scheduler when the encoder has one, the CPU route by
-//! `ChunkRowBuild`, its owner and any lent helpers on blocking threads, the
-//! GPU route as one assembled image whose level 0 the caller writes into an
-//! upload slot (#486); with a legacy GPU backend as one assembled image.
+//! `ChunkRowBuild`, the GPU route as one image, `CanvasAssembly`'s, whose
+//! level 0 the caller writes into an upload slot (#486); with a legacy GPU
+//! backend as one assembled image. On either route of a scheduled encoder
+//! the tile's chunk rows are decoded by an owner and any lent helpers on
+//! blocking threads.
 
 use crate::dds::compute::{Decision, GpuTicket, Outcome, RoutingRecord, Scheduler, Unit};
 use crate::dds::gpu_channel::{BlockingWork, TileEnd};
-use crate::dds::{assemble_canvas, AwaitedEncode, ChunkRowOutcome, DdsEncoder};
+use crate::dds::{AwaitedEncode, CanvasAssembly, CanvasOutcome, ChunkRowOutcome, DdsEncoder};
 use crate::executor::{
-    encode_canvas, BlockingExecutor, EncodedTile, ExecutorError, TextureEncodeError,
-    TextureEncoderAsync, TileBuild,
+    encode_canvas, BlockingExecutor, EncodedTile, ExecutorError, ResourcePermit,
+    TextureEncodeError, TextureEncoderAsync, TileBuild,
 };
 use image::RgbaImage;
 use std::sync::Arc;
@@ -52,8 +54,10 @@ impl TextureEncoderAsync for DdsEncoder {
             .await
     }
 
-    /// A scheduled encoder's CPU route is the chunk-row build, which puts
-    /// lent permits to work; a GPU route returns them at once.
+    /// A scheduled encoder puts lent permits to work on either route: its
+    /// CPU route is the chunk-row build, and its GPU route assembles the
+    /// canvas a chunk row at a time (#475). The legacy GPU backend
+    /// assembles on one thread.
     fn uses_build_helpers(&self) -> bool {
         self.scheduled().is_some() || !self.has_gpu()
     }
@@ -94,11 +98,44 @@ impl TextureEncoderAsync for DdsEncoder {
     }
 }
 
-/// The chunk-row build (#449): its owner on one blocking thread under the
-/// task's CPU permit, and one helper per lent permit on threads of their own
-/// (#450), all driven together because the blocking executor starts a
-/// closure only when its future is polled. A job's cancel is deliberately
-/// not read: it lets the build finish (#385), and only `stop` ends it.
+/// Runs `owner` on one blocking thread, under the task's CPU permit, and
+/// one helper per lent permit on a thread of its own (#450), all driven
+/// together because the blocking executor starts a closure only when its
+/// future is polled. A permit goes back when its helper ends, which is when
+/// it finds no chunk row left; all are back when this returns.
+async fn with_helpers<X, R, H>(
+    blocking: &X,
+    owner: impl FnOnce() -> R + Send + 'static,
+    helpers: Vec<(ResourcePermit, H)>,
+) -> Result<R, ExecutorError>
+where
+    X: BlockingExecutor,
+    R: Send + 'static,
+    H: FnOnce() + Send + 'static,
+{
+    let helper_runs: Vec<_> = helpers
+        .into_iter()
+        .map(|(permit, helper)| {
+            blocking.execute_blocking(move || {
+                // Returned when this helper finds no chunk row left.
+                let _permit = permit;
+                helper();
+            })
+        })
+        .collect();
+    let owner = blocking.execute_blocking(owner);
+    let (owner, helpers) = futures::join!(owner, futures::future::join_all(helper_runs));
+    for result in helpers {
+        if let Err(e) = result {
+            warn!(error = %e, "A chunk-row helper failed");
+        }
+    }
+    owner
+}
+
+/// The chunk-row build (#449): its owner and one helper per lent permit
+/// ([`with_helpers`]). A job's cancel is deliberately not read: it lets the
+/// build finish (#385), and only `stop` ends it.
 async fn build_by_chunk_row<X: BlockingExecutor>(
     encoder: &Arc<DdsEncoder>,
     tile: TileBuild,
@@ -113,35 +150,29 @@ async fn build_by_chunk_row<X: BlockingExecutor>(
         Ok(build) => build,
         Err(e) => return Ok(Err(e.into())),
     };
-    let helper_runs: Vec<_> = helpers
+    let helpers = helpers
         .into_iter()
         .map(|permit| {
             let helper = build.helper();
-            blocking.execute_blocking(move || {
-                // Returned when this helper finds no chunk row left.
-                let _permit = permit;
-                helper.run();
-            })
+            (permit, move || helper.run())
         })
         .collect();
-    let owner = blocking.execute_blocking(move || build.run());
-    let (owner, helpers) = futures::join!(owner, futures::future::join_all(helper_runs));
-    for result in helpers {
-        if let Err(e) = result {
-            warn!(error = %e, "A chunk-row helper failed");
-        }
-    }
-    Ok(match owner? {
+    let built = with_helpers(blocking, move || build.run(), helpers).await?;
+    Ok(match built {
         Ok(ChunkRowOutcome::Built(tile)) => Ok(EncodedTile {
             dds: tile.dds,
             decode: tile.fill,
             encode: tile.compress,
         }),
-        Ok(ChunkRowOutcome::Stopped) => Err(TextureEncodeError::new(
-            "build stopped: the executor is shutting down",
-        )),
+        Ok(ChunkRowOutcome::Stopped) => Err(stopped()),
         Err(e) => Err(e.into()),
     })
+}
+
+/// The error of a build or an assembly the executor's shutdown stopped
+/// between chunk rows.
+fn stopped() -> TextureEncodeError {
+    TextureEncodeError::new("build stopped: the executor is shutting down")
 }
 
 /// The error of an encode skipped for a job cancelled before it started.
@@ -149,13 +180,16 @@ fn skipped() -> TextureEncodeError {
     TextureEncodeError::new("encode skipped: the job was cancelled before it started")
 }
 
-/// A tile routed to a GPU (#475, #486). Lent permits go back at once: the
-/// GPU route has no helpers. The image is assembled on a blocking thread,
-/// then handed to `DdsEncoder::encode_on_gpu`: the check at the send, and
-/// the GPU channel's one operation (`GpuEncoderChannel::send_tile`), which
-/// claims an upload slot, writes level 0 into it on a blocking thread under
-/// the task's CPU permit, sends, and claims again for a prefetch tile that
-/// lent its slot to demand.
+/// A tile routed to a GPU (#475, #486). The image is assembled a chunk row
+/// at a time by an owner and one helper per lent permit ([`with_helpers`]),
+/// as the CPU route builds, so both routes decode on as many threads; the
+/// permits are back once it is assembled, before the tile waits for an
+/// upload slot, and the executor's shutdown stops the assembly between
+/// chunk rows. The image is then handed to `DdsEncoder::encode_on_gpu`:
+/// the check at the send, and the GPU channel's one operation
+/// (`GpuEncoderChannel::send_tile`), which claims an upload slot, writes
+/// level 0 into it on a blocking thread under the task's CPU permit, sends,
+/// and claims again for a prefetch tile that lent its slot to demand.
 ///
 /// The channel decides and counts what the tile comes to, the cancel rule
 /// included; this maps that end:
@@ -181,18 +215,27 @@ async fn encode_on_its_gpu<X: BlockingExecutor>(
     let TileBuild {
         source,
         helpers,
-        stop: _,
+        stop,
     } = tile;
-    drop(helpers);
-    let started = Instant::now();
-    let image = blocking
-        .execute_blocking(move || assemble_canvas(source.as_ref()))
-        .await?;
-    let decode = started.elapsed();
+    let assembly = CanvasAssembly::new(source, stop);
+    let helpers = helpers
+        .into_iter()
+        .map(|permit| {
+            let helper = assembly.helper();
+            (permit, move || helper.run())
+        })
+        .collect();
+    let canvas = match with_helpers(blocking, move || assembly.run(), helpers).await? {
+        Ok(CanvasOutcome::Assembled(canvas)) => canvas,
+        Ok(CanvasOutcome::Stopped) => return Ok(Err(stopped())),
+        Err(e) => return Ok(Err(e.into())),
+    };
+    // Every thread's fill time, as the CPU route's.
+    let decode = canvas.fill;
 
     let started = Instant::now();
     let end = match encoder
-        .encode_on_gpu(ticket, image, cancel, &OnBlockingPool(blocking))
+        .encode_on_gpu(ticket, canvas.image, cancel, &OnBlockingPool(blocking))
         .await?
     {
         Ok(end) => end,
@@ -753,7 +796,8 @@ mod tests {
 
     /// The GPU finishes first: the tile's level 0 goes through an upload
     /// slot, written on the caller's side, and the file is the GPU's; lent
-    /// permits go back at once. Catches: the slot not claimed or not written
+    /// permits are back once the image is assembled. Catches: the slot not
+    /// claimed or not written
     /// (the fake would see `Worker`), the canvas sent without a slot, no
     /// record, permits held.
     #[tokio::test]
@@ -788,6 +832,84 @@ mod tests {
             "lent permits were back before the GPU finished"
         );
         assert_eq!(pools.in_flight(ResourceType::CPU), 0);
+        drop(scheduler);
+        let _ = worker.stop(Duration::from_secs(5)).await;
+    }
+
+    /// A tile routed to a GPU is assembled by its owner and the helpers
+    /// lent to it: with four permits more than one thread fills chunk rows,
+    /// the level 0 written into the slot is `assemble_canvas`'s, and every
+    /// permit is back before the GPU has finished the tile. Catches: the
+    /// helpers dropped unused (one thread would fill every row), a canvas
+    /// whose rows are out of place, permits held through the GPU encode.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tile_for_a_gpu_is_assembled_with_its_helpers() {
+        let pools = Arc::new(ResourcePools::new(ResourcePoolConfig::new(1, 1, 8)));
+        let held_while_working = Arc::new(AtomicUsize::new(usize::MAX));
+        let (probe_pools, probe) = (Arc::clone(&pools), Arc::clone(&held_while_working));
+        let processor = SlottedProcessor::new().on_finish(move || {
+            probe.store(probe_pools.in_flight(ResourceType::CPU), Ordering::SeqCst);
+        });
+        let targets = processor.targets();
+        let (scheduler, mut worker, seen) =
+            scheduled_with(processor, RouteMode::Auto, FAST, SLOW).await;
+        let source = Arc::new(Rendezvous {
+            inner: NoiseSource::new(478),
+            threads: Default::default(),
+            arrived: Default::default(),
+        });
+        let tile = TileBuild {
+            source: source.clone(),
+            helpers: (0..4)
+                .map(|_| pools.try_acquire(ResourceType::CPU).unwrap())
+                .collect(),
+            stop: CancellationToken::new(),
+        };
+        let tile = encode_tile_of(&on(&scheduler, GpuLane::Demand), tile).await;
+        assert!(tile.dds == fake_gpu_file(), "the GPU's file");
+        assert!(
+            source.threads.lock().unwrap().len() >= 2,
+            "only one thread filled chunk rows"
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![Level0::Caller { matches: true }]
+        );
+        let want = assemble_canvas(&NoiseSource::new(478));
+        assert!(
+            targets
+                .iter()
+                .any(|target| *target.0.lock().unwrap() == *want.as_raw()),
+            "the slot holds the canvas assemble_canvas makes"
+        );
+        assert_eq!(
+            held_while_working.load(Ordering::SeqCst),
+            0,
+            "lent permits were back before the GPU finished"
+        );
+        assert_eq!(pools.in_flight(ResourceType::CPU), 0);
+        assert!(tile.decode > Duration::ZERO);
+        drop(scheduler);
+        let _ = worker.stop(Duration::from_secs(5)).await;
+    }
+
+    /// The executor's shutdown stops a GPU tile's assembly between chunk
+    /// rows, as it stops a chunk-row build: an encode error, nothing sent,
+    /// the tile's place on the GPU returned. Catches: the stop token not
+    /// read on the GPU route.
+    #[tokio::test]
+    async fn a_gpu_tile_whose_assembly_is_stopped_is_an_encode_error() {
+        let (scheduler, mut worker, seen) = scheduled(RouteMode::Auto, FAST, SLOW).await;
+        let tile = tile_build(479, Vec::new());
+        tile.stop.cancel();
+        let err = on(&scheduler, GpuLane::Demand)
+            .encode_tile(tile, &CancellationToken::new(), &TokioExecutor::new())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(err.message.contains("shutting down"), "{}", err.message);
+        assert!(seen.lock().unwrap().is_empty(), "nothing reached the GPU");
+        assert_eq!(scheduler.gpus()[0].load.waiting(GpuLane::Demand), 0);
         drop(scheduler);
         let _ = worker.stop(Duration::from_secs(5)).await;
     }

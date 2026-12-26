@@ -304,7 +304,8 @@ where
                 let source = Arc::new(TileChunks::new(chunks));
 
                 // Idle CPU permits for helper threads (#450): never waited
-                // for, and only for an encoder that builds by chunk row.
+                // for, and only for an encoder that puts them to work, on
+                // the chunk-row build or on a GPU tile's canvas (#475).
                 let helpers = if self.build_helpers > 0 && self.encoder.uses_build_helpers() {
                     ctx.try_borrow_cpu(self.build_helpers)
                 } else {
