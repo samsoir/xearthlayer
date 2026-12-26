@@ -1,5 +1,6 @@
 //! Per-sample figures of the GPU encode path (#419): the stages of each
-//! tile, and how many requests are in the channel.
+//! tile, and how many tiles are on their way through the channel, each
+//! counted from its first ask for an upload slot to its end.
 //!
 //! [`GpuEncoderChannel`](super::gpu_channel::GpuEncoderChannel) records
 //! every request it is given, in stats of its own, so each lane's channel
@@ -81,7 +82,9 @@ pub struct GpuSample {
     /// (`GpuTileTiming::process`): under overlap (#425), latency that
     /// includes the tiles around it, not cost.
     pub process: Option<LatencySummary>,
-    /// The caller's round trip, from starting its send to the reply.
+    /// The caller's round trip, from the tile's first ask for an upload
+    /// slot to the reply: its waits for a slot, its write of level 0, and
+    /// any wait to claim a slot again after yielding one included.
     pub total: Option<LatencySummary>,
     /// Encoded tiles past [`WINDOW_CAP`], in no summary.
     pub unsampled: u64,
@@ -377,7 +380,8 @@ impl GpuEncodeStats {
     }
 }
 
-/// One request counted in [`GpuEncodeStats::depth`] while it lives.
+/// One tile counted in [`GpuEncodeStats::depth`] while it lives, from its
+/// first ask for an upload slot to its end.
 pub struct DepthGuard<'a>(&'a GpuEncodeStats);
 
 impl Drop for DepthGuard<'_> {

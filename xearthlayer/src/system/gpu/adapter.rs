@@ -10,9 +10,9 @@ use super::selector::PCI_SELECTOR_PREFIX;
 /// leaking the wgpu type into our public API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuKind {
-    /// Discrete GPU — typically high-performance, dedicated VRAM.
+    /// Discrete GPU: typically high-performance, with dedicated VRAM.
     Discrete,
-    /// Integrated GPU — typically lower power, shared with system memory.
+    /// Integrated GPU: typically lower power, sharing system memory.
     Integrated,
     /// Virtual GPU (e.g., GPU passthrough in a VM).
     Virtual,

@@ -11,7 +11,7 @@ use xearthlayer::service::{
     OrchestratorConfig, ServiceConfig, ServiceConfigBuilder, ServiceOrchestrator, SessionGpus,
     StartupProgress,
 };
-use xearthlayer::system::CompressorKind;
+use xearthlayer::system::{CompressorKind, GpuInventory};
 use xearthlayer::xplane::XPlaneEnvironment;
 use xearthlayer_package::PackageType;
 
@@ -42,7 +42,8 @@ pub struct RunArgs {
 /// selects again. Set only when `gpu-selection` contributed a plan: the
 /// session's compressor needs one. A plan of no GPU needs no detected
 /// adapter (`auto` on a Mac); a plan naming an adapter `gpu-detect` did not
-/// contribute is refused.
+/// contribute is refused, and a plan naming any adapter when `gpu-detect`
+/// did not run at all says so rather than "0 detected".
 fn with_session_gpus(
     builder: ServiceConfigBuilder,
     ctx: &BootstrapContext,
@@ -50,12 +51,21 @@ fn with_session_gpus(
     let gpus = ctx
         .gpu_plan()
         .map(|plan| {
-            let inventory = ctx.gpu_inventory().cloned().unwrap_or_default();
+            let inventory = match ctx.gpu_inventory() {
+                Some(inventory) => inventory.clone(),
+                None if plan.gpus.is_empty() => GpuInventory::default(),
+                None => return Err(CliError::Config(GPU_DETECT_DID_NOT_RUN.to_string())),
+            };
             SessionGpus::new(inventory, plan.clone()).map_err(CliError::Config)
         })
         .transpose()?;
     Ok(builder.gpus(gpus))
 }
+
+/// A plan names an adapter and no inventory was contributed: a
+/// misconfigured registry, not a machine with no GPU.
+const GPU_DETECT_DID_NOT_RUN: &str = "the GPU plan names an adapter, which needs the detected \
+     adapters the gpu-detect preflight check contributes: it did not run";
 
 /// Run the run command.
 pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
@@ -109,7 +119,7 @@ pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
 
     // Build configurations
     // Mipmap levels are left unset so the encoder emits the full chain for the
-    // texture size — a truncated chain makes X-Plane clamp sampling and band
+    // texture size: a truncated chain makes X-Plane clamp sampling and band
     // sloped terrain at grazing angles.
     // BC1 is the only format XEarthLayer encodes (#395).
     let compressor = ctx.compressor().expect(
@@ -536,11 +546,28 @@ mod tests {
             .is_some_and(|gpus| gpus.plan().gpus.is_empty()));
 
         let mut ctx = BootstrapContext::new("run", None);
+        ctx.set_gpu_inventory(GpuInventory::default());
+        ctx.set_gpu_plan(plan_of(&[0]));
+        let error = with_session_gpus(ServiceConfig::builder(), &ctx).expect_err("no adapter 0");
+        assert!(error.to_string().contains("gpu-detect"), "{error}");
+        assert!(error.to_string().contains("(0 detected)"), "{error}");
+    }
+
+    /// A plan naming a GPU with no inventory at all means `gpu-detect` did
+    /// not run, which is not "0 detected": the error says so.
+    /// Catches: a missing inventory read as an empty one.
+    #[test]
+    fn a_plan_without_an_inventory_says_gpu_detect_did_not_run() {
+        let mut ctx = BootstrapContext::new("run", None);
         ctx.set_gpu_plan(plan_of(&[0]));
         let error = with_session_gpus(ServiceConfig::builder(), &ctx)
-            .err()
-            .expect("no adapter 0");
-        assert!(error.to_string().contains("gpu-detect"), "{error}");
+            .expect_err("no inventory")
+            .to_string();
+        assert!(
+            error.contains("gpu-detect preflight check") && error.contains("did not run"),
+            "{error}"
+        );
+        assert!(!error.contains("detected)"), "{error}");
     }
 
     #[test]

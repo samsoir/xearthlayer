@@ -347,6 +347,10 @@ pub(super) const GPU_WORKER_STOP: std::time::Duration = std::time::Duration::fro
 
 /// A GPU unit's worker and the GPU it runs on, paired where the unit is
 /// started ([`start_units`]), so a stop names each worker by its own GPU.
+///
+/// It has no `Drop`: a worker that is not stopped ([`stop`](Self::stop))
+/// ends only when its channels close.
+#[must_use = "a GPU worker that is not stopped ends only when its channels close"]
 pub struct GpuWorker {
     adapter: crate::system::GpuAdapter,
     handle: crate::dds::gpu_channel::GpuWorkerHandle,
