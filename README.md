@@ -181,7 +181,7 @@ xearthlayer packages remove <region>  # Remove a package
 xearthlayer                           # Start streaming (defaults to 'run')
 xearthlayer run                       # Mount all packages with real-time dashboard
 xearthlayer run --airport KJFK        # Pre-warm cache around an airport
-xearthlayer run --compressor auto     # Encoder for this session (auto, ispc, gpu, software)
+xearthlayer run --compressor auto     # Encoder for this session (software, ispc, gpu, auto)
 
 # Cache Management
 xearthlayer cache stats               # View cache usage

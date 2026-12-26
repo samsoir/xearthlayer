@@ -163,7 +163,7 @@ Controls the DDS compression backend. XEarthLayer encodes BC1 (DXT1) textures, a
 
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
-| `compressor` | string | `ispc` | `ispc` (SIMD, CPU), `software`, `gpu` (every tile to a GPU) or `auto` (each tile to the CPU or a GPU, whichever is expected to finish it first) |
+| `compressor` | string | `ispc` | `software`, `ispc` (SIMD, CPU), `gpu` (every tile to a GPU) or `auto` (each tile to the CPU or a GPU, whichever is expected to finish it first). Any other value stops XEarthLayer with a message when the file is read |
 
 **Example:**
 ```ini
@@ -174,8 +174,8 @@ compressor = auto
 **Compressor Backends:**
 - **software**: Pure-Rust block compression. Slowest, no external dependencies.
 - **ispc** (default): Intel ISPC SIMD compression via `intel_tex_2`. 5-10x faster than software. Prebuilt ISPC kernels are included, so there are no special build requirements.
-- **gpu**: wgpu compute shader compression, built in. Every tile goes to a GPU and waits for it; the CPU takes a tile only after a GPU failure or a wait past two seconds. It suits comparing encoders more than flying.
-- **auto**: each tile goes to the CPU or to one of XEarthLayer's GPUs, whichever is expected to finish it first. XEarthLayer measures each GPU at startup (a second or two, during which the CPU encodes) and from then on as tiles finish, keeps each GPU's faster compression kernel, and moves tiles to the CPU whenever the GPU would make X-Plane wait longer. On macOS `auto` encodes on the CPU.
+- **gpu**: wgpu compute shader compression, built in. Every tile goes to a GPU and waits for it; the CPU takes a tile only after a GPU failure, or when a tile X-Plane is waiting for has waited more than two seconds. It suits comparing encoders more than flying.
+- **auto**: each tile X-Plane is waiting for goes to the CPU or to one of XEarthLayer's GPUs, whichever is expected to finish it first; prefetch tiles go to the GPUs, leaving the CPU to X-Plane. XEarthLayer measures each GPU at startup (a second or two, during which the CPU encodes) and from then on as tiles finish, keeps each GPU's faster compression kernel, and moves tiles to the CPU whenever the GPU would make X-Plane wait longer. On macOS `auto` encodes on the CPU.
 
 **Choosing a Compressor:**
 
@@ -192,7 +192,7 @@ On a machine with one GPU, X-Plane renders on that GPU, so `gpu` encoding compet
 
 ### [gpu]
 
-The GPUs XEarthLayer encodes on with `texture.compressor = gpu` or `auto`, and the one it leaves to X-Plane. Not used on macOS, where X-Plane renders with the Mac's one GPU: XEarthLayer neither writes nor reads this section there.
+The GPUs XEarthLayer encodes on with `texture.compressor = gpu` or `auto`, and the one it leaves to X-Plane. Not used on macOS, where X-Plane renders with the Mac's one GPU: XEarthLayer neither writes nor reads this section there, and `xearthlayer config get` and `config set` refuse its keys.
 
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
@@ -237,7 +237,7 @@ when one is named, to ask which GPU drives the desktop, and XEarthLayer chooses
 its adapters from these settings instead. Nothing else in the process uses a
 display. The shell that launched XEarthLayer is not affected.
 
-**Moved in 0.5.2:** `texture.gpu_device` is now `gpu.devices`. XEarthLayer reads the old setting as the new one, so a 0.5.1 configuration selects the same GPU, and `xearthlayer config upgrade` moves it (on macOS it is dropped). 0.5.1's default, `texture.gpu_device = integrated`, becomes `gpu.devices = auto`, which selects the same GPU on any PC with an integrated GPU (on a PC whose only GPU is discrete, `gpu` refused to start with `integrated` in 0.5.1 and now encodes on the discrete GPU, with a warning); `config upgrade` then suggests `xearthlayer config gpu` to say which GPU X-Plane renders with.
+**Moved in 0.5.2:** `texture.gpu_device` is now `gpu.devices`. XEarthLayer reads the old setting as the new one, so a 0.5.1 configuration selects the same GPU, and `xearthlayer config upgrade` moves it (on macOS it is dropped). An old value that holds a comma (a GPU name such as llvmpipe's) cannot be one entry of the new list, so it is dropped too, `gpu.devices` keeps `auto`, and `config upgrade` says so; `xearthlayer config gpu` chooses the GPU again. 0.5.1's default, `texture.gpu_device = integrated`, becomes `gpu.devices = auto`, which selects the same GPU on any PC with an integrated GPU (on a PC whose only GPU is discrete, `gpu` refused to start with `integrated` in 0.5.1 and now encodes on the discrete GPU, with a warning); `config upgrade` then suggests `xearthlayer config gpu` to say which GPU X-Plane renders with.
 
 ### [generation]
 
@@ -327,7 +327,7 @@ Prefetch yields when XEarthLayer is busy or X-Plane is reading heavily, and paus
 | `window_buffer` | integer | `1` | Regions kept beyond the box on each side before their prefetch state is forgotten (0-3) |
 | `stale_region_timeout` | integer | `120` | Seconds before an InProgress region is considered stale (30-600) |
 
-When X-Plane runs below 30 fps for 2 seconds, XEarthLayer limits the rate prefetch tiles start: first to half the highest rate prefetch has kept up over 10 seconds this session, then halving it every 2 seconds while the frame rate stays low (never below a tenth of that highest rate), and raising it again every 10 seconds once X-Plane is back at 30 fps. Demand tiles are never limited; the prewarm of `run --airport` is limited as prefetch is. It needs the X-Plane Web API (`web_api_port`) for the frame rate and does nothing while X-Plane is paused, in replay or loading scenery. There is no setting: with prefetch on it is always there. The dashboard's Processors pane shows it, and the Prefetch line reads `Throttled (frame rate)` while it limits.
+When X-Plane runs below 30 fps for 2 seconds, XEarthLayer limits the rate prefetch tiles start: first to half the highest rate prefetch has kept up over 10 seconds this session, then, every 2 seconds the frame rate stays low, to half the rate prefetch actually ran at (never below a tenth of that highest rate). It raises the limit by a tenth of that highest rate for every 10 seconds X-Plane spends at 30 fps or more, so a short dip delays a raise by no more than its own length, and stops limiting once it is back at that rate. A simulator that stays below 30 fps with prefetch held at a tenth for 30 seconds (VR, heavy scenery) is running at a rate of its own, not one prefetch costs it: XEarthLayer then judges it against nine tenths of the frame rate it ran at there instead of 30 fps, lowering that figure by a quarter at most each time (30, 22.5, 16.9 fps), and goes back to 30 fps once X-Plane holds 30 fps for 10 seconds. Demand tiles are never limited; the prewarm of `run --airport` is limited as prefetch is. It needs the X-Plane Web API (`web_api_port`) for the frame rate and does nothing while X-Plane is paused, in replay or loading scenery. There is no setting: with prefetch on it is always there. The dashboard's Processors pane shows it, and the Prefetch line reads `Throttled (frame rate)` while it limits.
 
 `enabled` is the only switch. `xearthlayer run --no-prefetch` turns prefetch off for one run without changing the file, and so does `xearthlayer run --no-cache`, because without the disk cache prefetched tiles would be dropped before they are needed.
 
@@ -617,7 +617,7 @@ memory_size = 4GB
 disk_size = 50GB
 
 [texture]
-; compressor = ispc       ; ispc (default), software, gpu or auto
+; compressor = ispc       ; software, ispc (default), gpu or auto
 
 [gpu]
 ; xplane_device =          ; the GPU X-Plane renders with; empty: assumed
@@ -722,6 +722,8 @@ xearthlayer config get provider.type
 xearthlayer config get cache.memory_size
 xearthlayer config get packages.library_url
 ```
+
+On macOS the `[gpu]` settings do not apply, and `config get` refuses them as `config set` does.
 
 ### Set a Setting
 
