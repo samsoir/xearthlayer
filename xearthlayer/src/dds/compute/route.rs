@@ -36,9 +36,10 @@
 //! no prefetch tile ran there (a scene load, `--no-prefetch`). An `L` with
 //! no sample for [`LATENCY_STALE_AFTER`] is therefore not trusted: a demand
 //! tile goes to that GPU when nothing is ahead of it, as while `C` is
-//! unknown, and gives `L` a fresh sample, which replaces the stale figure
-//! rather than being averaged with it (`GpuUnitLoad::latency`), so one
-//! sample undoes a wrong `L`.
+//! unknown, and gives `L` a fresh sample. A late sample makes `L` the lower
+//! of that sample and the average (`GpuUnitLoad::latency`), so one sample
+//! undoes an `L` too high, while a higher late sample is averaged as any
+//! other; an `L` too low corrects itself, tiles going to that GPU.
 
 use std::time::Duration;
 

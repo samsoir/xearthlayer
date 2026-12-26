@@ -485,8 +485,8 @@ mod tests {
 
     /// A 1 s outlier takes a 10 ms `L` to 208 ms, above a 33 ms `C`, so
     /// demand stays off the GPU. Thirty seconds on, one demand tile samples
-    /// it, and that one sample replaces the stale figure: the next demand
-    /// tile goes to the GPU again.
+    /// it, and that one sample, lower than the average, is taken whole: the
+    /// next demand tile goes to the GPU again.
     /// Catches: the late sample averaged in, which keeps `L` above `C` for
     /// about ten more samples, 30 s apart.
     #[test]

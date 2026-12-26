@@ -1,7 +1,8 @@
 //! Running estimates of a duration (#475): a GPU's `L`, `H` and `P`, the
 //! CPU's `C`, updated as tiles finish and read by every routing decision.
-//! `L` alone is replaced, not averaged, by a sample that comes after it has
-//! gone unsampled for [`LATENCY_STALE_AFTER`](super::LATENCY_STALE_AFTER).
+//! `L` alone may be lowered at once: a sample that comes after it has gone
+//! unsampled for [`LATENCY_STALE_AFTER`](super::LATENCY_STALE_AFTER) makes
+//! it the lower of that sample and the average.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -18,22 +19,28 @@ use std::time::{Duration, Instant};
 /// longer be true, and the router treats a GPU's `L` so. That time sits
 /// behind a lock of its own, taken once per sample and once per reading.
 ///
-/// An estimate built with [`replacing_after`](Self::replacing_after) takes
-/// a sample that comes that long or longer after its last one as the
-/// estimate, instead of moving a fifth of the way to it: the old figure
-/// describes another time, and the new sample is the only current
-/// evidence. A GPU's `L` is built so, because it goes unsampled while it
-/// keeps demand tiles away; one wrong figure (a 1 s outlier takes 10 ms to
-/// 208 ms) would otherwise need about ten such samples to recover.
+/// An estimate built with
+/// [`lowered_at_once_after`](Self::lowered_at_once_after) may be lowered at
+/// once by a late sample: one that comes that long or longer after its last
+/// sample or seed makes the estimate the lower of that sample and the
+/// average, so a lower one is taken whole and a higher one is averaged as
+/// any other. A GPU's `L` is built so, because a figure that is too high
+/// keeps demand tiles away and so goes unsampled; one 1 s outlier takes
+/// 10 ms to 208 ms, and averaging would need about ten late samples, 30 s
+/// apart, to undo it. A late sample is not believed whole when it is
+/// higher: one slow tile after a quiet spell (an idle GPU at low clocks)
+/// would send the rest of a burst to the CPU, and the start trial's seed
+/// would fall to the first tile. A figure too low corrects itself by
+/// averaging, since tiles keep going to that GPU.
 #[derive(Debug, Default)]
 pub struct RunningEstimate {
     /// Nanoseconds, at least one; 0 while there is no estimate.
     nanos: AtomicU64,
     /// When the estimate last took a sample or a seed.
     sampled: Mutex<Option<Instant>>,
-    /// How old the last sample may be before a new one replaces the
-    /// estimate; `None`: every sample is averaged in.
-    replace_after: Option<Duration>,
+    /// How old the last sample may be before a new one may lower the
+    /// estimate at once; `None`: every sample is averaged in.
+    lower_at_once_after: Option<Duration>,
 }
 
 impl RunningEstimate {
@@ -46,11 +53,11 @@ impl RunningEstimate {
     }
 
     /// No estimate yet. A sample that comes `after` or longer after the
-    /// last sample or seed replaces the estimate; sooner ones are averaged
-    /// in.
-    pub fn replacing_after(after: Duration) -> Self {
+    /// last sample or seed makes the estimate the lower of that sample and
+    /// the average; sooner ones are averaged in.
+    pub fn lowered_at_once_after(after: Duration) -> Self {
         Self {
-            replace_after: Some(after),
+            lower_at_once_after: Some(after),
             ..Self::default()
         }
     }
@@ -88,9 +95,10 @@ impl RunningEstimate {
     }
 
     /// Moves the estimate towards `sample` by [`WEIGHT`](Self::WEIGHT), or
-    /// takes it as the estimate when there is none or, built
-    /// [`replacing_after`](Self::replacing_after), when the last sample or
-    /// seed is that old. A zero `sample` is a failed measurement, not a real
+    /// takes it as the estimate when there is none. Built
+    /// [`lowered_at_once_after`](Self::lowered_at_once_after), with the last
+    /// sample or seed that old, the estimate becomes the lower of `sample`
+    /// and that average. A zero `sample` is a failed measurement, not a real
     /// one, and is ignored: an empty estimate stays empty and an existing
     /// one keeps its value.
     pub fn record(&self, sample: Duration) {
@@ -104,20 +112,25 @@ impl RunningEstimate {
             return;
         }
         let sample = nanos_of(sample);
-        // Held across the update, so two samples after a stale period do
-        // not both replace: the first does, the second is averaged in.
+        // Held across the update, so of two samples after a stale period
+        // only the first is a late one.
         let mut sampled = self.sampled.lock().unwrap_or_else(PoisonError::into_inner);
-        let replace = self.replace_after.is_some_and(|after| {
+        let late = self.lower_at_once_after.is_some_and(|after| {
             sampled.is_some_and(|last| at.saturating_duration_since(last) >= after)
         });
         let _ = self
             .nanos
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                Some(if current == 0 || replace {
+                Some(if current == 0 {
                     sample
                 } else {
                     let moved = current as f64 + (sample as f64 - current as f64) * Self::WEIGHT;
-                    (moved.round() as u64).max(1)
+                    let averaged = (moved.round() as u64).max(1);
+                    if late {
+                        averaged.min(sample)
+                    } else {
+                        averaged
+                    }
                 })
             });
         note_sample(&mut sampled, at);
@@ -246,41 +259,68 @@ mod tests {
         assert_eq!(empty.age(at(2)), None);
     }
 
-    /// An estimate built to replace after 30 s still moves a fifth of the
-    /// way for a sample that follows the last one sooner.
+    /// An estimate a late sample may lower at once still moves a fifth of
+    /// the way for a sample that follows the last one sooner, a lower one
+    /// included.
     #[test]
-    fn a_replacing_estimate_averages_a_sample_that_comes_in_time() {
+    fn a_sample_that_comes_in_time_is_averaged() {
         let t0 = Instant::now();
-        let e = RunningEstimate::replacing_after(Duration::from_secs(30));
+        let e = RunningEstimate::lowered_at_once_after(Duration::from_secs(30));
         e.record_at(ms(10), t0);
-        e.record_at(ms(20), t0 + Duration::from_secs(29));
-        assert_eq!(e.get(), Some(ms(12)));
+        e.record_at(ms(5), t0 + Duration::from_secs(29));
+        assert_eq!(e.get(), Some(ms(9)));
     }
 
     /// A sample that comes 30 s or more after the last one (or after the
-    /// seed that filled the estimate) replaces the estimate: the old figure
-    /// describes another time.
-    /// Catches: a stale figure averaged with the only current evidence.
+    /// seed that filled the estimate) and is lower than the average would
+    /// be is taken whole: a figure kept high by its own staleness falls in
+    /// one sample.
+    /// Catches: a stale high figure averaged with the only current evidence.
     #[test]
-    fn a_sample_after_the_replace_age_replaces_the_estimate() {
+    fn a_late_lower_sample_is_taken_whole() {
         let t0 = Instant::now();
         let at = |secs: u64| t0 + Duration::from_secs(secs);
-        let e = RunningEstimate::replacing_after(Duration::from_secs(30));
+        let e = RunningEstimate::lowered_at_once_after(Duration::from_secs(30));
         e.record_at(ms(10), at(0));
-        e.record_at(ms(20), at(30));
-        assert_eq!(e.get(), Some(ms(20)));
+        e.record_at(ms(5), at(30));
+        assert_eq!(e.get(), Some(ms(5)));
         e.record_at(ms(10), at(31));
-        assert_eq!(e.get(), Some(ms(18)), "the next one averages again");
+        assert_eq!(e.get(), Some(ms(6)), "the next one averages again");
         e.record_at(ms(30), at(20));
         assert_eq!(
             e.get(),
-            Some(Duration::from_micros(20_400)),
+            Some(Duration::from_micros(10_800)),
             "a late sample older than the last is not a stale one"
         );
-        let seeded = RunningEstimate::replacing_after(Duration::from_secs(30));
+        let seeded = RunningEstimate::lowered_at_once_after(Duration::from_secs(30));
         seeded.seed_at(ms(30), at(0));
         seeded.record_at(ms(10), at(45));
-        assert_eq!(seeded.get(), Some(ms(10)), "the trial's figure is old");
+        assert_eq!(seeded.get(), Some(ms(10)), "a trial figure too high");
+    }
+
+    /// A late sample higher than the estimate is averaged as any other:
+    /// one slow tile after a quiet spell (an idle GPU at low clocks) moves a
+    /// good figure a fifth of the way, never all of it.
+    /// Catches: a late sample believed whatever its direction.
+    #[test]
+    fn a_late_higher_sample_is_averaged() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let e = RunningEstimate::lowered_at_once_after(Duration::from_secs(30));
+        e.record_at(ms(10), at(0));
+        e.record_at(ms(40), at(30));
+        assert_eq!(e.get(), Some(ms(16)));
+    }
+
+    /// The start trial's seed is not wiped by a slow first tile, which
+    /// usually comes more than 30 s after the start.
+    #[test]
+    fn a_slow_first_tile_after_the_seed_is_averaged() {
+        let t0 = Instant::now();
+        let e = RunningEstimate::lowered_at_once_after(Duration::from_secs(30));
+        e.seed_at(ms(10), t0);
+        e.record_at(ms(40), t0 + Duration::from_secs(45));
+        assert_eq!(e.get(), Some(ms(16)));
     }
 
     /// A 1 s outlier takes a 10 ms estimate to 208 ms; one sample 30 s
@@ -289,7 +329,7 @@ mod tests {
     #[test]
     fn one_late_sample_recovers_from_an_outlier() {
         let t0 = Instant::now();
-        let e = RunningEstimate::replacing_after(Duration::from_secs(30));
+        let e = RunningEstimate::lowered_at_once_after(Duration::from_secs(30));
         e.record_at(ms(10), t0);
         e.record_at(ms(1000), t0);
         assert_eq!(e.get(), Some(ms(208)));
@@ -299,7 +339,7 @@ mod tests {
 
     /// A plain estimate averages every sample, however late.
     #[test]
-    fn a_plain_estimate_never_replaces() {
+    fn a_plain_estimate_averages_every_sample_however_late() {
         let t0 = Instant::now();
         let e = RunningEstimate::new();
         e.record_at(ms(10), t0);

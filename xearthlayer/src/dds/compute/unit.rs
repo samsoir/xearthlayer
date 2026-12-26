@@ -46,10 +46,11 @@ pub struct GpuUnitLoad {
     ready: AtomicBool,
     /// `L`: the process time of tiles begun with no other in flight. The
     /// worker's time only. A sample that comes [`LATENCY_STALE_AFTER`] or
-    /// more after the last one replaces it rather than moving it a fifth of
-    /// the way: the router sends a demand tile to measure a stale `L`, and
-    /// that one sample is the figure's only current evidence. `H` and `P`
-    /// average every sample.
+    /// more after the last one makes it the lower of that sample and the
+    /// average ([`RunningEstimate::lowered_at_once_after`]): an `L` too high
+    /// keeps demand tiles away, and the one the router sends to measure a
+    /// stale `L` brings it down at once; a higher late sample is averaged.
+    /// `H` and `P` average every sample.
     pub latency: RunningEstimate,
     /// `H`: the caller's time before the worker has the tile, from its
     /// upload slot granted to its request taken (the write of level 0 and
@@ -75,7 +76,7 @@ impl Default for GpuUnitLoad {
             waiting: Mutex::default(),
             in_flight: AtomicUsize::default(),
             ready: AtomicBool::default(),
-            latency: RunningEstimate::replacing_after(LATENCY_STALE_AFTER),
+            latency: RunningEstimate::lowered_at_once_after(LATENCY_STALE_AFTER),
             handoff: RunningEstimate::new(),
             period: RunningEstimate::new(),
             busy: Mutex::default(),
@@ -261,23 +262,31 @@ impl GpuUnit {
 mod tests {
     use super::*;
 
-    /// A GPU's `L` is replaced by a sample that comes
-    /// [`LATENCY_STALE_AFTER`] or more after its last one; `P` and `H` keep
-    /// averaging every sample, however late.
-    /// Catches: the replace rule on the wrong figure, or on none.
+    /// A GPU's `L` takes whole a sample that comes [`LATENCY_STALE_AFTER`]
+    /// or more after its last one when it is lower than the average would
+    /// be, and averages a higher one; `P` and `H` average every sample,
+    /// however late.
+    /// Catches: the lowering rule on the wrong figure, on none, or applied
+    /// to a higher sample.
     #[test]
-    fn only_l_is_replaced_by_a_late_sample() {
+    fn only_l_takes_a_late_lower_sample_whole() {
         let t0 = Instant::now();
         let late = t0 + LATENCY_STALE_AFTER;
         let ms = Duration::from_millis;
-        let load = GpuUnitLoad::new();
-        for estimate in [&load.latency, &load.period, &load.handoff] {
-            estimate.record_at(ms(10), t0);
-            estimate.record_at(ms(20), late);
+        let lower = GpuUnitLoad::new();
+        let higher = GpuUnitLoad::new();
+        for (load, sample) in [(&lower, ms(5)), (&higher, ms(20))] {
+            for estimate in [&load.latency, &load.period, &load.handoff] {
+                estimate.record_at(ms(10), t0);
+                estimate.record_at(sample, late);
+            }
         }
-        assert_eq!(load.latency.get(), Some(ms(20)));
-        assert_eq!(load.period.get(), Some(ms(12)));
-        assert_eq!(load.handoff.get(), Some(ms(12)));
+        assert_eq!(lower.latency.get(), Some(ms(5)));
+        assert_eq!(lower.period.get(), Some(ms(9)));
+        assert_eq!(lower.handoff.get(), Some(ms(9)));
+        for estimate in [&higher.latency, &higher.period, &higher.handoff] {
+            assert_eq!(estimate.get(), Some(ms(12)));
+        }
     }
 
     #[test]
