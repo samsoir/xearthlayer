@@ -9,19 +9,17 @@
 //! - [`IspcCompressor`] — SIMD-optimized via Intel ISPC (default, 5-10× faster)
 //! - [`SoftwareCompressor`] — Pure-Rust fallback (no external dependencies)
 //!
-//! GPU encoding does not implement [`ImageCompressor`]: it owns the whole mip
-//! chain through [`MipmapCompressor`], implemented by
-//! [`GpuEncoderChannel`](super::gpu_channel::GpuEncoderChannel), whose worker
-//! gets its device from [`create_gpu_device`], on an adapter the
-//! `gpu-detect` preflight check found (#475).
+//! GPU encoding does not implement [`ImageCompressor`]: a GPU unit's worker
+//! owns the whole mip chain of each tile sent through its
+//! [`GpuEncoderChannel`](super::gpu_channel::GpuEncoderChannel), and gets
+//! its device from [`create_gpu_device`], on an adapter the `gpu-detect`
+//! preflight check found (#475).
 
 use super::layout::{self, BLOCK_DIM};
 use super::types::{DdsError, DdsFormat};
-use futures::future::BoxFuture;
 use image::RgbaImage;
 use std::borrow::Cow;
 use std::sync::Arc;
-use tokio_util::sync::CancellationToken;
 
 /// Pad an image up to a whole number of 4×4 compression blocks.
 ///
@@ -225,145 +223,6 @@ pub trait ImageCompressor: Send + Sync {
 }
 
 // =============================================================================
-// Mipmap compressor trait (GPU pipeline)
-// =============================================================================
-
-/// Trait for compressing an entire mipmap chain from a source image.
-///
-/// Unlike [`ImageCompressor`] which compresses a single level (caller manages
-/// mipmap iteration), `MipmapCompressor` owns the full pipeline: it receives
-/// the source image, generates mipmap levels internally, and returns all
-/// compressed levels concatenated.
-///
-/// This is designed for backends like GPU compute where owning the iteration
-/// reduces cross-thread round-trips and enables buffer reuse.
-///
-/// # Returns
-///
-/// [`ChainOutcome::Compressed`]: the DDS file it was given, with the
-/// compressed data of every mipmap level written after the header, level 0
-/// (full resolution) first, then each successively halved level, in place
-/// (#423). Or [`ChainOutcome::Returned`]: the backend did
-/// not take the image, and hands it back for the caller to encode another way
-/// (#420). Or, from [`submit_mipmap_chain`](Self::submit_mipmap_chain) only,
-/// [`ChainOutcome::Cancelled`] (#422).
-///
-/// # Two forms
-///
-/// A backend that waits rather than computes (the GPU channel waits on its
-/// worker) is used through [`submit_mipmap_chain`](Self::submit_mipmap_chain),
-/// which is awaited, so no thread is parked while it waits (#422). The
-/// synchronous [`compress_mipmap_chain`](Self::compress_mipmap_chain) blocks
-/// the calling thread until the backend answers: it is for callers where
-/// nothing is async (tests, a blocking thread), never a task on a runtime
-/// worker thread.
-pub trait MipmapCompressor: Send + Sync {
-    /// Compress a full mipmap chain from the source image, on the calling
-    /// thread.
-    ///
-    /// Blocks until the backend answers. Call it only where nothing is
-    /// async: from a test or a blocking thread, never from a task on a
-    /// runtime worker thread, which it would stall. Production encodes
-    /// through [`submit_mipmap_chain`](Self::submit_mipmap_chain).
-    ///
-    /// # Arguments
-    ///
-    /// * `image` - Source RGBA image (ownership transferred, no clones)
-    /// * `format` - Target compression format. Only BC1 is supported; any
-    ///   other format must be rejected with [`DdsError::UnsupportedFormat`]
-    ///   before any work is done (see [`DdsFormat`]).
-    /// * `mipmap_count` - Number of mipmap levels to generate (including original)
-    /// * `output` - The DDS file, allocated once at its exact size
-    ///   ([`layout::file_len`]) with the header written: the backend writes
-    ///   the chain into `output[layout::HEADER_LEN..]`, each level in its
-    ///   slot, and returns the same buffer as [`ChainOutcome::Compressed`]
-    ///   (#423). A chain that does not fill it exactly is an error.
-    fn compress_mipmap_chain(
-        &self,
-        image: RgbaImage,
-        format: DdsFormat,
-        mipmap_count: usize,
-        output: Vec<u8>,
-    ) -> Result<ChainOutcome, DdsError>;
-
-    /// Compress a full mipmap chain from the source image, awaited (#422).
-    ///
-    /// `cancel` is the job's token: a backend that queues work skips an
-    /// image whose job is cancelled before the work starts and answers
-    /// [`ChainOutcome::Cancelled`]; work already started is finished and
-    /// answered. The default answers at once from
-    /// [`compress_mipmap_chain`](Self::compress_mipmap_chain), on the
-    /// awaiting thread, ignoring `cancel`: it suits backends that compute in
-    /// place and at once (test doubles). A backend that waits, or computes
-    /// for long, must override it, as the GPU channel does.
-    fn submit_mipmap_chain(
-        &self,
-        image: RgbaImage,
-        format: DdsFormat,
-        mipmap_count: usize,
-        output: Vec<u8>,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'_, Result<ChainOutcome, DdsError>> {
-        let _ = cancel;
-        Box::pin(std::future::ready(self.compress_mipmap_chain(
-            image,
-            format,
-            mipmap_count,
-            output,
-        )))
-    }
-
-    /// Human-readable name for logging and diagnostics.
-    fn name(&self) -> &str;
-}
-
-/// What a [`MipmapCompressor`] did with an image.
-pub enum ChainOutcome {
-    /// The DDS file the backend was given, every level compressed back to
-    /// back after the header, largest first.
-    Compressed(Vec<u8>),
-    /// The backend did not take the image, so it comes back unchanged for
-    /// the caller to encode another way: [`DdsEncoder`] encodes it with its
-    /// fallback [`ImageCompressor`]. The GPU channel hands an image back when
-    /// its worker has failed, is gone, or gave up on the queue (#420).
-    ///
-    /// [`DdsEncoder`]: super::DdsEncoder
-    Returned {
-        /// The source image, as it was given.
-        image: RgbaImage,
-        /// Why the backend did not take it.
-        reason: String,
-    },
-    /// The job was cancelled before the backend started on the image, so it
-    /// was not encoded: it is not paid for yet (#422). That includes an
-    /// image the backend would otherwise hand back, as the CPU encode is not
-    /// paid for either. Only [`MipmapCompressor::submit_mipmap_chain`]
-    /// answers it.
-    Cancelled,
-}
-
-impl std::fmt::Debug for ChainOutcome {
-    /// The image by its size: its pixels would fill the screen.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Compressed(data) => f
-                .debug_tuple("Compressed")
-                .field(&format_args!("{} bytes", data.len()))
-                .finish(),
-            Self::Returned { image, reason } => f
-                .debug_struct("Returned")
-                .field(
-                    "image",
-                    &format_args!("{}x{}", image.width(), image.height()),
-                )
-                .field("reason", reason)
-                .finish(),
-            Self::Cancelled => f.write_str("Cancelled"),
-        }
-    }
-}
-
-// =============================================================================
 // ISPC compressor (intel_tex_2)
 // =============================================================================
 
@@ -495,11 +354,11 @@ fn extract_block(image: &RgbaImage, block_x: u32, block_y: u32) -> [[u8; 4]; 16]
 /// Create the default block compressor for this platform.
 ///
 /// Returns the ISPC compressor, which uses SIMD-optimized encoding. The GPU
-/// is never a default: only `texture.compressor = gpu` selects it
-/// (`DefaultEncoderPolicy`, #203), and it is a [`MipmapCompressor`], not an
-/// [`ImageCompressor`] (#384). Night lighting names [`IspcCompressor`]
-/// rather than taking this default, so its bytes cannot change with it
-/// (#392).
+/// is never a default: only `texture.compressor = gpu` or `auto` selects
+/// it (`DefaultEncoderPolicy`, #203), and it is a unit the scheduler routes
+/// whole tiles to, not an [`ImageCompressor`] (#384). Night lighting names
+/// [`IspcCompressor`] rather than taking this default, so its bytes cannot
+/// change with it (#392).
 pub fn default_compressor() -> Arc<dyn ImageCompressor> {
     Arc::new(IspcCompressor)
 }
@@ -510,52 +369,6 @@ pub fn default_compressor() -> Arc<dyn ImageCompressor> {
 
 mod gpu {
     use super::*;
-
-    /// Create GPU resources for block compression.
-    ///
-    /// Enumerates the adapters, selects one by `gpu_device` (a selector, as
-    /// one entry of `gpu.devices`) and opens a
-    /// device on it ([`create_gpu_device`]). For tests and measurements
-    /// only: the service opens the GPUs the `gpu-selection` preflight check
-    /// planned, on the adapters `gpu-detect` found, and never enumerates
-    /// (#475).
-    ///
-    /// # Arguments
-    ///
-    /// * `gpu_device` - Device selector: "integrated", "discrete", or an adapter name (exact
-    ///   first, else the first name that contains it)
-    /// * `health` - The encoder's health, which the device's lost callback
-    ///   fails when the device is lost
-    ///   ([`device_lost`](crate::dds::gpu_health::device_lost))
-    ///
-    /// # Returns
-    ///
-    /// A tuple of `(Device, Queue, selection)`, where
-    /// `selection` names the GPU that was selected and carries every GPU
-    /// the host offered, for the encoder policy (#203).
-    pub fn create_gpu_resources(
-        gpu_device: &str,
-        health: &crate::dds::gpu_health::SharedGpuHealth,
-    ) -> Result<(wgpu::Device, wgpu::Queue, crate::system::GpuSelection), DdsError> {
-        // Enumeration + selection live in `system::gpu` so the wizard's
-        // adapter→config-string mapping (`GpuAdapter::config_value`) stays
-        // in lockstep with this module's config-string→adapter mapping.
-        let adapters = crate::system::enumerate_gpus_raw();
-        let adapter = crate::system::find_gpu(&adapters, gpu_device)
-            .map_err(|e| DdsError::CompressionFailed(e.to_string()))?;
-        let selected = crate::system::GpuSelection {
-            adapter: crate::system::GpuAdapter::from_wgpu(adapter),
-            host: crate::system::HardwareProfile::new(
-                adapters
-                    .iter()
-                    .map(crate::system::GpuAdapter::from_wgpu)
-                    .collect(),
-            ),
-        };
-
-        let (device, queue) = create_gpu_device(adapter, health)?;
-        Ok((device, queue, selected))
-    }
 
     /// A wgpu device and queue on `adapter` (#475: one per GPU unit), with
     /// timestamp queries where it offers them (#476), its errors logged and
@@ -598,7 +411,7 @@ mod gpu {
     }
 }
 
-pub use gpu::{create_gpu_device, create_gpu_resources};
+pub use gpu::create_gpu_device;
 
 // =============================================================================
 // Tests
@@ -1075,20 +888,18 @@ mod gpu_tests {
         const THREADS: usize = 8;
         const ROUNDS: usize = 4;
         let inventory = crate::system::GpuInventory::detect();
-        let adapters = inventory.adapters();
-        let Some(first) = adapters.first() else {
+        let Some(adapter) = inventory.handle(0) else {
             return;
         };
-        let device = first.config_value(adapters);
         let start = std::sync::Barrier::new(THREADS);
         std::thread::scope(|scope| {
             for thread in 0..THREADS {
-                let (start, device) = (&start, &device);
+                let start = &start;
                 scope.spawn(move || {
                     start.wait();
                     for _ in 0..ROUNDS {
                         if thread % 2 == 0 {
-                            let _ = create_gpu_resources(device, &SharedGpuHealth::new());
+                            let _ = create_gpu_device(adapter, &SharedGpuHealth::new());
                         } else {
                             let _ = crate::system::GpuInventory::detect();
                         }
@@ -1096,25 +907,6 @@ mod gpu_tests {
                 });
             }
         });
-    }
-
-    #[test]
-    fn test_create_gpu_resources_invalid_device() {
-        let result = create_gpu_resources("nonexistent_device_12345", &SharedGpuHealth::new());
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_create_gpu_resources_returns_adapter_name() {
-        // Skip if no GPU available
-        let result = create_gpu_resources("integrated", &SharedGpuHealth::new());
-        if let Ok((_, _, selection)) = result {
-            assert!(!selection.adapter.name.is_empty());
-            assert!(
-                selection.host.adapters.contains(&selection.adapter),
-                "the host profile includes the selected adapter"
-            );
-        }
     }
 
     /// The device-lost callback is registered: destroying the device calls
@@ -1149,48 +941,5 @@ mod gpu_tests {
             "the callback ran: {events:?}"
         );
         assert_eq!(health.health(), crate::dds::gpu_health::GpuHealth::Healthy);
-    }
-
-    // =========================================================================
-    // MipmapCompressor trait tests
-    // =========================================================================
-
-    struct MockMipmapCompressor;
-
-    impl MipmapCompressor for MockMipmapCompressor {
-        fn compress_mipmap_chain(
-            &self,
-            _image: RgbaImage,
-            _format: DdsFormat,
-            _mipmap_count: usize,
-            mut output: Vec<u8>,
-        ) -> Result<ChainOutcome, DdsError> {
-            output.extend_from_slice(&[0xAA, 0xBB]);
-            Ok(ChainOutcome::Compressed(output))
-        }
-
-        fn name(&self) -> &str {
-            "mock-mipmap"
-        }
-    }
-
-    #[test]
-    fn test_mipmap_compressor_is_send_sync() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<MockMipmapCompressor>();
-    }
-
-    #[test]
-    fn test_mipmap_compressor_returns_data() {
-        let compressor = MockMipmapCompressor;
-        let image = RgbaImage::new(256, 256);
-        let result = compressor.compress_mipmap_chain(image, DdsFormat::BC1, 5, Vec::new());
-        assert!(matches!(result, Ok(ChainOutcome::Compressed(data)) if data == [0xAA, 0xBB]));
-    }
-
-    #[test]
-    fn test_mipmap_compressor_name() {
-        let compressor = MockMipmapCompressor;
-        assert_eq!(compressor.name(), "mock-mipmap");
     }
 }

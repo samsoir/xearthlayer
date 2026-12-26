@@ -22,9 +22,9 @@
 //!
 //! The worker publishes its health ([`SharedGpuHealth`]) and gives back every
 //! image the GPU did not consume, as [`GpuEncodeReply::Returned`];
-//! [`GpuEncoderChannel`] then answers [`ChainOutcome::Returned`] and
-//! `DdsEncoder` encodes the image with its fallback compressor (ISPC). The
-//! health turns Failed, for the rest of the session, on a panic the loop
+//! [`GpuEncoderChannel::send_tile`] then ends the tile as the CPU's
+//! ([`TileEnd::Cpu`]) and `DdsEncoder` encodes the image with its CPU
+//! compressor (ISPC). The health turns Failed, for the rest of the session, on a panic the loop
 //! catches, on a lost device (the callback `create_gpu_device` registers)
 //! and on [`MISSES_BEFORE_FAILED`] tiles in a row that missed: past their
 //! [`TILE_DEADLINE`], or failed in time, as every tile does on a destroyed
@@ -92,8 +92,8 @@
 //! (`gpu_upload`): demand first, the queue-age valve applied when its turn
 //! comes. A full channel on that path is a broken invariant, answered by
 //! handing the tile back for the CPU with a warning, never by a wait. Only
-//! a request without a slot (a worker that writes level 0 itself: tests,
-//! measurements) waits for room in its channel.
+//! a request without a slot (a processor that writes level 0 itself, which
+//! only the tests' processors do) waits for room in its channel.
 //!
 //! # Two tiles in flight (#425)
 //!
@@ -180,7 +180,6 @@ mod inner {
     use tokio_util::sync::CancellationToken;
 
     use crate::dds::calibration::{kernel_name, median, KernelRun, StartTrial, TrialReport};
-    use crate::dds::compressor::{ChainOutcome, MipmapCompressor};
     use crate::dds::compute::{GpuUnitLoad, Reservation};
     use crate::dds::gpu_bc1::{Bc1Encoder, Bc1Kernel};
     use crate::dds::gpu_health::SharedGpuHealth;
@@ -197,8 +196,8 @@ mod inner {
     use crate::dds::{DdsError, DdsFormat};
 
     /// What a channel holds when its requests carry no upload slot: the
-    /// worker writes level 0 itself (tests, measurements,
-    /// [`create_gpu_encoder_channels`]) and the channel is all that bounds
+    /// worker writes level 0 itself (a processor without upload slots, which
+    /// only the tests' processors are) and the channel is all that bounds
     /// the tiles waiting for it. A GPU unit's channels hold one request per
     /// upload slot instead ([`start_gpu_unit`]).
     pub const CHANNEL_CAPACITY: usize = 32;
@@ -414,9 +413,9 @@ mod inner {
         }
     }
 
-    /// Not test-only: the loop's integration tests (`tests/gpu_*.rs`,
-    /// `tests/panic_hook.rs`) build their workers this way, and they cannot
-    /// see `#[cfg(test)]` items. Production builds both lanes
+    /// Not test-only: the loop's integration test
+    /// (`tests/gpu_hand_back_order.rs`) builds its worker this way, and it
+    /// cannot see `#[cfg(test)]` items. Production builds both lanes
     /// ([`gpu_lanes`]).
     impl From<mpsc::Receiver<GpuEncodeRequest>> for WorkerQueues {
         /// One demand channel and no prefetch: the prefetch queue is closed
@@ -827,6 +826,50 @@ mod inner {
         pub reservation: Option<Reservation>,
     }
 
+    /// What one request sent to the worker came to, as
+    /// [`GpuEncoderChannel::send_tile`] reads it before it ends the tile
+    /// ([`TileEnd`]).
+    pub enum ChainOutcome {
+        /// The DDS file the request carried, every level compressed back to
+        /// back after the header, largest first.
+        Compressed(Vec<u8>),
+        /// The GPU did not take the image, so it comes back unchanged for
+        /// the CPU: its worker has failed, is gone, or gave up on the queue
+        /// (#420).
+        Returned {
+            /// The source image, as it was given.
+            image: RgbaImage,
+            /// Why the GPU did not take it.
+            reason: String,
+        },
+        /// The job was cancelled before the worker started on the image, so
+        /// it was not encoded: it is not paid for yet (#422). That includes
+        /// an image the GPU would otherwise hand back, as the CPU encode is
+        /// not paid for either.
+        Cancelled,
+    }
+
+    impl std::fmt::Debug for ChainOutcome {
+        /// The image by its size: its pixels would fill the screen.
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Compressed(data) => f
+                    .debug_tuple("Compressed")
+                    .field(&format_args!("{} bytes", data.len()))
+                    .finish(),
+                Self::Returned { image, reason } => f
+                    .debug_struct("Returned")
+                    .field(
+                        "image",
+                        &format_args!("{}x{}", image.width(), image.height()),
+                    )
+                    .field("reason", reason)
+                    .finish(),
+                Self::Cancelled => f.write_str("Cancelled"),
+            }
+        }
+    }
+
     /// What one send of a tile came to ([`GpuEncoderChannel::send_tile`]
     /// sends again after a yield).
     pub enum TileOutcome {
@@ -1127,9 +1170,9 @@ mod inner {
 
     /// Sender-side handle for submitting GPU encode requests.
     ///
-    /// Implements [`MipmapCompressor`] — receives the full source image and
-    /// returns compressed data for all mipmap levels. The GPU worker owns
-    /// the mipmap iteration internally, eliminating per-level channel round-trips.
+    /// It takes the full source image and returns the DDS file with every
+    /// mipmap level compressed. The GPU worker owns the mipmap iteration,
+    /// so a tile is one round trip on the channel.
     ///
     /// A worker that is gone is seen by the caller's send (the request comes
     /// back refused) and, with upload slots (#486), by `claim_slot`
@@ -1137,15 +1180,14 @@ mod inner {
     /// unwinds fails the health first, so the GPU does not stay healthy for
     /// the session.
     ///
-    /// The caller awaits the worker (#422,
-    /// [`submit_mipmap_chain`](MipmapCompressor::submit_mipmap_chain)): no
-    /// thread is parked while its tile waits. A caller whose job is
+    /// The caller awaits the worker (#422): no thread is parked while its
+    /// tile waits. A caller whose job is
     /// cancelled leaves at once, unless the worker already started its tile
     /// ([`RequestClaim`]), which it then waits for; the worker skips a
     /// request whose job was cancelled before it took it.
     ///
-    /// An image the GPU does not take comes back as
-    /// [`ChainOutcome::Returned`]: while the worker's `health` is Failed
+    /// An image the GPU does not take comes back for the CPU
+    /// ([`TileEnd::Cpu`]): while the worker's `health` is Failed
     /// (never sent), when the channel is closed (the request comes back with
     /// the send error), and when the worker hands it back (#420). A closed
     /// channel while the worker's shutdown token is not cancelled is a
@@ -1781,10 +1823,9 @@ mod inner {
         }
 
         /// Sends one request to the worker and awaits its answer (#422): one
-        /// pass of [`send_tile`](Self::send_tile), and the whole of both
-        /// forms of [`MipmapCompressor`]. The caller holds the tile's place
-        /// in the queue depth; `started` is when the tile's caller first
-        /// asked, which its round trip is timed from.
+        /// pass of [`send_tile`](Self::send_tile). The caller holds the
+        /// tile's place in the queue depth; `started` is when the tile's
+        /// caller first asked, which its round trip is timed from.
         ///
         /// A slot is sealed before its request is sent (#486). A prefetch
         /// slot a demand caller waits for is given up there, and one a
@@ -1984,21 +2025,6 @@ mod inner {
             result.map(|file| TileOutcome::Answered(ChainOutcome::Compressed(file)))
         }
 
-        /// The outcome of a tile sent without an upload slot, which has
-        /// none to yield.
-        fn without_a_slot(&self, outcome: TileOutcome, cancel: &CancellationToken) -> ChainOutcome {
-            match outcome {
-                TileOutcome::Answered(outcome) => outcome,
-                // Never: only a tile holding a slot is yielded. Its image
-                // is the CPU's rather than lost.
-                TileOutcome::Yielded(tile) => self.handed_back(
-                    tile.image,
-                    "a tile without an upload slot was yielded".to_string(),
-                    cancel,
-                ),
-            }
-        }
-
         /// A tile that waited for its GPU (its turn to be assembled, or an
         /// upload slot) when the worker was shut down, for `reason`: it
         /// fails with the shutdown, as a request still queued then does,
@@ -2021,8 +2047,8 @@ mod inner {
         }
 
         /// Whether a tile the GPU did not take is the CPU's, counted. The
-        /// cancel rule for such a tile, stated here and nowhere else on the
-        /// scheduled path: it is the CPU's (`true`, a `fallback`), unless
+        /// cancel rule for such a tile, stated here and nowhere else: it is
+        /// the CPU's (`true`, a `fallback`), unless
         /// its job is already cancelled, when nothing is encoded (`false`,
         /// `cancelled`), since a CPU encode is no more paid for than the
         /// GPU's was. A `true` is always followed by the tile's CPU encode:
@@ -2057,71 +2083,6 @@ mod inner {
             } else {
                 ChainOutcome::Cancelled
             }
-        }
-    }
-
-    impl MipmapCompressor for GpuEncoderChannel {
-        /// Blocks the calling thread on [`submit_mipmap_chain`] with a token
-        /// never cancelled. Call it only where nothing is async (a test or a
-        /// blocking thread): on a runtime worker thread it stalls the
-        /// runtime. Production awaits [`submit_mipmap_chain`] (#422).
-        ///
-        /// [`submit_mipmap_chain`]: MipmapCompressor::submit_mipmap_chain
-        fn compress_mipmap_chain(
-            &self,
-            image: RgbaImage,
-            format: DdsFormat,
-            mipmap_count: usize,
-            output: Vec<u8>,
-        ) -> Result<ChainOutcome, DdsError> {
-            pollster::block_on(self.submit_mipmap_chain(
-                image,
-                format,
-                mipmap_count,
-                output,
-                CancellationToken::new(),
-            ))
-        }
-
-        fn submit_mipmap_chain(
-            &self,
-            image: RgbaImage,
-            format: DdsFormat,
-            mipmap_count: usize,
-            output: Vec<u8>,
-            cancel: CancellationToken,
-        ) -> BoxFuture<'_, Result<ChainOutcome, DdsError>> {
-            let span = tracing::debug_span!(
-                target: "profiling",
-                "gpu_encode",
-                width = image.width(),
-                height = image.height(),
-                levels = mipmap_count,
-            );
-            Box::pin(
-                async move {
-                    // Counted from before the send until the reply, the
-                    // failure or the caller's leaving.
-                    let _in_channel = self.stats.enter();
-                    let outcome = self
-                        .encode_chain(
-                            image,
-                            format,
-                            mipmap_count,
-                            output,
-                            cancel.clone(),
-                            RequestExtras::default(),
-                            self.clock.now(),
-                        )
-                        .await?;
-                    Ok(self.without_a_slot(outcome, &cancel))
-                }
-                .instrument(span),
-            )
-        }
-
-        fn name(&self) -> &str {
-            "gpu-channel"
         }
     }
 
@@ -4758,87 +4719,6 @@ mod inner {
             .expect("the OS starts the GPU worker's thread")
     }
 
-    /// Spawn the GPU pipeline worker: [`try_spawn_tile_worker`] with a
-    /// [`WgpuTileProcessor`].
-    ///
-    /// The worker receives full tile requests via the channel, and the GPU
-    /// builds each tile's mip chain and compresses every level, in one
-    /// submission (#424). One message in, one result out. It gives up on
-    /// the GPU by the default [`HangRule`].
-    ///
-    /// # Errors
-    ///
-    /// The OS refused a thread.
-    pub fn spawn_gpu_worker(
-        device: wgpu::Device,
-        queue: wgpu::Queue,
-        kernel: Bc1Kernel,
-        queues: impl Into<WorkerQueues>,
-        shutdown: CancellationToken,
-        health: SharedGpuHealth,
-    ) -> Result<GpuWorkerHandle, DdsError> {
-        try_spawn_tile_worker(
-            WgpuTileProcessor::new(device, queue, kernel),
-            queues,
-            shutdown,
-            health,
-            HangRule::default(),
-        )
-        .map_err(|e| DdsError::CompressionFailed(format!("GPU worker thread: {e}")))
-    }
-
-    /// Create the two lanes' [`GpuEncoderChannel`]s ([`gpu_lanes`]) and the
-    /// one full-tile streaming worker that reads them (#421).
-    ///
-    /// Initializes GPU resources and spawns the worker thread. Returns the
-    /// channel handles, the worker's handle, and the selection: the
-    /// adapter chosen (for display; the worker owns the device) with the
-    /// host's other adapters for the encoder policy. Both channels'
-    /// [`health`](GpuEncoderChannel::health) is the one the worker and the
-    /// device's lost callback publish. The prefetch channel holds
-    /// `prefetch_capacity` requests, the demand channel
-    /// [`CHANNEL_CAPACITY`], and a send waits for room in either: no start
-    /// trial runs and the worker writes level 0 itself, so the channels are
-    /// what bounds the tiles waiting. For tests and measurements that name
-    /// their kernel. Cancelling `shutdown` stops the worker, as
-    /// [`GpuWorkerHandle::stop`] does.
-    ///
-    /// Nothing else is started: the per-minute `GPU encode sample` lines of
-    /// the channels' [`stats`](GpuEncoderChannel::stats) are started by the
-    /// service wiring (`service::builder::create_encoder`), so a test that
-    /// samples the stats itself loses nothing to them.
-    ///
-    /// # Errors
-    ///
-    /// Returns `DdsError` if GPU initialization fails.
-    pub fn create_gpu_encoder_channels(
-        gpu_device: &str,
-        prefetch_capacity: usize,
-        shutdown: CancellationToken,
-        kernel: Bc1Kernel,
-    ) -> Result<
-        (
-            GpuEncoderChannels,
-            GpuWorkerHandle,
-            crate::system::GpuSelection,
-        ),
-        DdsError,
-    > {
-        let health = SharedGpuHealth::new();
-        let (device, queue, selection) = crate::dds::create_gpu_resources(gpu_device, &health)?;
-
-        tracing::info!(adapter = %selection.adapter, "GPU pipeline worker starting");
-
-        let (channels, queues) = gpu_lanes(
-            CHANNEL_CAPACITY,
-            prefetch_capacity,
-            health.clone(),
-            shutdown.clone(),
-        );
-        let handle = spawn_gpu_worker(device, queue, kernel, queues, shutdown, health)?;
-        Ok((channels, handle, selection))
-    }
-
     /// What a GPU unit is started with (#475).
     pub struct UnitSpec {
         /// Its place among the GPUs `gpu.devices` selects, from 0.
@@ -4881,8 +4761,8 @@ mod inner {
     /// per slot (a request is sent holding its slot, so a send never finds
     /// its channel full), with the unit's load published as tiles begin and
     /// finish and, when `spec.trial` is set, a start trial before the first
-    /// tile. A processor without slots gets channels of
-    /// [`CHANNEL_CAPACITY`], which its senders wait on.
+    /// tile. A processor without slots (the tests' processors) gets channels
+    /// of [`CHANNEL_CAPACITY`], which its senders wait on.
     ///
     /// # Errors
     ///
@@ -4944,7 +4824,6 @@ mod tests {
     use super::*;
     use crate::dds::calibration::{StartTrial, TrialTile};
     use crate::dds::compressor::tests::varied;
-    use crate::dds::compressor::{ChainOutcome, MipmapCompressor};
     use crate::dds::compute::{GpuUnitLoad, Reservation};
     use crate::dds::gpu_adapter::SuiteGpu;
     use crate::dds::gpu_bc1::{Bc1Encoder, Bc1Kernel};
@@ -5710,6 +5589,67 @@ mod tests {
     }
 
     /// The compressed chain of an outcome; panics on a handed-back image.
+    /// One tile through `channel`'s one operation
+    /// ([`GpuEncoderChannel::send_tile`]), read as these tests read a
+    /// request's outcome. The write of level 0, when the channel has upload
+    /// slots, runs on the polling thread. The future does nothing until it
+    /// is polled.
+    fn submit_chain(
+        channel: &GpuEncoderChannel,
+        image: RgbaImage,
+        format: DdsFormat,
+        mipmap_count: usize,
+        output: Vec<u8>,
+        cancel: CancellationToken,
+    ) -> futures::future::BoxFuture<'_, Result<ChainOutcome, DdsError>> {
+        Box::pin(async move {
+            let tile = TileForGpu {
+                image,
+                format,
+                mipmap_count,
+                output,
+                reservation: None,
+                in_depth: None,
+            };
+            let sent = channel.send_tile(tile, &cancel, &Inline).await;
+            let end = match sent {
+                Ok(end) => end?,
+                Err(never) => match never {},
+            };
+            Ok(match end {
+                TileEnd::Encoded(file) => ChainOutcome::Compressed(file),
+                TileEnd::Cpu {
+                    image,
+                    why: CpuWhy::HandedBack(reason),
+                } => ChainOutcome::Returned { image, reason },
+                TileEnd::Cpu {
+                    why: CpuWhy::Sooner,
+                    ..
+                } => unreachable!("only the check at the send moves a tile to the CPU"),
+                TileEnd::Cancelled => ChainOutcome::Cancelled,
+            })
+        })
+    }
+
+    /// [`submit_chain`] on the calling thread, which it blocks until the
+    /// tile ends; nothing cancels the tile.
+    fn compress_chain(
+        channel: &GpuEncoderChannel,
+        image: RgbaImage,
+        format: DdsFormat,
+        mipmap_count: usize,
+        output: Vec<u8>,
+    ) -> Result<ChainOutcome, DdsError> {
+        pollster::block_on(submit_chain(
+            channel,
+            image,
+            format,
+            mipmap_count,
+            output,
+            CancellationToken::new(),
+        ))
+    }
+
     fn compressed(outcome: Result<ChainOutcome, DdsError>) -> Result<Vec<u8>, DdsError> {
         outcome.map(|outcome| match outcome {
             ChainOutcome::Compressed(data) => data,
@@ -6892,15 +6832,15 @@ mod tests {
         let caller = {
             let (channel, cancel) = (Arc::clone(&channel), cancel.clone());
             tokio::spawn(async move {
-                channel
-                    .submit_mipmap_chain(
-                        RgbaImage::new(8, 4),
-                        DdsFormat::BC1,
-                        1,
-                        file(8, 4, 1),
-                        cancel,
-                    )
-                    .await
+                submit_chain(
+                    &channel,
+                    RgbaImage::new(8, 4),
+                    DdsFormat::BC1,
+                    1,
+                    file(8, 4, 1),
+                    cancel,
+                )
+                .await
             })
         };
         queued(&raw, 1).await;
@@ -6946,7 +6886,8 @@ mod tests {
         );
 
         let cancel = CancellationToken::new();
-        let mut caller = Box::pin(channel.submit_mipmap_chain(
+        let mut caller = Box::pin(submit_chain(
+            &channel,
             RgbaImage::new(8, 4),
             DdsFormat::BC1,
             1,
@@ -6981,15 +6922,15 @@ mod tests {
         let channel = handle(tx.clone()).with_clock(clock.shared());
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let outcome = channel
-            .submit_mipmap_chain(
-                RgbaImage::new(4, 4),
-                DdsFormat::BC1,
-                1,
-                file(4, 4, 1),
-                cancel,
-            )
-            .await;
+        let outcome = submit_chain(
+            &channel,
+            RgbaImage::new(4, 4),
+            DdsFormat::BC1,
+            1,
+            file(4, 4, 1),
+            cancel,
+        )
+        .await;
         assert!(
             matches!(outcome, Ok(ChainOutcome::Cancelled)),
             "{outcome:?}"
@@ -6998,7 +6939,8 @@ mod tests {
 
         let _full = one(&tx, &clock, 4);
         let cancel = CancellationToken::new();
-        let mut caller = Box::pin(channel.submit_mipmap_chain(
+        let mut caller = Box::pin(submit_chain(
+            &channel,
             RgbaImage::new(8, 4),
             DdsFormat::BC1,
             1,
@@ -7055,7 +6997,7 @@ mod tests {
     }
 
     /// An image handed back to a job already cancelled is not encoded on
-    /// the CPU (`DdsEncoder::encode_awaiting` skips it), so the channel
+    /// the CPU (its caller is told `Cancelled`), so the channel
     /// answers `Cancelled` and counts it as cancelled, not as a fallback:
     /// whether the worker handed it back, or the GPU had failed before the
     /// send.
@@ -7065,7 +7007,8 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(CHANNEL_CAPACITY);
         let channel = handle(tx).with_clock(clock.shared());
         let cancel = CancellationToken::new();
-        let mut caller = Box::pin(channel.submit_mipmap_chain(
+        let mut caller = Box::pin(submit_chain(
+            &channel,
             RgbaImage::new(8, 4),
             DdsFormat::BC1,
             1,
@@ -7092,15 +7035,15 @@ mod tests {
 
         // The GPU failed: nothing is sent, and the job is cancelled.
         channel.health().fail("device lost");
-        let outcome = channel
-            .submit_mipmap_chain(
-                RgbaImage::new(8, 4),
-                DdsFormat::BC1,
-                1,
-                file(8, 4, 1),
-                cancel,
-            )
-            .await;
+        let outcome = submit_chain(
+            &channel,
+            RgbaImage::new(8, 4),
+            DdsFormat::BC1,
+            1,
+            file(8, 4, 1),
+            cancel,
+        )
+        .await;
         assert!(
             matches!(outcome, Ok(ChainOutcome::Cancelled)),
             "{outcome:?}"
@@ -7114,13 +7057,11 @@ mod tests {
     /// The acceptance test of #422: an encode waiting on the worker
     /// occupies no blocking-pool thread. The runtime's one blocking thread
     /// is held for the whole test, the worker runs on a thread of its own,
-    /// and a burst of encodes through the executor's adapter, the
-    /// production path, is answered all the same. Waited for on blocking
-    /// threads, as before #422, none of them could start.
+    /// and a burst of tiles sent through the channel's one operation is
+    /// answered all the same. Waited for on blocking threads, as before
+    /// #422, none of them could start.
     #[test]
     fn an_encode_waiting_on_the_gpu_occupies_no_blocking_thread() {
-        use crate::executor::{TextureEncoderAsync, TokioExecutor};
-
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .max_blocking_threads(1)
@@ -7135,12 +7076,8 @@ mod tests {
             let (health, clock) = (health.clone(), clock.clone());
             std::thread::spawn(move || run_worker_loop_here(processor, rx, health, &clock))
         };
-        let channel =
-            GpuEncoderChannel::new(tx, health, CancellationToken::new()).with_clock(clock.shared());
-        let adapter = Arc::new(
-            crate::dds::DdsEncoder::new(DdsFormat::BC1)
-                .with_mipmap_count(1)
-                .with_mipmap_compressor(Arc::new(channel), Arc::new(crate::dds::IspcCompressor)),
+        let channel = Arc::new(
+            GpuEncoderChannel::new(tx, health, CancellationToken::new()).with_clock(clock.shared()),
         );
 
         let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
@@ -7148,33 +7085,33 @@ mod tests {
             let held = tokio::task::spawn_blocking(move || hold_rx.recv());
             let burst: Vec<_> = (1..=6)
                 .map(|i| {
-                    let adapter = Arc::clone(&adapter);
+                    let channel = Arc::clone(&channel);
                     tokio::spawn(async move {
-                        let cancel = CancellationToken::new();
-                        TextureEncoderAsync::encode(
-                            &adapter,
+                        submit_chain(
+                            &channel,
                             RgbaImage::new(4 * i, 4),
-                            &cancel,
-                            &TokioExecutor::new(),
+                            DdsFormat::BC1,
+                            1,
+                            file(4 * i, 4, 1),
+                            CancellationToken::new(),
                         )
                         .await
                     })
                 })
                 .collect();
             for (i, encode) in (1..=6).zip(burst) {
-                let dds = tokio::time::timeout(GUARD, encode)
+                let outcome = tokio::time::timeout(GUARD, encode)
                     .await
                     .expect("answered with no blocking thread free")
-                    .unwrap()
-                    .expect("the blocking executor was not needed")
-                    .expect("the tile is encoded");
+                    .unwrap();
+                let dds = compressed(outcome).expect("the tile is encoded");
                 assert_eq!(dds.len(), file_len_of(4 * i));
             }
             hold_tx.send(()).unwrap();
             held.await.unwrap().unwrap();
         });
         assert_eq!(started.lock().unwrap().len(), 6);
-        drop(adapter);
+        drop(channel);
         worker.join().unwrap();
     }
 
@@ -7634,11 +7571,10 @@ mod tests {
         assert!(matches!(handle.wait_blocking(Duration::ZERO), Some(Ok(()))));
     }
 
-    /// The payload in place (#423): the file the encoder allocated at its
-    /// exact size goes to the worker with the request, the processor writes
-    /// the chain into it after the header, and the same allocation comes
-    /// back as the tile: no spare capacity, and no copy after the
-    /// processor's.
+    /// The payload in place (#423): the file allocated at its exact size
+    /// goes to the worker with the request, the processor writes the chain
+    /// into it after the header, and the same allocation comes back as the
+    /// tile: no spare capacity, and no copy after the processor's.
     #[test]
     fn the_chain_is_written_into_the_encoders_file_in_place() {
         /// Writes its byte across the payload, once, and records where.
@@ -7670,7 +7606,14 @@ mod tests {
         });
         let channel = Arc::new(handle(tx).with_clock(clock.shared()));
 
-        let dds = gpu_encoder(&channel).encode(varied(64, 64)).unwrap();
+        let dds = compressed(compress_chain(
+            &channel,
+            varied(64, 64),
+            DdsFormat::BC1,
+            7,
+            file(64, 64, 7),
+        ))
+        .unwrap();
 
         let header_len = crate::dds::layout::HEADER_LEN;
         let expected = crate::dds::layout::file_len(64, 64, 7, DdsFormat::BC1);
@@ -7685,32 +7628,6 @@ mod tests {
         );
         drop(channel);
         worker.join().unwrap();
-    }
-
-    /// A file that comes back from the backend at another length is an
-    /// error, never a tile.
-    #[test]
-    fn a_file_of_the_wrong_length_is_an_error() {
-        struct Short;
-        impl MipmapCompressor for Short {
-            fn compress_mipmap_chain(
-                &self,
-                _image: RgbaImage,
-                _format: DdsFormat,
-                _mipmap_count: usize,
-                mut output: Vec<u8>,
-            ) -> Result<ChainOutcome, DdsError> {
-                output.pop();
-                Ok(ChainOutcome::Compressed(output))
-            }
-            fn name(&self) -> &str {
-                "short"
-            }
-        }
-        let encoder = DdsEncoder::new(DdsFormat::BC1)
-            .with_mipmap_compressor(Arc::new(Short), Arc::new(IspcCompressor));
-        let error = encoder.encode(varied(64, 64)).unwrap_err().to_string();
-        assert!(error.contains("short returned a"), "{error}");
     }
 
     /// The processor is given the deadline: the rule's deadline from when
@@ -8215,20 +8132,14 @@ mod tests {
         assert_send_sync::<GpuEncoderChannel>();
     }
 
-    #[test]
-    fn test_mipmap_compressor_name() {
-        let (tx, _rx) = mpsc::channel::<GpuEncodeRequest>(CHANNEL_CAPACITY);
-        let channel = handle(tx);
-        assert_eq!(channel.name(), "gpu-channel");
-    }
-
     /// Encodes one `width` x 4 image through `channel`, expecting it handed
     /// back; fails, instead of hanging, when no answer comes within the
     /// guard.
     async fn returned_by(channel: &Arc<GpuEncoderChannel>, width: u32) -> (RgbaImage, String) {
         let outcome = tokio::time::timeout(
             GUARD,
-            channel.submit_mipmap_chain(
+            submit_chain(
+                channel,
                 RgbaImage::new(width, 4),
                 DdsFormat::BC1,
                 1,
@@ -8308,7 +8219,8 @@ mod tests {
         width: u32,
         cancel: CancellationToken,
     ) -> futures::future::BoxFuture<'_, Result<ChainOutcome, DdsError>> {
-        channel.submit_mipmap_chain(
+        submit_chain(
+            channel,
             RgbaImage::new(width, 4),
             DdsFormat::BC1,
             1,
@@ -8615,7 +8527,7 @@ mod tests {
 
         let result = tokio::task::spawn_blocking(move || {
             let image = RgbaImage::new(4, 4);
-            channel.compress_mipmap_chain(image, DdsFormat::BC1, 1, file(4, 4, 1))
+            compress_chain(&channel, image, DdsFormat::BC1, 1, file(4, 4, 1))
         })
         .await
         .expect("spawn_blocking should not panic");
@@ -8633,7 +8545,7 @@ mod tests {
             let ch = Arc::clone(&channel);
             let result = tokio::task::spawn_blocking(move || {
                 let image = RgbaImage::new(4, 4);
-                ch.compress_mipmap_chain(image, DdsFormat::BC1, 1, file(4, 4, 1))
+                compress_chain(&ch, image, DdsFormat::BC1, 1, file(4, 4, 1))
             })
             .await
             .expect("spawn_blocking should not panic");
@@ -8654,7 +8566,7 @@ mod tests {
             let ch = Arc::clone(&channel);
             handles.push(tokio::task::spawn_blocking(move || {
                 let image = RgbaImage::new(4, 4);
-                ch.compress_mipmap_chain(image, DdsFormat::BC1, 1, file(4, 4, 1))
+                compress_chain(&ch, image, DdsFormat::BC1, 1, file(4, 4, 1))
             }));
         }
 
@@ -8681,7 +8593,13 @@ mod tests {
         let mut rx = rx.take().expect("receiver");
 
         let result = tokio::task::spawn_blocking(move || {
-            channel.compress_mipmap_chain(RgbaImage::new(4, 4), DdsFormat::BC3, 1, file(4, 4, 1))
+            compress_chain(
+                &channel,
+                RgbaImage::new(4, 4),
+                DdsFormat::BC3,
+                1,
+                file(4, 4, 1),
+            )
         })
         .await
         .unwrap();
@@ -8705,7 +8623,7 @@ mod tests {
 
         let result = tokio::task::spawn_blocking(move || {
             let image = RgbaImage::new(4, 4);
-            channel.compress_mipmap_chain(image, DdsFormat::BC1, 1, file(4, 4, 1))
+            compress_chain(&channel, image, DdsFormat::BC1, 1, file(4, 4, 1))
         })
         .await
         .expect("spawn_blocking should not panic");
@@ -8730,7 +8648,7 @@ mod tests {
 
         let result = tokio::task::spawn_blocking(move || {
             let image = RgbaImage::new(4, 4);
-            channel.compress_mipmap_chain(image, DdsFormat::BC1, 1, file(4, 4, 1))
+            compress_chain(&channel, image, DdsFormat::BC1, 1, file(4, 4, 1))
         })
         .await
         .expect("spawn_blocking should not panic");
@@ -8746,13 +8664,18 @@ mod tests {
     // The fallback end to end (#420): the encoder, the channel, the real loop
     // =========================================================================
 
-    /// The GPU path as the service builds it: `DdsEncoder` on the channel,
-    /// with the ISPC fallback.
-    fn gpu_encoder(channel: &Arc<GpuEncoderChannel>) -> DdsEncoder {
-        DdsEncoder::new(DdsFormat::BC1).with_mipmap_compressor(
-            Arc::clone(channel) as Arc<dyn MipmapCompressor>,
-            Arc::new(IspcCompressor),
-        )
+    /// One image through `channel` with its full chain, and through ISPC
+    /// when the GPU hands it back, as the encoder does with a tile its GPU
+    /// did not take: the DDS file.
+    fn encode_through(channel: &GpuEncoderChannel, image: RgbaImage) -> Result<Vec<u8>, DdsError> {
+        let (width, height) = image.dimensions();
+        let levels = layout::full_chain_levels(width, height) as usize;
+        let file = file(width, height, levels);
+        match compress_chain(channel, image, DdsFormat::BC1, levels, file)? {
+            ChainOutcome::Compressed(file) => Ok(file),
+            ChainOutcome::Returned { image, .. } => Ok(ispc_encode(image)),
+            ChainOutcome::Cancelled => panic!("nothing cancels these tiles"),
+        }
     }
 
     /// What ISPC alone makes of `image`.
@@ -8802,7 +8725,7 @@ mod tests {
                 .iter()
                 .map(|&size| {
                     let channel = Arc::clone(&channel);
-                    scope.spawn(move || (size, gpu_encoder(&channel).encode(varied(size, size))))
+                    scope.spawn(move || (size, encode_through(&channel, varied(size, size))))
                 })
                 .collect();
             // Every request is queued before the worker starts.
@@ -8826,7 +8749,7 @@ mod tests {
         }
         assert_eq!(failed, 1, "only the tile in progress fails");
 
-        let later = gpu_encoder(&channel).encode(varied(64, 64)).unwrap();
+        let later = encode_through(&channel, varied(64, 64)).unwrap();
         assert!(later == ispc_encode(varied(64, 64)), "a later tile: bytes");
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -8853,7 +8776,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
         drop(rx);
         let channel = Arc::new(handle(tx));
-        let dds = gpu_encoder(&channel).encode(varied(64, 64)).unwrap();
+        let dds = encode_through(&channel, varied(64, 64)).unwrap();
         assert!(dds == ispc_encode(varied(64, 64)), "the bytes differ");
         let s = channel.stats().take_sample().expect("a busy sample");
         assert_eq!((s.tiles(), s.failed, s.fallback), (0, 0, 1));
@@ -8867,7 +8790,7 @@ mod tests {
     async fn encode_one(channel: &Arc<GpuEncoderChannel>) -> Result<Vec<u8>, DdsError> {
         let ch = Arc::clone(channel);
         let outcome = tokio::task::spawn_blocking(move || {
-            ch.compress_mipmap_chain(RgbaImage::new(4, 4), DdsFormat::BC1, 1, file(4, 4, 1))
+            compress_chain(&ch, RgbaImage::new(4, 4), DdsFormat::BC1, 1, file(4, 4, 1))
         })
         .await
         .expect("spawn_blocking should not panic");
@@ -8954,7 +8877,8 @@ mod tests {
             .map(|_| {
                 let ch = Arc::clone(&channel);
                 tokio::task::spawn_blocking(move || {
-                    compressed(ch.compress_mipmap_chain(
+                    compressed(compress_chain(
+                        &ch,
                         RgbaImage::new(4, 4),
                         DdsFormat::BC1,
                         1,
@@ -9025,35 +8949,6 @@ mod tests {
 
         let s = stats.take_sample().expect("a failure");
         assert_eq!((s.tiles(), s.failed, s.depth_now), (0, 1, 0));
-    }
-
-    #[tokio::test]
-    #[ignore] // Requires GPU hardware
-    async fn test_create_gpu_encoder_channels_convenience() {
-        let shutdown = tokio_util::sync::CancellationToken::new();
-        let (channels, worker_handle, _adapter) = match create_gpu_encoder_channels(
-            &test_gpu_device(),
-            4,
-            shutdown,
-            Bc1Kernel::default(),
-        ) {
-            Ok(r) => r,
-            Err(_) => return,
-        };
-
-        // The worker is running
-        assert!(!worker_handle.is_finished());
-        assert!(!channels.demand.health().is_failed());
-
-        // Drop both channels, verify worker stops: 10 s only guards a
-        // hang, a real device's release may be slow.
-        drop(channels);
-        let mut worker_handle = worker_handle;
-        worker_handle
-            .wait(std::time::Duration::from_secs(10))
-            .await
-            .expect("worker should stop within timeout")
-            .expect("worker should not panic");
     }
 
     // =========================================================================

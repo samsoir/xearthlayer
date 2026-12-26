@@ -55,7 +55,7 @@ pub async fn encode_scheduled(encoder: &DdsEncoder, image: RgbaImage) -> Result<
         .scheduled()
         .expect("the encoder routes its tiles through a scheduler");
     let mut ticket = match scheduler.decide(lane) {
-        Decision::Cpu(_) => return encoder.encode_on_cpu(image),
+        Decision::Cpu(_) => return encoder.encode(image),
         Decision::Gpu(ticket) => ticket,
     };
     let cancel = CancellationToken::new();
@@ -67,7 +67,7 @@ pub async fn encode_scheduled(encoder: &DdsEncoder, image: RgbaImage) -> Result<
         AssemblyTurn::Cpu(_) => {
             // The tile's place on the GPU goes back before its encode.
             drop(ticket);
-            return encoder.encode_on_cpu(image);
+            return encoder.encode(image);
         }
         AssemblyTurn::Cancelled => return Err(cancelled()),
     };
@@ -80,7 +80,7 @@ pub async fn encode_scheduled(encoder: &DdsEncoder, image: RgbaImage) -> Result<
     };
     match end {
         TileEnd::Encoded(file) => Ok(file),
-        TileEnd::Cpu { image, .. } => encoder.encode_on_cpu(image),
+        TileEnd::Cpu { image, .. } => encoder.encode(image),
         TileEnd::Cancelled => Err(cancelled()),
     }
 }

@@ -4,15 +4,6 @@
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 use super::adapter::GpuAdapter;
-use super::selector::{list_adapters, select_index, GpuSelectError};
-
-/// The adapter the encoder selected, with every adapter the host offered
-/// (#203).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GpuSelection {
-    pub adapter: GpuAdapter,
-    pub host: crate::system::HardwareProfile,
-}
 
 /// Backends probed when enumerating GPU adapters.
 ///
@@ -155,34 +146,6 @@ fn one_adapter_per_card(cards: &[CardId]) -> Vec<usize> {
     (0..cards.len())
         .filter(|&i| cards[i].pci_bus.is_empty() || !cards[..i].contains(&cards[i]))
         .collect()
-}
-
-/// Find a live `wgpu::Adapter` matching the given selector, one entry of
-/// `gpu.devices` or `gpu.xplane_device`.
-///
-/// Selector semantics: the first adapter [`matching_adapters`](super::matching_adapters) gives:
-/// - `pci:<address>`: the adapter at that PCI address (#487)
-/// - `"integrated"` or `"discrete"` (case-insensitive): match by [`GpuKind`](super::GpuKind)
-/// - anything else: the adapter whose name equals it (case-insensitive),
-///   else the first whose name contains it
-///
-/// This is the inverse of [`GpuAdapter::config_value`]: they round-trip
-/// for any adapter present in `adapters` (verified by the round-trip
-/// test in this module).
-pub fn find_adapter<'a>(
-    adapters: &'a [wgpu::Adapter],
-    gpu_device: &str,
-) -> Result<&'a wgpu::Adapter, GpuSelectError> {
-    if adapters.is_empty() {
-        return Err(GpuSelectError::NoneAvailable);
-    }
-    let metadata: Vec<GpuAdapter> = adapters.iter().map(GpuAdapter::from_wgpu).collect();
-    select_index(&metadata, gpu_device)
-        .map(|idx| &adapters[idx])
-        .ok_or_else(|| GpuSelectError::NoMatch {
-            gpu_device: gpu_device.to_string(),
-            available: list_adapters(&metadata),
-        })
 }
 
 #[cfg(test)]

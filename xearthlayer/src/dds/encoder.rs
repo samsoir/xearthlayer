@@ -5,26 +5,22 @@
 //!   that compresses one level at a time through [`compress_level_into`],
 //!   each straight into its place in one buffer of the file's exact size; the
 //!   encoder manages mipmap iteration via [`MipmapStream`].
-//! - the GPU backend, optional: a [`MipmapCompressor`] (GPU channel) that owns
-//!   the full mipmap pipeline; the encoder only handles DDS header assembly.
-//!   The CPU compressor is its fallback: an image the backend hands back
-//!   ([`ChainOutcome::Returned`]: a failed GPU, or a tile that waited past
-//!   its deadline, #420) is encoded with it through the same in-place loop,
-//!   so the file is byte for byte the CPU compressor's.
+//! - the compute scheduler and the encoder's lane, optional (#475): with
+//!   them the executor's encode port routes each tile to the CPU or to a
+//!   GPU unit, whose worker owns the full mipmap pipeline; the encoder gives
+//!   the tile its level count and its file, and checks the file that comes
+//!   back ([`DdsEncoder::encode_on_gpu`]). The CPU compressor encodes what a
+//!   GPU does not take (a failed GPU, a tile that waited past its deadline,
+//!   #420), through the same in-place loop, so the file is byte for byte
+//!   the CPU compressor's.
 //!
-//! # Waiting without a thread (#422)
-//!
-//! [`DdsEncoder::encode`] does the whole encode on the calling thread.
-//! A job encodes in two steps instead: [`DdsEncoder::encode_awaiting`] awaits
-//! the GPU backend (the GPU channel), so no thread waits for it, and
-//! answers [`AwaitedEncode::Cpu`] for what is left to compute on the CPU
-//! (everything, with no GPU backend; an image the backend handed back),
-//! which [`DdsEncoder::encode_on_cpu`] encodes on a blocking thread.
+//! [`DdsEncoder::encode`] is the whole encode on the calling thread, on the
+//! CPU compressor, whatever the scheduler: routing belongs to the encode
+//! port (`executor/adapters/dds_encoder.rs`), which awaits a GPU's worker
+//! without a thread (#422).
 
 use crate::dds::chunk_row::{ChunkRowBuild, ChunkRowSource, TILE_PIXELS};
-use crate::dds::compressor::{
-    compress_level_into, default_compressor, ChainOutcome, ImageCompressor, MipmapCompressor,
-};
+use crate::dds::compressor::{compress_level_into, default_compressor, ImageCompressor};
 use crate::dds::compute::{GpuTicket, Scheduler};
 use crate::dds::gpu_channel::{BlockingWork, GpuLane, TileEnd, TileForGpu};
 use crate::dds::gpu_stats::DepthGuard;
@@ -36,44 +32,12 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-/// What [`DdsEncoder::encode_awaiting`] came to (#422).
-pub enum AwaitedEncode {
-    /// The DDS file: the GPU backend encoded the chain.
-    Encoded(Vec<u8>),
-    /// CPU work is left: [`DdsEncoder::encode_on_cpu`] encodes this image,
-    /// on a blocking thread. The whole encode, with no GPU backend; with a
-    /// GPU backend, an image it handed back (#420).
-    Cpu(RgbaImage),
-    /// The job was cancelled before the backend started on the image, or
-    /// before the CPU took over an image it handed back: nothing was
-    /// encoded, as nothing is paid for yet.
-    Cancelled,
-}
-
-impl std::fmt::Debug for AwaitedEncode {
-    /// An image by its size: its pixels would fill the screen.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Encoded(data) => f
-                .debug_tuple("Encoded")
-                .field(&format_args!("{} bytes", data.len()))
-                .finish(),
-            Self::Cpu(image) => f
-                .debug_tuple("Cpu")
-                .field(&format_args!("{}x{}", image.width(), image.height()))
-                .finish(),
-            Self::Cancelled => f.write_str("Cancelled"),
-        }
-    }
-}
-
 impl std::fmt::Debug for DdsEncoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DdsEncoder")
             .field("format", &self.format)
             .field("mipmap_count", &self.mipmap_count)
             .field("cpu", &self.cpu.name())
-            .field("gpu", &self.gpu.as_ref().map(|gpu| gpu.name()))
             .field(
                 "scheduled",
                 &self.scheduled.as_ref().map(|(_, lane)| lane.name()),
@@ -86,10 +50,9 @@ impl std::fmt::Debug for DdsEncoder {
 pub struct DdsEncoder {
     format: DdsFormat,
     mipmap_count: Option<usize>,
-    /// The CPU compressor: always set, and the GPU backend's fallback.
+    /// The CPU compressor: always set, and what encodes a tile a GPU does
+    /// not take.
     cpu: Arc<dyn ImageCompressor>,
-    /// The GPU backend, when there is one.
-    gpu: Option<Arc<dyn MipmapCompressor>>,
     /// The compute scheduler and this encoder's lane (#475): when set, the
     /// encode port routes each tile to the CPU or a GPU.
     scheduled: Option<(Arc<Scheduler>, GpuLane)>,
@@ -105,15 +68,11 @@ impl DdsEncoder {
             format,
             mipmap_count: None,
             cpu: default_compressor(),
-            gpu: None,
             scheduled: None,
         }
     }
 
     /// Use a specific CPU compressor (ISPC, Software).
-    ///
-    /// Called after [`with_mipmap_compressor`](Self::with_mipmap_compressor),
-    /// it keeps the GPU backend and replaces its fallback.
     ///
     /// The encoder manages mipmap iteration internally via [`MipmapStream`].
     ///
@@ -128,26 +87,6 @@ impl DdsEncoder {
     /// ```
     pub fn with_compressor(mut self, compressor: Arc<dyn ImageCompressor>) -> Self {
         self.cpu = compressor;
-        self
-    }
-
-    /// Use a GPU backend that owns the full pipeline, and
-    /// `fallback` for the images it hands back.
-    ///
-    /// The backend receives the source image and returns compressed data
-    /// for all mipmap levels. This avoids per-level channel round-trips
-    /// for GPU-based compression. An image the backend does not take
-    /// ([`ChainOutcome::Returned`]: the GPU worker failed, is gone or gave
-    /// up on the queue, #420)
-    /// is encoded with `fallback` as [`with_compressor`](Self::with_compressor)
-    /// would encode it.
-    pub fn with_mipmap_compressor(
-        mut self,
-        compressor: Arc<dyn MipmapCompressor>,
-        fallback: Arc<dyn ImageCompressor>,
-    ) -> Self {
-        self.gpu = Some(compressor);
-        self.cpu = fallback;
         self
     }
 
@@ -167,18 +106,14 @@ impl DdsEncoder {
         self.format
     }
 
-    /// Whether a GPU backend is set.
-    pub fn has_gpu(&self) -> bool {
-        self.gpu.is_some()
-    }
-
     /// Set specific number of mipmap levels to generate.
     pub fn with_mipmap_count(mut self, count: usize) -> Self {
         self.mipmap_count = Some(count);
         self
     }
 
-    /// Encode RGBA image to DDS format.
+    /// Encode RGBA image to DDS format, on the calling thread, with the CPU
+    /// compressor.
     ///
     /// Takes ownership of the source image to avoid cloning. Mipmap levels
     /// are generated and compressed incrementally — only one uncompressed
@@ -190,110 +125,25 @@ impl DdsEncoder {
     ///
     /// # Returns
     ///
-    /// Complete DDS file as bytes (header + compressed data). From the
-    /// CPU compressor the `Vec` has no spare capacity, so
-    /// `Bytes::from` adopts exactly the file (#393).
+    /// Complete DDS file as bytes (header + compressed data). The `Vec` has
+    /// no spare capacity, so `Bytes::from` adopts exactly the file (#393).
     ///
     /// # Errors
     ///
     /// Returns error if image dimensions are invalid or compression fails.
     ///
-    /// Jobs encode through `TextureEncoderAsync::encode`, which is awaited
-    /// so the GPU parks no thread; this synchronous form is for blocking
-    /// threads and tests.
+    /// CPU work: a job runs it on a blocking thread. An encoder with a
+    /// scheduler encodes here all the same: the encode port routes its
+    /// tiles, and calls this for an image a GPU did not take
+    /// ([`encode_on_gpu`](Self::encode_on_gpu)'s `TileEnd::Cpu`).
     pub fn encode(&self, image: RgbaImage) -> Result<Vec<u8>, DdsError> {
-        let (width, height) = image.dimensions();
-        let count = self.levels_for(width, height)?;
-        match &self.gpu {
-            Some(gpu) => self.encode_with_mipmap_compressor(
-                gpu,
-                self.cpu.as_ref(),
-                image,
-                width,
-                height,
-                count,
-            ),
-            None => self.encode_mipmap_stream(self.cpu.as_ref(), image, width, height, count),
-        }
-    }
-
-    /// The first step of a job's encode (#422): with a GPU backend, its
-    /// chain, awaited ([`MipmapCompressor::submit_mipmap_chain`]) so that no
-    /// thread waits for it, with `cancel` the job's token. Answers the file,
-    /// the CPU work left ([`AwaitedEncode::Cpu`]: the whole encode with no
-    /// GPU backend, or an image the backend handed back), or
-    /// [`AwaitedEncode::Cancelled`]: the backend skipped the image for a
-    /// cancelled job, or handed it back after the job was cancelled, when
-    /// the CPU encode it would need is not paid for either.
-    ///
-    /// With no GPU backend nothing is checked here: [`encode_on_cpu`]
-    /// checks as [`encode`](Self::encode) does.
-    ///
-    /// [`encode_on_cpu`]: Self::encode_on_cpu
-    pub async fn encode_awaiting(
-        &self,
-        image: RgbaImage,
-        cancel: &CancellationToken,
-    ) -> Result<AwaitedEncode, DdsError> {
-        let Some(compressor) = &self.gpu else {
-            return Ok(AwaitedEncode::Cpu(image));
-        };
-        let (width, height) = image.dimensions();
-        let count = self.levels_for(width, height)?;
-        debug!(
-            width,
-            height,
-            mipmap_count = count,
-            format = ?self.format,
-            backend = compressor.name(),
-            "Awaiting the mipmap chain from MipmapCompressor"
-        );
-        let output = self.file_buffer(width, height, count);
-        match compressor
-            .submit_mipmap_chain(image, self.format, count, output, cancel.clone())
-            .await?
-        {
-            ChainOutcome::Compressed(file) => Ok(AwaitedEncode::Encoded(self.backend_file(
-                compressor.name(),
-                width,
-                height,
-                count,
-                file,
-            )?)),
-            ChainOutcome::Returned { image, reason } => {
-                debug!(
-                    backend = compressor.name(),
-                    reason = %reason,
-                    cancelled = cancel.is_cancelled(),
-                    "MipmapCompressor handed the image back"
-                );
-                // Handed back unencoded: for a cancelled job the CPU encode
-                // is not paid for yet either. Asked here for a backend that
-                // does not ask itself; the GPU channel has already answered
-                // `Cancelled` (`GpuEncoderChannel::handed_back`).
-                Ok(if cancel.is_cancelled() {
-                    AwaitedEncode::Cancelled
-                } else {
-                    AwaitedEncode::Cpu(image)
-                })
-            }
-            ChainOutcome::Cancelled => Ok(AwaitedEncode::Cancelled),
-        }
-    }
-
-    /// The CPU step of a job's encode (#422), for an image
-    /// [`encode_awaiting`](Self::encode_awaiting) answered
-    /// [`AwaitedEncode::Cpu`]: the CPU compressor's encode, byte for byte what
-    /// that compressor alone makes (with no GPU backend, that is
-    /// [`encode`](Self::encode)'s). CPU work: run it on a blocking thread.
-    pub fn encode_on_cpu(&self, image: RgbaImage) -> Result<Vec<u8>, DdsError> {
         let (width, height) = image.dimensions();
         let count = self.levels_for(width, height)?;
         self.encode_mipmap_stream(self.cpu.as_ref(), image, width, height, count)
     }
 
     /// Starts the chunk-row build (#449) of a 4096 x 4096 tile whose chunk
-    /// rows `source` fills, with the CPU compressor, the GPU backend unused.
+    /// rows `source` fills, with the CPU compressor.
     /// `stop` stops it between chunk rows: the executor's shutdown token,
     /// never a job's. Run it with [`ChunkRowBuild::run`] on a blocking thread.
     ///
@@ -318,8 +168,8 @@ impl DdsEncoder {
     }
 
     /// The same encoder, routing each tile of `lane` through `scheduler`
-    /// (#475). Its CPU compressor is the CPU unit's, and the fallback for
-    /// anything a GPU hands back.
+    /// (#475). Its CPU compressor is the CPU unit's, and encodes anything a
+    /// GPU hands back.
     pub fn with_scheduler(mut self, scheduler: Arc<Scheduler>, lane: GpuLane) -> Self {
         self.scheduled = Some((scheduler, lane));
         self
@@ -338,10 +188,10 @@ impl DdsEncoder {
     /// writes level 0 through `blocking`, sends, and decides and counts what
     /// the tile comes to. The encoder gives the tile its level count and
     /// its file, and checks the file the GPU returns. A [`TileEnd::Cpu`] is
-    /// for [`encode_on_cpu`](Self::encode_on_cpu), with nothing more to
-    /// check. `in_depth` is the tile's place in the lane's queue depth when
-    /// it waited its turn to be assembled (`GpuTicket::wait_to_assemble`):
-    /// it goes with the tile, to its end.
+    /// for [`encode`](Self::encode), with nothing more to check. `in_depth`
+    /// is the tile's place in the lane's queue depth when it waited its
+    /// turn to be assembled (`GpuTicket::wait_to_assemble`): it goes with
+    /// the tile, to its end.
     ///
     /// # Errors
     ///
@@ -378,14 +228,14 @@ impl DdsEncoder {
         let end = channel.send_tile(tile, cancel, blocking).await?;
         Ok(end.and_then(|end| match end {
             TileEnd::Encoded(file) => self
-                .backend_file(channel.name(), width, height, count, file)
+                .gpu_file(width, height, count, file)
                 .map(TileEnd::Encoded),
             other => Ok(other),
         }))
     }
 
     /// The level count of a `width` x `height` encode, after the checks
-    /// every encode makes before any downsampling or hand-off to a backend:
+    /// every encode makes before any downsampling or hand-off to a GPU:
     /// a supported format (#395) and a non-empty image.
     fn levels_for(&self, width: u32, height: u32) -> Result<usize, DdsError> {
         self.format.ensure_supported()?;
@@ -449,7 +299,7 @@ impl DdsEncoder {
     /// The DDS file of a `width` x `height` encode with `count` levels,
     /// allocated once at its exact size ([`layout::file_len`]) with the
     /// header written: the levels are written into it in place, by the CPU
-    /// (#393) or the GPU backend (#423), so its `Vec` has no spare capacity
+    /// (#393) or a GPU's worker (#423), so its `Vec` has no spare capacity
     /// and `Bytes::from` adopts it whole.
     fn file_buffer(&self, width: u32, height: u32, count: usize) -> Vec<u8> {
         // `count` is a level count `layout::chain_levels` resolved, a u32.
@@ -460,11 +310,10 @@ impl DdsEncoder {
         output
     }
 
-    /// The file the GPU backend returned: the one it was given, filled.
+    /// The file a GPU's channel returned: the one it was given, filled.
     /// Any other length is an error, never a file (#423).
-    fn backend_file(
+    fn gpu_file(
         &self,
-        backend: &str,
         width: u32,
         height: u32,
         count: usize,
@@ -473,15 +322,11 @@ impl DdsEncoder {
         let expected = layout::file_len(width, height, count as u32, self.format);
         if file.len() != expected {
             return Err(DdsError::CompressionFailed(format!(
-                "{backend} returned a {}-byte file for a {expected}-byte DDS",
+                "the GPU returned a {}-byte file for a {expected}-byte DDS",
                 file.len()
             )));
         }
-        debug!(
-            backend,
-            total_dds_bytes = file.len(),
-            "MipmapCompressor encode complete"
-        );
+        debug!(total_dds_bytes = file.len(), "GPU encode complete");
         Ok(file)
     }
 
@@ -500,52 +345,6 @@ impl DdsEncoder {
             .mipmap_count
             .map(|count| u32::try_from(count).unwrap_or(u32::MAX));
         layout::chain_levels(width, height, requested) as usize
-    }
-
-    /// Delegate compression to a MipmapCompressor backend.
-    ///
-    /// The backend owns mipmap generation and compression. This method
-    /// only handles DDS header assembly, unless the backend hands the image
-    /// back: then `fallback` encodes it ([`encode_mipmap_stream`](Self::encode_mipmap_stream)).
-    fn encode_with_mipmap_compressor(
-        &self,
-        compressor: &Arc<dyn MipmapCompressor>,
-        fallback: &dyn ImageCompressor,
-        image: RgbaImage,
-        width: u32,
-        height: u32,
-        count: usize,
-    ) -> Result<Vec<u8>, DdsError> {
-        debug!(
-            width,
-            height,
-            mipmap_count = count,
-            format = ?self.format,
-            backend = compressor.name(),
-            "Delegating mipmap chain to MipmapCompressor"
-        );
-
-        let output = self.file_buffer(width, height, count);
-        let file = match compressor.compress_mipmap_chain(image, self.format, count, output)? {
-            ChainOutcome::Compressed(file) => file,
-            ChainOutcome::Returned { image, reason } => {
-                debug!(
-                    backend = compressor.name(),
-                    fallback = fallback.name(),
-                    reason = %reason,
-                    "MipmapCompressor handed the image back, encoding on the fallback"
-                );
-                return self.encode_mipmap_stream(fallback, image, width, height, count);
-            }
-            // No job token reaches the synchronous form.
-            ChainOutcome::Cancelled => {
-                return Err(DdsError::CompressionFailed(format!(
-                    "{} cancelled a synchronous encode",
-                    compressor.name()
-                )))
-            }
-        };
-        self.backend_file(compressor.name(), width, height, count, file)
     }
 }
 
@@ -670,67 +469,14 @@ mod tests {
         assert_eq!(dds.len(), encoder.expected_size(256, 256));
     }
 
-    /// With a mipmap backend, the debug output names its fallback too.
+    /// The debug output names the CPU compressor.
     #[test]
-    fn debug_names_the_fallback_of_a_mipmap_backend() {
-        struct Backend;
-        impl MipmapCompressor for Backend {
-            fn compress_mipmap_chain(
-                &self,
-                _image: RgbaImage,
-                _format: DdsFormat,
-                _mipmap_count: usize,
-                output: Vec<u8>,
-            ) -> Result<ChainOutcome, DdsError> {
-                Ok(ChainOutcome::Compressed(output))
-            }
-            fn name(&self) -> &str {
-                "backend"
-            }
-        }
-
-        let encoder = DdsEncoder::new(DdsFormat::BC1)
-            .with_mipmap_compressor(Arc::new(Backend), Arc::new(SoftwareCompressor));
+    fn debug_names_the_cpu_compressor() {
+        let encoder = DdsEncoder::new(DdsFormat::BC1).with_compressor(Arc::new(SoftwareCompressor));
         let debug_str = format!("{encoder:?}");
         assert!(debug_str.contains("DdsEncoder"), "{debug_str}");
         assert!(debug_str.contains(r#"cpu: "software""#), "{debug_str}");
-        assert!(debug_str.contains(r#"gpu: Some("backend")"#), "{debug_str}");
-    }
-
-    #[test]
-    fn a_gpu_encoder_encodes_on_cpu_with_its_fallback_and_a_cpu_encoder_with_its_compressor() {
-        let image = || varied(64, 64);
-        let ispc = DdsEncoder::new(DdsFormat::BC1).with_compressor(Arc::new(IspcCompressor));
-        let software =
-            DdsEncoder::new(DdsFormat::BC1).with_compressor(Arc::new(SoftwareCompressor));
-        /// A GPU backend that must never be reached by `encode_on_cpu`.
-        struct Unreachable;
-        impl MipmapCompressor for Unreachable {
-            fn compress_mipmap_chain(
-                &self,
-                _: RgbaImage,
-                _: DdsFormat,
-                _: usize,
-                _: Vec<u8>,
-            ) -> Result<ChainOutcome, DdsError> {
-                panic!("encode_on_cpu reached the GPU backend")
-            }
-            fn name(&self) -> &str {
-                "unreachable"
-            }
-        }
-        let gpu = DdsEncoder::new(DdsFormat::BC1)
-            .with_mipmap_compressor(Arc::new(Unreachable), Arc::new(SoftwareCompressor));
-        assert!(gpu.has_gpu() && !software.has_gpu());
-        assert_eq!(
-            gpu.encode_on_cpu(image()).unwrap(),
-            software.encode(image()).unwrap()
-        );
-        assert_eq!(
-            ispc.encode_on_cpu(image()).unwrap(),
-            ispc.encode(image()).unwrap()
-        );
-        assert_eq!(gpu.format(), DdsFormat::BC1);
+        assert!(debug_str.contains("scheduled: None"), "{debug_str}");
     }
 
     #[test]
@@ -766,41 +512,6 @@ mod tests {
     fn encode_rejects_unsupported_format() {
         let result = DdsEncoder::new(DdsFormat::BC3).encode(RgbaImage::new(4, 4));
         assert!(matches!(result, Err(DdsError::UnsupportedFormat(_))));
-    }
-
-    #[test]
-    fn encode_rejects_unsupported_format_before_the_mipmap_backend_runs() {
-        /// A backend that records whether it was asked to do any work.
-        struct Recording(std::sync::atomic::AtomicBool);
-        impl MipmapCompressor for Recording {
-            fn compress_mipmap_chain(
-                &self,
-                _image: RgbaImage,
-                _format: DdsFormat,
-                _mipmap_count: usize,
-                output: Vec<u8>,
-            ) -> Result<ChainOutcome, DdsError> {
-                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok(ChainOutcome::Compressed(output))
-            }
-            fn name(&self) -> &str {
-                "recording"
-            }
-        }
-
-        let backend = Arc::new(Recording(std::sync::atomic::AtomicBool::new(false)));
-        let result = DdsEncoder::new(DdsFormat::BC3)
-            .with_mipmap_compressor(
-                Arc::clone(&backend) as Arc<dyn MipmapCompressor>,
-                Arc::new(IspcCompressor),
-            )
-            .encode(RgbaImage::new(256, 256));
-
-        assert!(matches!(result, Err(DdsError::UnsupportedFormat(_))));
-        assert!(
-            !backend.0.load(std::sync::atomic::Ordering::SeqCst),
-            "the backend must not be reached for an unsupported format"
-        );
     }
 
     #[test]
@@ -943,187 +654,6 @@ mod tests {
         // Fused pipeline should produce identical bytes
         let result = encoder.encode(image).unwrap();
         assert_eq!(result, expected);
-    }
-
-    #[test]
-    fn test_encode_dispatches_to_mipmap_compressor() {
-        use crate::dds::compressor::MipmapCompressor;
-
-        struct CapturingMipmapCompressor {
-            expected_bc1_data: Vec<u8>,
-        }
-
-        impl MipmapCompressor for CapturingMipmapCompressor {
-            fn compress_mipmap_chain(
-                &self,
-                image: RgbaImage,
-                format: DdsFormat,
-                mipmap_count: usize,
-                mut output: Vec<u8>,
-            ) -> Result<ChainOutcome, DdsError> {
-                assert_eq!(image.dimensions(), (256, 256));
-                assert_eq!(format, DdsFormat::BC1);
-                assert_eq!(mipmap_count, 5);
-                output[crate::dds::layout::HEADER_LEN..].copy_from_slice(&self.expected_bc1_data);
-                Ok(ChainOutcome::Compressed(output))
-            }
-
-            fn name(&self) -> &str {
-                "capturing-mock"
-            }
-        }
-
-        // Compute expected compressed size: 5 levels of BC1 from 256×256
-        // 256: 64×64×8=32768, 128: 32×32×8=8192, 64: 16×16×8=2048,
-        // 32: 8×8×8=512, 16: 4×4×8=128
-        let data_size = 32768 + 8192 + 2048 + 512 + 128;
-        let mock_data = vec![0xAA; data_size];
-
-        let compressor = CapturingMipmapCompressor {
-            expected_bc1_data: mock_data.clone(),
-        };
-
-        let encoder = DdsEncoder::new(DdsFormat::BC1)
-            .with_mipmap_count(5)
-            .with_mipmap_compressor(Arc::new(compressor), Arc::new(IspcCompressor));
-
-        let image = RgbaImage::new(256, 256);
-        let result = encoder.encode(image).unwrap();
-
-        // Should be DDS header (128) + mock data
-        assert_eq!(result.len(), 128 + data_size);
-        // Verify header magic
-        assert_eq!(&result[0..4], b"DDS ");
-        // Verify our mock data follows the header
-        assert_eq!(&result[128..], &mock_data[..]);
-    }
-
-    #[test]
-    fn test_mipmap_compressor_output_matches_image_compressor() {
-        use crate::dds::compressor::{ImageCompressor, MipmapCompressor, SoftwareCompressor};
-        use crate::dds::mipmap::MipmapStream;
-
-        /// MipmapCompressor that uses SoftwareCompressor internally,
-        /// matching the ImageCompressor path's compression output.
-        struct SoftwareMipmapCompressor;
-
-        impl MipmapCompressor for SoftwareMipmapCompressor {
-            fn compress_mipmap_chain(
-                &self,
-                image: RgbaImage,
-                format: DdsFormat,
-                mipmap_count: usize,
-                mut output: Vec<u8>,
-            ) -> Result<ChainOutcome, DdsError> {
-                let sw = SoftwareCompressor;
-                let mut offset = crate::dds::layout::HEADER_LEN;
-                let mut levels = MipmapStream::new(image, mipmap_count);
-                while let Some(level) = levels.next_level() {
-                    let compressed = sw.compress(level, format)?;
-                    output[offset..offset + compressed.len()].copy_from_slice(&compressed);
-                    offset += compressed.len();
-                }
-                Ok(ChainOutcome::Compressed(output))
-            }
-
-            fn name(&self) -> &str {
-                "software-mipmap"
-            }
-        }
-
-        let image = RgbaImage::new(256, 256);
-
-        // ImageCompressor path (fused MipmapStream loop)
-        let image_encoder = DdsEncoder::new(DdsFormat::BC1)
-            .with_mipmap_count(5)
-            .with_compressor(Arc::new(SoftwareCompressor));
-        let image_result = image_encoder.encode(image.clone()).unwrap();
-
-        // MipmapCompressor path (backend-owned pipeline)
-        let mipmap_encoder = DdsEncoder::new(DdsFormat::BC1)
-            .with_mipmap_count(5)
-            .with_mipmap_compressor(Arc::new(SoftwareMipmapCompressor), Arc::new(IspcCompressor));
-        let mipmap_result = mipmap_encoder.encode(image).unwrap();
-
-        // Byte-for-byte parity
-        assert_eq!(image_result, mipmap_result);
-    }
-
-    // =========================================================================
-    // The fallback for images the GPU backend hands back (#420)
-    // =========================================================================
-
-    /// A backend that hands every image back, counting them.
-    struct HandsBack(std::sync::atomic::AtomicUsize);
-
-    impl MipmapCompressor for HandsBack {
-        fn compress_mipmap_chain(
-            &self,
-            image: RgbaImage,
-            _format: DdsFormat,
-            _mipmap_count: usize,
-            _output: Vec<u8>,
-        ) -> Result<ChainOutcome, DdsError> {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(ChainOutcome::Returned {
-                image,
-                reason: "GPU worker panicked: test".to_string(),
-            })
-        }
-
-        fn name(&self) -> &str {
-            "hands-back"
-        }
-    }
-
-    /// A returned image is encoded by the fallback, byte for byte what
-    /// that compressor alone produces, for every shape and level count:
-    /// the same in-place loop, the same header.
-    #[test]
-    fn a_returned_image_is_the_fallbacks_encode_byte_for_byte() {
-        let backend = Arc::new(HandsBack(Default::default()));
-        let mut asked = 0;
-        for kernel in cpu_kernels() {
-            for (w, h) in SHAPES {
-                for requested in REQUESTS {
-                    let image = varied(w, h);
-                    let expected = encoder_for(&kernel, requested)
-                        .encode(image.clone())
-                        .unwrap();
-                    let encoder = DdsEncoder::new(DdsFormat::BC1).with_mipmap_compressor(
-                        Arc::clone(&backend) as Arc<dyn MipmapCompressor>,
-                        Arc::clone(&kernel),
-                    );
-                    let encoder = match requested {
-                        None => encoder,
-                        Some(count) => encoder.with_mipmap_count(count as usize),
-                    };
-                    let dds = encoder.encode(image).unwrap();
-                    asked += 1;
-                    assert_eq!(dds, expected, "{} {w}x{h} {requested:?}", kernel.name());
-                    assert_eq!(dds.capacity(), dds.len(), "one buffer at the file's size");
-                }
-            }
-        }
-        assert_eq!(
-            backend.0.load(std::sync::atomic::Ordering::SeqCst),
-            asked,
-            "the backend was asked first every time"
-        );
-    }
-
-    /// The production tile through the ISPC fallback.
-    #[test]
-    fn a_returned_4096_tile_is_the_ispc_encode() {
-        let ispc: Arc<dyn ImageCompressor> = Arc::new(IspcCompressor);
-        let image = varied(4096, 4096);
-        let expected = encoder_for(&ispc, None).encode(image.clone()).unwrap();
-        let dds = DdsEncoder::new(DdsFormat::BC1)
-            .with_mipmap_compressor(Arc::new(HandsBack(Default::default())), ispc)
-            .encode(image)
-            .unwrap();
-        assert_eq!(dds.len(), 11_184_952);
-        assert!(dds == expected, "the bytes differ");
     }
 
     // =========================================================================

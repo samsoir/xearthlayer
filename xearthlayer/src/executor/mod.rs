@@ -198,6 +198,9 @@ pub use lane_sizing::{
 };
 
 // Core traits (decoupled from pipeline module)
+// The encode port's default, named by the test encoders that count what it
+// is given.
+#[cfg(test)]
 pub(crate) use traits::encode_canvas;
 pub use traits::{
     BlockingExecutor, ChunkDownloadError, ChunkProvider, ConcurrentResults, ConcurrentRunner,

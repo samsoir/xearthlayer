@@ -7,22 +7,27 @@
 //! so in the library's test binary a thread-local capture can miss it. Here
 //! a global subscriber sees every thread, and nothing else runs.
 //!
-//! No GPU is needed: the real worker loop runs around a processor that
-//! panics.
+//! No GPU is needed: a GPU unit's real worker loop runs around a processor
+//! that panics, behind the encoder the service builds
+//! (`DdsEncoder::with_scheduler`).
+
+#[path = "support/scheduled_encode.rs"]
+mod scheduled_encode;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use image::RgbaImage;
-use tokio::sync::mpsc;
+use scheduled_encode::encode_scheduled;
 use tokio_util::sync::CancellationToken;
+use xearthlayer::dds::compute::{RouteMode, Scheduler};
 use xearthlayer::dds::gpu_channel::{
-    spawn_tile_worker_with_clock, Clock, GpuEncodeRequest, GpuEncoderChannel, GpuTileTiming,
-    HangRule, SharedClock, TileProcessor, CHANNEL_CAPACITY,
+    start_gpu_unit, Clock, GpuLane, GpuTileTiming, SharedClock, TileProcessor, UnitSpec,
 };
 use xearthlayer::dds::gpu_health::{device_lost, SharedGpuHealth};
-use xearthlayer::dds::{DdsEncoder, DdsError, DdsFormat, IspcCompressor, MipmapCompressor};
+use xearthlayer::dds::{DdsEncoder, DdsError, DdsFormat, IspcCompressor};
+use xearthlayer::system::{GpuAdapter, GpuKind};
 
 /// Every WARN event's fields, from every thread.
 #[derive(Clone, Default)]
@@ -84,34 +89,41 @@ async fn a_gpu_failure_logs_one_warning_however_many_tiles_fall_back() {
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(warnings.clone()))
         .expect("the only subscriber in this process");
 
+    // The unit as the service starts one, on a clock that never moves; the
+    // scheduler sends it every tile while it is healthy, as
+    // `texture.compressor = gpu` does.
     let clock: SharedClock = Arc::new(Frozen(Instant::now()));
-    let (tx, rx) = mpsc::channel::<GpuEncodeRequest>(CHANNEL_CAPACITY);
     let health = SharedGpuHealth::new();
-    let channel = Arc::new(
-        GpuEncoderChannel::new(tx, health.clone(), CancellationToken::new())
-            .with_clock(Arc::clone(&clock)),
-    );
-    let encoder = Arc::new(DdsEncoder::new(DdsFormat::BC1).with_mipmap_compressor(
-        Arc::clone(&channel) as Arc<dyn MipmapCompressor>,
-        Arc::new(IspcCompressor),
-    ));
-    let mut worker = spawn_tile_worker_with_clock(
+    let adapter = GpuAdapter {
+        name: "Test GPU".to_string(),
+        kind: GpuKind::Integrated,
+        backend: "vulkan".to_string(),
+        pci_bus: String::new(),
+    };
+    let (unit, mut worker) = start_gpu_unit(
         Panics,
-        rx,
+        UnitSpec::new(0, adapter).with_clock(clock),
         CancellationToken::new(),
         health.clone(),
-        HangRule::default(),
-        clock,
+    )
+    .expect("a worker thread");
+    let scheduler = Arc::new(Scheduler::new(RouteMode::Forced, vec![unit]));
+    let encoder = Arc::new(
+        DdsEncoder::new(DdsFormat::BC1)
+            .with_compressor(Arc::new(IspcCompressor))
+            .with_scheduler(Arc::clone(&scheduler), GpuLane::Demand),
     );
-
-    // A burst: one tile meets the panic, the others are queued or sent
-    // after it; every one but the first is encoded on the fallback.
-    let burst: Vec<_> = (0..6)
-        .map(|_| {
-            let encoder = Arc::clone(&encoder);
-            tokio::task::spawn_blocking(move || encoder.encode(RgbaImage::new(64, 64)))
+    // One tile from a blocking thread, as a job's encode.
+    let encode = |encoder: &Arc<DdsEncoder>| {
+        let encoder = Arc::clone(encoder);
+        tokio::task::spawn_blocking(move || {
+            pollster::block_on(encode_scheduled(&encoder, RgbaImage::new(64, 64)))
         })
-        .collect();
+    };
+
+    // A burst: one tile meets the panic, the others are queued, or sent or
+    // decided after it; every one but the first is encoded on the CPU.
+    let burst: Vec<_> = (0..6).map(|_| encode(&encoder)).collect();
     let mut failed = 0;
     for tile in burst {
         failed += usize::from(tile.await.unwrap().is_err());
@@ -124,11 +136,10 @@ async fn a_gpu_failure_logs_one_warning_however_many_tiles_fall_back() {
     // A device-lost callback after the panic, and more tiles.
     device_lost(&health, wgpu::DeviceLostReason::Unknown, "driver reset");
     for _ in 0..3 {
-        let encoder = Arc::clone(&encoder);
-        tokio::task::spawn_blocking(move || encoder.encode(RgbaImage::new(64, 64)))
+        encode(&encoder)
             .await
             .unwrap()
-            .expect("a later tile is encoded on the fallback");
+            .expect("a later tile is encoded on the CPU");
     }
 
     assert_eq!(failed, 1, "only the tile in progress fails");
@@ -141,6 +152,11 @@ async fn a_gpu_failure_logs_one_warning_however_many_tiles_fall_back() {
     assert!(warnings[0]
         .get("message")
         .is_some_and(|m| m.contains("encoding on CPU (ISPC)")));
+    // The GPU encoded nothing and lost one tile. Its channel counts as
+    // `fallback` only the tiles it handed back, the burst's other five at
+    // most: once the GPU has failed the scheduler sends it no tile.
+    let channel = scheduler.gpus()[0].channel(GpuLane::Demand);
     let sample = channel.stats().take_sample().expect("a busy sample");
-    assert_eq!((sample.tiles(), sample.failed, sample.fallback), (0, 1, 8));
+    assert_eq!((sample.tiles(), sample.failed), (0, 1));
+    assert!(sample.fallback <= 5, "{} handed back", sample.fallback);
 }

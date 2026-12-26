@@ -6,7 +6,8 @@ use thiserror::Error;
 
 use super::adapter::{GpuAdapter, GpuKind};
 
-/// Errors from [`find_adapter`](super::find_adapter) and related selection helpers.
+/// Errors from resolving `gpu.devices` on the host's adapters
+/// ([`resolve_gpus`](super::resolve_gpus), the encoder policy's plan).
 #[derive(Debug, Error)]
 pub enum GpuSelectError {
     /// No GPU adapters were visible at all (driver issue, headless host).
@@ -26,12 +27,6 @@ pub enum GpuSelectError {
         second: String,
         adapter: String,
     },
-}
-
-/// The index of the first adapter `gpu_device` matches
-/// ([`matching_adapters`]), or `None`.
-pub(super) fn select_index(adapters: &[GpuAdapter], gpu_device: &str) -> Option<usize> {
-    matching_adapters(adapters, gpu_device).first().copied()
 }
 
 /// The adapters as the selection errors list them, one per line.
@@ -206,6 +201,13 @@ mod tests {
     use crate::system::gpu::fixtures::*;
     use crate::system::gpu::{resolve_gpus, xplane_gpu, XplaneGpu};
 
+    /// The index of the first adapter `selector` matches
+    /// ([`matching_adapters`]), or `None`: what an entry of `gpu.devices`
+    /// takes when X-Plane's GPU is not among its matches.
+    fn select_index(adapters: &[GpuAdapter], selector: &str) -> Option<usize> {
+        matching_adapters(adapters, selector).first().copied()
+    }
+
     #[test]
     fn select_index_matches_kind_keyword() {
         let adapters = vec![
@@ -253,8 +255,8 @@ mod tests {
         // For every adapter in every realistic enumeration shape, the
         // config_value we'd write to config.ini must round-trip back to
         // the same adapter via select_index. This is the SSOT guarantee
-        // that pairs the wizard (config_value) with the encoder
-        // (find_adapter / select_index).
+        // that pairs the wizard (config_value) with what the plan
+        // selects (the first of matching_adapters).
         let scenarios = vec![
             // Typical multi-GPU laptop / workstation
             vec![

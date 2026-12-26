@@ -54,7 +54,7 @@
 //! 13-level mipmap chain significantly faster than the pure-Rust fallback, using AVX2/SSE4
 //! SIMD instructions to process multiple blocks simultaneously.
 //!
-//! Two compressor traits serve different backend models:
+//! Two backend models:
 //!
 //! [`ImageCompressor`] — single-level compression (caller manages mipmap iteration):
 //! - [`IspcCompressor`] — SIMD-optimized (default, recommended)
@@ -67,16 +67,18 @@
 //! night lighting, which names [`IspcCompressor`]. [`compress_level`] is the
 //! same into a buffer of its own.
 //!
-//! [`MipmapCompressor`] — full-pipeline compression:
-//! - [`GpuEncoderChannel`] — Worker-side mipmap streaming via GPU compute
+//! A GPU unit ([`gpu_channel`], [`compute`]), the full pipeline of a tile:
+//! its worker builds the mip chain and compresses every level of a tile sent
+//! through its [`GpuEncoderChannel`](gpu_channel::GpuEncoderChannel), which
+//! `DdsEncoder` reaches through the compute scheduler
+//! ([`DdsEncoder::with_scheduler`]).
 //!
-//! A [`MipmapCompressor`] may hand an image back ([`ChainOutcome::Returned`])
-//! instead of compressing it: the GPU channel does when its worker has
-//! failed (#420, health in [`gpu_health`]) or its demand channel is full.
-//! [`DdsEncoder`] then encodes it
-//! with its fallback [`ImageCompressor`] through the same in-place loop as
-//! an [`ImageCompressor`] backend, so the file is byte for byte that
-//! compressor's.
+//! A GPU may leave a tile to the CPU instead of encoding it
+//! ([`gpu_channel::TileEnd::Cpu`]): when its worker has failed (#420,
+//! health in [`gpu_health`]), or when the tile waited past the worker's
+//! deadline. [`DdsEncoder`] then encodes the image with its
+//! [`ImageCompressor`] through the same in-place loop, so the file is byte
+//! for byte that compressor's.
 //!
 //! # Compatibility
 //!
@@ -121,13 +123,11 @@ pub use chunk_row::{
     CHUNK_ROW_LEVELS, TILE_PIXELS,
 };
 pub use compressor::{
-    compress_level, compress_level_into, create_gpu_device, create_gpu_resources,
-    default_compressor, ChainOutcome, ImageCompressor, IspcCompressor, MipmapCompressor,
-    SoftwareCompressor,
+    compress_level, compress_level_into, create_gpu_device, default_compressor, ImageCompressor,
+    IspcCompressor, SoftwareCompressor,
 };
-pub use encoder::{AwaitedEncode, DdsEncoder};
+pub use encoder::DdsEncoder;
 pub use gpu_bc1::Bc1Kernel;
-pub use gpu_channel::create_gpu_encoder_channels;
 pub use types::{DdsError, DdsFormat, DdsHeader};
 
 // Public for the integration tests (`tests/gpu_*.rs`), which compare the GPU

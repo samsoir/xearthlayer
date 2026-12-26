@@ -74,7 +74,8 @@ impl GpuAdapter {
     }
 
     /// The `gpu.devices` or `gpu.xplane_device` entry that selects this
-    /// adapter again ([`select_index`](super::selector::select_index)).
+    /// adapter again (the first of
+    /// [`matching_adapters`](super::selector::matching_adapters)).
     ///
     /// The kind keyword (`integrated`, `discrete`) when its kind is unique
     /// in `all_adapters`: stable across driver updates and readable. Else
@@ -83,8 +84,9 @@ impl GpuAdapter {
     /// address when the driver reports one (#487). With neither, the name,
     /// which selects the first of its name; the wizard's read-back drops it.
     ///
-    /// The pairing with [`select_index`](super::selector::select_index) is enforced by
-    /// `config_value_and_select_index_round_trip`.
+    /// The pairing with
+    /// [`matching_adapters`](super::selector::matching_adapters) is enforced
+    /// by `config_value_and_select_index_round_trip`.
     pub fn config_value(&self, all_adapters: &[GpuAdapter]) -> String {
         let same_kind_count = all_adapters.iter().filter(|a| a.kind == self.kind).count();
         match self.kind {
@@ -379,7 +381,7 @@ mod tests {
 
     #[test]
     fn short_name_leaves_the_name_itself_alone() {
-        // config_value writes the full name, which select_index matches.
+        // config_value writes the full name, which matching_adapters matches.
         let adapter = named("AMD Radeon 780M (RADV PHOENIX)");
         let _ = adapter.short_name();
         assert_eq!(adapter.name, "AMD Radeon 780M (RADV PHOENIX)");
