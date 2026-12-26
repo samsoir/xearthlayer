@@ -93,14 +93,21 @@ impl TokenBucket {
     }
 
     /// How long from `now` until a token is there, at most
-    /// [`Self::MAX_WAIT`]; `None` when one is, or there is no rate.
+    /// [`Self::MAX_WAIT`]; `None` when one is, or there is no rate. Rounded
+    /// up to whole nanoseconds, at least one: rounded to the nearest, a wait
+    /// could end half a nanosecond before the token, or be zero, and the
+    /// executor would wake to find none and wait again.
     pub fn wait(&self, now: Instant) -> Option<Duration> {
         let rate = self.rate?;
         let earned = now.saturating_duration_since(self.at).as_secs_f64() * rate;
         let missing = 1.0 - (self.tokens + earned);
         (missing > EPSILON).then(|| {
-            Duration::try_from_secs_f64(missing / rate)
-                .map_or(Self::MAX_WAIT, |wait| wait.min(Self::MAX_WAIT))
+            let nanos = (missing / rate * 1e9).ceil();
+            if nanos.is_finite() && nanos < Self::MAX_WAIT.as_nanos() as f64 {
+                Duration::from_nanos((nanos as u64).max(1))
+            } else {
+                Self::MAX_WAIT
+            }
         })
     }
 
@@ -207,6 +214,21 @@ mod tests {
             TokenBucket::new(Some(1e-20), t0).due(),
             Some(t0 + TokenBucket::MAX_WAIT)
         );
+    }
+
+    /// At the instant a token is due, it is there: the wait is rounded up
+    /// to whole nanoseconds, at least one, never to the nearest, which put
+    /// `due` up to half a nanosecond early (one more turn on a real clock,
+    /// a spin on tokio's paused one).
+    #[test]
+    fn at_the_due_instant_a_token_is_there() {
+        for rate in [3.0, 7.0, 0.3, 13.7, 1.0 / 3.0, 3e8, 7e8, 1e12] {
+            let t0 = Instant::now();
+            let mut bucket = TokenBucket::new(Some(rate), t0);
+            let due = bucket.due().expect("no token at the start");
+            assert!(due > t0, "{rate}: a wait of at least a nanosecond");
+            assert!(take(&mut bucket, due), "{rate}: no token at due");
+        }
     }
 
     /// A token is taken only for what is admitted: no admission is tried

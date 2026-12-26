@@ -580,16 +580,15 @@ mod tests {
         let _ = run.await;
     }
 
-    /// A rate change read at the top of the loop admits what it allows at
-    /// once. Here the change arrives with a submission: the biased select
-    /// takes the submission (a tile job, which queues behind the others and
-    /// wakes nothing), the tail admits nothing under the old rate, and the
-    /// next turn's top reads the open rate. Nothing else happens after: no
+    /// A rate change that arrives with a submission is caught up before the
+    /// submission is decided: the biased select takes the submission, its
+    /// arm reads the open rate and admits the two waiting tiles in a pass,
+    /// then the new tile is admitted too. Nothing else happens after: no
     /// submission, completion, gate change or timer (the open bucket arms
     /// none). Catches: a consumed change leaving the lane idle with tiles
     /// waiting.
     #[tokio::test(start_paused = true)]
-    async fn a_rate_change_read_at_the_top_of_the_loop_admits_at_once() {
+    async fn a_rate_change_with_a_submission_is_caught_up_before_it() {
         let (rate_tx, rate_rx) = tokio::sync::watch::channel(Some(0.001));
         let (executor, submitter) = rated_executor(rate_rx);
         let counts = executor.job_counts.clone();
@@ -606,6 +605,147 @@ mod tests {
         settle("open: every tile admitted", || counts.admitted_tiles() == 3).await;
         assert_eq!(counts.waiting(), 0);
 
+        shutdown.cancel();
+        let _ = run.await;
+    }
+
+    /// Records the jobs started and completed, in order.
+    #[derive(Default)]
+    struct JobOrder(std::sync::Mutex<Vec<String>>);
+
+    impl TelemetrySink for JobOrder {
+        fn emit(&self, event: crate::executor::TelemetryEvent) {
+            let line = match event {
+                crate::executor::TelemetryEvent::JobStarted { job_id } => {
+                    format!("start {job_id}")
+                }
+                crate::executor::TelemetryEvent::JobCompleted { job_id, .. } => {
+                    format!("done {job_id}")
+                }
+                _ => return,
+            };
+            self.0.lock().unwrap().push(line);
+        }
+    }
+
+    /// A rate change is caught up at the top of the loop, not only when its
+    /// select arm fires: here a completion wins the turn the change arrives
+    /// in, and four more are queued behind it, so the biased select would
+    /// take completions for five turns before the rate arm. The open rate
+    /// admits the waiting tiles after the first. Catches: a rate change
+    /// starved by a stream of completions, the tail admitting under the old
+    /// rate meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_change_is_caught_up_when_a_completion_wins_the_turn() {
+        let (rate_tx, rate_rx) = tokio::sync::watch::channel(Some(0.001));
+        let order = Arc::new(JobOrder::default());
+        let (executor, submitter) = JobExecutor::with_telemetry(
+            ExecutorConfig {
+                job_concurrency_limits: crate::executor::JobConcurrencyLimits::empty()
+                    .with_group(crate::executor::TILE_GENERATION_GROUP, 16),
+                ..ExecutorConfig::default()
+            }
+            .with_admission_rate(rate_rx),
+            Arc::clone(&order) as Arc<dyn TelemetrySink>,
+        );
+        let counts = executor.job_counts.clone();
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(executor.run(shutdown.clone()));
+
+        let _tiles: Vec<_> = (0..2).map(|i| submitter.submit(TileJob(i))).collect();
+        let release = Arc::new(Notify::new());
+        let held: Vec<_> = ["held-0", "held-1", "held-2", "held-3", "held-4"]
+            .into_iter()
+            .map(|id| {
+                submitter.submit(HoldingJob {
+                    id,
+                    group: None,
+                    release: Arc::clone(&release),
+                })
+            })
+            .collect();
+        settle("five running, two tiles waiting", || {
+            (counts.running(), counts.waiting()) == (5, 2)
+        })
+        .await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+
+        // The five tasks finish and send their completions before the
+        // executor runs again; the open rate arrives with them.
+        release.notify_waiters();
+        rate_tx.send_replace(None);
+        settle("every job done", || {
+            counts.admitted_tiles() == 2
+                && held
+                    .iter()
+                    .all(|h| h.status() == crate::executor::JobStatus::Succeeded)
+        })
+        .await;
+
+        let order = order.0.lock().unwrap().clone();
+        let at = |line: &str| order.iter().position(|l| l == line).unwrap();
+        let last_done = order
+            .iter()
+            .rposition(|l| l.starts_with("done held"))
+            .unwrap();
+        assert!(
+            at("start tile-0") < last_done && at("start tile-1") < last_done,
+            "tiles admitted before the completions ran out: {order:?}"
+        );
+
+        shutdown.cancel();
+        let _ = run.await;
+    }
+
+    /// A job submitted after the gate opened, but decided before the
+    /// opening was seen, is held: the decision reads the gate as last seen,
+    /// so the opening's pass admits the held jobs in heap order first, and
+    /// the loop still wakes for the unseen opening. Catches: a newcomer
+    /// decided on a live opening no pass has run for, taking a permit ahead
+    /// of the jobs the gate held.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_decided_before_the_opening_is_seen_is_held() {
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);
+        let (mut executor, submitter) = JobExecutor::new(
+            ExecutorConfig {
+                job_concurrency_limits: crate::executor::JobConcurrencyLimits::empty()
+                    .with_group(crate::executor::TILE_GENERATION_GROUP, 1),
+                ..ExecutorConfig::default()
+            }
+            .with_admission_gate(gate_rx),
+        );
+        let release = Arc::new(Notify::new());
+        let oldest = submitter.submit(HoldingJob {
+            id: "oldest",
+            group: Some(crate::executor::TILE_GENERATION_GROUP),
+            release: Arc::clone(&release),
+        });
+        let _second = submitter.submit(TileJob(1));
+        let newcomer = submitter.submit(TileJob(2));
+        for _ in 0..2 {
+            let submitted = executor.job_receiver.recv().await.unwrap();
+            executor.handle_job_submission(submitted).await;
+        }
+
+        gate_tx.send_replace(false);
+        let submitted = executor.job_receiver.recv().await.unwrap();
+        executor.handle_job_submission(submitted).await;
+        assert_eq!(executor.waiting_for_permit.len(), 3, "the newcomer is held");
+
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(executor.run(shutdown.clone()));
+        settle("the oldest runs", || {
+            oldest.status() == crate::executor::JobStatus::Running
+        })
+        .await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_ne!(newcomer.status(), crate::executor::JobStatus::Succeeded);
+
+        release.notify_one();
         shutdown.cancel();
         let _ = run.await;
     }

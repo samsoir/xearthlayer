@@ -370,11 +370,11 @@ impl XEarthLayerRuntime {
     /// Daemon configuration for each lane, from the shared base.
     ///
     /// The prefetch lane is gated by demand, sized by the share, registers its
-    /// own tile-generation group (prefetch jobs declare it, and a job in an
-    /// unregistered group is held forever; GC jobs declare no group), and
-    /// waits for executor room so it never sheds a job the coordinator counts
-    /// as submitted, and admits tile jobs at the rate a prefetch governor
-    /// sets, demand never.
+    /// own tile-generation group (prefetch jobs declare it, and without it
+    /// they would run with no group limit, held back only by the rate; GC
+    /// jobs declare no group), and waits for executor room so it never sheds
+    /// a job the coordinator counts as submitted, and admits tile jobs at the
+    /// rate a prefetch governor sets, demand never.
     fn lane_daemon_configs(
         daemon_config: ExecutorDaemonConfig,
         sizing: &LaneSizing,

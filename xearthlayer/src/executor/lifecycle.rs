@@ -49,7 +49,17 @@ impl JobExecutor {
         };
         let limits = &self.config.job_concurrency_limits;
         let admit = || match limits.try_acquire(group) {
-            GroupPermit::Unlimited => Some(Admitted { permit: None }),
+            GroupPermit::Unlimited => {
+                // Said, because it is silent otherwise: a misspelt group
+                // runs with no limit, and a misspelt tile group skips the
+                // rate too.
+                debug!(
+                    job_id = %job.id(),
+                    group,
+                    "Job names a concurrency group that is not configured: no limit"
+                );
+                Some(Admitted { permit: None })
+            }
             GroupPermit::Acquired(permit) => Some(Admitted {
                 permit: Some(permit),
             }),
@@ -176,6 +186,16 @@ impl JobExecutor {
             .set_rate(rate, tokio::time::Instant::now());
     }
 
+    /// Whether the gate holds a new job: while it is paused, and while a
+    /// change of it has not been seen. A new job is decided on the gate as
+    /// last seen, so an opening no pass has run for yet leaves it queued,
+    /// and that pass (the next [`Self::catch_up_admission`], or the gate's
+    /// select arm and the loop tail, which the unseen change still wakes)
+    /// admits it in heap order behind the jobs the gate held.
+    fn gate_holds_new_jobs(&self) -> bool {
+        self.admission_paused() || self.admission_gate_changed()
+    }
+
     /// Whether the admission gate currently holds new jobs back.
     pub(crate) fn admission_paused(&self) -> bool {
         self.config
@@ -206,10 +226,11 @@ impl JobExecutor {
             priority,
         });
 
-        // A paused gate holds every job, grouped or not, in the waiting heap;
-        // start_waiting_jobs admits it once the gate clears. Under a rate a
+        // A paused gate, or a change of it not yet seen, holds every job,
+        // grouped or not, in the waiting heap; start_waiting_jobs admits it
+        // once the gate clears. Under a rate a
         // tile job queues there behind the tile jobs already waiting (#475).
-        if self.admission_paused() || self.queues_behind_waiting_tiles(&submitted) {
+        if self.gate_holds_new_jobs() || self.queues_behind_waiting_tiles(&submitted) {
             self.hold(submitted);
             return;
         }
