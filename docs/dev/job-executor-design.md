@@ -1347,13 +1347,13 @@ The task encodes through the executor's encode port, `TextureEncoderAsync`
 `executor/adapters/dds_encoder.rs` (#446). Nothing sits between the task and the
 encoder: the `texture/` module and its adapter were deleted in #446. See
 `dds-implementation.md`, "Encoder layers". The build task calls `encode_tile`
-(#449). Every encoder the service builds has the compute scheduler (#475), which
+(#449). Every encoder the service builds has the compute units (#475), whose scheduler
 decides the tile's unit first (`Scheduler::decide`): the CPU route builds the
 tile a chunk row at a time (`chunk-row-build-design.md`); on the GPU route a
 prefetch tile first waits its turn to be assembled (at most four per GPU, #532),
 then the image is assembled a chunk row at a time with the lent helpers
-(`CanvasAssembly`), and `DdsEncoder::encode_on_gpu` writes level 0 into an
-upload slot of that GPU under the task's CPU permit (#486) and awaits the GPU,
+(`CanvasAssembly`), and `DdsEncoder::encode_on_gpu`, given the ticket's
+channel (`ComputeUnits::channel`), writes level 0 into an upload slot of that GPU under the task's CPU permit (#486) and awaits the GPU,
 so the wait parks no thread; a prefetch tile whose slot went to a demand tile
 claims one again within the same call. An image the GPU hands back, one whose
 slot is refused or cannot be written, or one the CPU is by then expected to

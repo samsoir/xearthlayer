@@ -77,8 +77,34 @@ software rasteriser. With `gpu`, when `gpu.devices` selects no GPU but
 X-Plane's (a 0.5.1 `gpu_device = discrete` on a PC whose one discrete GPU is
 assumed to be X-Plane's), the plan falls back on X-Plane's GPU with #203's
 warning, so a 0.5.1 file keeps encoding on the GPU it chose; `auto` never
-does. A started unit's index is its place among the units started, so a GPU
-`auto` left out leaves no gap.
+does. A started unit carries no number: its place in the registry's list of
+units started is its number, so a GPU `auto` left out leaves no gap.
+
+As implemented, the units are held in three parts, and the dependency between
+them points one way:
+
+- `dds::units::ComputeUnits`, the registry: the GPU units started, in
+  `gpu.devices` order; the `Scheduler` it makes over their health and load,
+  so GPU `n` of the scheduler is unit `n` of the registry by construction;
+  and each GPU's name on the Processors pane. A tile routed to a GPU reaches
+  its channel through `ComputeUnits::channel`, and a prefetch tile waits its
+  turn to be assembled through `ComputeUnits::wait_to_assemble`.
+  `ComputeUnits::cpu_only` is the session of `ispc` and `software`. Every
+  `DdsEncoder` the service builds is given the registry and its lane
+  (`DdsEncoder::with_scheduler`).
+- A GPU unit (`GpuUnit`, in `dds::gpu_channel` beside `start_gpu_unit`): its
+  adapter, its two channels (`GpuEncoderChannels`) and its load
+  (`GpuUnitLoad`); its health is the one its channels share with its worker.
+- `dds::compute`, the scheduler: of each GPU it holds a `ScheduledGpu`, its
+  health and its load, and nothing else. It names none of the channels'
+  types (no channel, request, upload slot, worker or adapter); its only
+  imports from the rest of `dds` are the tile's lane (`GpuLane`, in
+  `dds::lane`, below every module that names it) and a GPU's health
+  (`dds::gpu_health::SharedGpuHealth`). The unit's side (`gpu_channel`,
+  `gpu_upload`, `units`) names compute's load and routing types, and what
+  joins the two is stated there: the registry, the way from a ticket to its
+  channel, and the routing record of a tile by how its channel ended it
+  (`TileEnd::outcome`).
 
 ## Measurement
 
@@ -175,8 +201,8 @@ state.
   cancelled before any encode (while it waits its turn to be assembled or
   for a slot, or queued and never taken) records nothing. The Processors
   pane's counters read these records; the `GPU encode sample` line counts
-  the same ends on the channel (`Outcome::of` is the one statement of how
-  the two correspond).
+  the same ends on the channel (`TileEnd::outcome`, on the channel's side,
+  is the one statement of how the two correspond).
 
 This replaces #502's one-slot demand channel in `auto` (#464's part 2).
 
@@ -262,7 +288,7 @@ lane's counters (see [GPU Encoding](gpu-encoding-design.md)).
 **Prefetch tiles assembled ahead (#532, decided 2026-12-25).** A prefetch
 tile waits for demand however long, and an assembled tile holds a 64 MiB
 canvas while it waits. So a prefetch tile routed to a GPU waits its turn
-before it is assembled (`GpuTicket::wait_to_assemble`): at most
+before it is assembled (`ComputeUnits::wait_to_assemble`): at most
 `PREFETCH_ASSEMBLY_AHEAD` (4) prefetch tiles per GPU are being assembled or
 hold a canvas the worker has not begun; the others hold their JPEG chunks
 only. The place is kept in the tile's reservation, so it goes back when the
@@ -460,7 +486,9 @@ session keeps its line, in red, with the reason.
 - The Status pane keeps one summary line: `Encoding  auto: CPU + 2 GPUs` (or
   `ispc`, `gpu: Radeon 890M`, ...), with #203's warning for a shared GPU.
 - The data reaches the dashboard as a `ComputeSnapshot` through
-  `ServiceOrchestrator`, read every tick. The `GPU encode sample` log line
+  `ServiceOrchestrator`, read every tick. As implemented, the registry makes
+  it (`ComputeUnits::snapshot`, which calls `ComputeSnapshot::of` with the
+  scheduler and the names it holds), so a tick never formats a name. The `GPU encode sample` log line
   gains `device`.
 
 As implemented: the CPU's `wait` is always 0, as a CPU tile is built under
@@ -547,7 +575,9 @@ Processors pane against every real adapter of the machine, in at most
 `PANE_NAME_CHARS` (16) characters: the bus and device (`RTX 4090 01:00`), the
 function only when it is not 0 or is needed, `#1`, `#2` without an address,
 and the model cut so the suffix survives (`RTX 4070… 01:00`). The names are
-made once, when the scheduler is built with its adapters, and the Status pane's
+made once, by the registry of compute units when it is built
+(`ComputeUnits::new`, or `with_adapters` with every real adapter of the
+machine, which the service passes), and the Status pane's
 Encoding line reads them from the Compute snapshot (`EncoderStatus::of`, for
 example `gpu: Radeon iGPU + RTX 5090`). `xearthlayer config gpu`
 (`xearthlayer-cli/src/commands/config_gpu.rs`) shares the wizard's question
@@ -723,6 +753,10 @@ sample` carries `governor` (`none`, `waiting`, `open`, `limiting` or
   `GpuEncoderChannel::send_tile` through the real worker loop with fake
   processors; the prefetch assembly bound; the hardware suites start a GPU
   unit as the service does.
+- The hardware suites are ignored tests (`cargo test -- --ignored`). Each
+  skips only when it finds no adapter to run on, and fails when the adapter
+  it found cannot be opened or its unit does not start (a failed start trial,
+  a unit not ready in time), so a suite never passes with nothing run.
 - Flights before the PR: a scene load at EDDK and a cruise, on an iGPU (RADV,
   Mesa 26.2.4) and an RTX 5090, each with `ispc`, `gpu` and `auto`: FUSE
   p50 and p95, XEarthLayer's CPU, X-Plane's frame time, and the share of tiles

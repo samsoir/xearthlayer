@@ -144,7 +144,7 @@ pub struct DdsEncoder {
     format: DdsFormat,
     mipmap_count: Option<usize>,
     cpu: Arc<dyn ImageCompressor>,                // always set; encodes what a GPU does not take
-    scheduled: Option<(Arc<Scheduler>, GpuLane)>, // the compute scheduler and this encoder's lane
+    scheduled: Option<(Arc<ComputeUnits>, GpuLane)>, // the session's compute units and this encoder's lane
 }
 ```
 
@@ -152,11 +152,12 @@ pub struct DdsEncoder {
   fused `MipmapStream` loop (borrow each level, compress it into its slice of
   the file, build the next over it)
 - `chunk_row_build`: the CPU route, a chunk row at a time
-- `encode_on_gpu`: the check at the send, then `send_tile` on the channel the
-  scheduler's ticket names; it gives the tile its level count and its exactly
-  sized file, and checks the file the GPU returns
+- `encode_on_gpu(channel, ticket, ...)`: the check at the send, then
+  `send_tile` on the channel the caller passes, the one the registry gives
+  for the ticket (`ComputeUnits::channel`); it gives the tile its level count
+  and its exactly sized file, and checks the file the GPU returns
 
-`DdsEncoder` is also the executor's encode port: `TextureEncoderAsync` is implemented on it in `executor/adapters/dds_encoder.rs` (#446). With a scheduler, `encode_tile` asks it where the tile goes: the CPU route is the chunk-row build, and the GPU route assembles the canvas with the lent helpers and calls `encode_on_gpu`, encoding a `TileEnd::Cpu` with `encode` on the task's blocking executor. See [Encoder layers](dds-implementation.md#encoder-layers).
+`DdsEncoder` is also the executor's encode port: `TextureEncoderAsync` is implemented on it in `executor/adapters/dds_encoder.rs` (#446). With a scheduler, `encode_tile` asks it where the tile goes: the CPU route is the chunk-row build, and the GPU route (a prefetch tile first waiting its turn, `ComputeUnits::wait_to_assemble`) assembles the canvas with the lent helpers and calls `encode_on_gpu` with the ticket's channel, encoding a `TileEnd::Cpu` with `encode` on the task's blocking executor. See [Encoder layers](dds-implementation.md#encoder-layers).
 
 ### Channel-Based GPU Worker
 
@@ -236,8 +237,9 @@ struct GpuEncodeRequest {
 }
 ```
 
-**The loop and the tile work are apart (#419).** `spawn_tile_worker` runs the
-loop (receive, shutdown, `catch_unwind`, drain, reply, timing) around any
+**The loop and the tile work are apart (#419).** The worker loop
+(`try_spawn_unit_worker`, private to the module; tests start it through
+`spawn_tile_worker_with_clock`) runs the loop (receive, shutdown, `catch_unwind`, drain, reply, timing) around any
 `TileProcessor`, whose one method encodes one tile and fills the tile's
 stage times. `WgpuTileProcessor` (device, queue, the mip and BC1 pipelines) is the
 production processor; the service starts the loop with it for each GPU unit
@@ -317,8 +319,8 @@ tile.
 `with_upload_slots`: `UploadSlots` (`dds/gpu_upload.rs`) has a slot per
 resource set, its persistently mapped upload buffer. After the start trial
 the worker makes both sets and publishes them, mapped (`publish_slots`).
-A caller whose tile is routed to the GPU claims a slot (`claim_slot`,
-inside `send_tile`: demand first), writes level 0 into it on its own blocking
+A caller whose tile is routed to the GPU claims a slot (inside `send_tile`,
+for the channel's own lane: demand first), writes level 0 into it on its own blocking
 thread under its CPU permit (`SlotClaim::write`), seals it
 (`SlotClaim::seal`) and sends the request with the claim. A prefetch caller
 claims only while no slot is held for a prefetch tile not begun, the unit
@@ -537,7 +539,7 @@ The image a tile is assembled into is moved, never cloned: `TileForGpu` owns it,
 
 ## Performance
 
-The measurements below are dated records. Each was made on the GPU path of its date, which the service no longer runs: before #424 the worker built the mip chain on the CPU, before #486 it wrote level 0 itself, and until 2026-12-25 the suites drove a whole-tile path (`MipmapCompressor`, `create_gpu_encoder_channels`) that has since been deleted. The hardware suites now start a GPU unit as the service does (upload slots, the scheduler), so figures they give from now on are not comparable with these.
+The measurements below are dated records. Each was made on the GPU path of its date, which the service no longer runs: before #424 the worker built the mip chain on the CPU, before #486 it wrote level 0 itself, and until 2026-12-25 the suites drove a whole-tile path (`MipmapCompressor`, `create_gpu_encoder_channels`) that has since been deleted. The hardware suites now start a GPU unit as the service does (upload slots, the scheduler), so figures they give from now on are not comparable with these. They are ignored tests (`cargo test --release -- --ignored`): each skips only when it finds no adapter to run on, and fails when the adapter it found cannot be opened or its unit does not start (a failed start trial, a unit not ready in time), so a suite never passes with nothing run.
 
 Measured on 2026-11-24 with `tests/gpu_pipeline_stress.rs` (#419), on a quiet Framework 16 laptop (Ryzen AI 9 HX 370, 24 threads, on AC power) with an integrated Radeon 890M and the laptop RTX 5070. **These are reference figures from one laptop, not representative of most systems**: a desktop GPU, CPU or driver can rank the stages and the two paths differently. Use them to compare stages and changes on the same machine, and rerun the stress test on the hardware in question. The tile is a textured 4096×4096 image with its full 13-level chain, encoded to BC1 in a release build. "Lone" is 10 tiles, one at a time, after a warm-up. "Burst" is 15 tiles submitted at once, then 1 s idle, for 40 s. Times are p50 per tile in ms.
 
@@ -676,28 +678,30 @@ dashboard's Processors pane and in the log (the `gpu-selection` startup line and
 
 ## Service Wiring
 
-`service/builder.rs::create_encoder()` parses `config.texture().compressor()` and returns `EncoderComponents { encoder, prefetch_encoder, backend, gpu_workers, scheduler }` (#447, #475). Every compressor builds one encoder per lane (`lane_encoders`) on one `Scheduler`:
+`service/builder.rs::create_encoder()` parses `config.texture().compressor()` and returns `EncoderComponents { encoder, prefetch_encoder, backend, gpu_workers, units }` (#447, #475). Every compressor builds one encoder per lane (`lane_encoders`) on one registry of compute units (`ComputeUnits`, which holds the GPU units, the `Scheduler` made over their health and load, and the units' names on the dashboard):
 
-- `"software"` and `"ispc"` -> `Scheduler::cpu_only()` with `SoftwareCompressor` or `IspcCompressor` (default), `EncoderBackend::Software` or `EncoderBackend::Ispc`, no GPU worker
-- `"gpu"` and `"auto"` -> one unit per GPU of the plan the `gpu-selection` preflight check made on the adapters `gpu-detect` found (`ServiceConfig::gpus`, a `SessionGpus` holding the inventory and the plan together; the check logs the line naming X-Plane's GPU and XEarthLayer's, and the service never enumerates or selects). Each is opened with `create_gpu_device` on its `GpuInventory::handle`, given a `WgpuTileProcessor` `with_upload_slots`, and started by `start_gpu_unit` with its own health, channels (one request per slot), start trial and `GPU encode sample` logger per lane. A GPU that cannot be started stops `gpu` (the units already started are stopped and joined first) and is left out, warned, by `auto`. The scheduler routes `RouteMode::Forced` for `gpu` and `Auto` for `auto`; with `auto` and a GPU, a thread of its own (`xel-cpu-trial`) seeds the CPU's `C`. The CPU compressor is `IspcCompressor`, so a tile a GPU hands back is ISPC's bytes. `EncoderBackend::Scheduled { mode, gpus, note }` holds one `GpuUnitInfo { adapter, warning, health }` per GPU started and, when `auto` encodes on the CPU alone, why; `gpu_workers` holds one `GpuWorker` (the adapter and its `GpuWorkerHandle`) per GPU started, which the service stops at shutdown (`GpuWorker::stop`, waiting at most `GPU_WORKER_STOP`, 5 s)
+- `"software"` and `"ispc"` -> `ComputeUnits::cpu_only()` with `SoftwareCompressor` or `IspcCompressor` (default), `EncoderBackend::Software` or `EncoderBackend::Ispc`, no GPU worker
+- `"gpu"` and `"auto"` -> one unit per GPU of the plan the `gpu-selection` preflight check made on the adapters `gpu-detect` found (`ServiceConfig::gpus`, a `SessionGpus` holding the inventory and the plan together; the check logs the line naming X-Plane's GPU and XEarthLayer's, and the service never enumerates or selects). Each is opened with `create_gpu_device` on its `GpuInventory::handle`, given a `WgpuTileProcessor` `with_upload_slots`, and started by `start_gpu_unit` with its own health, channels (one request per slot), start trial and `GPU encode sample` logger per lane. A GPU that cannot be started stops `gpu` (the units already started are stopped and joined first) and is left out, warned, by `auto`. The units started go to `ComputeUnits::with_adapters` in `gpu.devices` order, with the detected adapters for their names. The scheduler routes `RouteMode::Forced` for `gpu` and `Auto` for `auto`; with `auto` and a GPU, a thread of its own (`xel-cpu-trial`) seeds the CPU's `C`. The CPU compressor is `IspcCompressor`, so a tile a GPU hands back is ISPC's bytes. `EncoderBackend::Scheduled { mode, gpus, note }` holds one `GpuUnitInfo { adapter, warning, health }` per GPU started and, when `auto` encodes on the CPU alone, why; `gpu_workers` holds one `GpuWorker` (the adapter and its `GpuWorkerHandle`) per GPU started, which the service stops at shutdown (`GpuWorker::stop`, waiting at most `GPU_WORKER_STOP`, 5 s)
 
-The dashboard's Status pane reads the `EncoderBackend` through `ServiceOrchestrator::encoder_backend()`, each GPU's health inside it every tick, and the Processors pane reads `ServiceOrchestrator::compute_snapshot()` (a `ComputeSnapshot`). The Processors pane's GPU names (`pane_names`) are made once, when the scheduler is built with its adapters, against every real adapter of the machine, and the Status pane's Encoding line reads the same names from the snapshot. No task, executor or job code knows the backend: the build task encodes through the encode port on `DdsEncoder`.
+The dashboard's Status pane reads the `EncoderBackend` through `ServiceOrchestrator::encoder_backend()`, each GPU's health inside it every tick, and the Processors pane reads `ServiceOrchestrator::compute_snapshot()` (a `ComputeSnapshot`, made by `ComputeUnits::snapshot`). The Processors pane's GPU names (`system::pane_names`) are made once, by `ComputeUnits` when it is built, against every real adapter of the machine, and the Status pane's Encoding line reads the same names from the snapshot. No task, executor or job code knows the backend: the build task encodes through the encode port on `DdsEncoder`.
 
 ## Key Files
 
 | File | Purpose |
 |------|---------|
 | `dds/compressor.rs` | `ImageCompressor`, `SoftwareCompressor`, `IspcCompressor`, `create_gpu_device` |
-| `dds/compute/` | Compute scheduling (#475): `Scheduler`, routing (`route`, `still_sooner`), unit load (`GpuUnitLoad`, `CpuUnitLoad`), reservations, the prefetch assembly bound, `ComputeSnapshot` |
+| `dds/compute/` | Compute scheduling (#475): `Scheduler`, what it holds of each GPU (`ScheduledGpu`: health and load), routing (`route`, `still_sooner`), unit load (`GpuUnitLoad`, `CpuUnitLoad`), reservations, the prefetch assembly bound, `ComputeSnapshot`. It names no channel type: the unit's side names compute's |
+| `dds/units.rs` | `ComputeUnits`, the registry of the session's units (#475): the GPU units in `gpu.devices` order, the scheduler made over them, their pane names, a ticket's channel, the prefetch wait to assemble, the snapshot |
+| `dds/lane.rs` | `GpuLane` (demand, prefetch), below every module that names it |
 | `dds/calibration.rs` | The compute library (#477): the synthetic trial tile, the start trial's figures (`TrialReport`), the CPU trial |
 | `dds/gpu_upload.rs` | Upload slots (#486): `UploadSlots`, `SlotClaim`, the slot table's rules |
-| `dds/gpu_channel.rs` | `GpuEncoderChannel` and `send_tile`, the worker loop (`spawn_tile_worker`, `start_gpu_unit`), `TileProcessor`, `PipelinedProcessor` and `WgpuTileProcessor`, `GpuTileTiming`, the start trial |
+| `dds/gpu_channel.rs` | `GpuEncoderChannel` and `send_tile`, `TileEnd` (and its routing `outcome`), a GPU unit (`GpuUnit`, `UnitSpec`, `start_gpu_unit`), the worker loop, `TileProcessor`, `PipelinedProcessor` and `WgpuTileProcessor`, `GpuTileTiming`, the start trial |
 | `dds/gpu_health.rs` | `SharedGpuHealth`, `HangRule` (#420) |
 | `dds/gpu_bc1.rs`, `dds/gpu_bc1.wgsl` | The worker's BC1 kernel (#484): pipeline, a bind group per level, one pass per tile |
 | `dds/gpu_stats.rs` | `GpuEncodeStats`: stage windows, failures, queue depth, the `GPU encode sample` line |
 | `tests/gpu_pipeline_stress.rs` | Ignored GPU benchmark: lone tiles and bursts on the production chain, with the ISPC reference |
 | `dds/mipmap.rs` | `MipmapStream` (lends levels, built in place) |
-| `dds/encoder.rs` | `DdsEncoder`: the `cpu` compressor, the scheduler and lane, `encode_on_gpu` (#445, #475) |
+| `dds/encoder.rs` | `DdsEncoder`: the `cpu` compressor, the compute units and lane, `encode_on_gpu` (#445, #475) |
 | `dds/chunk_row.rs` | The chunk-row build (the CPU route) and `CanvasAssembly` (the GPU route's canvas) |
 | `executor/adapters/dds_encoder.rs` | The executor's encode port, `TextureEncoderAsync`, on `DdsEncoder` (#446) |
 | `service/builder.rs` | `create_encoder`: `EncoderComponents`, `EncoderBackend`, `GpuWorker` (#447, #475) |

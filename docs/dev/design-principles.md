@@ -648,7 +648,7 @@ src/
 ```
 service/builder.rs
   ↓ (creates concrete implementations)
-DdsEncoder { cpu: Arc<dyn ImageCompressor>, scheduler }
+DdsEncoder { cpu: Arc<dyn ImageCompressor>, scheduled: (ComputeUnits, lane) }
   ↓ (injected into the executor through its port)
 BuildAndCacheDdsTask<E: TextureEncoderAsync, ...>
   ↓ (depends on traits)

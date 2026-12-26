@@ -28,12 +28,14 @@ A tile goes from the build task to a kernel through three layers (#445, #446):
 2. **`DdsEncoder`** (`dds/encoder.rs`) holds the format, the level count, its
    CPU compressor, `cpu: Arc<dyn ImageCompressor>`, always set (ISPC by default,
    `SoftwareCompressor` with `texture.compressor = software`, ISPC named by the
-   service with `gpu` and `auto`, #420), and in the service the compute
-   scheduler and its lane (`with_scheduler`, `scheduled()`). It sizes and
+   service with `gpu` and `auto`, #420), and in the service the session's
+   compute units (`ComputeUnits`, the registry holding the GPU units and the
+   scheduler made over them) and its lane (`with_scheduler`, `scheduled()`). It sizes and
    allocates the file and writes the header. `encode` compresses each level
    into its slice with `cpu` on the calling thread; `chunk_row_build` makes the
    chunk-row build; `encode_on_gpu` makes the check at the send and hands the
-   image and the file to the GPU's channel (`GpuEncoderChannel::send_tile`),
+   image and the file to the channel it is given, the ticket's
+   (`ComputeUnits::channel`; `GpuEncoderChannel::send_tile`),
    then checks the file the GPU returns. `format()` and `expected_size` (FUSE
    `st_size`) answer what it was built with.
 3. **The kernels.** An `ImageCompressor` compresses one level (`IspcCompressor`,
@@ -42,13 +44,13 @@ A tile goes from the build task to a kernel through three layers (#445, #446):
 
 The service builds the encoders in `service/builder.rs` `create_encoder`. Its
 `EncoderComponents` holds the demand lane's encoder and the prefetch lane's (one
-each, on one compute scheduler, #421, #475), the `EncoderBackend` built
+each, on one registry of compute units, #421, #475), the `EncoderBackend` built
 (`Software`, `Ispc` or `Scheduled { mode, gpus, note }`, which the dashboard's
 Status pane reads through `ServiceOrchestrator::encoder_backend()`, #447), the GPU
 workers (`gpu_workers`, one `GpuWorker` per GPU unit, its adapter and its
-handle), which the service stops at shutdown, and the scheduler.
+handle), which the service stops at shutdown, and the registry (`units`).
 
-A `DdsEncoder` built by the service carries the compute scheduler and its lane
+A `DdsEncoder` built by the service carries the compute units and its lane
 (`with_scheduler`, #475). Its encode port decides each tile's unit before the
 tile is assembled (`Scheduler::decide`): the CPU route is the chunk-row build
 below, and the GPU route the assembled image (`CanvasAssembly`, a chunk row at
@@ -125,16 +127,20 @@ xearthlayer/src/dds/
 │                         compress_level / compress_level_into (pad one level to whole
 │                         blocks, compress it into a new buffer or a given slice),
 │                         default_compressor, create_gpu_device
-├── encoder.rs          - DdsEncoder: the CPU compressor, the scheduler and lane,
+├── encoder.rs          - DdsEncoder: the CPU compressor, the compute units and lane,
 │                         encode, chunk_row_build, encode_on_gpu, expected_size
 ├── chunk_row.rs        - The chunk-row build (ChunkRowBuild, ChunkRowHelper), CanvasAssembly
 │                         (the GPU route's canvas), assemble_canvas (the reference)
 ├── mipmap.rs           - MipmapGenerator (box filter in linear light), MipmapStream
-├── compute/            - Compute scheduling (#475): Scheduler, routing, running estimates,
-│                         unit load and reservations, ComputeSnapshot
+├── compute/            - Compute scheduling (#475): Scheduler and ScheduledGpu, routing,
+│                         running estimates, unit load and reservations, ComputeSnapshot;
+│                         names no channel type
+├── units.rs            - ComputeUnits, the registry: the GPU units, the scheduler made
+│                         over them, their pane names, a ticket's channel, the snapshot
+├── lane.rs             - GpuLane (demand, prefetch), below every module that names it
 ├── calibration.rs      - The compute library (#477): the synthetic trial tile, TrialReport
-├── gpu_channel.rs      - GpuEncoderChannel and send_tile, the GPU worker loop, start_gpu_unit,
-│                         WgpuTileProcessor, the start trial
+├── gpu_channel.rs      - GpuEncoderChannel and send_tile, TileEnd, GpuUnit and start_gpu_unit,
+│                         the GPU worker loop, WgpuTileProcessor, the start trial
 ├── gpu_upload.rs       - Upload slots (#486): UploadSlots, SlotClaim
 ├── gpu_mips.rs/.wgsl   - The GPU mip pass
 ├── gpu_bc1.rs/.wgsl    - The GPU BC1 kernels (Bc1Kernel)

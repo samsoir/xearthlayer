@@ -222,7 +222,7 @@ per lane. The coordinator, the region state machine and the demand lane stay on
 the primary in every mode.
 
 **What the lanes share.** Besides the three caches, each lane's job factory holds
-its own texture encoder on one compute scheduler (#475), which is only shared
+its own texture encoder on one registry of compute units and its scheduler (#475), which is only shared
 state: on the CPU each lane encodes on its own CPU pool. With
 `texture.compressor = gpu` or `auto` the lanes share each GPU unit's worker
 (`dds/gpu_channel.rs`) and its two upload slots, but not a queue (#421): each
