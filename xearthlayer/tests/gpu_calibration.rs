@@ -372,22 +372,23 @@ fn calibrate_the_encode_pipelines() {
 
     for selector in gpu_selectors() {
         // The adapter by a session's rules, opened and started as the
-        // service does: its start trial keeps the faster kernel.
+        // service does: its start trial keeps the faster kernel. Only a
+        // selector that names no adapter of this host is skipped: an
+        // adapter that cannot be opened, a failed start trial and a unit
+        // not ready in time fail the run.
         let health = SharedGpuHealth::new();
-        let started = SuiteGpu::select(&selector).and_then(|gpu| {
-            let (device, queue) = gpu.open(&health)?;
-            let info = device.adapter_info();
-            let (units, worker) =
-                start_unit(&gpu, device, queue, health.clone(), TILE_PIXELS, None)?;
-            Ok((info, units, worker))
-        });
-        let (info, units, mut worker) = match started {
-            Ok(started) => started,
+        let gpu = match SuiteGpu::select(&selector) {
+            Ok(gpu) => gpu,
             Err(e) => {
                 eprintln!("\nSkipping `{selector}`: {e}");
                 continue;
             }
         };
+        let (device, queue) = gpu.open(&health).expect("the GPU opens");
+        let info = device.adapter_info();
+        let (units, mut worker) =
+            start_unit(&gpu, device, queue, health.clone(), TILE_PIXELS, None)
+                .expect("the GPU unit starts");
         eprintln!("\n== GPU `{selector}`: {} ==", adapter_label(&info));
         let unit = &units.gpus()[0];
         let prefetch_channel = unit.channel(GpuLane::Prefetch);

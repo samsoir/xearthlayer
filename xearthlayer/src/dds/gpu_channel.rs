@@ -5574,7 +5574,6 @@ mod tests {
         }
     }
 
-    /// The compressed chain of an outcome; panics on a handed-back image.
     /// One tile through `channel`'s one operation
     /// ([`GpuEncoderChannel::send_tile`]), read as these tests read a
     /// request's outcome. The write of level 0, when the channel has upload
@@ -5632,6 +5631,7 @@ mod tests {
         ))
     }
 
+    /// The compressed chain of an outcome; panics on a handed-back image.
     fn compressed(outcome: Result<TileEnd, DdsError>) -> Result<Vec<u8>, DdsError> {
         outcome.map(|outcome| match outcome {
             TileEnd::Encoded(data) => data,
@@ -10019,13 +10019,16 @@ mod tests {
     /// adapter, started as the service starts one
     /// (`tests/support/gpu_unit.rs`): the production processor with its
     /// upload slots, the worker, a channel per lane, the start trial.
+    ///
+    /// `None` only when the host has no adapter for the tests
+    /// ([`test_gpu`]): the test skips. An adapter that cannot be opened, a
+    /// start trial that fails and a unit not ready in time panic: a test
+    /// built on the unit must not pass without it.
     fn gpu_unit(tile: u32) -> Option<(Arc<crate::dds::units::ComputeUnits>, GpuWorkerHandle)> {
         let gpu = test_gpu()?;
         let health = SharedGpuHealth::new();
-        gpu.open(&health)
-            .and_then(|(device, queue)| start_unit(&gpu, device, queue, health, tile, None))
-            .map_err(|e| eprintln!("Skipping: no usable GPU ({e})"))
-            .ok()
+        let (device, queue) = gpu.open(&health).expect("the GPU opens");
+        Some(start_unit(&gpu, device, queue, health, tile, None).expect("the GPU unit starts"))
     }
 
     /// One empty `size` x `size` tile of one level through the demand

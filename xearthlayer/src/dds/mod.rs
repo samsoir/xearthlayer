@@ -95,15 +95,17 @@
 
 pub(crate) mod bc1;
 pub mod calibration;
-// The ignored GPU tests' way to a real GPU: the support the hardware suites
-// under `tests/` use, compiled here from the same source, so the crate's
-// tests and the suites select an adapter and start a unit in one way.
 pub(crate) mod chunk_row;
 mod compressor;
 pub mod compute;
 mod conversion;
 mod encoder;
 #[cfg(test)]
+// The ignored GPU tests' way to a real GPU: the support the hardware suites
+// under `tests/` use to select an adapter, compiled here from the same
+// source, so the crate's tests and the suites select it in one way. (Kept
+// inside the attributes: rustfmt sorts the modules and would leave a
+// comment above them behind.)
 #[path = "../../tests/support/gpu_adapter.rs"]
 pub(crate) mod gpu_adapter;
 mod gpu_bc1;
@@ -113,6 +115,10 @@ mod gpu_mips;
 pub mod gpu_stats;
 pub mod gpu_timestamps;
 #[cfg(test)]
+// The ignored GPU tests' way to a real GPU unit: the support the hardware
+// suites under `tests/` use to start one, compiled here from the same
+// source (`gpu_adapter` is its sibling), so the crate's tests and the
+// suites start a unit in one way.
 #[path = "../../tests/support/gpu_unit.rs"]
 pub(crate) mod gpu_unit;
 pub mod gpu_upload;

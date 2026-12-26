@@ -217,19 +217,21 @@ mod gpu_stress {
         let levels = levels(image_size);
         let device = gpu_device();
 
-        // The start trial keeps the faster kernel, as in a session.
+        // The start trial keeps the faster kernel, as in a session. Only a
+        // host with no adapter for the suite skips: an adapter that cannot
+        // be opened, a failed start trial and a unit not ready in time fail
+        // the test.
         let health = SharedGpuHealth::new();
-        let started = SuiteGpu::select(&device).and_then(|gpu| {
-            let (device, queue) = gpu.open(&health)?;
-            start_unit(&gpu, device, queue, health.clone(), image_size, None)
-        });
-        let (units, mut worker) = match started {
-            Ok(started) => started,
+        let gpu = match SuiteGpu::select(&device) {
+            Ok(gpu) => gpu,
             Err(e) => {
                 eprintln!("Skipping stress test: {e}");
                 return;
             }
         };
+        let (device, queue) = gpu.open(&health).expect("the GPU opens");
+        let (units, mut worker) = start_unit(&gpu, device, queue, health.clone(), image_size, None)
+            .expect("the GPU unit starts");
         let unit = &units.gpus()[0];
 
         // Each burst goes on the prefetch lane, whose tiles wait for an
@@ -553,27 +555,27 @@ mod gpu_stress {
         let levels = levels(image_size);
         let health = SharedGpuHealth::new();
         // The default kernel, named: no start trial, so the burst is the
-        // unit's first work.
-        let started = SuiteGpu::select(&gpu_device()).and_then(|gpu| {
-            let (device, queue) = gpu.open(&health)?;
-            let killer = device.clone();
-            let (units, worker) = start_unit(
-                &gpu,
-                device,
-                queue,
-                health.clone(),
-                image_size,
-                Some(Bc1Kernel::default()),
-            )?;
-            Ok((killer, units, worker))
-        });
-        let (killer, units, mut worker) = match started {
-            Ok(started) => started,
+        // unit's first work. Only a host with no adapter for the suite
+        // skips: an adapter that cannot be opened and a unit that does not
+        // start fail the test.
+        let gpu = match SuiteGpu::select(&gpu_device()) {
+            Ok(gpu) => gpu,
             Err(e) => {
                 eprintln!("Skipping: no usable GPU ({e})");
                 return;
             }
         };
+        let (device, queue) = gpu.open(&health).expect("the GPU opens");
+        let killer = device.clone();
+        let (units, mut worker) = start_unit(
+            &gpu,
+            device,
+            queue,
+            health.clone(),
+            image_size,
+            Some(Bc1Kernel::default()),
+        )
+        .expect("the GPU unit starts");
         let channel = units.gpus()[0].channel(GpuLane::Demand);
         let encoder = Arc::new(
             DdsEncoder::new(DdsFormat::BC1)

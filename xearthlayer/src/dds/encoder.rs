@@ -446,6 +446,107 @@ mod tests {
     use crate::dds::mipmap::MipmapGenerator;
     use crate::dds::{compress_level, IspcCompressor, SoftwareCompressor};
 
+    /// The calling thread as a GPU channel's port for its caller's CPU
+    /// work. The channels of these tests have no upload slots, so nothing
+    /// is run through it.
+    struct OnThisThread;
+
+    impl BlockingWork for OnThisThread {
+        type Error = std::convert::Infallible;
+
+        fn run<R>(
+            &self,
+            work: impl FnOnce() -> R + Send + 'static,
+        ) -> futures::future::BoxFuture<'static, Result<R, Self::Error>>
+        where
+            R: Send + 'static,
+        {
+            Box::pin(std::future::ready(Ok(work())))
+        }
+    }
+
+    /// The file a GPU's channel returns is the one the encoder gave it,
+    /// filled: a file of any other length is an error naming both lengths,
+    /// never a tile (#423), and the file at its length is the tile.
+    ///
+    /// No GPU: the worker is the test, which takes the request off the
+    /// unit's demand channel and answers it. A processor cannot make the
+    /// file short (it is lent the payload as a slice of the worker's
+    /// buffer), so the guard is against the worker's answer itself.
+    /// Catches: the guard gone, or comparing against anything but the
+    /// length of the file the encoder allocated.
+    #[tokio::test]
+    async fn a_gpu_file_of_another_length_is_an_error_and_never_a_tile() {
+        use crate::dds::compute::{Decision, GpuUnitLoad, RouteMode};
+        use crate::dds::gpu_channel::{gpu_lanes, GpuEncodeReply, GpuTileTiming, GpuUnit};
+        use crate::dds::gpu_health::SharedGpuHealth;
+
+        let (channels, mut queues) =
+            gpu_lanes(4, 4, SharedGpuHealth::new(), CancellationToken::new());
+        let unit = GpuUnit {
+            adapter: crate::system::GpuAdapter {
+                name: "Test GPU".to_string(),
+                kind: crate::system::GpuKind::Integrated,
+                backend: "vulkan".to_string(),
+                pci_bus: String::new(),
+            },
+            channels,
+            load: Arc::new(GpuUnitLoad::new()),
+        };
+        let units = Arc::new(ComputeUnits::new(RouteMode::Forced, vec![unit]));
+        let encoder = DdsEncoder::new(DdsFormat::BC1)
+            .with_mipmap_count(2)
+            .with_scheduler(Arc::clone(&units), GpuLane::Demand);
+        let expected = encoder.expected_size(8, 8);
+        assert_eq!(expected, layout::file_len(8, 8, 2, DdsFormat::BC1));
+
+        // How the worker's file differs from the one it was given.
+        for returned in [expected - 1, expected + 8, 0, expected] {
+            let Decision::Gpu(ticket) = units.scheduler().decide(GpuLane::Demand) else {
+                panic!("`gpu` sends every tile to its GPU");
+            };
+            let cancel = CancellationToken::new();
+            let sent = encoder.encode_on_gpu(
+                units.channel(&ticket),
+                ticket,
+                None,
+                RgbaImage::new(8, 8),
+                &cancel,
+                &OnThisThread,
+            );
+            let worker = async {
+                let request = queues.demand.recv().await.expect("the tile is sent");
+                assert_eq!((request.mipmap_count, request.output.len()), (2, expected));
+                let mut file = request.output;
+                file.resize(returned, 0);
+                let _ = request.response.send(GpuEncodeReply::Processed {
+                    result: Ok(file),
+                    timing: GpuTileTiming::default(),
+                });
+            };
+            let (end, ()) = futures::join!(sent, worker);
+            let end = match end {
+                Ok(end) => end,
+                Err(never) => match never {},
+            };
+            if returned == expected {
+                let Ok(TileEnd::Encoded(file)) = end else {
+                    panic!("the file at its length is the tile: {end:?}");
+                };
+                assert_eq!(file.len(), expected);
+                continue;
+            }
+            let error = match end {
+                Err(DdsError::CompressionFailed(error)) => error,
+                other => panic!("a {returned}-byte file is an error, got {other:?}"),
+            };
+            assert_eq!(
+                error,
+                format!("the GPU returned a {returned}-byte file for a {expected}-byte DDS")
+            );
+        }
+    }
+
     #[test]
     fn test_expected_size_4096_bc1_5_mipmaps() {
         let encoder = DdsEncoder::new(DdsFormat::BC1).with_mipmap_count(5);

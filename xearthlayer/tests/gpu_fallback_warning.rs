@@ -64,8 +64,10 @@ impl Clock for Frozen {
     }
 }
 
-/// Panics on every tile, as `Device::poll` does on a lost device.
-struct Panics;
+/// Panics on every tile, as `Device::poll` does on a lost device, once the
+/// test lets it: the worker holds its first tile until then, so the test
+/// decides what is queued behind the panic.
+struct Panics(std::sync::mpsc::Receiver<()>);
 
 impl TileProcessor for Panics {
     fn process(
@@ -77,6 +79,8 @@ impl TileProcessor for Panics {
         _timing: &mut GpuTileTiming,
         _payload: &mut [u8],
     ) -> Result<(), DdsError> {
+        // Released, or the test gone: panic either way.
+        let _ = self.0.recv();
         panic!("Device::poll: device lost")
     }
 }
@@ -101,8 +105,9 @@ async fn a_gpu_failure_logs_one_warning_however_many_tiles_fall_back() {
         backend: "vulkan".to_string(),
         pci_bus: String::new(),
     };
+    let (release, held) = std::sync::mpsc::channel();
     let (unit, mut worker) = start_gpu_unit(
-        Panics,
+        Panics(held),
         UnitSpec::new(adapter).with_clock(clock),
         CancellationToken::new(),
         health.clone(),
@@ -122,9 +127,17 @@ async fn a_gpu_failure_logs_one_warning_however_many_tiles_fall_back() {
         })
     };
 
-    // A burst: one tile meets the panic, the others are queued, or sent or
-    // decided after it; every one but the first is encoded on the CPU.
+    // A burst: one tile meets the panic and the other five are behind it,
+    // every one routed to the GPU and in its channel's depth before it
+    // fails; every one but the first is encoded on the CPU.
     let burst: Vec<_> = (0..6).map(|_| encode(&encoder)).collect();
+    let channel = units.gpus()[0].channel(GpuLane::Demand);
+    let give_up = Instant::now() + std::time::Duration::from_secs(10);
+    while channel.stats().depth() < 6 {
+        assert!(Instant::now() < give_up, "the burst reaches the GPU");
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    release.send(()).expect("the worker holds the first tile");
     let mut failed = 0;
     for tile in burst {
         failed += usize::from(tile.await.unwrap().is_err());
@@ -154,10 +167,10 @@ async fn a_gpu_failure_logs_one_warning_however_many_tiles_fall_back() {
         .get("message")
         .is_some_and(|m| m.contains("encoding on CPU (ISPC)")));
     // The GPU encoded nothing and lost one tile. Its channel counts as
-    // `fallback` only the tiles it handed back, the burst's other five at
-    // most: once the GPU has failed the scheduler sends it no tile.
-    let channel = units.gpus()[0].channel(GpuLane::Demand);
+    // `fallback` the tiles it handed back, the burst's other five, each
+    // once; the three later tiles never reached it: once the GPU has failed
+    // the scheduler sends it no tile.
     let sample = channel.stats().take_sample().expect("a busy sample");
     assert_eq!((sample.tiles(), sample.failed), (0, 1));
-    assert!(sample.fallback <= 5, "{} handed back", sample.fallback);
+    assert_eq!(sample.fallback, 5, "the five tiles behind the panic");
 }

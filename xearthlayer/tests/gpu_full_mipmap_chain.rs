@@ -49,17 +49,18 @@ fn gpu_device() -> String {
 
 /// A GPU unit for `tile` x `tile` tiles on the suite's adapter, started as
 /// the service starts one: with `kernel`, or with the start trial's choice
-/// of kernel when `None`. `None`, with the reason on stderr, when the host
-/// has no usable GPU.
+/// of kernel when `None`. `None`, with the reason on stderr, only when the
+/// host has no adapter for the suite (`SuiteGpu::select`): the test skips.
+/// An adapter that cannot be opened, a start trial that fails and a unit
+/// not ready in time panic: a test built on the unit must not pass without
+/// it.
 fn unit_for(tile: u32, kernel: Option<Bc1Kernel>) -> Option<(Arc<ComputeUnits>, GpuWorkerHandle)> {
-    let health = SharedGpuHealth::new();
-    let started = SuiteGpu::select(&gpu_device()).and_then(|gpu| {
-        let (device, queue) = gpu.open(&health)?;
-        start_unit(&gpu, device, queue, health.clone(), tile, kernel)
-    });
-    started
+    let gpu = SuiteGpu::select(&gpu_device())
         .map_err(|e| eprintln!("Skipping: no usable GPU ({e})"))
-        .ok()
+        .ok()?;
+    let health = SharedGpuHealth::new();
+    let (device, queue) = gpu.open(&health).expect("the GPU opens");
+    Some(start_unit(&gpu, device, queue, health, tile, kernel).expect("the GPU unit starts"))
 }
 
 /// The channel of `lane` on the one unit of `units`.

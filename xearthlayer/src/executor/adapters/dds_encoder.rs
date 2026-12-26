@@ -1292,6 +1292,87 @@ mod tests {
             .expect("the encode task did not panic")
     }
 
+    /// Runs each closure on the runtime's blocking pool, as `TokioExecutor`
+    /// does, and counts the closures running now and those started: the
+    /// blocking threads an encode holds, and the ones it took.
+    #[derive(Default)]
+    struct ThreadsInUse {
+        now: Arc<AtomicUsize>,
+        started: Arc<AtomicUsize>,
+    }
+
+    impl BlockingExecutor for ThreadsInUse {
+        fn execute_blocking<F, R>(
+            &self,
+            f: F,
+        ) -> Pin<Box<dyn Future<Output = Result<R, ExecutorError>> + Send>>
+        where
+            F: FnOnce() -> R + Send + 'static,
+            R: Send + 'static,
+        {
+            let (now, started) = (Arc::clone(&self.now), Arc::clone(&self.started));
+            TokioExecutor::new().execute_blocking(move || {
+                started.fetch_add(1, Ordering::SeqCst);
+                now.fetch_add(1, Ordering::SeqCst);
+                let result = f();
+                now.fetch_sub(1, Ordering::SeqCst);
+                result
+            })
+        }
+    }
+
+    /// The acceptance of #422 on the routed path: a tile sent through the
+    /// port holds no blocking thread while it waits on its GPU's worker.
+    /// Its CPU work runs on the blocking executor (its canvas assembled,
+    /// then level 0 written into its upload slot: two closures) and is
+    /// over before the request is sent; the wait for the worker is
+    /// awaited, on either lane.
+    /// Catches: the wait for the worker moved onto a blocking thread, or
+    /// the write's thread kept until the reply.
+    #[tokio::test]
+    async fn a_routed_tile_waiting_on_its_gpu_holds_no_blocking_thread() {
+        let mut gated = Gated::start().await;
+        let blocking = Arc::new(ThreadsInUse::default());
+        for (n, lane) in GpuLane::ALL.into_iter().enumerate() {
+            let encoder = on(&gated.units, lane);
+            let executor = Arc::clone(&blocking);
+            let tile = tokio::spawn(async move {
+                encoder
+                    .encode_tile(
+                        tile_build(470, Vec::new()),
+                        &CancellationToken::new(),
+                        &*executor,
+                    )
+                    .await
+            });
+            // The worker has the tile, and holds it at its finish.
+            gated.in_flight().await;
+            assert_eq!(
+                blocking.started.load(Ordering::SeqCst),
+                2 * (n + 1),
+                "{lane:?}: the canvas and level 0 were made on blocking threads"
+            );
+            assert_eq!(
+                blocking.now.load(Ordering::SeqCst),
+                0,
+                "{lane:?}: no blocking thread is held while the GPU has the tile"
+            );
+            gated.open.send(()).unwrap();
+            let tile = joined(tile).await.unwrap().unwrap();
+            assert!(tile.dds == fake_gpu_file(), "{lane:?}: the GPU's file");
+            assert_eq!(
+                (
+                    blocking.started.load(Ordering::SeqCst),
+                    blocking.now.load(Ordering::SeqCst)
+                ),
+                (2 * (n + 1), 0),
+                "{lane:?}: the reply took no blocking thread"
+            );
+            assert_eq!(gated.records(lane, Outcome::Gpu), 1);
+        }
+        gated.stop().await;
+    }
+
     /// The re-claim loop: a prefetch tile whose slot went to a demand tile
     /// claims again once no demand tile is coming, is written again, sent
     /// again and encoded on the GPU, once. It is not encoded on the CPU,
