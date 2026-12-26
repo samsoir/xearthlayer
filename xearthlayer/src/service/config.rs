@@ -68,13 +68,9 @@ pub struct ServiceConfig {
     ///
     /// From `network.connections` (#367).
     network_level: crate::config::NetworkLevel,
-    /// The GPUs the `gpu-detect` preflight check found (#475); `None` unless
-    /// the compressor encodes on compute units.
-    gpu_inventory: Option<crate::system::GpuInventory>,
-    /// X-Plane's GPU and XEarthLayer's, as the `gpu-selection` preflight
-    /// check planned them (#475, #487): the builder opens these and never
-    /// enumerates or selects.
-    gpu_plan: Option<crate::system::UnitPlan>,
+    /// The GPUs preflight detected and the plan it chose, as one value
+    /// (#475, #487); `None` unless the compressor encodes on compute units.
+    gpus: Option<SessionGpus>,
 }
 
 impl ServiceConfig {
@@ -198,14 +194,51 @@ impl ServiceConfig {
         &self.control_plane
     }
 
-    /// The GPUs preflight detected (#475), when the compressor needs them.
-    pub fn gpu_inventory(&self) -> Option<&crate::system::GpuInventory> {
-        self.gpu_inventory.as_ref()
+    /// The GPUs preflight detected and chose (#475, #487), when the
+    /// compressor needs them.
+    pub fn gpus(&self) -> Option<&SessionGpus> {
+        self.gpus.as_ref()
+    }
+}
+
+/// The session's GPUs (#475, #487): the plan the `gpu-selection` preflight
+/// check chose, with the adapters `gpu-detect` found, which its entries
+/// index. Made only where every planned adapter is in the inventory, so the
+/// builder opens the planned GPUs without enumerating or selecting, and
+/// never finds the two disagreeing.
+#[derive(Debug, Clone)]
+pub struct SessionGpus {
+    inventory: crate::system::GpuInventory,
+    plan: crate::system::UnitPlan,
+}
+
+impl SessionGpus {
+    /// `plan` on `inventory`, or why not: a planned adapter the inventory
+    /// does not hold, named. A plan of no GPU needs no adapter (`auto` on a
+    /// Mac, where nothing is enumerated).
+    pub fn new(
+        inventory: crate::system::GpuInventory,
+        plan: crate::system::UnitPlan,
+    ) -> Result<Self, String> {
+        let detected = inventory.adapters().len();
+        if let Some(planned) = plan.gpus.iter().find(|planned| planned.index >= detected) {
+            return Err(format!(
+                "the GPU plan names adapter {}, which the gpu-detect preflight check did not \
+                 find ({detected} detected)",
+                planned.index
+            ));
+        }
+        Ok(Self { inventory, plan })
     }
 
-    /// The GPUs preflight chose (#475, #487), when the compressor needs them.
-    pub fn gpu_plan(&self) -> Option<&crate::system::UnitPlan> {
-        self.gpu_plan.as_ref()
+    /// The adapters the plan's entries index.
+    pub fn inventory(&self) -> &crate::system::GpuInventory {
+        &self.inventory
+    }
+
+    /// X-Plane's GPU and XEarthLayer's.
+    pub fn plan(&self) -> &crate::system::UnitPlan {
+        &self.plan
     }
 }
 
@@ -238,8 +271,7 @@ impl Default for ServiceConfig {
             chunk_max_retries: DEFAULT_MAX_RETRIES,
             prefetch_capacity_share: DEFAULT_PREFETCH_CAPACITY_SHARE,
             network_level: crate::config::NetworkLevel::default(),
-            gpu_inventory: None,
-            gpu_plan: None,
+            gpus: None,
         }
     }
 }
@@ -265,8 +297,7 @@ pub struct ServiceConfigBuilder {
     prefetch_capacity_share: Option<f64>,
     network_level: Option<crate::config::NetworkLevel>,
     control_plane: Option<ControlPlaneSettings>,
-    gpu_inventory: Option<crate::system::GpuInventory>,
-    gpu_plan: Option<crate::system::UnitPlan>,
+    gpus: Option<SessionGpus>,
 }
 
 impl ServiceConfigBuilder {
@@ -367,15 +398,10 @@ impl ServiceConfigBuilder {
         self
     }
 
-    /// The GPUs preflight detected (#475); `None` leaves them unset.
-    pub fn gpu_inventory(mut self, inventory: Option<crate::system::GpuInventory>) -> Self {
-        self.gpu_inventory = inventory;
-        self
-    }
-
-    /// The plan preflight chose (#475, #487); `None` leaves it unset.
-    pub fn gpu_plan(mut self, plan: Option<crate::system::UnitPlan>) -> Self {
-        self.gpu_plan = plan;
+    /// The GPUs preflight detected and chose (#475, #487); `None` leaves
+    /// them unset.
+    pub fn gpus(mut self, gpus: Option<SessionGpus>) -> Self {
+        self.gpus = gpus;
         self
     }
 
@@ -414,8 +440,7 @@ impl ServiceConfigBuilder {
                 .prefetch_capacity_share
                 .unwrap_or(crate::config::DEFAULT_PREFETCH_CAPACITY_SHARE),
             network_level: self.network_level.unwrap_or_default(),
-            gpu_inventory: self.gpu_inventory,
-            gpu_plan: self.gpu_plan,
+            gpus: self.gpus,
         }
     }
 }
@@ -425,28 +450,74 @@ mod tests {
     use super::*;
     use crate::dds::DdsFormat;
 
+    /// A PC with an integrated and a discrete GPU, described only.
+    fn two_gpus() -> crate::system::GpuInventory {
+        use crate::system::{GpuAdapter, GpuInventory, GpuKind, HardwareProfile};
+        let gpu = |name: &str, kind| GpuAdapter {
+            name: name.to_string(),
+            kind,
+            backend: "vulkan".to_string(),
+            pci_bus: String::new(),
+        };
+        GpuInventory::described(HardwareProfile::new(vec![
+            gpu("AMD Radeon 780M", GpuKind::Integrated),
+            gpu("NVIDIA GeForce RTX 4070", GpuKind::Discrete),
+        ]))
+    }
+
+    /// A plan of the GPUs at `indices`, nothing to say.
+    fn plan_of(indices: &[usize]) -> crate::system::UnitPlan {
+        use crate::system::{PlannedGpu, UnitPlan, XplaneGpu};
+        UnitPlan {
+            xplane: XplaneGpu::NotFound,
+            gpus: indices
+                .iter()
+                .map(|&index| PlannedGpu {
+                    index,
+                    warning: None,
+                })
+                .collect(),
+            note: None,
+            warnings: Vec::new(),
+        }
+    }
+
     /// The GPUs preflight detected and the plan it chose travel with the
-    /// service's configuration, clones included: `OrchestratorConfig`
-    /// carries a clone to the builder (#475).
+    /// service's configuration as one value, clones included:
+    /// `OrchestratorConfig` carries a clone to the builder (#475).
     #[test]
     fn the_gpus_preflight_chose_travel_with_the_configuration() {
-        use crate::system::{GpuInventory, UnitPlan, XplaneGpu};
-        let unset = ServiceConfig::builder().build();
-        assert!(unset.gpu_inventory().is_none() && unset.gpu_plan().is_none());
-        assert!(ServiceConfig::default().gpu_plan().is_none());
-        let plan = UnitPlan {
-            xplane: XplaneGpu::NotFound,
-            gpus: Vec::new(),
-            note: Some("why".to_string()),
-            warnings: Vec::new(),
-        };
-        let set = ServiceConfig::builder()
-            .gpu_inventory(Some(GpuInventory::default()))
-            .gpu_plan(Some(plan.clone()))
-            .build();
-        let carried = set.clone();
-        assert!(carried.gpu_inventory().is_some());
-        assert_eq!(carried.gpu_plan(), Some(&plan));
+        assert!(ServiceConfig::builder().build().gpus().is_none());
+        assert!(ServiceConfig::default().gpus().is_none());
+        let plan = plan_of(&[1, 0]);
+        let gpus = SessionGpus::new(two_gpus(), plan.clone()).expect("every GPU detected");
+        let carried = ServiceConfig::builder().gpus(Some(gpus)).build().clone();
+        let carried = carried.gpus().expect("set");
+        assert_eq!(carried.plan(), &plan);
+        assert_eq!(carried.inventory().adapters().len(), 2);
+    }
+
+    /// A plan naming an adapter its inventory does not hold is refused,
+    /// naming the adapter and the check that detects them: the two cannot
+    /// disagree once paired (#475).
+    #[test]
+    fn a_plan_naming_an_adapter_its_inventory_lacks_is_refused() {
+        let error = SessionGpus::new(two_gpus(), plan_of(&[0, 2])).expect_err("adapter 2");
+        assert!(error.contains("adapter 2"), "{error}");
+        assert!(error.contains("gpu-detect"), "{error}");
+        let error = SessionGpus::new(crate::system::GpuInventory::default(), plan_of(&[0]))
+            .expect_err("nothing detected");
+        assert!(error.contains("adapter 0"), "{error}");
+    }
+
+    /// A plan of no GPU needs no adapter: `auto` on a Mac, where nothing
+    /// is enumerated, or `gpu.devices` matching none (#487).
+    #[test]
+    fn a_plan_of_no_gpu_needs_no_adapter() {
+        let gpus = SessionGpus::new(crate::system::GpuInventory::default(), plan_of(&[]))
+            .expect("nothing to open");
+        assert!(gpus.plan().gpus.is_empty());
+        assert!(gpus.inventory().adapters().is_empty());
     }
 
     #[test]

@@ -35,7 +35,7 @@ mod runtime_builder;
 
 pub use builder::{EncoderBackend, GpuUnitInfo};
 pub use cache_layer::{CacheLayer, ExecutorDiskCaches};
-pub use config::{ServiceConfig, ServiceConfigBuilder};
+pub use config::{ServiceConfig, ServiceConfigBuilder, SessionGpus};
 pub use error::ServiceError;
 pub use facade::XEarthLayerService;
 pub use orchestrator::{

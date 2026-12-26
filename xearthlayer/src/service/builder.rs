@@ -103,10 +103,10 @@ pub struct EncoderComponents {
     pub prefetch_encoder: Arc<DdsEncoder>,
     /// What was built, for display.
     pub backend: EncoderBackend,
-    /// One worker per GPU unit, in the plan's order; stop each at shutdown
-    /// ([`GpuWorkerHandle::stop`](crate::dds::gpu_channel::GpuWorkerHandle::stop))
-    /// so the GPUs' resources are released.
-    pub gpu_workers: Vec<crate::dds::gpu_channel::GpuWorkerHandle>,
+    /// One worker per GPU unit, in the plan's order, each with its GPU;
+    /// stop each at shutdown ([`GpuWorker::stop`]) so the GPUs' resources
+    /// are released.
+    pub gpu_workers: Vec<GpuWorker>,
     /// The scheduler both lanes' encoders route through (#475).
     pub scheduler: Arc<crate::dds::compute::Scheduler>,
 }
@@ -194,23 +194,15 @@ fn scheduled_components(
     use crate::dds::compute::Scheduler;
     use crate::dds::gpu_channel::WgpuTileProcessor;
     use crate::dds::{Bc1Kernel, IspcCompressor, TILE_PIXELS};
-    use crate::system::GpuInventory;
 
-    let missing = |value: &str, check: &str| {
+    let gpus = config.gpus().ok_or_else(|| {
         ServiceError::ConfigError(format!(
-            "texture.compressor = {kind} needs {value}, which the {check} preflight check \
-             contributes: it did not run"
+            "texture.compressor = {kind} needs the GPU plan, which the gpu-selection \
+             preflight check contributes: it did not run"
         ))
-    };
-    let plan = config
-        .gpu_plan()
-        .ok_or_else(|| missing("the GPU plan", "gpu-selection"))?;
-    // The detected adapters open the planned GPUs, and are needed only then.
-    let inventory = match config.gpu_inventory() {
-        Some(inventory) => inventory.clone(),
-        None if plan.gpus.is_empty() => GpuInventory::default(),
-        None => return Err(missing("the detected GPUs", "gpu-detect")),
-    };
+    })?;
+    // The plan's entries index the detected adapters, which open them.
+    let (plan, inventory) = (gpus.plan(), gpus.inventory());
     let mode = routing_of(kind);
     let tile = TrialTile::new(TILE_PIXELS);
 
@@ -353,23 +345,32 @@ fn seed_cpu_figure(cpu: &crate::dds::compute::CpuUnitLoad, took: std::time::Dura
 /// about one deadline.
 pub(super) const GPU_WORKER_STOP: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Stops `worker`, the worker of the GPU `adapter`, waits up to
-/// [`GPU_WORKER_STOP`] for it and logs how it ended, naming the GPU. A
-/// worker that has not ended by then is left to the process exit.
-pub(super) fn stop_gpu_worker(
-    adapter: &crate::system::GpuAdapter,
-    worker: &mut crate::dds::gpu_channel::GpuWorkerHandle,
-) {
-    match worker.stop_blocking(GPU_WORKER_STOP) {
-        Some(Ok(())) => {
-            tracing::info!(device = %adapter, "GPU pipeline worker shut down cleanly")
+/// A GPU unit's worker and the GPU it runs on, paired where the unit is
+/// started ([`start_units`]), so a stop names each worker by its own GPU.
+pub struct GpuWorker {
+    adapter: crate::system::GpuAdapter,
+    handle: crate::dds::gpu_channel::GpuWorkerHandle,
+}
+
+impl GpuWorker {
+    /// Stops the worker, waits up to [`GPU_WORKER_STOP`] for it and logs
+    /// how it ended, naming the GPU. A worker that has not ended by then is
+    /// left to the process exit.
+    pub(super) fn stop(mut self) {
+        let adapter = &self.adapter;
+        match self.handle.stop_blocking(GPU_WORKER_STOP) {
+            Some(Ok(())) => {
+                tracing::info!(device = %adapter, "GPU pipeline worker shut down cleanly")
+            }
+            Some(Err(_)) => {
+                tracing::warn!(device = %adapter, "GPU pipeline worker thread panicked")
+            }
+            None => tracing::warn!(
+                device = %adapter,
+                "GPU pipeline worker did not stop within {}s",
+                GPU_WORKER_STOP.as_secs()
+            ),
         }
-        Some(Err(_)) => tracing::warn!(device = %adapter, "GPU pipeline worker thread panicked"),
-        None => tracing::warn!(
-            device = %adapter,
-            "GPU pipeline worker did not stop within {}s",
-            GPU_WORKER_STOP.as_secs()
-        ),
     }
 }
 
@@ -377,7 +378,7 @@ pub(super) fn stop_gpu_worker(
 #[derive(Default)]
 struct StartedUnits {
     units: Vec<crate::dds::compute::GpuUnit>,
-    workers: Vec<crate::dds::gpu_channel::GpuWorkerHandle>,
+    workers: Vec<GpuWorker>,
     infos: Vec<GpuUnitInfo>,
 }
 
@@ -385,7 +386,7 @@ struct StartedUnits {
 /// units started, on the processor `open` makes for it with the unit's own
 /// health, with `trial`'s start trial when given. A GPU that cannot be started stops `gpu` with
 /// an error naming it and why, the units already started stopped and
-/// their workers joined first ([`stop_gpu_worker`]); `auto` leaves it out
+/// their workers joined first ([`GpuWorker::stop`]); `auto` leaves it out
 /// with a WARN naming it and the error, and starts the others.
 fn start_units<P: crate::dds::gpu_channel::PipelinedProcessor + 'static>(
     plan: &crate::system::UnitPlan,
@@ -408,8 +409,8 @@ fn start_units<P: crate::dds::gpu_channel::PipelinedProcessor + 'static>(
     // still in its trial or dropping its device while the process exits.
     let refuse = |started: StartedUnits, error: ServiceError| {
         shutdown.cancel();
-        for (info, mut worker) in started.infos.iter().zip(started.workers) {
-            stop_gpu_worker(&info.adapter, &mut worker);
+        for worker in started.workers {
+            worker.stop();
         }
         error
     };
@@ -467,7 +468,10 @@ fn start_units<P: crate::dds::gpu_channel::PipelinedProcessor + 'static>(
             "GPU unit started; its start trial runs before its first tile"
         );
         started.units.push(unit);
-        started.workers.push(worker);
+        started.workers.push(GpuWorker {
+            adapter: adapter.clone(),
+            handle: worker,
+        });
         started.infos.push(GpuUnitInfo {
             adapter,
             warning: planned.warning.clone(),
@@ -506,6 +510,14 @@ mod tests {
         (GpuInventory::described(hw), plan)
     }
 
+    /// `plan` on `inventory`, as `run` passes them.
+    fn session(
+        inventory: crate::system::GpuInventory,
+        plan: crate::system::UnitPlan,
+    ) -> crate::service::SessionGpus {
+        crate::service::SessionGpus::new(inventory, plan).expect("planned on these GPUs")
+    }
+
     /// `compressor` on this host's GPUs, detected and planned as the
     /// `gpu-detect` and `gpu-selection` checks do with the default GPU
     /// settings; `None` when that plan is refused (no GPU for `gpu`).
@@ -524,8 +536,7 @@ mod tests {
         Some(
             ServiceConfig::builder()
                 .texture(TextureConfig::default().with_compressor(kind))
-                .gpu_inventory(Some(inventory))
-                .gpu_plan(Some(plan))
+                .gpus(Some(session(inventory, plan)))
                 .build(),
         )
     }
@@ -580,7 +591,7 @@ mod tests {
         let Some(config) = detected_config("gpu") else {
             return;
         };
-        let plan = config.gpu_plan().cloned().expect("planned");
+        let plan = config.gpus().expect("planned").plan().clone();
         match create_encoder(&config) {
             Ok(components) => {
                 let EncoderBackend::Scheduled { mode, gpus, note } = &components.backend else {
@@ -598,7 +609,7 @@ mod tests {
                 let debug = format!("{:?}", components.encoder);
                 assert!(debug.contains(r#"cpu: "ispc""#), "{debug}");
                 // Each unit is its planned GPU, with the plan's #203 warning.
-                let inventory = config.gpu_inventory().expect("detected");
+                let inventory = config.gpus().expect("detected").inventory();
                 for (gpu, planned) in gpus.iter().zip(&plan.gpus) {
                     assert!(!gpu.health.is_failed(), "a new GPU is healthy");
                     assert_eq!(gpu.adapter, inventory.adapters()[planned.index]);
@@ -606,7 +617,7 @@ mod tests {
                 }
                 let mut workers = components.gpu_workers;
                 for worker in &mut workers {
-                    let _ = worker.stop(std::time::Duration::from_secs(30)).await;
+                    let _ = worker.handle.stop(std::time::Duration::from_secs(30)).await;
                 }
             }
             // A GPU the driver lists but cannot open.
@@ -624,7 +635,7 @@ mod tests {
     #[ignore = "needs a GPU"]
     async fn test_create_encoder_auto_on_this_host() {
         let config = detected_config("auto").expect("auto always plans");
-        let plan = config.gpu_plan().cloned().expect("planned");
+        let plan = config.gpus().expect("planned").plan().clone();
         let components = create_encoder(&config).expect("auto carries on");
         let EncoderBackend::Scheduled { mode, gpus, note } = &components.backend else {
             panic!("auto reports the scheduled backend");
@@ -650,7 +661,7 @@ mod tests {
         }
         let mut workers = components.gpu_workers;
         for worker in &mut workers {
-            let _ = worker.stop(std::time::Duration::from_secs(30)).await;
+            let _ = worker.handle.stop(std::time::Duration::from_secs(30)).await;
         }
     }
 
@@ -673,7 +684,7 @@ mod tests {
         drop(components.encoder);
         drop(components.prefetch_encoder);
         drop(components.scheduler);
-        let mut worker_handle = workers.remove(0);
+        let mut worker_handle = workers.remove(0).handle;
 
         // The worker must end. The bound is a guard against a hang, not a
         // measurement: dropping the device can take seconds on a discrete
@@ -712,23 +723,17 @@ mod tests {
         }
     }
 
-    /// `gpu` without the values preflight contributes is refused, naming
-    /// the value and the check that owes it (#475): the builder never
-    /// enumerates or selects in their place.
+    /// `gpu` without the GPUs preflight contributes is refused, naming the
+    /// check that owes them (#475): the builder never enumerates or selects
+    /// in their place. A plan without the adapters it names cannot reach
+    /// it: `SessionGpus` pairs them.
     #[test]
     fn gpu_without_the_preflight_values_is_refused_naming_them() {
-        let gpu = || {
-            ServiceConfig::builder().texture(
-                TextureConfig::default().with_compressor(crate::system::CompressorKind::Gpu),
-            )
-        };
-        let error = create_encoder(&gpu().build()).err().expect("no plan");
+        let config = ServiceConfig::builder()
+            .texture(TextureConfig::default().with_compressor(crate::system::CompressorKind::Gpu))
+            .build();
+        let error = create_encoder(&config).err().expect("no plan");
         assert!(error.to_string().contains("gpu-selection"), "{error}");
-        let (_, plan) = described_gpus(crate::system::CompressorKind::Gpu, "auto");
-        let error = create_encoder(&gpu().gpu_plan(Some(plan)).build())
-            .err()
-            .expect("no detected GPUs");
-        assert!(error.to_string().contains("gpu-detect"), "{error}");
     }
 
     /// A planned GPU that cannot be started stops a `gpu` startup, naming
@@ -748,8 +753,7 @@ mod tests {
         );
         let config = ServiceConfig::builder()
             .texture(TextureConfig::default().with_compressor(crate::system::CompressorKind::Gpu))
-            .gpu_inventory(Some(inventory))
-            .gpu_plan(Some(plan))
+            .gpus(Some(session(inventory, plan)))
             .build();
         let (result, events) = capture(|| create_encoder(&config));
         let error = result.err().expect("refused");
@@ -824,7 +828,7 @@ mod tests {
         assert!(plan.gpus.is_empty());
         let config = ServiceConfig::builder()
             .texture(TextureConfig::default().with_compressor(crate::system::CompressorKind::Auto))
-            .gpu_plan(Some(plan))
+            .gpus(Some(session(crate::system::GpuInventory::default(), plan)))
             .build();
         let components = create_encoder(&config).unwrap();
         let EncoderBackend::Scheduled { mode, gpus, note } = &components.backend else {
@@ -854,8 +858,7 @@ mod tests {
         assert_eq!(plan.gpus.len(), 1);
         let config = ServiceConfig::builder()
             .texture(TextureConfig::default().with_compressor(crate::system::CompressorKind::Auto))
-            .gpu_inventory(Some(inventory))
-            .gpu_plan(Some(plan))
+            .gpus(Some(session(inventory, plan)))
             .build();
         let (components, events) = capture(|| create_encoder(&config).expect("auto carries on"));
         let EncoderBackend::Scheduled { gpus, note, .. } = &components.backend else {
@@ -940,8 +943,12 @@ mod tests {
             "{:?}",
             warned[0]
         );
-        let adapter = started.infos[0].adapter.clone();
-        stop_gpu_worker(&adapter, &mut started.workers[0]);
+        assert_eq!(started.workers.len(), 1);
+        assert_eq!(
+            started.workers[0].adapter.name, "NVIDIA GeForce RTX 4070",
+            "each worker is paired with the GPU it was started on"
+        );
+        started.workers.remove(0).stop();
     }
 
     /// Under `auto` every GPU failing to start leaves the CPU alone, with a
@@ -1021,11 +1028,7 @@ mod tests {
     /// unit (no GPU), and its worker to stop.
     fn one_fake_unit(
         kind: crate::system::CompressorKind,
-    ) -> (
-        Arc<crate::dds::compute::Scheduler>,
-        crate::dds::gpu_channel::GpuWorkerHandle,
-        crate::system::GpuAdapter,
-    ) {
+    ) -> (Arc<crate::dds::compute::Scheduler>, GpuWorker) {
         use crate::dds::gpu_upload::test_slots::SlottedProcessor;
         let (inventory, mut plan) = both_gpus_planned();
         plan.gpus.truncate(1);
@@ -1038,19 +1041,18 @@ mod tests {
         )
         .expect("started");
         let worker = started.workers.remove(0);
-        let adapter = started.infos[0].adapter.clone();
         let scheduler = Arc::new(crate::dds::compute::Scheduler::new(
             routing_of(kind),
             started.units,
         ));
-        (scheduler, worker, adapter)
+        (scheduler, worker)
     }
 
     /// Under `auto` with a GPU the CPU's trial runs on its own thread and
     /// seeds `C` (#475).
     #[tokio::test]
     async fn auto_with_a_gpu_seeds_c_from_the_cpu_trial() {
-        let (scheduler, mut worker, adapter) = one_fake_unit(crate::system::CompressorKind::Auto);
+        let (scheduler, worker) = one_fake_unit(crate::system::CompressorKind::Auto);
         assert_eq!(scheduler.cpu().compress.get(), None);
         assert!(start_cpu_trial_for_auto(
             &scheduler,
@@ -1064,20 +1066,20 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        stop_gpu_worker(&adapter, &mut worker);
+        worker.stop();
     }
 
     /// `gpu` never compares against `C`: no CPU trial starts, and `C` stays
     /// unknown; nor under `auto` with no GPU (#475).
     #[tokio::test]
     async fn gpu_and_auto_without_a_gpu_start_no_cpu_trial() {
-        let (scheduler, mut worker, adapter) = one_fake_unit(crate::system::CompressorKind::Gpu);
+        let (scheduler, worker) = one_fake_unit(crate::system::CompressorKind::Gpu);
         assert!(!start_cpu_trial_for_auto(
             &scheduler,
             crate::dds::calibration::TrialTile::new(64)
         ));
         assert_eq!(scheduler.cpu().compress.get(), None);
-        stop_gpu_worker(&adapter, &mut worker);
+        worker.stop();
         let alone = Arc::new(crate::dds::compute::Scheduler::new(
             crate::dds::compute::RouteMode::Auto,
             Vec::new(),

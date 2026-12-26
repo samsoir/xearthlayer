@@ -8,7 +8,8 @@ use xearthlayer::dds::DdsFormat;
 use xearthlayer::manager::LocalPackageStore;
 use xearthlayer::panic as panic_handler;
 use xearthlayer::service::{
-    OrchestratorConfig, ServiceConfig, ServiceConfigBuilder, ServiceOrchestrator, StartupProgress,
+    OrchestratorConfig, ServiceConfig, ServiceConfigBuilder, ServiceOrchestrator, SessionGpus,
+    StartupProgress,
 };
 use xearthlayer::system::CompressorKind;
 use xearthlayer::xplane::XPlaneEnvironment;
@@ -36,16 +37,24 @@ pub struct RunArgs {
     pub airport: Option<String>,
 }
 
-/// The GPUs preflight detected and the plan it chose (#475, #487), for the
-/// service, which opens the planned GPUs and never enumerates or selects
-/// again. Neither is set unless the session's compressor needs them.
+/// The GPUs preflight detected and the plan it chose (#475, #487), paired
+/// for the service, which opens the planned GPUs and never enumerates or
+/// selects again. Set only when `gpu-selection` contributed a plan: the
+/// session's compressor needs one. A plan of no GPU needs no detected
+/// adapter (`auto` on a Mac); a plan naming an adapter `gpu-detect` did not
+/// contribute is refused.
 fn with_session_gpus(
     builder: ServiceConfigBuilder,
     ctx: &BootstrapContext,
-) -> ServiceConfigBuilder {
-    builder
-        .gpu_inventory(ctx.gpu_inventory().cloned())
-        .gpu_plan(ctx.gpu_plan().cloned())
+) -> Result<ServiceConfigBuilder, CliError> {
+    let gpus = ctx
+        .gpu_plan()
+        .map(|plan| {
+            let inventory = ctx.gpu_inventory().cloned().unwrap_or_default();
+            SessionGpus::new(inventory, plan.clone()).map_err(CliError::Config)
+        })
+        .transpose()?;
+    Ok(builder.gpus(gpus))
 }
 
 /// Run the run command.
@@ -118,7 +127,7 @@ pub fn run(args: RunArgs, ctx: &BootstrapContext) -> Result<(), CliError> {
         semaphore_timeout_secs: config.control_plane.semaphore_timeout_secs,
     };
 
-    let service_config = with_session_gpus(ServiceConfig::builder(), ctx)
+    let service_config = with_session_gpus(ServiceConfig::builder(), ctx)?
         .texture(texture_config)
         .chunk_request_timeout_secs(chunk_request_timeout_secs)
         .chunk_max_retries(config.executor.max_retries)
@@ -463,30 +472,75 @@ mod tests {
         }
     }
 
-    /// The GPUs preflight detected and the plan it chose reach the
-    /// service's configuration (#475); with neither contributed, neither
-    /// is set.
-    #[test]
-    fn the_gpus_preflight_chose_reach_the_service() {
-        use xearthlayer::system::{GpuInventory, UnitPlan, XplaneGpu};
-        let plan = UnitPlan {
+    /// A plan of the GPUs at `indices`.
+    fn plan_of(indices: &[usize]) -> xearthlayer::system::UnitPlan {
+        use xearthlayer::system::{PlannedGpu, UnitPlan, XplaneGpu};
+        UnitPlan {
             xplane: XplaneGpu::NotFound,
-            gpus: Vec::new(),
+            gpus: indices
+                .iter()
+                .map(|&index| PlannedGpu {
+                    index,
+                    warning: None,
+                })
+                .collect(),
             note: Some("why".to_string()),
             warnings: Vec::new(),
-        };
+        }
+    }
+
+    /// The GPUs preflight detected and the plan it chose reach the
+    /// service's configuration as one value (#475); with no plan
+    /// contributed, nothing is set.
+    #[test]
+    fn the_gpus_preflight_chose_reach_the_service() {
+        use xearthlayer::system::{GpuAdapter, GpuInventory, GpuKind, HardwareProfile};
+        let plan = plan_of(&[0]);
         let mut ctx = BootstrapContext::new("run", None);
-        ctx.set_gpu_inventory(GpuInventory::default());
+        ctx.set_gpu_inventory(GpuInventory::described(HardwareProfile::new(vec![
+            GpuAdapter {
+                name: "NVIDIA GeForce RTX 4070".to_string(),
+                kind: GpuKind::Discrete,
+                backend: "vulkan".to_string(),
+                pci_bus: String::new(),
+            },
+        ])));
         ctx.set_gpu_plan(plan.clone());
-        let config = with_session_gpus(ServiceConfig::builder(), &ctx).build();
-        assert_eq!(config.gpu_plan(), Some(&plan));
-        assert!(config.gpu_inventory().is_some());
+        let config = with_session_gpus(ServiceConfig::builder(), &ctx)
+            .expect("paired")
+            .build();
+        let gpus = config.gpus().expect("set");
+        assert_eq!(gpus.plan(), &plan);
+        assert_eq!(gpus.inventory().adapters().len(), 1);
         let none = with_session_gpus(
             ServiceConfig::builder(),
             &BootstrapContext::new("run", None),
         )
+        .expect("nothing to pair")
         .build();
-        assert!(none.gpu_plan().is_none() && none.gpu_inventory().is_none());
+        assert!(none.gpus().is_none());
+    }
+
+    /// A plan of no GPU reaches the service without detected adapters
+    /// (`auto` on a Mac enumerates nothing, #487); a plan naming a GPU
+    /// with none detected is refused, naming `gpu-detect`.
+    #[test]
+    fn a_plan_is_paired_with_the_adapters_it_names() {
+        let mut ctx = BootstrapContext::new("run", None);
+        ctx.set_gpu_plan(plan_of(&[]));
+        let config = with_session_gpus(ServiceConfig::builder(), &ctx)
+            .expect("nothing to open")
+            .build();
+        assert!(config
+            .gpus()
+            .is_some_and(|gpus| gpus.plan().gpus.is_empty()));
+
+        let mut ctx = BootstrapContext::new("run", None);
+        ctx.set_gpu_plan(plan_of(&[0]));
+        let error = with_session_gpus(ServiceConfig::builder(), &ctx)
+            .err()
+            .expect("no adapter 0");
+        assert!(error.to_string().contains("gpu-detect"), "{error}");
     }
 
     #[test]

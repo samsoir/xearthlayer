@@ -82,9 +82,9 @@ pub struct XEarthLayerService {
     memory_cache_bridge: Option<Arc<MemoryCacheBridge>>,
     /// What the encoder selected, for display.
     encoder_backend: crate::service::EncoderBackend,
-    /// One worker per GPU unit (#475), stopped at shutdown so the GPUs'
-    /// resources are released cleanly (#423).
-    gpu_workers: Vec<crate::dds::gpu_channel::GpuWorkerHandle>,
+    /// One worker per GPU unit (#475), each with its GPU, stopped at
+    /// shutdown so the GPUs' resources are released cleanly (#423).
+    gpu_workers: Vec<builder::GpuWorker>,
     /// The machine's threads, read once at start with the fallback the CPU
     /// pools use (final review).
     threads: usize,
@@ -811,18 +811,9 @@ impl Drop for XEarthLayerService {
         // Stop the GPU workers and wait for each: their threads are not the
         // runtime's, so nothing else ends them while an encoder is alive.
         // They share one shutdown token, so they stop together.
-        // Each is named by its GPU: the workers are in the units' order.
-        let gpus = match &self.encoder_backend {
-            crate::service::EncoderBackend::Scheduled { gpus, .. } => gpus.as_slice(),
-            _ => &[],
-        };
-        debug_assert_eq!(
-            gpus.len(),
-            self.gpu_workers.len(),
-            "one worker per GPU unit, in the units' order: the zip below names each by its GPU"
-        );
-        for (gpu, mut handle) in gpus.iter().zip(self.gpu_workers.drain(..)) {
-            builder::stop_gpu_worker(&gpu.adapter, &mut handle);
+        // Each is named by its GPU, paired with it where it was started.
+        for worker in self.gpu_workers.drain(..) {
+            worker.stop();
         }
     }
 }
