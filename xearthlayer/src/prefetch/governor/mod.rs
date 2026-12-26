@@ -20,8 +20,8 @@ pub use driver::{
     observation, Connected, GovernorDriver, GovernorReading, GovernorView, DRIVER_PERIOD,
 };
 pub use frame_rate::{
-    FrameRateGovernor, CUT_AFTER, FLOOR, FLOOR_HOLD, FRAME_RATE_THRESHOLD, OWN_RATE_MARGIN,
-    RAISE_CREDIT_CAP, RAISE_EVERY, RAISE_STEP, REFERENCE_WINDOW,
+    FrameRateGovernor, CUT_AFTER, FLOOR, FLOOR_HOLD, FLOOR_HOLD_STEP, FRAME_RATE_THRESHOLD,
+    OWN_RATE_MARGIN, RAISE_CREDIT_CAP, RAISE_EVERY, RAISE_STEP, REFERENCE_WINDOW,
 };
 
 /// What a governor is shown, every half second.

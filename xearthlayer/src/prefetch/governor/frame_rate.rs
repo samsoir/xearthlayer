@@ -56,8 +56,18 @@ pub const FLOOR_HOLD: Duration = Duration::from_secs(30);
 /// prefetch (25 fps to 20) is. The own rate is the mean of frame rates
 /// below the threshold, so this share of it is always below the threshold
 /// it was learned under: learning one always lowers the threshold, by a
-/// tenth at least.
+/// tenth at least (and by a quarter at most, [`FLOOR_HOLD_STEP`]).
 pub const OWN_RATE_MARGIN: f64 = 0.9;
+/// The least one floor hold leaves of the threshold in use: it lowers it
+/// by a quarter at most, whatever frame rate it saw. A stall (VRAM paging,
+/// demand encoding at a boundary crossing: 5 fps, or 0, for half a minute
+/// with the frame rate still trusted) would otherwise put the threshold at
+/// the stall's own rate, and prefetch that costs the simulator half its
+/// frames would never be limited again in a session that does not reach
+/// 30 fps, where nothing forgets the own rate. So a stall costs one step,
+/// and a simulator that really is slower is reached over two or three
+/// holds (30, 22.5, 16.9, 12.7 fps), 30 s more at the floor for each.
+pub const FLOOR_HOLD_STEP: f64 = 0.75;
 /// Rates this close are equal: limits are sums of tenths.
 const EPSILON: f64 = 1e-9;
 
@@ -162,12 +172,16 @@ impl Limiting {
 /// there that were below the threshold is X-Plane's own rate, what it
 /// manages when it is short of frames with prefetch at its floor (the
 /// observations at or above the threshold are not short of frames, and
-/// are left out), and the threshold is [`OWN_RATE_MARGIN`] of it. So the
-/// limit steps back up, and is cut again only when prefetch takes the
-/// simulator below what it manages without prefetch. The own rate is kept
-/// across untrusted periods and while open, learned downward by another
-/// floor hold (never upward: see `hold_at_floor`), and forgotten when the
-/// frame rate holds [`FRAME_RATE_THRESHOLD`] or more for [`RAISE_EVERY`].
+/// are left out), and the threshold is [`OWN_RATE_MARGIN`] of it. One
+/// hold lowers the threshold by a quarter at most ([`FLOOR_HOLD_STEP`]):
+/// when the mean asks for more, the own rate recorded is the one that
+/// gives three quarters of the threshold in use, and the next hold takes
+/// the next step. So the limit steps back up, and is cut again only when
+/// prefetch takes the simulator below what it manages without prefetch.
+/// The own rate is kept across untrusted periods and while open, learned
+/// downward by another floor hold (never upward: see `hold_at_floor`),
+/// and forgotten when the frame rate holds [`FRAME_RATE_THRESHOLD`] or
+/// more for [`RAISE_EVERY`].
 ///
 /// An untrusted or missing frame rate opens it at once.
 #[derive(Debug, Default)]
@@ -387,17 +401,21 @@ impl FrameRateGovernor {
     /// The floor hold: while the limit is the floor, the frame rates below
     /// the threshold seen there; and on the first observation below the
     /// threshold once it has been there [`FLOOR_HOLD`], their mean is
-    /// X-Plane's own rate. Then the hold starts again.
+    /// X-Plane's own rate, unless that takes more than a quarter off the
+    /// threshold ([`FLOOR_HOLD_STEP`]): then the own rate is the one that
+    /// leaves three quarters of it. Then the hold starts again.
     ///
     /// The hold ends on an observation below the threshold, which is in
     /// the mean: never a mean over nothing. And every frame rate in the
     /// mean was below the threshold in use when it was seen, which cannot
     /// have fallen since (it falls only here, where the hold starts again;
     /// forgetting the own rate raises it), so the mean is below the
-    /// threshold in use now. A hold therefore always lowers the threshold,
-    /// and with an own rate held the new one is below
-    /// [`OWN_RATE_MARGIN`] of it: the own rate is learned downward only,
-    /// with no check to make it so.
+    /// threshold in use now, and so is the own rate that leaves three
+    /// quarters of it (five sixths of the threshold). A hold therefore
+    /// always lowers the threshold, between a tenth and a quarter: the own
+    /// rate is learned downward only, with no check to make it so, and
+    /// the threshold, a product of positive shares of 30 fps, never
+    /// reaches zero.
     fn hold_at_floor(&mut self, limiting: &mut Limiting, below: bool, now: Instant, fps: u16) {
         if !limiting.at_floor() {
             limiting.floor_hold = None;
@@ -415,12 +433,25 @@ impl FrameRateGovernor {
         if now.saturating_duration_since(hold.since) < FLOOR_HOLD {
             return;
         }
-        let own_rate = hold.frames as f64 / f64::from(hold.samples);
-        debug_assert!(own_rate < self.threshold(), "a mean of rates below it");
+        let seen = hold.frames as f64 / f64::from(hold.samples);
         limiting.floor_hold = Some(FloorHold::starting(now));
+        // The mean itself when it keeps to the step (and on a tie, where
+        // both give the same threshold), so that a simulator steady at
+        // 25 fps has an own rate of exactly 25.
+        let least = self.threshold() * FLOOR_HOLD_STEP;
+        let own_rate = if seen * OWN_RATE_MARGIN >= least {
+            seen
+        } else {
+            least / OWN_RATE_MARGIN
+        };
+        debug_assert!(
+            own_rate < self.threshold(),
+            "the mean of rates below it, or five sixths of it"
+        );
         self.own_rate = Some(own_rate);
         tracing::info!(
             frame_rate = fps,
+            seen,
             own_rate,
             threshold = shown(self.threshold()),
             limit = limiting.limit,
@@ -557,37 +588,52 @@ mod tests {
         }
 
         /// Open at 60 fps for 10 s, admitting 40 tiles a tick (a reference
-        /// of 80 tiles a second), then below 30 fps until it cuts: the cut
-        /// comes on the fifth tick below (2 s after the first), at half the
-        /// reference.
-        fn engaged() -> Self {
+        /// of 80 tiles a second), then at `fps`, below 30, until it cuts:
+        /// the cut comes on the fifth tick below (2 s after the first), at
+        /// half the reference.
+        fn engaged_at(fps: u16) -> Self {
             let mut run = Self::new();
             assert_eq!(run.ticks(20, 60, 40), Limit::Open);
-            assert_eq!(run.ticks(4, 25, 40), Limit::Open, "below for 1.5 s");
-            assert_eq!(run.ticks(1, 25, 40), Limit::TilesPerSecond(40.0));
+            assert_eq!(run.ticks(4, fps, 40), Limit::Open, "below for 1.5 s");
+            assert_eq!(run.ticks(1, fps, 40), Limit::TilesPerSecond(40.0));
             run
         }
 
-        /// Engaged, then held at 25 fps with prefetch running at its limit
-        /// until the third cut lands on the floor, 8 tiles a second.
-        fn floored() -> Self {
-            let mut run = Self::engaged();
-            assert_eq!(run.ticks(4, 25, 20), Limit::TilesPerSecond(20.0));
-            assert_eq!(run.ticks(4, 25, 10), Limit::TilesPerSecond(10.0));
-            assert_eq!(run.ticks(4, 25, 5), Limit::TilesPerSecond(8.0));
+        /// Engaged at 25 fps.
+        fn engaged() -> Self {
+            Self::engaged_at(25)
+        }
+
+        /// Engaged, then held at `fps` with prefetch running at its limit
+        /// until the third cut lands on the floor, 8 tiles a second, 8 s
+        /// after the frame rate fell.
+        fn floored_at(fps: u16) -> Self {
+            let mut run = Self::engaged_at(fps);
+            assert_eq!(run.ticks(4, fps, 20), Limit::TilesPerSecond(20.0));
+            assert_eq!(run.ticks(4, fps, 10), Limit::TilesPerSecond(10.0));
+            assert_eq!(run.ticks(4, fps, 5), Limit::TilesPerSecond(8.0));
             assert_eq!(run.status().light, GovernorLight::Red);
             run
         }
 
+        /// At the floor, at 25 fps.
+        fn floored() -> Self {
+            Self::floored_at(25)
+        }
+
         /// At the floor for 30 s with X-Plane still at 25 fps: 25 fps is
         /// taken as its own rate on the 60th tick after the floor was
-        /// reached, and the limit is still the floor on that tick.
+        /// reached, and the limit is still the floor on that tick. Nine
+        /// tenths of 25 fps are 22.5, exactly the least a hold leaves of a
+        /// threshold of 30 (`FLOOR_HOLD_STEP`): a tie, which keeps the
+        /// mean as it is, with the same threshold either way.
         fn released_at_25() -> Self {
             let mut run = Self::floored();
             assert_eq!(run.ticks(59, 25, 4), Limit::TilesPerSecond(8.0));
             assert_eq!(run.governor.threshold(), 30.0, "29.5 s at the floor");
             assert_eq!(run.ticks(1, 25, 4), Limit::TilesPerSecond(8.0));
             assert_eq!(run.governor.threshold(), 22.5, "nine tenths of 25 fps");
+            assert_eq!(run.governor.own_rate, Some(25.0), "the mean itself");
             run
         }
 
@@ -790,8 +836,8 @@ mod tests {
     /// One observation adds a second to the raise clock at most
     /// (`RAISE_CREDIT_CAP`): after 30 s with no observation, a stalled
     /// driver, the next one at 45 fps counts for 1 s, and the raise comes
-    /// 9 s later. Catches: a raise, or several, granted for time nobody
-    /// watched the frame rate.
+    /// 9 s later. Catches: a raise granted for time nobody watched the
+    /// frame rate.
     #[test]
     fn a_stalled_driver_earns_a_second_at_most() {
         let mut run = Run::engaged();
@@ -1158,8 +1204,10 @@ mod tests {
     #[test]
     fn a_sim_hovering_with_longer_dips_is_released_too() {
         let mut run = Run::engaged();
-        // Below from tick 26: the cut on the fifth tick lands on the floor
-        // (prefetch ran at 8 a second), and every dip after it is a cut.
+        // Below since tick 21 (`engaged` runs ticks 21 to 25 at 25 fps, the
+        // first cut on tick 25): the cut on tick 29, 2 s later, lands on
+        // the floor (prefetch ran at 8 a second), and every dip after it
+        // is a cut.
         for _ in 0..6 {
             assert_eq!(run.ticks(5, 29, 4), Limit::TilesPerSecond(8.0));
             assert_eq!(run.governor.threshold(), 30.0);
@@ -1175,5 +1223,81 @@ mod tests {
         }
         assert_eq!(limit, Limit::Open);
         assert_eq!(run.status().light, GovernorLight::Green);
+    }
+
+    /// A stall costs one step of the threshold, a quarter, not the whole
+    /// of it. X-Plane at 60 fps stalls to 5 fps for 40 s with the frame
+    /// rate still trusted (VRAM paging, demand encoding at a boundary):
+    /// engaged after 2 s, at the floor after 8 s, and at 38 s the hold
+    /// ends. Its mean is 5 fps, but the threshold falls to 22.5, three
+    /// quarters of 30, and the own rate recorded is the 25 fps that gives
+    /// it. Back at 26 fps the limit rises and opens after 90 s, and 15 fps
+    /// is then cut. Catches: a threshold of 4.5 fps after one stall, under
+    /// which prefetch taking the simulator from 26 to 15 fps is never
+    /// limited again in a session that never holds 30 fps.
+    #[test]
+    fn a_stall_costs_one_step_of_the_threshold() {
+        let mut run = Run::floored_at(5);
+        assert_eq!(run.ticks(59, 5, 4), Limit::TilesPerSecond(8.0));
+        assert_eq!(run.governor.threshold(), 30.0, "37.5 s into the stall");
+        assert_eq!(run.ticks(1, 5, 4), Limit::TilesPerSecond(8.0));
+        assert_eq!(run.governor.threshold(), 22.5, "38 s: not 4.5");
+        assert_eq!(run.governor.own_rate, Some(25.0));
+        assert_eq!(run.ticks(4, 5, 4), Limit::TilesPerSecond(8.0), "40 s");
+        // Back at 26 fps, at or above 22.5: a raise every 10 s.
+        assert_eq!(run.ticks(19, 26, 4), Limit::TilesPerSecond(8.0));
+        assert_eq!(run.ticks(1, 26, 4), Limit::TilesPerSecond(16.0));
+        assert_eq!(run.ticks(140, 26, 4), Limit::TilesPerSecond(72.0));
+        assert_eq!(run.ticks(19, 26, 4), Limit::TilesPerSecond(72.0));
+        assert_eq!(run.ticks(1, 26, 4), Limit::Open, "90 s after the stall");
+        assert_eq!(run.ticks(40, 26, 40), Limit::Open);
+        // 15 fps is below 22.5: cut after 2 s, from the reference.
+        assert_eq!(run.ticks(4, 15, 40), Limit::Open);
+        assert_eq!(run.ticks(1, 15, 40), Limit::TilesPerSecond(40.0));
+    }
+
+    /// A frame rate of 0 (a frame period over 2 s) for a hold costs one
+    /// step too: a mean of 0 fps, a threshold of 22.5, an own rate of
+    /// 25 fps. And for as long as it lasts each hold takes a quarter more
+    /// (16.875, then 12.65625) and never the whole: after twenty holds,
+    /// ten minutes, the threshold is still above zero. Catches: an own
+    /// rate and a threshold of 0, a division by zero, a threshold below 0.
+    #[test]
+    fn a_frame_rate_of_zero_costs_one_step_a_hold() {
+        let mut run = Run::floored_at(0);
+        assert_eq!(run.ticks(60, 0, 4), Limit::TilesPerSecond(8.0));
+        assert_eq!(run.governor.threshold(), 22.5);
+        assert_eq!(run.governor.own_rate, Some(25.0));
+        assert_eq!(run.ticks(60, 0, 4), Limit::TilesPerSecond(8.0));
+        assert!((run.governor.threshold() - 16.875).abs() < 1e-9);
+        assert_eq!(run.ticks(60, 0, 4), Limit::TilesPerSecond(8.0));
+        assert!((run.governor.threshold() - 12.65625).abs() < 1e-9);
+        assert_eq!(run.ticks(17 * 60, 0, 4), Limit::TilesPerSecond(8.0));
+        let threshold = run.governor.threshold();
+        assert!((threshold - 30.0 * 0.75_f64.powi(20)).abs() < 1e-9);
+        assert!(threshold > 0.0 && threshold.is_finite());
+        assert!(run.governor.own_rate.is_some_and(|own| own > 0.0));
+    }
+
+    /// A simulator that really is slower is reached over two holds: steady
+    /// at 20 fps from a threshold of 30, the first hold leaves 22.5 (three
+    /// quarters of 30, above the 18 its mean asks for), 20 fps is still
+    /// below it and the limit stays at the floor; the second leaves 18,
+    /// nine tenths of 20 fps (above three quarters of 22.5), and 20 fps
+    /// raises the limit 10 s later: 70 s at the floor in all, against 40 s
+    /// were the first hold to take the whole step.
+    #[test]
+    fn a_slower_simulator_is_reached_over_two_holds() {
+        let mut run = Run::floored_at(20);
+        assert_eq!(run.ticks(60, 20, 4), Limit::TilesPerSecond(8.0));
+        assert_eq!(run.governor.threshold(), 22.5, "30 s at the floor");
+        assert_eq!(run.ticks(59, 20, 4), Limit::TilesPerSecond(8.0));
+        assert_eq!(run.governor.threshold(), 22.5, "59.5 s");
+        assert_eq!(run.ticks(1, 20, 4), Limit::TilesPerSecond(8.0));
+        assert_eq!(run.governor.threshold(), 18.0, "60 s");
+        assert_eq!(run.governor.own_rate, Some(20.0), "the mean itself");
+        assert_eq!(run.ticks(19, 20, 4), Limit::TilesPerSecond(8.0), "69.5 s");
+        assert_eq!(run.ticks(1, 20, 4), Limit::TilesPerSecond(16.0), "70 s");
+        assert_eq!(run.status().light, GovernorLight::Yellow);
     }
 }
