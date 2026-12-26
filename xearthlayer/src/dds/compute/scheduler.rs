@@ -319,7 +319,8 @@ impl GpuTicket {
 
     /// The tile's turn to be assembled (#532), before any of it is
     /// ([`GpuEncoderChannel::wait_to_assemble`]): a prefetch tile waits for
-    /// one of its GPU's places, which its reservation then keeps.
+    /// one of its GPU's places, which its reservation then keeps, and is in
+    /// its lane's queue depth from this wait.
     ///
     /// # Errors
     ///
@@ -331,7 +332,7 @@ impl GpuTicket {
         let channel = self.scheduler.gpus[self.gpu].channel(self.lane);
         match self.reservation.as_mut() {
             Some(reservation) => channel.wait_to_assemble(reservation, cancel).await,
-            None => Ok(AssemblyTurn::Assemble),
+            None => Ok(AssemblyTurn::Assemble(None)),
         }
     }
 }

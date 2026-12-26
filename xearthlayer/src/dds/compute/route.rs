@@ -194,10 +194,15 @@ impl Outcome {
     /// | Encoded on the GPU | `Gpu` | a tile |
     /// | The CPU's, moved at the send | `CpuSooner` | `rerouted` |
     /// | The CPU's, handed back | `CpuFallback` | `fallback` |
+    /// | GPU failed before the tile was assembled | `CpuFallback` | `fallback` |
     /// | Cancelled, or failed | none | `cancelled`, `failed` |
     ///
     /// A record is made once the tile is encoded, so a handed-back tile
-    /// whose CPU encode fails is a `fallback` with no record.
+    /// whose CPU encode fails is a `fallback` with no record. The tile of
+    /// the fourth row has no [`TileEnd`]: it ended in the wait for its turn
+    /// to be assembled (`GpuEncoderChannel::wait_to_assemble`, a prefetch
+    /// tile's, #532), which counted it, and its caller makes the record
+    /// once the CPU has built it from its chunks.
     pub fn of(end: &TileEnd) -> Option<Self> {
         match end {
             TileEnd::Encoded(_) => Some(Self::Gpu),

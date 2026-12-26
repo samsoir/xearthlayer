@@ -1,6 +1,10 @@
 //! What a compute unit shares with the scheduler (#475): a GPU unit's
 //! tiles waiting, in the order they were decided, and in flight, its `L`,
-//! `H` and `P`, its busy time; the CPU unit's `C`.
+//! `H` and `P`, its busy time; the CPU unit's `C`. And what a GPU unit
+//! shares among its prefetch tiles (#532): its places for the tiles
+//! assembled ahead of its worker ([`PREFETCH_ASSEMBLY_AHEAD`]), one of
+//! which a prefetch tile's [`Reservation`] holds once the tile has waited
+//! its turn.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -31,14 +35,23 @@ use crate::dds::gpu_health::SharedGpuHealth;
 ///   in flight finishes;
 /// - one tile assembled, for the upload slot that finish frees;
 /// - the tiles being assembled: a prefetch tile has no helpers and takes
-///   about 30 ms on one thread, and the GPUs measured take a tile about
+///   about 30 ms on one idle core, and the GPUs measured take a tile about
 ///   every 16 ms (60 a second), so 60 x 0.030 = 1.8 tiles are in assembly
 ///   at any time: two.
 ///
-/// A faster GPU is fed what four places allow: a tile holds one for its
-/// assembly and its write at least, about 36 ms, so about 110 tiles a
-/// second. Not a setting.
-pub const PREFETCH_ASSEMBLY_AHEAD: usize = 4;
+/// The 30 ms is an idle core's, and prefetch runs while the simulator
+/// loads the CPU. Once a canvas takes about 60 ms to assemble, 60 x 0.060
+/// = 3.6 tiles are in assembly: all four places are in use, none is left
+/// for a tile waiting ready, and the GPU waits for its canvases.
+///
+/// On a fast GPU this bound, not the upload slots, is the prefetch lane's
+/// ceiling. A tile holds its place for its assembly and its write at the
+/// least, about 36 ms on an idle core, and 4 / 0.036 s is 111 tiles a
+/// second. That is an upper bound: the place is held until the worker
+/// begins the tile, which adds the wait for the one prefetch slot that can
+/// be claimed and for the tile in flight, so the ceiling is nearer 90 to
+/// 100 tiles a second. Not a setting.
+pub(crate) const PREFETCH_ASSEMBLY_AHEAD: usize = 4;
 
 /// When a GPU had tiles in flight: the total of the periods that ended, and
 /// the start of the one under way.
@@ -148,8 +161,10 @@ impl GpuUnitLoad {
         }
     }
 
-    /// Prefetch tiles holding one of the unit's [`PREFETCH_ASSEMBLY_AHEAD`]
-    /// places: assembled, or being assembled, and not begun by the worker.
+    /// Tests only: prefetch tiles holding one of the unit's
+    /// [`PREFETCH_ASSEMBLY_AHEAD`] places: assembled, or being assembled,
+    /// and not begun by the worker.
+    #[cfg(test)]
     pub fn assembled_ahead(&self) -> usize {
         PREFETCH_ASSEMBLY_AHEAD.saturating_sub(self.assembly.available_permits())
     }
@@ -256,7 +271,7 @@ impl Reservation {
     }
 
     /// A prefetch tile's turn to be assembled (#532): waits for one of its
-    /// unit's [`PREFETCH_ASSEMBLY_AHEAD`] places, and keeps it for as long
+    /// unit's `PREFETCH_ASSEMBLY_AHEAD` places, and keeps it for as long
     /// as this reservation lives. So the place is given back when the
     /// worker has the tile in flight, or when the tile goes elsewhere (its
     /// job cancelled, the tile handed to the CPU, its future dropped), and

@@ -47,12 +47,20 @@
 //! on its lane's channel: it claims an upload slot, writes level 0 into it
 //! on its caller's blocking thread ([`BlockingWork`]), seals the slot,
 //! sends the request and awaits the worker, and starts again from the
-//! claim when the tile yields its slot to demand. That one operation owns
-//! what the tile is counted as: its place in the queue depth from its
-//! first ask for a slot to its end, the cancel rule (`handed_back`), and
-//! the lane's counters. Its end is a [`TileEnd`], which the caller maps
-//! (the routing record is `Outcome::of` it) and never second-guesses: a
-//! tile the CPU is to encode comes back with its image, and is encoded.
+//! claim when the tile yields its slot to demand. A prefetch tile has one
+//! step before it is assembled, the wait for its turn
+//! ([`GpuEncoderChannel::wait_to_assemble`], "Prefetch tiles assembled
+//! ahead" below), which is the operation's first step for it: the tile's
+//! place in the queue depth is taken there and handed to `send_tile` with
+//! the tile ([`TileForGpu::in_depth`]). The operation owns what the tile
+//! is counted as: its place in the queue depth from its first wait on its
+//! GPU (a prefetch tile's wait for its turn, a demand tile's first ask for
+//! a slot) to its end, the cancel rule (`is_the_cpus`), and the lane's
+//! counters, each through the one helper that counts it. Its end is a
+//! [`TileEnd`], or an [`AssemblyTurn`] for a tile that ended before it was
+//! assembled, which the caller maps (the routing record is `Outcome::of`
+//! it) and never second-guesses: a tile the CPU is to encode comes back
+//! with its image, and is encoded.
 //!
 //! # Two lanes, one GPU (#421)
 //!
@@ -155,7 +163,9 @@
 //! hold their chunks only. The place is kept in the tile's [`Reservation`],
 //! so it goes back when the worker has the tile in flight or the tile
 //! ends otherwise, and a yielded tile, which has its canvas back, keeps
-//! it. Demand takes no place and waits for none.
+//! it. Demand takes no place and waits for none. A tile waiting its turn
+//! is in its lane's queue depth, as one waiting for a slot is: the wait is
+//! where the lane's backlog stands.
 
 mod inner {
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -178,7 +188,7 @@ mod inner {
         chain_bytes, chain_plan, gpu_filter, upload_row_bytes, write_level0, LevelPlan, MipChain,
         MipPipeline,
     };
-    use crate::dds::gpu_stats::GpuEncodeStats;
+    use crate::dds::gpu_stats::{DepthGuard, GpuEncodeStats};
     use crate::dds::gpu_timestamps::{KernelTimer, TimerError};
     use crate::dds::gpu_upload::{
         ClaimRefused, LaneState, SentSlot, SlotClaim, UploadSlots, Yielded,
@@ -1252,6 +1262,10 @@ mod inner {
         /// The tile's place in the unit's waiting tiles (#475): kept until
         /// the worker has the tile in flight, or the tile ends otherwise.
         pub reservation: Option<Reservation>,
+        /// The tile's place in the queue depth, when it waited its turn to
+        /// be assembled ([`AssemblyTurn::Assemble`]): it is counted from
+        /// that wait. `None`: counted from here.
+        pub in_depth: Option<DepthGuard>,
     }
 
     /// How a tile handed to [`GpuEncoderChannel::send_tile`] ended.
@@ -1334,10 +1348,12 @@ mod inner {
 
     /// What a tile's wait for its turn to be assembled came to
     /// ([`GpuEncoderChannel::wait_to_assemble`], #532).
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug)]
     pub enum AssemblyTurn {
-        /// Assemble the tile, then send it.
-        Assemble,
+        /// Assemble the tile, then send it, with its place in the queue
+        /// depth when the wait took one ([`TileForGpu::in_depth`]): a
+        /// prefetch tile's. Dropped, it counts the tile out.
+        Assemble(Option<DepthGuard>),
         /// The GPU failed, for this reason, before the tile was assembled:
         /// the tile is the CPU's, to build as a CPU tile is built, no
         /// canvas made. Counted `fallback`, and recorded as any tile its
@@ -1422,37 +1438,44 @@ mod inner {
         /// `PREFETCH_ASSEMBLY_AHEAD` places, which `reservation` then keeps
         /// (`Reservation::wait_to_assemble`). A tile that waits holds its
         /// chunks only. A demand tile does not wait: nothing is read or
-        /// counted for it here, and its ends are
-        /// [`send_tile`](Self::send_tile)'s.
+        /// counted for it here, and it enters the depth in
+        /// [`send_tile`](Self::send_tile).
         ///
-        /// A tile that ends while it waits is counted here, as
-        /// [`send_tile`](Self::send_tile) counts a tile waiting for a slot,
-        /// and by the same cancel rule ([`is_the_cpus`](Self::is_the_cpus)):
-        /// a job cancelled meanwhile ends the tile; a GPU that fails
-        /// meanwhile, or had failed already, leaves the tile to the CPU.
+        /// For a prefetch tile this is the first step of the channel's one
+        /// operation, so the tile enters the queue depth here: the tiles
+        /// waiting their turn are the lane's backlog. Its place in the
+        /// depth comes back with [`AssemblyTurn::Assemble`], for
+        /// [`send_tile`](Self::send_tile) to keep to the tile's end, and is
+        /// given up here on every other end.
+        ///
+        /// A tile that ends while it waits is counted by the helpers that
+        /// count a tile waiting for a slot, by the same cancel rule
+        /// (`is_the_cpus`): a job cancelled meanwhile ends the tile
+        /// (`cancelled`); a GPU that fails meanwhile, or had failed
+        /// already, leaves the tile to the CPU.
         ///
         /// # Errors
         ///
         /// The worker was shut down while the tile waited: the tile fails,
-        /// as one waiting for a slot does, and is counted `failed`.
+        /// as one waiting for a slot does (`shut_down`).
         pub async fn wait_to_assemble(
             &self,
             reservation: &mut Reservation,
             cancel: &CancellationToken,
         ) -> Result<AssemblyTurn, DdsError> {
             if self.lane != GpuLane::Prefetch {
-                return Ok(AssemblyTurn::Assemble);
+                return Ok(AssemblyTurn::Assemble(None));
             }
+            // In the depth from here to the tile's end: dropped by every
+            // arm but the last, which hands it on.
+            let in_depth = self.stats.enter();
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    self.stats.record_cancelled();
+                    self.cancelled();
                     Ok(AssemblyTurn::Cancelled)
                 }
-                _ = self.shutdown.cancelled() => {
-                    self.stats.record_failed();
-                    Err(DdsError::CompressionFailed(SHUT_DOWN.to_string()))
-                }
+                _ = self.shutdown.cancelled() => Err(self.shut_down(SHUT_DOWN.to_string())),
                 _ = self.health.failed() => {
                     let reason = self.health.failure().unwrap_or_default().to_string();
                     tracing::debug!(
@@ -1465,7 +1488,7 @@ mod inner {
                         AssemblyTurn::Cancelled
                     })
                 }
-                _ = reservation.wait_to_assemble() => Ok(AssemblyTurn::Assemble),
+                _ = reservation.wait_to_assemble() => Ok(AssemblyTurn::Assemble(Some(in_depth))),
             }
         }
 
@@ -1536,10 +1559,14 @@ mod inner {
         ///
         /// The operation owns what a tile is counted as, once:
         ///
-        /// - **the queue depth**: the tile is in it from its first ask for a
-        ///   slot to its end, so tiles waiting for a slot, or waiting to
-        ///   claim again, show as the backlog;
-        /// - **the cancel rule** ([`handed_back`](Self::handed_back)): a job
+        /// - **the queue depth**: the tile is in it from its first wait on
+        ///   its GPU to its end. That is the first ask for a slot here, or,
+        ///   for a prefetch tile, the wait for its turn to be assembled
+        ///   ([`wait_to_assemble`](Self::wait_to_assemble)), whose place in
+        ///   the depth the tile brings ([`TileForGpu::in_depth`]). So tiles
+        ///   waiting their turn, being assembled, waiting for a slot, or
+        ///   waiting to claim again, show as the backlog;
+        /// - **the cancel rule** ([`is_the_cpus`](Self::is_the_cpus)): a job
         ///   cancelled before the GPU starts its tile ends the tile
         ///   ([`TileEnd::Cancelled`], counted `cancelled`) wherever it is:
         ///   waiting for a slot, waiting to claim again, or queued; a tile
@@ -1557,7 +1584,7 @@ mod inner {
         /// tile itself is the CPU's.
         ///
         /// Dropped at any point, the future frees the tile's slot and its
-        /// place and leaves the depth as it found it. A request queued and
+        /// place and counts the tile out of the depth. A request queued and
         /// not yet begun is left as a cancel leaves it (`Queued`): a
         /// prefetch slot is free at once and the worker takes the request
         /// to drop it. A tile the worker has begun is finished, answering
@@ -1567,8 +1594,9 @@ mod inner {
         ///
         /// The outer error is `blocking`'s: the write could not be run, and
         /// the image is lost with it; counted `failed`. The inner one is
-        /// the tile's. An unsupported format is refused before the tile is
-        /// in the depth or any counter is touched. A worker shut down, a
+        /// the tile's. An unsupported format is refused before any counter
+        /// is touched: the tile does not enter the depth here, and a place
+        /// in it that the tile brought is given up. A worker shut down, a
         /// reply never sent and the GPU's own failure on the tile are each
         /// counted `failed`.
         ///
@@ -1590,9 +1618,6 @@ mod inner {
                 levels = tile.mipmap_count,
             );
             async {
-                // In the depth from the first ask to the end, the waits for
-                // a slot and to claim again included.
-                let _in_channel = self.stats.enter();
                 let started = self.clock.now();
                 let TileForGpu {
                     image,
@@ -1600,7 +1625,12 @@ mod inner {
                     mipmap_count,
                     output,
                     reservation,
+                    in_depth,
                 } = tile;
+                // In the depth to the end, the waits for a slot and to
+                // claim again included: from the tile's wait for its turn
+                // when it had one, else from this first ask.
+                let _in_channel = in_depth.unwrap_or_else(|| self.stats.enter());
                 let mut tile = YieldedTile {
                     image,
                     output,
@@ -1653,13 +1683,7 @@ mod inner {
                 // The worker was shut down: the tile fails, as a request
                 // still queued then does.
                 SlotOutcome::Refused(reason) if self.is_shut_down() => {
-                    self.stats.record_failed();
-                    let message = if reason == SHUT_DOWN {
-                        reason
-                    } else {
-                        format!("{SHUT_DOWN}: {reason}")
-                    };
-                    return Ok(Pass::Ended(Err(DdsError::CompressionFailed(message))));
+                    return Ok(Pass::Ended(Err(self.shut_down(reason))));
                 }
                 // A slot refused by a failed GPU, or a demand tile that
                 // waited past the deadline for one: nothing was written.
@@ -1973,6 +1997,19 @@ mod inner {
                     cancel,
                 ),
             }
+        }
+
+        /// A tile that waited for its GPU (its turn to be assembled, or an
+        /// upload slot) when the worker was shut down, for `reason`: it
+        /// fails with the shutdown, as a request still queued then does,
+        /// and is counted `failed`.
+        fn shut_down(&self, reason: String) -> DdsError {
+            self.stats.record_failed();
+            DdsError::CompressionFailed(if reason == SHUT_DOWN {
+                reason
+            } else {
+                format!("{SHUT_DOWN}: {reason}")
+            })
         }
 
         /// A job cancelled before the GPU started its tile: counted, and
@@ -12401,6 +12438,7 @@ mod tests {
             mipmap_count: 1,
             output: file(width, 4, 1),
             reservation: None,
+            in_depth: None,
         }
     }
 

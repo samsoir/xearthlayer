@@ -200,7 +200,8 @@ fn skipped() -> TextureEncodeError {
 /// A prefetch tile first waits its turn to be assembled (#532,
 /// `GpuTicket::wait_to_assemble`): its GPU has `PREFETCH_ASSEMBLY_AHEAD`
 /// places for prefetch tiles assembled and not begun, so a tile that waits
-/// holds its chunks, not a canvas. The place stays with the tile's
+/// holds its chunks, not a canvas, and it is in its lane's queue depth
+/// from that wait to its end. The place stays with the tile's
 /// reservation: it goes back when the worker has the tile in flight or the
 /// tile ends otherwise, and is kept through a yield. A job cancelled while
 /// its tile waits ends the tile unassembled, the executor's shutdown ends
@@ -245,8 +246,10 @@ async fn encode_on_its_gpu<X: BlockingExecutor>(
         _ = tile.stop.cancelled() => return Ok(Err(stopped())),
         turn = ticket.wait_to_assemble(cancel) => turn,
     };
-    match turn {
-        Ok(AssemblyTurn::Assemble) => {}
+    // A prefetch tile's place in its lane's queue depth, from its wait: it
+    // goes with the tile to its end, or is dropped with this future.
+    let in_depth = match turn {
+        Ok(AssemblyTurn::Assemble(in_depth)) => in_depth,
         Ok(AssemblyTurn::Cancelled) => return Ok(Err(skipped())),
         Ok(AssemblyTurn::Cpu(_)) => {
             // The tile's place on the GPU goes back before its build.
@@ -259,7 +262,7 @@ async fn encode_on_its_gpu<X: BlockingExecutor>(
             return build_on_the_cpu(encoder, &scheduler, tile, record, blocking).await;
         }
         Err(e) => return Ok(Err(e.into())),
-    }
+    };
     let TileBuild {
         source,
         helpers,
@@ -283,7 +286,13 @@ async fn encode_on_its_gpu<X: BlockingExecutor>(
 
     let started = Instant::now();
     let end = match encoder
-        .encode_on_gpu(ticket, canvas.image, cancel, &OnBlockingPool(blocking))
+        .encode_on_gpu(
+            ticket,
+            in_depth,
+            canvas.image,
+            cancel,
+            &OnBlockingPool(blocking),
+        )
         .await?
     {
         Ok(end) => end,
@@ -941,14 +950,18 @@ mod tests {
         let _ = worker.stop(Duration::from_secs(5)).await;
     }
 
-    /// The executor's shutdown stops a GPU tile's assembly between chunk
-    /// rows, as it stops a chunk-row build: an encode error, nothing sent,
-    /// the tile's place on the GPU returned. Catches: the stop token not
-    /// read on the GPU route.
+    /// A GPU tile the executor's shutdown finds before it is assembled is
+    /// not assembled: an encode error, no chunk row filled, nothing sent,
+    /// the tile's place on the GPU returned.
     #[tokio::test]
-    async fn a_gpu_tile_whose_assembly_is_stopped_is_an_encode_error() {
+    async fn a_gpu_tile_stopped_before_it_is_assembled_is_an_encode_error() {
         let (scheduler, mut worker, seen) = scheduled(RouteMode::Auto, FAST, SLOW).await;
-        let tile = tile_build(479, Vec::new());
+        let source = Arc::new(NoiseSource::new(479));
+        let tile = TileBuild {
+            source: source.clone(),
+            helpers: Vec::new(),
+            stop: CancellationToken::new(),
+        };
         tile.stop.cancel();
         let err = on(&scheduler, GpuLane::Demand)
             .encode_tile(tile, &CancellationToken::new(), &TokioExecutor::new())
@@ -956,6 +969,47 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert!(err.message.contains("shutting down"), "{}", err.message);
+        assert_eq!(source.fill_counts().iter().sum::<u32>(), 0);
+        assert!(seen.lock().unwrap().is_empty(), "nothing reached the GPU");
+        assert_eq!(scheduler.gpus()[0].load.waiting(GpuLane::Demand), 0);
+        drop(scheduler);
+        let _ = worker.stop(Duration::from_secs(5)).await;
+    }
+
+    /// The executor's shutdown stops a GPU tile's assembly between chunk
+    /// rows, as it stops a chunk-row build: the stop lands while chunk row
+    /// 5 of a demand tile is filled, that row is finished and no other is
+    /// started, the tile is an encode error, nothing is sent and its place
+    /// on the GPU is returned. Catches: the assembly given a token of its
+    /// own, so that it runs to the end and the tile is sent.
+    #[tokio::test]
+    async fn a_gpu_tiles_assembly_is_stopped_between_chunk_rows() {
+        let (scheduler, mut worker, seen) = scheduled(RouteMode::Auto, FAST, SLOW).await;
+        let stop = CancellationToken::new();
+        let source = Arc::new(crate::dds::chunk_row::test_sources::Hooked {
+            inner: NoiseSource::new(483),
+            at_row: 5,
+            hook: Box::new({
+                let stop = stop.clone();
+                move || stop.cancel()
+            }),
+        });
+        let tile = TileBuild {
+            source: source.clone(),
+            helpers: Vec::new(),
+            stop,
+        };
+        let err = on(&scheduler, GpuLane::Demand)
+            .encode_tile(tile, &CancellationToken::new(), &TokioExecutor::new())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(err.message.contains("shutting down"), "{}", err.message);
+        assert_eq!(
+            source.inner.fill_counts().iter().sum::<u32>(),
+            6,
+            "rows 0 to 5"
+        );
         assert!(seen.lock().unwrap().is_empty(), "nothing reached the GPU");
         assert_eq!(scheduler.gpus()[0].load.waiting(GpuLane::Demand), 0);
         drop(scheduler);
@@ -1658,6 +1712,35 @@ mod tests {
         );
     }
 
+    /// The prefetch backlog is in the lane's queue depth: six prefetch
+    /// tiles routed to a GPU whose slots are held are six in the depth, the
+    /// two that wait their turn with the four that hold a canvas, each
+    /// counted once. A tile leaves the depth as it ends: cancelled while
+    /// it waits its turn, or begun and finished. Catches: the depth taken
+    /// at the first ask for a slot only (four), a tile counted by the wait
+    /// and again by the send (ten), a place in the depth kept after the
+    /// tile's end.
+    #[tokio::test]
+    async fn tiles_waiting_their_turn_are_in_the_lanes_queue_depth() {
+        let gated = Gated::start().await;
+        let stats = Arc::clone(gated.scheduler.gpus()[0].channel(GpuLane::Prefetch).stats());
+        let (held, mut tiles) = gated.with_every_place_held(580).await;
+        let cancelled = gated.waiting_its_turn(584, 5).await;
+        tiles.push(gated.waiting_its_turn(585, 6).await);
+        assert_eq!(stats.depth(), 6);
+
+        cancelled.cancel.cancel();
+        joined(cancelled.task).await.unwrap().unwrap_err();
+        assert_eq!(stats.depth(), 5, "the cancelled tile left the depth");
+        let sample = stats.take_sample().expect("the backlog");
+        assert_eq!((sample.depth_now, sample.depth_max), (5, 6));
+        let demand = gated.scheduler.gpus()[0].channel(GpuLane::Demand).stats();
+        assert_eq!(demand.depth(), 0, "the prefetch lane's backlog only");
+
+        gated.finish_on_the_gpu(held, tiles).await;
+        assert_eq!(stats.depth(), 0, "every tile begun and finished left it");
+    }
+
     /// A job cancelled while its tile waits its turn ends the tile there:
     /// cancelled, counted so, nothing assembled, its place among the
     /// waiting returned, and no place taken from the tiles that hold one.
@@ -1717,6 +1800,8 @@ mod tests {
             gated.waiting_its_turn(534, 5).await,
             gated.waiting_its_turn(535, 6).await,
         ];
+        let stats = Arc::clone(gated.scheduler.gpus()[0].channel(GpuLane::Prefetch).stats());
+        assert_eq!(stats.depth(), 6);
 
         gated.scheduler.gpus()[0]
             .health()
@@ -1755,6 +1840,11 @@ mod tests {
         assert_eq!(
             (sample.fallback, sample.cancelled, sample.failed),
             (6, 0, 0)
+        );
+        assert_eq!(
+            stats.depth(),
+            0,
+            "every tile left for the CPU left the depth"
         );
         assert_eq!(gated.load().waiting(GpuLane::Prefetch), 0);
         assert_eq!(gated.load().assembled_ahead(), 0);
@@ -1887,6 +1977,8 @@ mod tests {
         left.task.abort();
         assert!(left.task.await.unwrap_err().is_cancelled());
         assert_eq!(gated.load().waiting(GpuLane::Prefetch), 5);
+        let prefetch = gated.scheduler.gpus()[0].channel(GpuLane::Prefetch);
+        assert_eq!(prefetch.stats().depth(), 5, "and its place in the depth");
         assert!(next.source.untouched(), "no place was freed");
 
         let holder = tiles.remove(0);

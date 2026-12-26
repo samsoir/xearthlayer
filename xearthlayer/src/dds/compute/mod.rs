@@ -9,7 +9,9 @@
 //! - [`GpuUnitLoad`]: what a GPU unit's worker and callers publish (tiles
 //!   waiting by lane in the order they were decided, tiles in flight, `L`,
 //!   `H`, `P`, busy time), and [`Reservation`], one tile's place among the
-//!   waiting.
+//!   waiting. A GPU unit also has `PREFETCH_ASSEMBLY_AHEAD` (4) places for
+//!   prefetch tiles assembled ahead of its worker (#532): a prefetch tile
+//!   waits for one before it is assembled, and its reservation keeps it.
 //! - [`CpuUnitLoad`]: the CPU's `C`.
 //! - [`route`]: the decision, a pure function of a [`ScheduleView`], a
 //!   GPU's expected finish being `L + H + P x ahead`; [`still_sooner`], the
@@ -34,4 +36,8 @@ pub use route::{
 };
 pub use scheduler::{Decision, GpuTicket, Scheduler};
 pub use snapshot::{ComputeSnapshot, CpuUnitSnapshot, GpuUnitSnapshot, GpuUnitState};
-pub use unit::{CpuUnitLoad, GpuUnit, GpuUnitLoad, Reservation, PREFETCH_ASSEMBLY_AHEAD};
+pub use unit::{CpuUnitLoad, GpuUnit, GpuUnitLoad, Reservation};
+
+/// For tests of the bound, outside this module.
+#[cfg(test)]
+pub(crate) use unit::PREFETCH_ASSEMBLY_AHEAD;

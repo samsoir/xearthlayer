@@ -27,6 +27,7 @@ use crate::dds::compressor::{
 };
 use crate::dds::compute::{GpuTicket, Scheduler};
 use crate::dds::gpu_channel::{BlockingWork, GpuLane, TileEnd, TileForGpu};
+use crate::dds::gpu_stats::DepthGuard;
 use crate::dds::layout;
 use crate::dds::mipmap::MipmapStream;
 use crate::dds::types::{DdsError, DdsFormat, DdsHeader};
@@ -338,7 +339,9 @@ impl DdsEncoder {
     /// the tile comes to. The encoder gives the tile its level count and
     /// its file, and checks the file the GPU returns. A [`TileEnd::Cpu`] is
     /// for [`encode_on_cpu`](Self::encode_on_cpu), with nothing more to
-    /// check.
+    /// check. `in_depth` is the tile's place in the lane's queue depth when
+    /// it waited its turn to be assembled (`GpuTicket::wait_to_assemble`):
+    /// it goes with the tile, to its end.
     ///
     /// # Errors
     ///
@@ -348,6 +351,7 @@ impl DdsEncoder {
     pub async fn encode_on_gpu<B: BlockingWork>(
         &self,
         mut ticket: GpuTicket,
+        in_depth: Option<DepthGuard>,
         image: RgbaImage,
         cancel: &CancellationToken,
         blocking: &B,
@@ -368,6 +372,7 @@ impl DdsEncoder {
             mipmap_count: count,
             output: self.file_buffer(width, height, count),
             reservation: ticket.take_reservation(),
+            in_depth,
         };
         let channel = ticket.channel();
         let end = channel.send_tile(tile, cancel, blocking).await?;

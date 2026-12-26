@@ -1143,6 +1143,11 @@ mod tests {
             CancellationToken::new(),
         );
         assembly.helper().run();
+        assert_eq!(
+            source.fill_counts(),
+            vec![1; CHUNK_ROWS as usize],
+            "the helper filled every row before the owner ran"
+        );
         let CanvasOutcome::Assembled(canvas) = assembly.run().unwrap() else {
             panic!("the assembly stopped");
         };
@@ -1168,10 +1173,16 @@ mod tests {
             );
             if helper_first {
                 assembly.helper().run();
+                assert_eq!(
+                    source.inner.fill_counts(),
+                    vec![1; CHUNK_ROWS as usize],
+                    "the helper filled every row before the owner ran"
+                );
             }
             let CanvasOutcome::Assembled(canvas) = assembly.run().unwrap() else {
                 panic!("the assembly stopped");
             };
+            assert_eq!(source.inner.fill_counts(), vec![1; CHUNK_ROWS as usize]);
             assert!(source.in_one_canvas(), "helper first: {helper_first}");
             assert_eq!(
                 source.row_address(0),
@@ -1211,12 +1222,13 @@ mod tests {
             });
             let assembly =
                 CanvasAssembly::new(Arc::clone(&source) as Arc<dyn ChunkRowSource>, stop);
+            let filled = || source.inner.fill_counts().iter().sum::<u32>();
             if helper_first {
                 assembly.helper().run();
+                assert_eq!(filled(), at_row + 1, "the helper filled rows 0 to {at_row}");
             }
             assert!(matches!(assembly.run().unwrap(), CanvasOutcome::Stopped));
-            let filled: u32 = source.inner.fill_counts().iter().sum();
-            assert_eq!(filled, at_row + 1, "rows 0 to {at_row}");
+            assert_eq!(filled(), at_row + 1, "rows 0 to {at_row}");
         }
     }
 
