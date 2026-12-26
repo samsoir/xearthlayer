@@ -18,6 +18,12 @@
 //! each of levels 0 to 6 (5.33 MiB), the 64 x 64 level 6 (16 KiB) and
 //! whatever the source holds. The whole-image encode held a 64 MiB canvas
 //! besides.
+//!
+//! A GPU encodes the whole image, so a tile routed to one is assembled as
+//! a canvas, a chunk row at a time all the same ([`CanvasAssembly`]): its
+//! owner and the threads lent to it take chunk rows from the same hand-out
+//! as a build's ([`RowsToTake`]) and each fills its rows of the one
+//! canvas in place.
 
 use super::compressor::{compress_level_into, ImageCompressor};
 use super::encoder::compress_chain_into;
@@ -25,10 +31,11 @@ use super::layout;
 use super::mipmap::{MipmapGenerator, MipmapStream};
 use super::types::{DdsError, DdsFormat};
 use crate::coord::{CHUNKS_PER_TILE_SIDE, CHUNK_PIXELS};
+use bytes::BytesMut;
 use image::RgbaImage;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -56,9 +63,10 @@ pub trait ChunkRowSource: Send + Sync {
     fn fill(&self, chunk_row: u32, pixels: &mut [u8]);
 }
 
-/// The tile as one 4096 x 4096 image, its chunk rows filled top to bottom:
-/// what a GPU encodes, and the image the chunk-row build's bytes are
-/// checked against.
+/// The tile as one 4096 x 4096 image, its chunk rows filled top to bottom
+/// on the calling thread: the image a GPU encodes, the one
+/// [`CanvasAssembly`] makes with helpers, and the one the chunk-row build's
+/// bytes are checked against.
 pub fn assemble_canvas(source: &dyn ChunkRowSource) -> RgbaImage {
     let mut canvas = RgbaImage::new(TILE_PIXELS, TILE_PIXELS);
     let bytes: &mut [u8] = &mut canvas;
@@ -66,6 +74,201 @@ pub fn assemble_canvas(source: &dyn ChunkRowSource) -> RgbaImage {
         source.fill(chunk_row as u32, pixels);
     }
     canvas
+}
+
+/// Bytes of a tile's canvas: its 16 chunk rows.
+const CANVAS_LEN: usize = CHUNK_ROW_LEN * CHUNK_ROWS as usize;
+
+/// An assembled canvas, and the time spent filling its chunk rows, summed
+/// over every thread that filled one.
+pub struct AssembledCanvas {
+    pub image: RgbaImage,
+    pub fill: Duration,
+}
+
+impl std::fmt::Debug for AssembledCanvas {
+    /// The image by its size: its pixels would fill the screen.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AssembledCanvas")
+            .field(
+                "image",
+                &format_args!("{}x{}", self.image.width(), self.image.height()),
+            )
+            .field("fill", &self.fill)
+            .finish()
+    }
+}
+
+/// How a canvas assembly ended.
+#[derive(Debug)]
+pub enum CanvasOutcome {
+    Assembled(AssembledCanvas),
+    /// The assembly's stop token was cancelled (the executor's shutdown):
+    /// it stopped between chunk rows and made no canvas.
+    Stopped,
+}
+
+/// One chunk row of a canvas, filled: the row and its part of the canvas.
+type FilledRow = (u32, BytesMut);
+
+/// What the threads of one canvas assembly share.
+struct CanvasShared {
+    source: Arc<dyn ChunkRowSource>,
+    rows: RowsToTake,
+    /// The canvas cut into its chunk rows, each an owned part of the one
+    /// allocation, taken by the thread that fills it. A blocking closure is
+    /// `'static`, so a helper cannot borrow the owner's canvas; it can own
+    /// a part of it.
+    parts: Vec<Mutex<Option<BytesMut>>>,
+    fill_ns: AtomicU64,
+}
+
+impl CanvasShared {
+    /// Takes the next chunk row and fills its part of the canvas; `None`
+    /// once no row is left or the assembly is stopped.
+    fn fill_next(&self) -> Option<FilledRow> {
+        let chunk_row = self.rows.take()?;
+        // Each row is handed out once, so its part is there. The lock is
+        // held for the take only, never while a row is filled.
+        let mut part = self.parts[chunk_row as usize]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()?;
+        let started = Instant::now();
+        self.source.fill(chunk_row, &mut part);
+        self.fill_ns
+            .fetch_add(nanos(started.elapsed()), Ordering::Relaxed);
+        Some((chunk_row, part))
+    }
+}
+
+/// One tile's canvas, assembled a chunk row at a time (#475): what
+/// [`assemble_canvas`] makes, byte for byte, by the calling thread and any
+/// [`CanvasHelper`]s, whatever their number and whichever thread fills
+/// which row. Each thread decodes into its own rows of the one canvas:
+/// the canvas is one allocation, cut into its 16 chunk rows before any is
+/// filled and joined again when all are, neither of which copies a pixel.
+///
+/// Chunk rows are handed out as the chunk-row build's are
+/// ([`RowsToTake`]), so the assembly stops between chunk rows on the same
+/// token. Make it, then its helpers, then [`run`](Self::run) it on a
+/// blocking thread.
+pub struct CanvasAssembly {
+    shared: Arc<CanvasShared>,
+    /// Rows the helpers filled.
+    filled: Receiver<FilledRow>,
+    /// Cloned into each helper; dropped by [`run`](Self::run) before it
+    /// waits, so the channel closes once every helper has ended.
+    sender: Sender<FilledRow>,
+}
+
+impl CanvasAssembly {
+    /// An assembly of the canvas `source` fills, which `stop` ends between
+    /// chunk rows: the executor's shutdown token, never a job's.
+    pub fn new(source: Arc<dyn ChunkRowSource>, stop: CancellationToken) -> Self {
+        // Zeroed pages are mapped untouched: each is first written by the
+        // thread that fills its row.
+        let mut rest = BytesMut::zeroed(CANVAS_LEN);
+        let parts = (0..CHUNK_ROWS)
+            .map(|_| Mutex::new(Some(rest.split_to(CHUNK_ROW_LEN))))
+            .collect();
+        let (sender, filled) = channel();
+        Self {
+            shared: Arc::new(CanvasShared {
+                source,
+                rows: RowsToTake::new(stop),
+                parts,
+                fill_ns: AtomicU64::new(0),
+            }),
+            filled,
+            sender,
+        }
+    }
+
+    /// A helper for this assembly. Make every helper before calling
+    /// [`run`](Self::run), and run each on a thread of its own.
+    pub fn helper(&self) -> CanvasHelper {
+        CanvasHelper {
+            shared: Arc::clone(&self.shared),
+            filled: self.sender.clone(),
+        }
+    }
+
+    /// Assembles the canvas on the calling thread: fills chunk rows until
+    /// none is left, waits for the rows its helpers took, and joins the 16
+    /// into the image. CPU work for a blocking thread.
+    ///
+    /// # Errors
+    ///
+    /// A helper ended with its chunk row unfilled (its source panicked).
+    pub fn run(self) -> Result<CanvasOutcome, DdsError> {
+        let Self {
+            shared,
+            filled,
+            sender,
+        } = self;
+        let mut parts: Vec<Option<BytesMut>> = (0..CHUNK_ROWS).map(|_| None).collect();
+        let mut rows_done = 0;
+        while let Some((chunk_row, part)) = shared.fill_next() {
+            parts[chunk_row as usize] = Some(part);
+            rows_done += 1;
+        }
+        // A stop with rows still out ends the assembly here; rows a helper
+        // is filling are dropped with its send.
+        if rows_done < CHUNK_ROWS && shared.rows.stopped() {
+            return Ok(CanvasOutcome::Stopped);
+        }
+        drop(sender);
+        while rows_done < CHUNK_ROWS {
+            match filled.recv() {
+                Ok((chunk_row, part)) => {
+                    parts[chunk_row as usize] = Some(part);
+                    rows_done += 1;
+                }
+                Err(_) if shared.rows.stopped() => return Ok(CanvasOutcome::Stopped),
+                Err(_) => {
+                    return Err(DdsError::CompressionFailed(
+                        "a canvas helper ended with a chunk row unfilled".into(),
+                    ))
+                }
+            }
+        }
+
+        // The rows are consecutive parts of one allocation, joined in
+        // order, so each join only moves an index, and the whole, held by
+        // nobody else by then, gives its allocation back as the `Vec`.
+        let mut canvas = BytesMut::new();
+        for part in parts.into_iter().flatten() {
+            canvas.unsplit(part);
+        }
+        let image = RgbaImage::from_raw(TILE_PIXELS, TILE_PIXELS, Vec::from(canvas))
+            .ok_or(DdsError::InvalidDimensions(TILE_PIXELS, TILE_PIXELS))?;
+        Ok(CanvasOutcome::Assembled(AssembledCanvas {
+            image,
+            fill: Duration::from_nanos(shared.fill_ns.load(Ordering::Relaxed)),
+        }))
+    }
+}
+
+/// A thread lent to a canvas assembly: takes chunk rows from the same
+/// hand-out as the owner and fills each in its own part of the canvas,
+/// which it sends back for the owner to join. Made by
+/// [`CanvasAssembly::helper`].
+pub struct CanvasHelper {
+    shared: Arc<CanvasShared>,
+    filled: Sender<FilledRow>,
+}
+
+impl CanvasHelper {
+    /// Fills chunk rows until none is left, the assembly is stopped, or
+    /// the owner is gone. Blocking.
+    pub fn run(self) {
+        while let Some(row) = self.shared.fill_next() {
+            if self.filled.send(row).is_err() {
+                return;
+            }
+        }
+    }
 }
 
 /// A finished build: the DDS file, and the time spent filling chunk rows and
@@ -97,6 +300,40 @@ pub enum ChunkRowOutcome {
     Stopped,
 }
 
+/// A tile's chunk rows, handed out to the threads that work on the tile:
+/// each row to one thread, top to bottom, until none is left or the work is
+/// stopped. The chunk-row build and the canvas assembly both take their
+/// rows here, so both stop between chunk rows, on the same token.
+struct RowsToTake {
+    next: AtomicU32,
+    /// The executor's shutdown token, never a job's.
+    stop: CancellationToken,
+}
+
+impl RowsToTake {
+    fn new(stop: CancellationToken) -> Self {
+        Self {
+            next: AtomicU32::new(0),
+            stop,
+        }
+    }
+
+    /// The next chunk row nobody has taken, or `None` once every one is
+    /// taken or the work is stopped.
+    fn take(&self) -> Option<u32> {
+        if self.stopped() {
+            return None;
+        }
+        let row = self.next.fetch_add(1, Ordering::Relaxed);
+        (row < CHUNK_ROWS).then_some(row)
+    }
+
+    /// Whether the work was stopped: no row is handed out any more.
+    fn stopped(&self) -> bool {
+        self.stop.is_cancelled()
+    }
+}
+
 /// What the threads of one build share.
 struct Shared {
     source: Arc<dyn ChunkRowSource>,
@@ -105,23 +342,12 @@ struct Shared {
     /// Levels each chunk row is built to: the chain's, at most
     /// [`CHUNK_ROW_LEVELS`].
     row_levels: usize,
-    next_row: AtomicU32,
-    stop: CancellationToken,
+    rows: RowsToTake,
     fill_ns: AtomicU64,
     compress_ns: AtomicU64,
 }
 
 impl Shared {
-    /// The next chunk row nobody has taken, or `None` once every one is
-    /// taken or the build is stopped.
-    fn take_row(&self) -> Option<u32> {
-        if self.stop.is_cancelled() {
-            return None;
-        }
-        let row = self.next_row.fetch_add(1, Ordering::Relaxed);
-        (row < CHUNK_ROWS).then_some(row)
-    }
-
     /// Fills chunk row `chunk_row` into `scratch` and compresses each of its
     /// levels into `slots[level]`, downsampling between them.
     fn build_row(
@@ -202,8 +428,7 @@ impl ChunkRowBuild {
                 compressor,
                 format,
                 row_levels: levels.min(CHUNK_ROW_LEVELS),
-                next_row: AtomicU32::new(0),
-                stop,
+                rows: RowsToTake::new(stop),
                 fill_ns: AtomicU64::new(0),
                 compress_ns: AtomicU64::new(0),
             }),
@@ -236,7 +461,7 @@ impl ChunkRowBuild {
         let mut scratch = RowScratch::new(shared.row_levels);
         let mut rows_done = 0;
 
-        while let Some(chunk_row) = shared.take_row() {
+        while let Some(chunk_row) = shared.rows.take() {
             let mut slots = row_slots(payload, chunk_row, shared.row_levels, format);
             shared.build_row(chunk_row, &mut scratch, &mut slots)?;
             if let Some(level6) = level6.as_mut() {
@@ -253,7 +478,7 @@ impl ChunkRowBuild {
         // Rows the helpers took: wait for each, copy it into place.
         // A tile whose rows are all placed is complete, stopped or not; a
         // stop with rows still missing ends the build here.
-        if rows_done < CHUNK_ROWS && shared.stop.is_cancelled() {
+        if rows_done < CHUNK_ROWS && shared.rows.stopped() {
             return Ok(ChunkRowOutcome::Stopped);
         }
         drop(sender);
@@ -263,7 +488,7 @@ impl ChunkRowBuild {
                     place_helper_row(message, payload, level6.as_mut(), &shared)?;
                     rows_done += 1;
                 }
-                Err(_) if shared.stop.is_cancelled() => return Ok(ChunkRowOutcome::Stopped),
+                Err(_) if shared.rows.stopped() => return Ok(ChunkRowOutcome::Stopped),
                 Err(_) => {
                     return Err(DdsError::CompressionFailed(
                         "a chunk-row helper ended with a chunk row unbuilt".into(),
@@ -336,7 +561,7 @@ impl ChunkRowHelper {
         let lengths = row_lengths(shared.row_levels, shared.format);
         let lengths = &lengths[..shared.row_levels];
         let mut scratch = None;
-        while let Some(chunk_row) = shared.take_row() {
+        while let Some(chunk_row) = shared.rows.take() {
             let scratch = scratch.get_or_insert_with(|| RowScratch::new(shared.row_levels));
             let mut blocks = vec![0u8; lengths.iter().sum::<usize>()];
             let built = {
@@ -509,6 +734,73 @@ pub(crate) mod test_sources {
         }
     }
 
+    /// Fills like `NoiseSource` and keeps where each chunk row was written:
+    /// the rows of a canvas lie one after another in one allocation, while
+    /// a chunk-row build fills every row into a thread's one scratch row.
+    pub(crate) struct Placed {
+        pub(crate) inner: NoiseSource,
+        at: Vec<AtomicU64>,
+    }
+
+    impl Placed {
+        pub(crate) fn new(seed: u32) -> Self {
+            Self {
+                inner: NoiseSource::new(seed),
+                at: (0..CHUNK_ROWS).map(|_| AtomicU64::new(0)).collect(),
+            }
+        }
+
+        /// Where chunk row `chunk_row` was last filled; 0 if it never was.
+        pub(crate) fn row_address(&self, chunk_row: usize) -> u64 {
+            self.at[chunk_row].load(Ordering::SeqCst)
+        }
+
+        /// Whether every chunk row was filled in its place in one canvas.
+        pub(crate) fn in_one_canvas(&self) -> bool {
+            let base = self.row_address(0);
+            base != 0
+                && (0..CHUNK_ROWS as usize)
+                    .all(|row| self.row_address(row) == base + (row * CHUNK_ROW_LEN) as u64)
+        }
+
+        /// Whether the tile was assembled as a canvas: every chunk row
+        /// filled, once, in its place in one canvas.
+        pub(crate) fn assembled(&self) -> bool {
+            self.in_one_canvas() && self.inner.fill_counts().iter().all(|&fills| fills == 1)
+        }
+
+        /// Whether no chunk row was filled at all.
+        pub(crate) fn untouched(&self) -> bool {
+            self.inner.fill_counts().iter().all(|&fills| fills == 0)
+        }
+    }
+
+    impl ChunkRowSource for Placed {
+        fn fill(&self, chunk_row: u32, pixels: &mut [u8]) {
+            self.at[chunk_row as usize].store(pixels.as_ptr() as u64, Ordering::SeqCst);
+            self.inner.fill(chunk_row, pixels);
+        }
+    }
+
+    /// The canvas `source`'s chunk rows make, assembled by an owner and
+    /// `helpers` threads beside it.
+    pub(crate) fn canvas_with_helpers(
+        source: Arc<dyn ChunkRowSource>,
+        helpers: usize,
+    ) -> AssembledCanvas {
+        let assembly = CanvasAssembly::new(source, CancellationToken::new());
+        let handles: Vec<CanvasHelper> = (0..helpers).map(|_| assembly.helper()).collect();
+        std::thread::scope(|scope| {
+            for helper in handles {
+                scope.spawn(move || helper.run());
+            }
+            match assembly.run().expect("the assembly") {
+                CanvasOutcome::Assembled(canvas) => canvas,
+                CanvasOutcome::Stopped => panic!("the assembly stopped"),
+            }
+        })
+    }
+
     /// Fails with the first differing offset rather than printing 11 MB.
     pub(crate) fn assert_same_bytes(got: &[u8], want: &[u8]) {
         assert_eq!(got.len(), want.len(), "file length");
@@ -520,7 +812,9 @@ pub(crate) mod test_sources {
 
 #[cfg(test)]
 mod tests {
-    use super::test_sources::{assert_same_bytes, Hooked, NoiseSource};
+    use super::test_sources::{
+        assert_same_bytes, canvas_with_helpers, Hooked, NoiseSource, Placed,
+    };
     use super::*;
     use crate::dds::{DdsEncoder, IspcCompressor, SoftwareCompressor};
 
@@ -811,5 +1105,165 @@ mod tests {
         );
         let filled: u32 = source.fill_counts().iter().sum();
         assert_eq!(filled, 2, "the helper's row 0 and the owner's row 1");
+    }
+
+    // ------------------------------------------------------------------
+    // The canvas, assembled a chunk row at a time (#475)
+    // ------------------------------------------------------------------
+
+    /// The owner alone, and the owner with one, two and four helpers on
+    /// threads of their own, make the canvas `assemble_canvas` makes, each
+    /// chunk row filled once. Catches: a row filled twice or not at all, a
+    /// row in another row's place, the rows joined out of order.
+    #[test]
+    fn a_canvas_assembled_with_helpers_is_the_one_assemble_canvas_makes() {
+        let want = assemble_canvas(&NoiseSource::new(455));
+        for helpers in [0, 1, 2, 4] {
+            let source = Arc::new(NoiseSource::new(455));
+            let canvas =
+                canvas_with_helpers(Arc::clone(&source) as Arc<dyn ChunkRowSource>, helpers);
+            assert_eq!(canvas.image.dimensions(), (TILE_PIXELS, TILE_PIXELS));
+            assert_same_bytes(canvas.image.as_raw(), want.as_raw());
+            assert_eq!(
+                source.fill_counts(),
+                vec![1; CHUNK_ROWS as usize],
+                "{helpers} helpers"
+            );
+            assert!(canvas.fill > Duration::ZERO, "{helpers} helpers");
+        }
+    }
+
+    /// A helper that takes every chunk row before the owner starts: the
+    /// owner joins all 16 from the channel.
+    #[test]
+    fn rows_filled_by_a_canvas_helper_are_joined_by_the_owner() {
+        let source = Arc::new(NoiseSource::new(456));
+        let assembly = CanvasAssembly::new(
+            Arc::clone(&source) as Arc<dyn ChunkRowSource>,
+            CancellationToken::new(),
+        );
+        assembly.helper().run();
+        assert_eq!(
+            source.fill_counts(),
+            vec![1; CHUNK_ROWS as usize],
+            "the helper filled every row before the owner ran"
+        );
+        let CanvasOutcome::Assembled(canvas) = assembly.run().unwrap() else {
+            panic!("the assembly stopped");
+        };
+        assert_same_bytes(
+            canvas.image.as_raw(),
+            assemble_canvas(&NoiseSource::new(456)).as_raw(),
+        );
+        assert_eq!(source.fill_counts(), vec![1; CHUNK_ROWS as usize]);
+    }
+
+    /// Every chunk row is filled where it lies in the canvas that comes
+    /// out, by the owner and by a helper alike: nothing is copied into
+    /// place, and the canvas is the one allocation the rows were cut from.
+    /// Catches: rows filled into buffers of their own, the canvas copied
+    /// when its rows are joined.
+    #[test]
+    fn each_chunk_row_is_filled_in_its_place_in_the_canvas() {
+        for helper_first in [false, true] {
+            let source = Arc::new(Placed::new(457));
+            let assembly = CanvasAssembly::new(
+                Arc::clone(&source) as Arc<dyn ChunkRowSource>,
+                CancellationToken::new(),
+            );
+            if helper_first {
+                assembly.helper().run();
+                assert_eq!(
+                    source.inner.fill_counts(),
+                    vec![1; CHUNK_ROWS as usize],
+                    "the helper filled every row before the owner ran"
+                );
+            }
+            let CanvasOutcome::Assembled(canvas) = assembly.run().unwrap() else {
+                panic!("the assembly stopped");
+            };
+            assert_eq!(source.inner.fill_counts(), vec![1; CHUNK_ROWS as usize]);
+            assert!(source.in_one_canvas(), "helper first: {helper_first}");
+            assert_eq!(
+                source.row_address(0),
+                canvas.image.as_raw().as_ptr() as u64,
+                "the canvas that came out, helper first: {helper_first}"
+            );
+            assert_eq!(canvas.image.as_raw().capacity(), CANVAS_LEN);
+        }
+    }
+
+    #[test]
+    fn an_assembly_stopped_before_it_starts_fills_nothing() {
+        let source = Arc::new(NoiseSource::new(458));
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let outcome = CanvasAssembly::new(Arc::clone(&source) as Arc<dyn ChunkRowSource>, stop)
+            .run()
+            .unwrap();
+        assert!(matches!(outcome, CanvasOutcome::Stopped));
+        assert_eq!(source.fill_counts(), vec![0; CHUNK_ROWS as usize]);
+    }
+
+    /// A stop lands while the owner fills chunk row 3, and in a second
+    /// assembly while a helper fills chunk row 2: that row is finished, no
+    /// other is started, and the owner reports the assembly stopped.
+    #[test]
+    fn a_stop_ends_the_assembly_between_chunk_rows() {
+        for (at_row, helper_first) in [(3, false), (2, true)] {
+            let stop = CancellationToken::new();
+            let source = Arc::new(Hooked {
+                inner: NoiseSource::new(459),
+                at_row,
+                hook: Box::new({
+                    let stop = stop.clone();
+                    move || stop.cancel()
+                }),
+            });
+            let assembly =
+                CanvasAssembly::new(Arc::clone(&source) as Arc<dyn ChunkRowSource>, stop);
+            let filled = || source.inner.fill_counts().iter().sum::<u32>();
+            if helper_first {
+                assembly.helper().run();
+                assert_eq!(filled(), at_row + 1, "the helper filled rows 0 to {at_row}");
+            }
+            assert!(matches!(assembly.run().unwrap(), CanvasOutcome::Stopped));
+            assert_eq!(filled(), at_row + 1, "rows 0 to {at_row}");
+        }
+    }
+
+    /// The owner filled every row before the helper ran: it fills nothing.
+    #[test]
+    fn a_canvas_helper_with_no_row_left_does_nothing() {
+        let source = Arc::new(NoiseSource::new(460));
+        let assembly = CanvasAssembly::new(
+            Arc::clone(&source) as Arc<dyn ChunkRowSource>,
+            CancellationToken::new(),
+        );
+        let helper = assembly.helper();
+        assert!(matches!(
+            assembly.run().unwrap(),
+            CanvasOutcome::Assembled(_)
+        ));
+        helper.run();
+        assert_eq!(source.fill_counts(), vec![1; CHUNK_ROWS as usize]);
+    }
+
+    /// A helper that panics in the middle of chunk row 5 fails the
+    /// assembly; the owner does not wait for that row forever.
+    #[test]
+    fn a_canvas_helper_that_panics_fails_the_assembly() {
+        let source = Arc::new(Hooked {
+            inner: NoiseSource::new(461),
+            at_row: 5,
+            hook: Box::new(|| panic!("source failed (test)")),
+        });
+        let assembly = CanvasAssembly::new(source, CancellationToken::new());
+        let helper = assembly.helper();
+        assert!(std::thread::spawn(move || helper.run()).join().is_err());
+        assert!(matches!(
+            assembly.run(),
+            Err(DdsError::CompressionFailed(_))
+        ));
     }
 }

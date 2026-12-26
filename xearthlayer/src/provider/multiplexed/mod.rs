@@ -24,6 +24,7 @@ pub use route::{
 };
 
 use crate::config::NetworkLevel;
+use crate::provider::redact::redact_url;
 use crate::provider::{AsyncHttpClient, ProviderError};
 use route::HostRoute;
 
@@ -191,10 +192,10 @@ fn summarize(hosts: impl IntoIterator<Item = Option<Protocol>>) -> Option<Protoc
 /// Scheme, host and port: a route per origin, as hyper pools per origin.
 fn host_key(url: &str) -> Result<String, ProviderError> {
     let parsed = reqwest::Url::parse(url)
-        .map_err(|e| ProviderError::HttpError(format!("Invalid URL {url}: {e}")))?;
+        .map_err(|e| ProviderError::HttpError(format!("Invalid URL {}: {e}", redact_url(url))))?;
     let host = parsed
         .host_str()
-        .ok_or_else(|| ProviderError::HttpError(format!("No host in URL {url}")))?;
+        .ok_or_else(|| ProviderError::HttpError(format!("No host in URL {}", redact_url(url))))?;
     let port = parsed.port_or_known_default().unwrap_or(0);
     Ok(format!("{}://{}:{}", parsed.scheme(), host, port))
 }
@@ -233,15 +234,20 @@ fn log_change(host: &str, change: RouteChange, limits: RouteLimits) {
 
 impl<F: ConnectionFactory> AsyncHttpClient for MultiplexedClient<F> {
     async fn get(&self, url: &str) -> Result<Vec<u8>, ProviderError> {
-        trace!(url, "HTTP GET request starting");
+        trace!(url = %redact_url(url), "HTTP GET request starting");
         // A transport failure was logged at WARN, with its kind, by the
         // connection that saw it.
         let answer = self.execute(RequestSpec::get(url)).await.inspect_err(|e| {
-            debug!(url, error = %e, "HTTP GET failed");
+            debug!(url = %redact_url(url), error = %e, "HTTP GET failed");
         })?;
-        debug!(url, status = answer.status, protocol = %answer.protocol, "HTTP response received");
+        debug!(
+            url = %redact_url(url),
+            status = answer.status,
+            protocol = %answer.protocol,
+            "HTTP response received"
+        );
         if !(200..300).contains(&answer.status) {
-            warn!(url, status = answer.status, "HTTP error status");
+            warn!(url = %redact_url(url), status = answer.status, "HTTP error status");
         }
         answer.into_body(url)
     }

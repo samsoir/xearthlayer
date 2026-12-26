@@ -38,6 +38,7 @@ mod condition;
 pub mod config;
 pub mod coordinates;
 mod error;
+pub mod governor;
 pub mod inference;
 mod listener;
 mod prewarm;

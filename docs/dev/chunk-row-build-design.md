@@ -63,8 +63,9 @@ another and each land in a fixed place in the file.
 - **Chunk-row build**: building a tile's DDS one chunk row at a time.
 - **Whole-image encode**: the path it replaces on the CPU: the tile
   assembled as one image (`dds::assemble_canvas`), then
-  `DdsEncoder::encode`. It stays as the GPU path's input and as the
-  reference the chunk-row build is tested against.
+  `DdsEncoder::encode`. It stays as the reference the chunk-row build is
+  tested against; the GPU route still needs the whole image, which it
+  assembles a chunk row at a time (`CanvasAssembly`).
 - **Owner**: the thread that runs a build, under the build task's own CPU
   permit. It writes into the DDS file.
 - **Helper**: a thread lent to a build under a borrowed CPU permit (#450).
@@ -140,24 +141,33 @@ pub trait ChunkRowSource: Send + Sync {
 }
 ```
 
-- `DdsEncoder::chunk_row_build(source, stop) -> ChunkRowBuild` starts a
-  build with the encoder's CPU compressor. It checks the format and level
-  count, and allocates the file with its header, before any chunk row is
-  filled.
+- `DdsEncoder::chunk_row_build(source, stop) -> Result<ChunkRowBuild,
+  DdsError>` starts a build with the encoder's CPU compressor. It checks the
+  format and level count, and allocates the file with its header, before
+  any chunk row is filled.
 - `ChunkRowBuild::helper()` makes a `ChunkRowHelper` (`Send + 'static`),
   made before the build runs.
 - `ChunkRowBuild::run()` (blocking) is the owner: it takes chunk rows from a
   shared counter until none is left, builds each straight into the file,
   then places the rows its helpers built, then builds levels 7 to 12. It
-  answers `ChunkRowOutcome::Built(BuiltTile { dds, fill, compress })` or
-  `ChunkRowOutcome::Stopped`.
+  answers `Ok(ChunkRowOutcome::Built(BuiltTile { dds, fill, compress }))`,
+  `Ok(ChunkRowOutcome::Stopped)`, or the compressor's error (also a
+  helper's, or a helper gone with a chunk row unbuilt).
 - `ChunkRowHelper::run()` (blocking) takes chunk rows from the same counter
   and builds each into a buffer of its own (a blocking closure is
   `'static`, so it cannot borrow the owner's file), sending each finished
   row, with its level 6 pixels, to the owner over a channel. The owner
   copies it into place, about 0.7 MB a row.
-- `dds::assemble_canvas(source)` fills a 4096 x 4096 image from a source:
-  the GPU path's input, and the reference for tests.
+- `dds::assemble_canvas(source)` fills a 4096 x 4096 image from a source on
+  the calling thread: the reference for tests, and the image the GPU route
+  encodes.
+- `CanvasAssembly` (#475) makes that image with helpers, for the GPU route:
+  the owner and each `CanvasHelper` take chunk rows from the same hand-out as
+  the build (`RowsToTake`: a row counter and the stop token) and decode each
+  into its own part of one canvas, cut into its 16 chunk rows before any is
+  filled and joined again when all are, without copying a pixel. It answers
+  `CanvasOutcome::Assembled(AssembledCanvas { image, fill })`, byte for byte
+  `assemble_canvas`'s, or `CanvasOutcome::Stopped`.
 
 Each thread holds one chunk row at each of levels 0 to 6 (5,592,064 bytes),
 allocated once and reused for every chunk row it takes (`RowScratch`).
@@ -206,20 +216,30 @@ each summed over every thread that worked on the tile.
 - The default `encode_tile` assembles the whole image on the blocking
   executor and hands it to `encode`, releasing any helpers at once. Every
   encoder that implements only `encode_blocking` keeps working unchanged.
-- `DdsEncoder` with no GPU backend runs the chunk-row build: the owner on
-  one blocking thread under the task's CPU permit, one helper per lent
-  permit on threads of their own. The blocking executor starts a closure
+- `DdsEncoder` with a scheduler, which every encoder the service builds
+  has (the `ispc` and `software` ones on a scheduler with no GPU), asks it
+  for the tile's unit first (`Scheduler::decide`, #475). The CPU route is
+  the chunk-row build below. On the GPU route a prefetch tile first waits
+  its turn to be assembled (at most four per GPU, holding only its JPEG
+  chunks meanwhile); then the canvas is assembled with `CanvasAssembly`, the
+  owner and one helper per lent permit driven together as the build's are,
+  and the lent permits go back as soon as it is assembled, before the wait
+  for an upload slot. The GPU's channel then claims a slot, writes level 0
+  into it under the task's CPU permit and sends it (#486); the GPU builds its
+  own mip chain from level 0, and an image it hands back, a slot refused, a
+  write that fails, or a tile the CPU is by then expected to finish sooner is
+  encoded on the CPU from the canvas (`DdsEncoder::encode`), the same bytes.
+  See [Compute Scheduling](compute-scheduling-design.md).
+  `uses_build_helpers` is true for every `DdsEncoder`.
+- `DdsEncoder` without a scheduler runs the
+  chunk-row build: the owner on one blocking thread under the task's CPU
+  permit, one helper per lent permit on threads of their own. The blocking executor starts a closure
   only when its future is first polled, so the owner and its helpers are
   driven together (`futures::join!`). `join!` also waits for a helper
   closure that has not started yet, so on a saturated blocking pool a
   finished tile can wait for a thread to run a helper that then finds no
   row left; the wait is bounded by the blocking pool's headroom, as one
   thread per CPU permit is already counted. `uses_build_helpers` is true.
-- `DdsEncoder` with a GPU backend assembles the whole image and encodes it
-  as before (#422): the GPU builds its own mip chain from level 0, and an
-  image it hands back is encoded on the CPU from the canvas, the same bytes.
-  `uses_build_helpers` is false. Decoding chunk rows straight into a GPU
-  upload slot belongs with #486.
 
 ### The build task
 
@@ -276,7 +296,8 @@ rejected), and caches a complete tile, as before.
 | Job cancelled before the build starts | Not built; the task returns `Cancelled`. Nothing is paid for yet. |
 | Job cancelled during the build (FUSE timeout, error policy) | The build finishes. A complete tile is cached, then the task returns `Cancelled` (#385). |
 | Executor shutdown during the build | The owner and every helper stop between chunk rows, finishing the row in hand. Nothing is cached; the task returns `Cancelled`. |
-| GPU encoder, job cancelled before the GPU starts the tile | Skipped as before (#422). |
+| GPU route, job cancelled before the GPU starts the tile | Not encoded (#422): a prefetch tile waiting its turn is never assembled, and a tile waiting for a slot or queued ends there. |
+| GPU route, executor shutdown during the canvas assembly | The owner and every helper stop between chunk rows; nothing is sent or cached. |
 
 The build task no longer checks the job's cancel between assembly and
 encode: a build is about 70 ms against a 10 s generation timeout, and a
@@ -326,7 +347,10 @@ includes them: a real build also holds its tile's downloaded chunk bodies,
 freed a chunk row at a time (not measured here). Each helper adds its
 5.33 MiB and a finished row while lent.
 
-On the GPU path the canvas is still built, as the GPU's input.
+On the GPU route the canvas is still built, as the GPU's input: 64 MiB
+from its assembly until the tile ends (kept for a hand-back). At most four
+prefetch canvases per GPU wait for the worker (see
+[Compute Scheduling](compute-scheduling-design.md#level-0-copied-by-the-caller-486)).
 
 ## Testing
 
@@ -353,9 +377,12 @@ On the GPU path the canvas is still built, as the GPU's input.
 
 ## Out of scope
 
-- Decoding chunk rows straight into the GPU's upload buffer (#486).
-- Choosing between the CPU and a GPU per tile (the compute scheduler,
-  #475 phases 3 to 5).
+- Decoding chunk rows straight into the GPU's upload slot: the GPU route
+  assembles the canvas, then writes it into the slot (#486), because a
+  hand-back needs the image.
+- Choosing between the CPU and a GPU per tile: the compute scheduler
+  (#475, [Compute Scheduling](compute-scheduling-design.md)), which hands
+  every tile it routes to the CPU to this build.
 - Helpers on the prefetch lane.
 
 ## Related

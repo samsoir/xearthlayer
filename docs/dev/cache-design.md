@@ -367,8 +367,8 @@ environment variables for the cache.
   disk, and the prefetch coordinator's DDS disk filter is not installed;
 - no GC scheduler daemon is spawned;
 - night lighting runs without its disk tier;
-- prefetch does not run (`run.rs` `prefetch_off_reason`, which also applies
-  `--no-prefetch`), because its tiles would reach only the memory tier and be
+- prefetch does not run (`BootstrapContext::prefetch_off`, which also applies
+  `--no-prefetch`, applied through `run.rs` `apply_session`), because its tiles would reach only the memory tier and be
   evicted long before they are flown over, and clap refuses `--airport` with
   `--no-cache` for the same reason.
 

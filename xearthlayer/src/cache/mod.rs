@@ -58,7 +58,7 @@ mod types;
 // New cache service exports
 pub use config::{DiskProviderConfig, ProviderConfig, ServiceCacheConfig};
 pub use service::CacheService;
-pub use traits::{Cache, GcResult, ServiceCacheError};
+pub use traits::{Cache, GcResult, ServiceCacheError, TierSizeReporter};
 
 // Provider exports (for advanced use cases)
 pub use gc_scheduler::{

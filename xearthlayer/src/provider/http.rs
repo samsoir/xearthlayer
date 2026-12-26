@@ -1,6 +1,7 @@
 //! HTTP client abstraction for testability
 
 use super::connect_limit::ConnectLimitLayer;
+use super::redact::{redact_error, redact_url};
 use super::types::ProviderError;
 use std::future::Future;
 use std::time::Duration;
@@ -65,8 +66,10 @@ const _: () = assert!(DEFAULT_CONNECT_TIMEOUT_SECS < crate::config::DEFAULT_REQU
 /// A request's reqwest error as a `ProviderError`, the same for every
 /// provider client: a connect failure is `Connect`, anything else
 /// `HttpError`. `context` says what failed ("Request failed",
-/// "POST request failed", "Failed to read response").
+/// "POST request failed", "Failed to read response"). The error's URL is
+/// redacted first ([`redact_error`]): its text names the URL.
 pub(crate) fn request_error(context: &str, e: reqwest::Error) -> ProviderError {
+    let e = redact_error(e);
     if e.is_connect() {
         ProviderError::Connect(format!("{context}: {e}"))
     } else {
@@ -409,20 +412,21 @@ impl Default for AsyncReqwestClient {
 
 impl AsyncHttpClient for AsyncReqwestClient {
     async fn get(&self, url: &str) -> Result<Vec<u8>, ProviderError> {
-        trace!(url = url, "HTTP GET request starting");
+        trace!(url = %redact_url(url), "HTTP GET request starting");
 
         let response = match self.client.get(url).send().await {
             Ok(resp) => {
                 debug!(
-                    url = url,
+                    url = %redact_url(url),
                     status = resp.status().as_u16(),
                     "HTTP response received"
                 );
                 resp
             }
             Err(e) => {
+                let e = redact_error(e);
                 warn!(
-                    url = url,
+                    url = %redact_url(url),
                     error = %e,
                     is_connect = e.is_connect(),
                     is_timeout = e.is_timeout(),
@@ -436,7 +440,7 @@ impl AsyncHttpClient for AsyncReqwestClient {
         // Check HTTP status
         if !response.status().is_success() {
             warn!(
-                url = url,
+                url = %redact_url(url),
                 status = response.status().as_u16(),
                 "HTTP error status"
             );
@@ -449,11 +453,12 @@ impl AsyncHttpClient for AsyncReqwestClient {
         // Read response body
         match response.bytes().await {
             Ok(bytes) => {
-                trace!(url = url, bytes = bytes.len(), "HTTP response body read");
+                trace!(url = %redact_url(url), bytes = bytes.len(), "HTTP response body read");
                 Ok(bytes.to_vec())
             }
             Err(e) => {
-                warn!(url = url, error = %e, "Failed to read response body");
+                let e = redact_error(e);
+                warn!(url = %redact_url(url), error = %e, "Failed to read response body");
                 Err(request_error("Failed to read response", e))
             }
         }
@@ -557,6 +562,39 @@ pub mod tests {
         let port = listener.local_addr().unwrap().port();
         drop(listener);
         format!("http://127.0.0.1:{port}/x")
+    }
+
+    #[tokio::test]
+    async fn a_request_error_never_shows_a_credential_in_its_url() {
+        let url = format!("{}?z=1&key=secret", refused_url());
+        let e = reqwest::Client::new().get(&url).send().await.unwrap_err();
+        let text = request_error("Request failed", e).to_string();
+        assert!(!text.contains("secret"), "{text}");
+    }
+
+    #[test]
+    fn the_sync_client_never_shows_a_credential_in_its_errors() {
+        let url = format!("{}?z=1&key=secret", refused_url());
+        let text = ReqwestClient::new()
+            .unwrap()
+            .get(&url)
+            .unwrap_err()
+            .to_string();
+        assert!(!text.contains("secret"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn the_async_client_never_shows_a_credential_in_its_errors() {
+        let url = format!("{}?z=1&accessKey=secret", refused_url());
+        let client = AsyncReqwestClient::new().unwrap();
+        let text = client.get(&url).await.unwrap_err().to_string();
+        assert!(!text.contains("secret"), "{text}");
+        let text = client
+            .get_with_headers(&url, &[])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!text.contains("secret"), "{text}");
     }
 
     #[test]

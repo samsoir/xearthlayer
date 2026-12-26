@@ -1,8 +1,13 @@
-//! Quality of whole tiles encoded by the real GPU worker (#484) against
-//! ISPC through `DdsEncoder`, on the synthetic tiles and the real one
-//! (`XEL_BENCH_CHUNKS`, `XEL_BENCH_TILE`; see `support/gpu_bench.rs`). Per
-//! image: the chain's PSNR against the CPU chain for each encoder, level
-//! 0's, and the decoded difference between the two.
+//! Quality of whole tiles encoded by a real GPU unit (#484) against ISPC,
+//! on the synthetic tiles and the real one (`XEL_BENCH_CHUNKS`,
+//! `XEL_BENCH_TILE`; see `support/gpu_bench.rs`). Per image: the chain's
+//! PSNR against the CPU chain for each encoder, level 0's, and the decoded
+//! difference between the two.
+//!
+//! The unit is started as the service starts one (`support/gpu_unit.rs`),
+//! once per kernel, on the first adapter of `XEL_BENCH_GPUS`, and each tile
+//! goes through the encoder the service builds (`DdsEncoder::with_scheduler`)
+//! and its GPU's upload slots (`support/scheduled_encode.rs`).
 //!
 //! The kernel's aim is ISPC's quality, not its bytes, so the assertion is
 //! on the chain's PSNR: the worker's must not fall below ISPC's by more
@@ -14,17 +19,27 @@
 //! cargo test --release -p xearthlayer --test gpu_bc1_quality -- --ignored --nocapture
 //! ```
 
+#[path = "support/gpu_adapter.rs"]
+mod gpu_adapter;
 #[path = "support/gpu_bench.rs"]
 #[allow(dead_code)]
 mod gpu_bench;
+#[path = "support/gpu_unit.rs"]
+mod gpu_unit;
+#[path = "support/scheduled_encode.rs"]
+mod scheduled_encode;
 
 use std::sync::Arc;
 
+use gpu_adapter::SuiteGpu;
 use gpu_bench::*;
+use gpu_unit::start_unit;
 use image::RgbaImage;
-use xearthlayer::dds::gpu_channel::{create_gpu_encoder_channels, CHANNEL_CAPACITY};
+use scheduled_encode::encode_scheduled;
+use xearthlayer::dds::gpu_channel::GpuLane;
+use xearthlayer::dds::gpu_health::SharedGpuHealth;
 use xearthlayer::dds::{
-    Bc1Kernel, DdsEncoder, DdsFormat, IspcCompressor, MipmapCompressor, MipmapGenerator,
+    Bc1Kernel, DdsEncoder, DdsFormat, IspcCompressor, MipmapGenerator, TILE_PIXELS,
 };
 
 /// How far below ISPC's chain PSNR the worker's may fall. Measured on 14
@@ -95,16 +110,15 @@ fn whole_tile_quality_gpu_against_ispc() {
 fn quality_of(kernel: Bc1Kernel) {
     eprintln!("Machine: {}, kernel {kernel:?}", machine_label());
     let selector = gpu_selectors().remove(0);
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let (channels, mut worker, _sel) =
-        create_gpu_encoder_channels(&selector, CHANNEL_CAPACITY, shutdown, kernel)
-            .expect("the GPU");
-    let channel = Arc::new(channels.demand);
+    let adapter = SuiteGpu::select(&selector).expect("the GPU");
+    let health = SharedGpuHealth::new();
+    let (device, queue) = adapter.open(&health).expect("the GPU opens");
+    let (units, mut worker) =
+        start_unit(&adapter, device, queue, health, TILE_PIXELS, Some(kernel))
+            .expect("the GPU unit");
     let gpu = DdsEncoder::new(DdsFormat::BC1)
-        .with_mipmap_compressor(
-            Arc::clone(&channel) as Arc<dyn MipmapCompressor>,
-            Arc::new(IspcCompressor),
-        )
+        .with_compressor(Arc::new(IspcCompressor))
+        .with_scheduler(Arc::clone(&units), GpuLane::Demand)
         .with_mipmap_count(LEVELS);
     let ispc = DdsEncoder::new(DdsFormat::BC1)
         .with_compressor(Arc::new(IspcCompressor))
@@ -117,7 +131,7 @@ fn quality_of(kernel: Bc1Kernel) {
             .iter()
             .map(pad_to_blocks)
             .collect();
-        let g = gpu.encode(image.clone()).expect("GPU encodes");
+        let g = pollster::block_on(encode_scheduled(&gpu, image.clone())).expect("GPU encodes");
         let i = ispc.encode(image).expect("ISPC encodes");
         assert_eq!(g.len(), i.len(), "{kernel:?}");
         assert_eq!(g[..HEADER], i[..HEADER], "{kernel:?}: the same header");
@@ -146,6 +160,7 @@ fn quality_of(kernel: Bc1Kernel) {
             ));
         }
     }
+    let channel = units.gpus()[0].channel(GpuLane::Demand);
     if let Some(s) = channel.stats().take_sample() {
         eprintln!(
             "  tiles={} failed={} fallback={}",

@@ -8,29 +8,50 @@
 //! and of a tile under a burst can be told apart. The defaults are the
 //! production chain: a 4096 x 4096 tile with all 13 levels.
 //!
+//! The GPU unit is started as the service starts one
+//! (`support/gpu_unit.rs`: the production processor, its upload slots, the
+//! worker, its channels), and every tile is sent as a session sends it: its
+//! caller claims an upload slot, writes level 0 into it and sends it
+//! (`GpuEncoderChannel::send_tile`).
+//!
 //! Run with (release, as the measurements are about speed):
 //!   cargo test --release -p xearthlayer
 //!           --test gpu_pipeline_stress -- --ignored --nocapture --test-threads=1
 //!
 //! Environment variables (read by these tests, never by the library):
-//!   XEL_TEST_GPU_DEVICE       — adapter, as `texture.gpu_device`: `integrated`
-//!                               (default), `discrete`, or part of its name
-//!   GPU_STRESS_DURATION_SECS  — total burst phase duration (default: 120)
-//!   GPU_STRESS_BURST_SIZE     — requests per burst (default: 15)
-//!   GPU_STRESS_IDLE_MS        — idle gap between bursts in ms (default: 3000)
-//!   GPU_STRESS_IMAGE_SIZE     — image width/height (default: 4096)
-//!   GPU_STRESS_LEVELS         — mip levels (default: the full chain, 13 at 4096)
-//!   GPU_STRESS_SINGLES        — lone tiles timed before the bursts (default: 10)
+//!   XEL_TEST_GPU_DEVICE         adapter, as an entry of `gpu.devices`: `integrated`
+//!                               (default), `discrete`, a `pci:` address or part of
+//!                               its name, by a session's rules
+//!                               (`support/gpu_adapter.rs`)
+//!   GPU_STRESS_DURATION_SECS    total burst phase duration (default: 120)
+//!   GPU_STRESS_BURST_SIZE       requests per burst (default: 15)
+//!   GPU_STRESS_IDLE_MS          idle gap between bursts in ms (default: 3000)
+//!   GPU_STRESS_IMAGE_SIZE       image width/height (default: 4096)
+//!   GPU_STRESS_LEVELS           mip levels (default: the full chain, 13 at 4096)
+//!   GPU_STRESS_SINGLES          lone tiles timed before the bursts (default: 10)
+
+#[path = "support/gpu_adapter.rs"]
+mod gpu_adapter;
+#[path = "support/gpu_unit.rs"]
+mod gpu_unit;
+#[path = "support/scheduled_encode.rs"]
+mod scheduled_encode;
 
 mod gpu_stress {
+    use super::gpu_adapter::SuiteGpu;
+    use super::gpu_unit::start_unit;
+    use super::scheduled_encode::{encode_scheduled, OnThisThread};
     use image::RgbaImage;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
-    use xearthlayer::dds::gpu_channel::*;
-    use xearthlayer::dds::gpu_stats::GpuSample;
-    use xearthlayer::dds::{
-        layout, ChainOutcome, DdsEncoder, DdsFormat, IspcCompressor, MipmapCompressor,
+    use xearthlayer::dds::compute::{Decision, Outcome};
+    use xearthlayer::dds::gpu_channel::{
+        GpuLane, TileEnd, TileForGpu, MISSES_BEFORE_FAILED, TILE_DEADLINE,
     };
+    use xearthlayer::dds::gpu_health::SharedGpuHealth;
+    use xearthlayer::dds::gpu_stats::GpuSample;
+    use xearthlayer::dds::units::ComputeUnits;
+    use xearthlayer::dds::{layout, Bc1Kernel, DdsEncoder, DdsError, DdsFormat, IspcCompressor};
     use xearthlayer::metrics::LatencySummary;
 
     /// Read current process RSS from /proc/self/status (Linux only).
@@ -97,14 +118,40 @@ mod gpu_stress {
         file
     }
 
-    /// The GPU's file; a tile handed back to the CPU fails the test.
-    fn gpu_bytes(outcome: ChainOutcome) -> Vec<u8> {
-        match outcome {
-            ChainOutcome::Compressed(data) => data,
-            ChainOutcome::Returned { reason, .. } => {
-                panic!("the GPU handed the tile back: {reason}")
-            }
-            ChainOutcome::Cancelled => panic!("nothing cancels these tiles"),
+    /// One tile of `levels` levels sent on `lane`'s channel of the one unit
+    /// of `units`, from the calling thread, which writes its level 0:
+    /// the channel's one operation, blocking until the tile ends.
+    fn send_on(
+        units: &ComputeUnits,
+        lane: GpuLane,
+        image: RgbaImage,
+        levels: usize,
+    ) -> Result<TileEnd, DdsError> {
+        let tile = TileForGpu {
+            output: file(image.width(), levels),
+            image,
+            format: DdsFormat::BC1,
+            mipmap_count: levels,
+            reservation: None,
+            in_depth: None,
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let sent = pollster::block_on(units.gpus()[0].channel(lane).send_tile(
+            tile,
+            &cancel,
+            &OnThisThread,
+        ));
+        match sent {
+            Ok(end) => end,
+            Err(never) => match never {},
+        }
+    }
+
+    /// A tile the GPU encoded; one left to the CPU fails the test.
+    fn encoded_on_the_gpu(end: Result<TileEnd, DdsError>, what: &str) {
+        match end {
+            Ok(TileEnd::Encoded(_)) => {}
+            other => panic!("{what}: the GPU did not encode the tile: {other:?}"),
         }
     }
 
@@ -170,30 +217,32 @@ mod gpu_stress {
         let levels = levels(image_size);
         let device = gpu_device();
 
-        let shutdown = tokio_util::sync::CancellationToken::new();
-        let (channels, mut worker, selection) = match create_gpu_encoder_channels(
-            &device,
-            CHANNEL_CAPACITY,
-            shutdown,
-            xearthlayer::dds::Bc1Kernel::default(),
-        ) {
-            Ok(r) => r,
+        // The start trial keeps the faster kernel, as in a session. Only a
+        // host with no adapter for the suite skips: an adapter that cannot
+        // be opened, a failed start trial and a unit not ready in time fail
+        // the test.
+        let health = SharedGpuHealth::new();
+        let gpu = match SuiteGpu::select(&device) {
+            Ok(gpu) => gpu,
             Err(e) => {
                 eprintln!("Skipping stress test: {e}");
                 return;
             }
         };
+        let (device, queue) = gpu.open(&health).expect("the GPU opens");
+        let (units, mut worker) = start_unit(&gpu, device, queue, health.clone(), image_size, None)
+            .expect("the GPU unit starts");
+        let unit = &units.gpus()[0];
 
-        // Each burst goes on the prefetch lane, whose channel waits when
-        // full, so every tile is the GPU's; the demand lane would hand a
-        // tile to ISPC when its one slot is full. The worker never has two
-        // prefetch tiles in flight, so the burst's last tile goes on the
-        // demand lane: the worker normally begins it beside a prefetch
-        // tile, so the bursts keep using both resource sets (#425); the
-        // sends are not ordered, so a single burst may miss the overlap.
-        // The stages reported are the prefetch lane's.
-        let demand = Arc::new(channels.demand);
-        let channel = Arc::new(channels.prefetch);
+        // Each burst goes on the prefetch lane, whose tiles wait for an
+        // upload slot however long, so every one is the GPU's. The worker
+        // never has two prefetch tiles in flight, so the burst's last tile
+        // goes on the demand lane: the worker normally begins it beside a
+        // prefetch tile, so the bursts keep using both resource sets
+        // (#425); the sends are not ordered, so a single burst may miss the
+        // overlap. The stages reported are the prefetch lane's.
+        let demand = unit.channel(GpuLane::Demand);
+        let channel = unit.channel(GpuLane::Prefetch);
         let stats = Arc::clone(channel.stats());
         let source = Arc::new(test_image(image_size));
         let initial_rss = rss_mb();
@@ -202,35 +251,31 @@ mod gpu_stress {
             "GPU stress test: adapter={}, duration={duration:?}, burst_size={burst_size}, \
              idle_ms={idle_ms}, image_size={image_size}x{image_size}, levels={levels}, \
              initial_rss={initial_rss:.1}MB",
-            selection.adapter
+            unit.adapter
         );
+
+        // One tile sent from a blocking thread, which writes its level 0.
+        let lone = |what: &'static str| {
+            let units = Arc::clone(&units);
+            let img = (*source).clone();
+            async move {
+                let end = tokio::task::spawn_blocking(move || {
+                    send_on(&units, GpuLane::Prefetch, img, levels)
+                })
+                .await
+                .unwrap();
+                encoded_on_the_gpu(end, what);
+            }
+        };
 
         // One tile to warm the pipeline (shader compilation, first
         // allocations), not counted.
-        {
-            let ch = Arc::clone(&channel);
-            let img = (*source).clone();
-            tokio::task::spawn_blocking(move || {
-                ch.compress_mipmap_chain(img, DdsFormat::BC1, levels, file(image_size, levels))
-            })
-            .await
-            .unwrap()
-            .map(gpu_bytes)
-            .expect("warm-up tile");
-            let _ = stats.take_sample();
-        }
+        lone("warm-up tile").await;
+        let _ = stats.take_sample();
 
         // Lone tiles: nothing else in the channel.
         for _ in 0..singles {
-            let ch = Arc::clone(&channel);
-            let img = (*source).clone();
-            tokio::task::spawn_blocking(move || {
-                ch.compress_mipmap_chain(img, DdsFormat::BC1, levels, file(image_size, levels))
-            })
-            .await
-            .unwrap()
-            .map(gpu_bytes)
-            .expect("lone tile");
+            lone("lone tile").await;
         }
         if let Some(s) = stats.take_sample() {
             print_sample("Lone tiles", &s);
@@ -240,10 +285,10 @@ mod gpu_stress {
         let mut total_requests = 0u64;
         let mut total_successes = 0u64;
         let mut total_failures = 0u64;
-        // Tiles the worker handed back to the CPU. The queue-age valve
-        // judges the demand lane only, so at most the burst's one demand
-        // tile comes back, when it waited past the deadline. Reported,
-        // never a failure.
+        // Tiles left to the CPU. The queue-age valve judges the demand
+        // lane only, so at most the burst's one demand tile comes back,
+        // when it waited past the deadline for its slot or in the queue.
+        // Reported, never a failure.
         let mut total_handed_back = 0u64;
         let mut burst_count = 0u64;
         let mut all_latencies_ms: Vec<f64> = Vec::new();
@@ -269,19 +314,15 @@ mod gpu_stress {
             // Submit burst of concurrent requests
             let mut handles = Vec::with_capacity(burst_size);
             for (i, img) in images.into_iter().enumerate() {
-                let ch = Arc::clone(if i + 1 == burst_size {
-                    &demand
+                let lane = if i + 1 == burst_size {
+                    GpuLane::Demand
                 } else {
-                    &channel
-                });
+                    GpuLane::Prefetch
+                };
+                let units = Arc::clone(&units);
                 handles.push(tokio::task::spawn_blocking(move || {
                     let t = Instant::now();
-                    let result = ch.compress_mipmap_chain(
-                        img,
-                        DdsFormat::BC1,
-                        levels,
-                        file(image_size, levels),
-                    );
+                    let result = send_on(&units, lane, img, levels);
                     (result, t.elapsed())
                 }));
             }
@@ -292,17 +333,17 @@ mod gpu_stress {
             for handle in handles {
                 total_requests += 1;
                 match tokio::time::timeout(Duration::from_secs(60), handle).await {
-                    Ok(Ok((Ok(ChainOutcome::Compressed(_data)), elapsed))) => {
+                    Ok(Ok((Ok(TileEnd::Encoded(_data)), elapsed))) => {
                         total_successes += 1;
                         answered += 1;
                         burst_latencies.push(elapsed.as_secs_f64() * 1000.0);
                     }
-                    Ok(Ok((Ok(ChainOutcome::Returned { reason, .. }), _))) => {
+                    Ok(Ok((Ok(TileEnd::Cpu { why, .. }), _))) => {
                         total_handed_back += 1;
                         answered += 1;
-                        eprintln!("  Handed back to the CPU: {reason}");
+                        eprintln!("  Left to the CPU: {why:?}");
                     }
-                    Ok(Ok((Ok(ChainOutcome::Cancelled), _))) => {
+                    Ok(Ok((Ok(TileEnd::Cancelled), _))) => {
                         total_failures += 1;
                         eprintln!("  Cancelled, though nothing cancels these tiles");
                     }
@@ -364,7 +405,7 @@ mod gpu_stress {
 
         let final_rss = rss_mb();
         eprintln!("\n=== GPU Stress Test Results ===");
-        eprintln!("Adapter:      {}", selection.adapter);
+        eprintln!("Adapter:      {}", unit.adapter);
         eprintln!("Duration:     {:.1}s", start.elapsed().as_secs_f64());
         eprintln!("Bursts:       {burst_count}");
         eprintln!("Requests:     {total_requests}");
@@ -475,17 +516,21 @@ mod gpu_stress {
     /// with `Device::destroy` once two tiles have come back. Reports how
     /// every tile of the burst ended (GPU, fallback, failed), the health,
     /// and how the tiles after the burst are encoded, and asserts the run
-    /// ends in fallback encodes byte for byte the ISPC encode rather than
-    /// failed tiles.
+    /// ends in CPU encodes byte for byte the ISPC encode rather than failed
+    /// tiles.
     ///
     /// `Destroyed` is the one device-lost reason that does not fail the
     /// health (it follows only an explicit `destroy`, which XEarthLayer never
     /// calls), so what turns the encoder over here is what the destroyed
-    /// device does to the worker. Measured on Vulkan (wgpu 30): every
-    /// submission is refused and `poll` fails at once with
-    /// `WrongSubmissionIndex`, no panic and no hang, so the tiles after the
-    /// destroy fail in time and `MISSES_BEFORE_FAILED` of them fail the GPU.
-    /// Those tiles are lost; every tile after them is a fallback encode.
+    /// device does to the unit: a tile that fails on it in time is a miss,
+    /// and `MISSES_BEFORE_FAILED` in a row fail the GPU (measured on Vulkan,
+    /// wgpu 30, with the worker writing level 0: every submission is
+    /// refused and `poll` fails at once with `WrongSubmissionIndex`, no
+    /// panic and no hang); with upload slots (#486) the GPU also fails as
+    /// soon as a slot cannot be written, or cannot be made again after a
+    /// failed tile. A tile that fails on the device is lost; a tile whose
+    /// slot could not be written is encoded on the CPU; and once the GPU is
+    /// failed the scheduler sends it no tile.
     #[tokio::test]
     #[ignore]
     async fn device_destroyed_mid_burst_ends_in_fallback_encodes() {
@@ -509,38 +554,43 @@ mod gpu_stress {
         let image_size = image_size();
         let levels = levels(image_size);
         let health = SharedGpuHealth::new();
-        let (device, queue, selection) =
-            match xearthlayer::dds::create_gpu_resources(&gpu_device(), &health) {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("Skipping: no usable GPU ({e})");
-                    return;
-                }
-            };
+        // The default kernel, named: no start trial, so the burst is the
+        // unit's first work. Only a host with no adapter for the suite
+        // skips: an adapter that cannot be opened and a unit that does not
+        // start fail the test.
+        let gpu = match SuiteGpu::select(&gpu_device()) {
+            Ok(gpu) => gpu,
+            Err(e) => {
+                eprintln!("Skipping: no usable GPU ({e})");
+                return;
+            }
+        };
+        let (device, queue) = gpu.open(&health).expect("the GPU opens");
         let killer = device.clone();
-        let (tx, rx) = tokio::sync::mpsc::channel(CHANNEL_CAPACITY);
-        let mut worker = spawn_gpu_worker(
+        let (units, mut worker) = start_unit(
+            &gpu,
             device,
             queue,
-            xearthlayer::dds::Bc1Kernel::default(),
-            rx,
-            tokio_util::sync::CancellationToken::new(),
             health.clone(),
+            image_size,
+            Some(Bc1Kernel::default()),
         )
-        .expect("a worker thread");
-        let channel = Arc::new(GpuEncoderChannel::new(
-            tx,
-            health.clone(),
-            tokio_util::sync::CancellationToken::new(),
-        ));
+        .expect("the GPU unit starts");
+        let channel = units.gpus()[0].channel(GpuLane::Demand);
         let encoder = Arc::new(
             DdsEncoder::new(DdsFormat::BC1)
-                .with_mipmap_compressor(
-                    Arc::clone(&channel) as Arc<dyn MipmapCompressor>,
-                    Arc::new(IspcCompressor),
-                )
+                .with_compressor(Arc::new(IspcCompressor))
+                .with_scheduler(Arc::clone(&units), GpuLane::Demand)
                 .with_mipmap_count(levels),
         );
+        // One tile through the encoder, from a blocking thread, which
+        // writes its level 0.
+        let encode = |encoder: &Arc<DdsEncoder>, image: RgbaImage| {
+            let encoder = Arc::clone(encoder);
+            tokio::task::spawn_blocking(move || {
+                pollster::block_on(encode_scheduled(&encoder, image))
+            })
+        };
         let source = Arc::new(test_image(image_size));
         let expected = DdsEncoder::new(DdsFormat::BC1)
             .with_compressor(Arc::new(IspcCompressor))
@@ -549,7 +599,7 @@ mod gpu_stress {
             .unwrap();
         eprintln!(
             "Device loss: adapter={}, burst={burst_size}, {image_size}x{image_size}, {levels} levels",
-            selection.adapter
+            units.gpus()[0].adapter
         );
 
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
@@ -560,7 +610,7 @@ mod gpu_stress {
                 let img = (*source).clone();
                 let done = done_tx.clone();
                 tokio::task::spawn_blocking(move || {
-                    let r = enc.encode(img);
+                    let r = pollster::block_on(encode_scheduled(&enc, img));
                     let _ = done.send(());
                     r
                 })
@@ -608,17 +658,14 @@ mod gpu_stress {
         // How many of the burst's tiles reached the destroyed device
         // depends on the GPU's speed: on a slow one the queue-age valve
         // hands the last ones back before the destroy. Tiles one at a time
-        // reach it until it fails the GPU; they are lost, as the burst's
-        // would have been.
+        // reach it until it fails the GPU. One that fails on the device is
+        // lost, as the burst's would have been; one whose slot could not be
+        // written fails the GPU and is encoded on the CPU.
         let mut extra_failed = 0;
         while !health.is_failed() && extra_failed < MISSES_BEFORE_FAILED {
-            let enc = Arc::clone(&encoder);
-            let img = (*source).clone();
-            match tokio::task::spawn_blocking(move || enc.encode(img))
-                .await
-                .unwrap()
-            {
-                Ok(dds) => panic!(
+            match encode(&encoder, (*source).clone()).await.unwrap() {
+                Ok(dds) => assert!(
+                    health.is_failed() && dds == expected,
                     "a tile after the destroy was encoded (ISPC-identical: {}) while the \
                      GPU is not failed",
                     dds == expected
@@ -636,15 +683,11 @@ mod gpu_stress {
         );
         let _ = channel.stats().take_sample();
 
-        // After the burst: every tile must be encoded, on the fallback.
+        // After the burst: every tile must be encoded, on the CPU, and none
+        // goes to the failed GPU: the scheduler decides on the CPU.
         let mut after_failed = 0;
         for i in 0..5 {
-            let enc = Arc::clone(&encoder);
-            let img = (*source).clone();
-            match tokio::task::spawn_blocking(move || enc.encode(img))
-                .await
-                .unwrap()
-            {
+            match encode(&encoder, (*source).clone()).await.unwrap() {
                 Ok(dds) => assert!(dds == expected, "tile {i} after the burst: bytes"),
                 Err(e) => {
                     after_failed += 1;
@@ -661,8 +704,19 @@ mod gpu_stress {
             health.health()
         );
         assert!(health.is_failed(), "the GPU is failed for the session");
-        assert_eq!(after_failed, 0, "the run ends in fallback encodes");
-        assert_eq!(after.fallback, 5, "every later tile is a fallback encode");
+        assert_eq!(after_failed, 0, "the run ends in CPU encodes");
+        assert_eq!(
+            (after.tiles(), after.failed),
+            (0, 0),
+            "no later tile reaches the failed GPU"
+        );
+        assert!(
+            matches!(
+                units.scheduler().decide(GpuLane::Demand),
+                Decision::Cpu(Outcome::CpuFallback)
+            ),
+            "every later tile is the CPU's, after the GPU's failure"
+        );
         worker.stop(std::time::Duration::from_secs(10)).await;
     }
 }

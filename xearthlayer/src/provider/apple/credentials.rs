@@ -131,8 +131,18 @@ struct TileSource {
 /// The satellite source's key, version and host from Apple's bootstrap.
 pub(super) fn parse_bootstrap(text: &str) -> Result<AppleCredentials, ProviderError> {
     let invalid = |what: &str| ProviderError::InvalidResponse(format!("Apple bootstrap: {what}"));
-    let bootstrap: Bootstrap =
-        serde_json::from_str(text).map_err(|e| invalid(&format!("not the expected JSON: {e}")))?;
+    // The body holds the access key, and serde's message can quote a value
+    // from it, so the error names only where parsing failed: it is logged,
+    // and a key must never reach the log.
+    let bootstrap: Bootstrap = serde_json::from_str(text).map_err(|e| {
+        invalid(&format!(
+            "not the expected JSON ({:?} error at line {}, column {}, {} bytes)",
+            e.classify(),
+            e.line(),
+            e.column(),
+            text.len()
+        ))
+    })?;
     let satellite = bootstrap
         .tile_sources
         .iter()
@@ -316,6 +326,25 @@ mod tests {
         assert_eq!(creds.version, "9571");
         assert_eq!(creds.sat_cdn_base, "https://sat-cdn.apple-mapkit.com/tile");
         assert_eq!(creds.expires_in, None);
+    }
+
+    #[test]
+    fn a_bootstrap_that_fails_to_parse_keeps_its_key_out_of_the_error() {
+        // serde's message quotes a value of the wrong type, and the value
+        // here holds the access key; the error is logged, so it names only
+        // where parsing failed.
+        let text = BOOTSTRAP.replace(
+            r#""domains":["sat-cdn.apple-mapkit.com"]"#,
+            r#""domains":"sat-cdn.apple-mapkit.com/tile?accessKey=1797274449_123_abc%2Fdef""#,
+        );
+        assert_ne!(text, BOOTSTRAP, "the replacement must apply");
+        let error = parse_bootstrap(&text).expect_err("a string for domains must fail");
+        let message = error.to_string();
+        assert!(
+            !message.contains("1797274449_123_abc"),
+            "key in the error: {message}"
+        );
+        assert!(message.contains("line"), "where it failed: {message}");
     }
 
     #[test]

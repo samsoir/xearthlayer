@@ -24,7 +24,7 @@ use std::time::Duration;
 /// Bytes of one resolved timestamp.
 const TICK_BYTES: u64 = wgpu::QUERY_SIZE as u64;
 
-/// The features `create_gpu_resources` adds to its device request for
+/// The features `create_gpu_device` adds to its device request for
 /// kernel timing: [`wgpu::Features::TIMESTAMP_QUERY`] if the adapter offers
 /// it, nothing otherwise. Requesting a feature the adapter lacks fails the
 /// device, so it is never asked for blindly.

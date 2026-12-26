@@ -61,6 +61,11 @@ pub struct OrchestratorConfig {
     /// `from_config_file`; `disable_overlays` still wins.
     pub xworld_pro: Option<crate::xworld_pro::OverlayCoverage>,
 
+    /// The prefetch governor chosen in preflight (#475), built when prefetch
+    /// starts. Set by the run command from preflight, not by
+    /// `from_config_file`.
+    pub governor: Option<crate::prefetch::governor::GovernorChoice>,
+
     /// Prefetch configuration.
     pub prefetch: PrefetchConfig,
 
@@ -189,6 +194,7 @@ impl OrchestratorConfig {
             packages_install_location,
             disable_overlays: config.packages.disable_overlays,
             xworld_pro: None,
+            governor: None,
             prefetch,
             fuse,
             night_brightness: config.night.brightness,

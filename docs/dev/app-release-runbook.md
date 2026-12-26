@@ -644,7 +644,7 @@ gh pr create --title "chore: update version.json to X.Y.Z"
 
 **Prevention:**
 - Include `version.json` in Step 2 of the release process (alongside Cargo.toml and CHANGELOG.md)
-- Asset filenames follow a predictable pattern: `xearthlayer[-gpu]-vX.Y.Z-...`
+- Asset filenames follow a predictable pattern: `xearthlayer-vX.Y.Z-...` (one build: GPU encoding is in every binary since 0.4.2)
 
 ---
 

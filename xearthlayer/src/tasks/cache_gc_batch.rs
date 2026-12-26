@@ -26,6 +26,7 @@ use std::sync::Arc;
 
 use crate::cache::key_to_full_path;
 use crate::cache::LruIndex;
+use crate::cache::TierSizeReporter;
 use crate::executor::{ResourceType, Task, TaskContext, TaskOutput, TaskResult};
 
 /// Output key for the count of deleted files.
@@ -54,6 +55,9 @@ pub struct CacheGcBatchTask {
 
     /// Cache directory path (for computing file paths).
     cache_path: PathBuf,
+
+    /// Reports the tier's size once the batch has changed the index.
+    size_reporter: Option<Arc<dyn TierSizeReporter>>,
 }
 
 impl CacheGcBatchTask {
@@ -69,7 +73,15 @@ impl CacheGcBatchTask {
             keys,
             lru_index,
             cache_path,
+            size_reporter: None,
         }
+    }
+
+    /// Reports the tier's size after the batch (the gauges follow the LRU
+    /// index without waiting for the next write).
+    pub fn with_size_reporter(mut self, reporter: Arc<dyn TierSizeReporter>) -> Self {
+        self.size_reporter = Some(reporter);
+        self
     }
 
     /// Returns the number of files in this batch.
@@ -148,6 +160,10 @@ impl Task for CacheGcBatchTask {
 
                 // Yield to allow other tasks to run
                 tokio::task::yield_now().await;
+            }
+
+            if let Some(reporter) = &self.size_reporter {
+                reporter.report_size();
             }
 
             tracing::debug!(

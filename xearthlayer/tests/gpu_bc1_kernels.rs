@@ -22,6 +22,8 @@
 //! `XEL_BENCH_GPUS`, `XEL_BENCH_CHUNKS` and `XEL_BENCH_TILE`: see
 //! `support/gpu_bench.rs`.
 
+#[path = "support/gpu_adapter.rs"]
+mod gpu_adapter;
 #[path = "support/gpu_bench.rs"]
 #[allow(dead_code)]
 mod gpu_bench;

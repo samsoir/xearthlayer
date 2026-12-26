@@ -5,7 +5,7 @@ A live browser-based map for visualising XEarthLayer's prefetch state in real ti
 ## Quick Start
 
 ```bash
-# Build with debug map + GPU encoding (release mode)
+# Build with debug map (release mode; GPU encoding is in every build)
 make debug-build
 
 # Run (starts debug map server alongside normal operation)

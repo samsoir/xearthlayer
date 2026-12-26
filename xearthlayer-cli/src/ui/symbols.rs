@@ -1,4 +1,4 @@
-//! Which symbols the Status pane draws: emoji, or plain marks for terminals
+//! Which symbols the dashboard draws: emoji, or plain marks for terminals
 //! that cannot show them.
 //!
 //! No terminal reports its font, so `auto` decides from what can be checked:
@@ -7,12 +7,14 @@
 //! Linux terminal falls back through), and finally how far the terminal
 //! moves the cursor for one emoji. Each check that can only say "no" runs
 //! before the ones that cost something, and any doubt picks plain marks:
-//! a plain mark is always legible, a missing emoji is a box.
+//! a plain mark is always legible, a missing emoji is a box. The
+//! governor's light is a coloured dot in either set, as the other panes'
+//! status lights are, so it is no emoji.
 
 use std::io::{self, Write};
 use std::process::Command;
 
-/// The four emoji the Status pane draws.
+/// The emoji the dashboard draws: the Status pane's four.
 pub const ENGINE: &str = "🌐";
 pub const NIGHT_LIT: &str = "🌙";
 pub const NIGHT_DARK: &str = "🌑";

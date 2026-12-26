@@ -37,14 +37,13 @@ fn map_provider_error(err: ProviderError) -> ChunkDownloadError {
         ProviderError::HttpError(msg) | ProviderError::Connect(msg) => {
             ChunkDownloadError::retryable(msg)
         }
-        // No imagery at this position: retrying cannot succeed
-        ProviderError::HttpStatus { status: 404, url } => {
-            ChunkDownloadError::permanent(format!("HTTP 404 from {}", url))
+        // No imagery at this position: retrying cannot succeed. The message
+        // is the error's own text, whose URL shows no credential.
+        e @ ProviderError::HttpStatus { status: 404, .. } => {
+            ChunkDownloadError::permanent(e.to_string())
         }
         // Any other status (5xx, 429, token expiry) may clear on retry
-        ProviderError::HttpStatus { status, url } => {
-            ChunkDownloadError::retryable(format!("HTTP {} from {}", status, url))
-        }
+        e @ ProviderError::HttpStatus { .. } => ChunkDownloadError::retryable(e.to_string()),
         // These are permanent failures - retrying won't help
         ProviderError::UnsupportedCoordinates { row, col, zoom } => {
             ChunkDownloadError::permanent(format!(
@@ -282,5 +281,45 @@ mod tests {
         let err = adapter.download_chunk(100, 200, 16).await.unwrap_err();
 
         assert!(err.is_retryable, "a 503 is transient: {err}");
+    }
+
+    #[tokio::test]
+    async fn a_status_error_message_never_shows_a_credential() {
+        let addr = serve_status("404 Not Found").await;
+        let http = crate::provider::AsyncReqwestClient::new().unwrap();
+        let provider = crate::provider::AsyncBingMapsProvider::with_base_url(
+            http,
+            format!("http://{addr}/a{{quadkey}}.jpeg?g=1&key=SECRETKEY"),
+        );
+        let adapter = AsyncProviderAdapter::new(provider);
+
+        let err = adapter.download_chunk(100, 200, 16).await.unwrap_err();
+
+        assert!(!err.is_retryable, "{err}");
+        assert!(!err.message.contains("SECRETKEY"), "{err}");
+        assert!(err.message.starts_with("HTTP 404 from http://"), "{err}");
+    }
+
+    #[test]
+    fn status_errors_keep_their_retry_class_and_lose_their_credentials() {
+        let apple =
+            "https://gspe11-ssl.ls.apple.com/tile?z=16&x=1&y=2&v=10491&accessKey=APPLESECRET";
+        let google =
+            "https://tile.googleapis.com/v1/2dtiles/16/1/2?session=SESSIONSECRET&key=GOOGLESECRET";
+        for (status, url, retryable) in
+            [(404, apple, false), (429, google, true), (503, apple, true)]
+        {
+            let err = map_provider_error(ProviderError::HttpStatus {
+                status,
+                url: url.to_string(),
+            });
+            assert_eq!(err.is_retryable, retryable, "{status}");
+            assert!(err
+                .message
+                .starts_with(&format!("HTTP {status} from https://")));
+            for secret in ["APPLESECRET", "SESSIONSECRET", "GOOGLESECRET"] {
+                assert!(!err.message.contains(secret), "{}", err.message);
+            }
+        }
     }
 }

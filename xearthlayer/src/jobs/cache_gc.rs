@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cache::LruIndex;
+use crate::cache::TierSizeReporter;
 use crate::executor::{ErrorPolicy, Job, JobId, JobResult, JobStatus, Priority, Task};
 use crate::metrics::MetricsClient;
 use crate::tasks::CacheGcBatchTask;
@@ -72,6 +73,9 @@ pub struct CacheGcJob {
     /// Optional metrics client for reporting evicted bytes.
     metrics: Option<MetricsClient>,
 
+    /// Handed to each batch task to report the tier's size after it runs.
+    size_reporter: Option<Arc<dyn TierSizeReporter>>,
+
     /// Cache size at job creation (used to calculate bytes freed).
     initial_size_bytes: AtomicU64,
 }
@@ -94,6 +98,7 @@ impl CacheGcJob {
             batch_size: DEFAULT_BATCH_SIZE,
             min_age: Duration::from_secs(DEFAULT_MIN_AGE_SECS),
             metrics: None,
+            size_reporter: None,
             initial_size_bytes: AtomicU64::new(initial_size),
         }
     }
@@ -114,8 +119,16 @@ impl CacheGcJob {
             batch_size: DEFAULT_BATCH_SIZE,
             min_age: Duration::from_secs(DEFAULT_MIN_AGE_SECS),
             metrics: None,
+            size_reporter: None,
             initial_size_bytes: AtomicU64::new(initial_size),
         }
+    }
+
+    /// Sets the reporter each batch task calls after deleting, so the tier's
+    /// size gauges drop with the GC and not at the next write.
+    pub fn with_size_reporter(mut self, reporter: Arc<dyn TierSizeReporter>) -> Self {
+        self.size_reporter = Some(reporter);
+        self
     }
 
     /// Sets the metrics client for eviction reporting.
@@ -267,11 +280,15 @@ impl Job for CacheGcJob {
         batches
             .into_iter()
             .map(|keys| {
-                Box::new(CacheGcBatchTask::new(
+                let mut task = CacheGcBatchTask::new(
                     keys,
                     Arc::clone(&self.lru_index),
                     self.cache_path.clone(),
-                )) as Box<dyn Task>
+                );
+                if let Some(reporter) = &self.size_reporter {
+                    task = task.with_size_reporter(Arc::clone(reporter));
+                }
+                Box::new(task) as Box<dyn Task>
             })
             .collect()
     }
@@ -509,5 +526,95 @@ mod tests {
 
         assert_eq!(job.batch_size, 50);
         assert_eq!(job.min_age, Duration::from_secs(120));
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Size gauges after GC (flight EGSS to KMEM: the gauge stayed high until
+    // the next write)
+    // ─────────────────────────────────────────────────────────────────────────
+
+    use crate::cache::{DiskCacheProvider, DiskProviderConfig, DiskTier};
+    use crate::executor::{TaskContext, TaskResult};
+    use crate::metrics::{MetricEvent, MetricsClient};
+    use tokio_util::sync::CancellationToken;
+
+    /// Runs a GC job over a real tier of `tier` with ten 1000-byte files,
+    /// the provider as the size reporter, and returns the events the metrics
+    /// sink saw. Nothing is written after the GC.
+    async fn gc_events(tier: DiskTier) -> Vec<MetricEvent> {
+        let temp_dir = TempDir::new().unwrap();
+        let index = Arc::new(LruIndex::new(temp_dir.path().to_path_buf()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let provider = DiskCacheProvider::start_with_index(
+            DiskProviderConfig {
+                directory: temp_dir.path().to_path_buf(),
+                max_size_bytes: 1_000_000,
+                gc_interval: Duration::from_secs(60),
+                provider_name: "test".to_string(),
+                metrics_client: Some(MetricsClient::new(tx)),
+                tier,
+            },
+            Arc::clone(&index),
+        )
+        .await
+        .unwrap();
+
+        for i in 0..10 {
+            let key = format!("tile:15:100:{}", i);
+            let path = crate::cache::key_to_full_path(temp_dir.path(), &key);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, vec![0u8; 1000]).unwrap();
+            index.record(&key, 1000);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+
+        let job = CacheGcJob::new(Arc::clone(&index), temp_dir.path().to_path_buf(), 4000)
+            .with_min_age(Duration::from_millis(50))
+            .with_batch_size(3)
+            .with_size_reporter(provider);
+        for task in job.create_tasks() {
+            let mut ctx = TaskContext::new(JobId::new("gc"), CancellationToken::new());
+            assert!(matches!(
+                task.execute(&mut ctx).await,
+                TaskResult::Success | TaskResult::SuccessWithOutput(_)
+            ));
+        }
+        assert_eq!(index.total_size(), 4000);
+
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn gc_reports_the_dds_tier_size_without_a_later_write() {
+        let events = gc_events(DiskTier::Dds).await;
+        let last = events.iter().rev().find_map(|e| match e {
+            MetricEvent::DdsDiskCacheSizeUpdate { bytes } => Some(*bytes),
+            _ => None,
+        });
+        assert_eq!(last, Some(4000));
+    }
+
+    #[tokio::test]
+    async fn gc_reports_the_chunk_tier_size_and_entries_without_a_later_write() {
+        let events = gc_events(DiskTier::Chunk).await;
+        let size = events.iter().rev().find_map(|e| match e {
+            MetricEvent::DiskCacheSizeUpdate { bytes } => Some(*bytes),
+            _ => None,
+        });
+        let entries = events.iter().rev().find_map(|e| match e {
+            MetricEvent::ChunkIndexEntriesUpdate { entries } => Some(*entries),
+            _ => None,
+        });
+        assert_eq!(size, Some(4000));
+        assert_eq!(entries, Some(4));
+    }
+
+    #[tokio::test]
+    async fn gc_reports_nothing_for_the_lit_tier() {
+        assert!(gc_events(DiskTier::Lit).await.is_empty());
     }
 }

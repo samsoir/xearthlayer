@@ -135,8 +135,8 @@ impl Bc1Pipeline {
 /// Which BC1 kernel the GPU worker runs (#484). Neither is faster
 /// everywhere: on one 2-CU RADV iGPU the native kernel took 11.6 ms
 /// against 22.6 for `block_compression` with Mesa 25.0.7, and 10.1 against
-/// 5.1 with Mesa 26.2.4. The scheduler's start trial chooses per device;
-/// until then the worker runs the kernel 0.5.1 shipped.
+/// 5.1 with Mesa 26.2.4. Each GPU unit's start trial keeps the faster (#475);
+/// `Default` is the kernel a worker starts with, and the one 0.5.1 shipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Bc1Kernel {
     /// `block_compression`'s BC1 kernel, a port of the ISPC algorithm.
@@ -144,6 +144,19 @@ pub enum Bc1Kernel {
     BlockCompression,
     /// The native fit and refine kernel, `gpu_bc1.wgsl` (#484, mmaechtel).
     FitRefine,
+}
+
+impl Bc1Kernel {
+    /// Every kernel: the start trial's candidates (#484).
+    pub const ALL: [Bc1Kernel; 2] = [Bc1Kernel::BlockCompression, Bc1Kernel::FitRefine];
+
+    /// The kernel's name in the log and the diagnostics report.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::BlockCompression => "block_compression",
+            Self::FitRefine => "fit_refine",
+        }
+    }
 }
 
 /// The worker's BC1 kernel, made once per device.

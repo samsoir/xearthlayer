@@ -247,11 +247,9 @@ pub struct DashboardConfig {
     pub symbols: SymbolPreference,
 }
 
-/// What the prefetch panel needs to size and colour its lane and latency lines.
+/// What the dashboard needs to colour its latency line.
 #[derive(Debug, Clone, Copy)]
 pub struct PrefetchLaneConfig {
-    /// Concurrent prefetch tile jobs the lane allows (`LaneSizing::prefetch_tile_generation`).
-    pub group: usize,
     /// FUSE generation timeout; latency turns red above it.
     pub generation_timeout: Duration,
 }
@@ -265,7 +263,6 @@ impl Default for DashboardConfig {
             disk_caching: true,
             provider_name: "Unknown".to_string(),
             prefetch_lane: PrefetchLaneConfig {
-                group: 0,
                 generation_timeout: Duration::from_secs(DEFAULT_GENERATION_TIMEOUT_SECS),
             },
             symbols: SymbolPreference::default(),

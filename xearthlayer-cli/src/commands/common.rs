@@ -107,7 +107,15 @@ pub fn load_config() -> Result<ConfigFile, CliError> {
 
 /// [`load_config`] for the file at `path`.
 pub fn load_config_from(path: &std::path::Path) -> Result<ConfigFile, CliError> {
-    ConfigFile::load_from(path).map_err(|e| {
+    load_config_from_on(path, cfg!(target_os = "macos"))
+}
+
+/// [`load_config_from`], the file read as a Mac (`apple`) or another
+/// platform reads it: a Mac reads no `[gpu]` section. A command that judges
+/// a key for a platform reads the file for that same platform, so the two
+/// cannot disagree.
+pub fn load_config_from_on(path: &std::path::Path, apple: bool) -> Result<ConfigFile, CliError> {
+    ConfigFile::load_from_on(path, apple).map_err(|e| {
         CliError::Config(format!(
             "{} could not be read: {e}. Correct that setting in the file; \
              nothing was changed.",
@@ -128,6 +136,23 @@ mod tests {
             config.provider.provider_type,
             ConfigFile::default().provider.provider_type
         );
+    }
+
+    /// The file is read as the platform asked for, whatever the host: a Mac
+    /// reads no `[gpu]` section. Catches: a caller that judges a key for one
+    /// platform and reads the file as the host's (`config get gpu.devices`
+    /// answered `auto` on a Mac's CI for a file that names a GPU).
+    #[test]
+    fn the_file_is_read_as_the_platform_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.ini");
+        std::fs::write(&path, "[gpu]\ndevices = RTX 4090\n").unwrap();
+        let devices = |apple| {
+            let config = load_config_from_on(&path, apple).unwrap();
+            xearthlayer::config::ConfigKey::GpuDevices.get(&config)
+        };
+        assert_eq!(devices(false), "RTX 4090");
+        assert_eq!(devices(true), "auto", "a Mac reads no [gpu] section");
     }
 
     #[test]

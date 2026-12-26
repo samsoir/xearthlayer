@@ -99,7 +99,7 @@ impl SharedGpuHealth {
 }
 
 /// What the device-lost callback registered by
-/// [`create_gpu_resources`](super::create_gpu_resources) does: a device lost
+/// [`create_gpu_device`](super::create_gpu_device) does: a device lost
 /// for [`wgpu::DeviceLostReason::Unknown`] (a driver reset or fault) fails
 /// the GPU with `message`; [`wgpu::DeviceLostReason::Destroyed`] follows only
 /// an explicit `Device::destroy`, which XEarthLayer never calls, and is

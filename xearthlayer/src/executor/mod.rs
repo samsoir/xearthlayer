@@ -105,6 +105,7 @@
 
 // Module declarations
 pub mod adapters;
+mod admission_rate;
 mod chunk_results;
 mod client;
 mod concurrency;
@@ -171,11 +172,12 @@ pub use queue::{PriorityQueue, QueuedTask};
 
 // Job concurrency limits
 pub use concurrency::{
-    default_tile_generation_limit, JobConcurrencyLimits, FALLBACK_CPU_COUNT,
+    default_tile_generation_limit, GroupPermit, JobConcurrencyLimits, FALLBACK_CPU_COUNT,
     TILE_GENERATION_CPU_MULTIPLIER, TILE_GENERATION_GROUP, TILE_GENERATION_MIN_LIMIT,
 };
 
 // Executor (split into focused modules)
+pub use admission_rate::{AdmissionControl, TokenBucket};
 pub use config::{
     ExecutorConfig, DEFAULT_JOB_CHANNEL_CAPACITY, DEFAULT_MAX_CONCURRENT_TASKS,
     DEFAULT_SIGNAL_CHANNEL_CAPACITY,
@@ -196,6 +198,9 @@ pub use lane_sizing::{
 };
 
 // Core traits (decoupled from pipeline module)
+// The encode port's default, named by the test encoders that count what it
+// is given.
+#[cfg(test)]
 pub(crate) use traits::encode_canvas;
 pub use traits::{
     BlockingExecutor, ChunkDownloadError, ChunkProvider, ConcurrentResults, ConcurrentRunner,
