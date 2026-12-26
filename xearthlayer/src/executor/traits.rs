@@ -126,11 +126,11 @@ impl std::error::Error for ChunkDownloadError {}
 
 /// Trait for async texture encoding.
 ///
-/// A job encodes through [`encode`](Self::encode), which is awaited and
-/// takes the job's cancellation token (#422). CPU work runs on the blocking
-/// executor the task hands it, under the task's CPU permit, as it always
-/// has; an encoder whose backend waits rather than computes (the GPU) is
-/// awaited instead, so no blocking thread is parked while it waits.
+/// A job builds its tile through [`encode_tile`](Self::encode_tile), which
+/// is awaited and takes the job's cancellation token (#422). CPU work runs
+/// on the blocking executor the task hands it, under the task's CPU permit,
+/// as it always has; an encoder that sends the tile to a GPU awaits its
+/// worker instead, so no blocking thread is parked while it waits.
 pub trait TextureEncoderAsync: Send + Sync + 'static {
     /// The whole encode of an RGBA image to DDS, on the calling thread.
     ///

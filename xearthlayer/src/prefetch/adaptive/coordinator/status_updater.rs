@@ -101,6 +101,7 @@ fn state_inputs(status: &CoordinatorStatus, lane_busy: bool) -> StateInputs {
         deferred_last_cycle: status.deferred_last_cycle,
         throttle_fraction: status.throttle_fraction,
         lane_busy,
+        throttled_by: None,
     }
 }
 

@@ -25,7 +25,9 @@ pub struct PrefetchStatsSnapshot {
 /// What the prefetcher is doing right now, in one word for the dashboard.
 ///
 /// Resolved in precedence order by [`resolve_state`]: the first condition
-/// that holds wins, so a disabled prefetcher never reports "ramping".
+/// that holds wins, so a disabled prefetcher never reports "ramping". The
+/// order: Disabled, Paused (demand), Throttled (governor), Holding
+/// (takeoff), Deferred (load), Ramping, Active, Idle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PrefetchState {
     /// Prefetch is switched off (`prefetch.enabled = false` or
@@ -33,6 +35,9 @@ pub enum PrefetchState {
     Disabled,
     /// The prefetch lane is stood down because FUSE demand is in flight.
     PausedForDemand,
+    /// A prefetch governor limits the rate prefetch tiles enter the lane
+    /// (#475); `by` is its name (`frame rate`).
+    Throttled { by: &'static str },
     /// Held back during the takeoff transition.
     HoldingTakeoff,
     /// The last cycle was skipped because the lane or memory was loaded.
@@ -52,6 +57,7 @@ impl PrefetchState {
         match self {
             Self::Disabled => "Disabled".to_string(),
             Self::PausedForDemand => "Paused (demand)".to_string(),
+            Self::Throttled { by } => format!("Throttled ({by})"),
             Self::HoldingTakeoff => "Holding (takeoff)".to_string(),
             Self::DeferredLoad => "Deferred (load)".to_string(),
             Self::Ramping { percent } => format!("Ramping {percent}%"),
@@ -71,6 +77,9 @@ pub struct StateInputs {
     /// `None` when the throttle is idle (full throughput).
     pub throttle_fraction: Option<f64>,
     pub lane_busy: bool,
+    /// The governor's name while it limits prefetch, `None` otherwise
+    /// (#475). The dashboard completes it from the governor's status.
+    pub throttled_by: Option<&'static str>,
 }
 
 impl Default for StateInputs {
@@ -83,6 +92,7 @@ impl Default for StateInputs {
             deferred_last_cycle: false,
             throttle_fraction: None,
             lane_busy: false,
+            throttled_by: None,
         }
     }
 }
@@ -94,6 +104,9 @@ pub fn resolve_state(inputs: StateInputs) -> PrefetchState {
     }
     if inputs.demand_paused {
         return PrefetchState::PausedForDemand;
+    }
+    if let Some(by) = inputs.throttled_by {
+        return PrefetchState::Throttled { by };
     }
     if inputs.phase == FlightPhase::Transition || inputs.throttle_fraction == Some(0.0) {
         return PrefetchState::HoldingTakeoff;
@@ -417,6 +430,7 @@ mod tests {
             deferred_last_cycle: false,
             throttle_fraction: None,
             lane_busy: false,
+            throttled_by: None,
         }
     }
 
@@ -429,8 +443,35 @@ mod tests {
             deferred_last_cycle: true,
             throttle_fraction: Some(0.4),
             lane_busy: true,
+            throttled_by: Some("frame rate"),
         };
         assert_eq!(resolve_state(all), PrefetchState::Disabled);
+    }
+
+    /// Limited by a governor, prefetch reads `Throttled (frame rate)`:
+    /// after the demand pause, before everything else (#475).
+    #[test]
+    fn a_governor_limiting_prefetch_reads_throttled_after_the_demand_pause() {
+        let throttled = StateInputs {
+            throttled_by: Some("frame rate"),
+            phase: FlightPhase::Transition,
+            deferred_last_cycle: true,
+            lane_busy: true,
+            ..inputs()
+        };
+        assert_eq!(
+            resolve_state(throttled),
+            PrefetchState::Throttled { by: "frame rate" }
+        );
+        assert_eq!(
+            PrefetchState::Throttled { by: "frame rate" }.label(),
+            "Throttled (frame rate)"
+        );
+        let paused = StateInputs {
+            demand_paused: true,
+            ..throttled
+        };
+        assert_eq!(resolve_state(paused), PrefetchState::PausedForDemand);
     }
 
     #[test]

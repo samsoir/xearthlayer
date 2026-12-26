@@ -191,6 +191,10 @@ enum Commands {
         #[arg(long)]
         no_prefetch: bool,
 
+        /// Encoder for this session (default: texture.compressor)
+        #[arg(long, value_parser = compressor_values())]
+        compressor: Option<xearthlayer::system::CompressorKind>,
+
         /// ICAO airport code for cold-start pre-warming (e.g., LFBO, KJFK)
         ///
         /// When specified, pre-loads tiles around the airport before starting.
@@ -216,6 +220,9 @@ fn command_name(command: &Option<Commands>) -> &'static str {
         None | Some(Commands::Run { .. }) => "run",
         Some(Commands::Init) => "init",
         Some(Commands::Setup) => "setup",
+        Some(Commands::Config {
+            command: commands::config::ConfigCommands::Gpu,
+        }) => "config gpu",
         Some(Commands::Config { .. }) => "config",
         Some(Commands::Cache { .. }) => "cache",
         Some(Commands::Migrate { .. }) => "migrate",
@@ -252,6 +259,39 @@ fn requested_airport(command: &Option<Commands>) -> Option<String> {
     match command {
         Some(Commands::Run { airport, .. }) => airport.clone(),
         _ => None,
+    }
+}
+
+/// `run --compressor`'s values: `CompressorKind::NAMES`, the values
+/// `texture.compressor` takes (#487), listed in the help.
+fn compressor_values(
+) -> impl clap::builder::TypedValueParser<Value = xearthlayer::system::CompressorKind> {
+    use clap::builder::TypedValueParser;
+    clap::builder::PossibleValuesParser::new(xearthlayer::system::CompressorKind::NAMES)
+        .map(|name| name.parse().expect("a value clap accepted is a compressor"))
+}
+
+/// The compressor `run --compressor` asked for, if any (#487), for the
+/// bootstrap context: the GPU checks and `run` read the session's
+/// compressor there.
+fn requested_compressor(command: &Option<Commands>) -> Option<xearthlayer::system::CompressorKind> {
+    match command {
+        Some(Commands::Run { compressor, .. }) => *compressor,
+        _ => None,
+    }
+}
+
+/// `run`'s prefetch flags, `--no-prefetch` and `--no-cache` (#475), for the
+/// bootstrap context, where whether prefetch runs is decided for `run` and
+/// the `prefetch-governor` check alike.
+fn requested_prefetch_flags(command: &Option<Commands>) -> (bool, bool) {
+    match command {
+        Some(Commands::Run {
+            no_prefetch,
+            no_cache,
+            ..
+        }) => (*no_prefetch, *no_cache),
+        _ => (false, false),
     }
 }
 
@@ -313,22 +353,25 @@ fn main() -> ExitCode {
     // setup wizard independently answer "does this installation exist" from the
     // same state, so a check that lived in `run` alone would leave `setup`
     // treating an existing user as new and discarding their settings.
+    let (no_prefetch, no_cache) = requested_prefetch_flags(&cli.command);
     let mut ctx = xearthlayer::preflight::BootstrapContext::new(
         command_name(&cli.command),
         requested_airport(&cli.command),
-    );
+    )
+    .with_requested_compressor(requested_compressor(&cli.command))
+    .with_prefetch_flags(no_prefetch, no_cache);
 
     let result = preflight::enforce(&mut ctx).and_then(|()| match cli.command {
         // Default to 'run' when no subcommand is provided
         None => commands::run::run(commands::run::RunArgs::default(), &ctx),
 
         Some(Commands::Init) => commands::init::run(),
-        Some(Commands::Setup) => commands::setup::run(),
-        Some(Commands::Config { command }) => commands::config::run(command),
+        Some(Commands::Setup) => commands::setup::run(&ctx),
+        Some(Commands::Config { command }) => commands::config::run(command, &ctx),
         Some(Commands::Cache { action }) => commands::cache::run(action),
         Some(Commands::Migrate { action, dry_run }) => commands::migrate::run(action, dry_run),
         Some(Commands::SceneryIndex { action }) => commands::scenery_index::run(action),
-        Some(Commands::Diagnostics) => commands::diagnostics::run(),
+        Some(Commands::Diagnostics) => commands::diagnostics::run(&ctx),
         Some(Commands::Packages { command }) => commands::packages::run(command),
         Some(Commands::Patches { command }) => commands::patches::run(command),
         Some(Commands::Run {
@@ -337,7 +380,10 @@ fn main() -> ExitCode {
             mapbox_token,
             timeout,
             no_cache,
-            no_prefetch,
+            // `no_prefetch` reaches `run` through the context (#475).
+            no_prefetch: _,
+            // `compressor` reaches `run` through the context (#487).
+            compressor: _,
             airport,
         }) => commands::run::run(
             commands::run::RunArgs {
@@ -346,7 +392,6 @@ fn main() -> ExitCode {
                 mapbox_token,
                 timeout,
                 no_cache,
-                no_prefetch,
                 airport,
             },
             &ctx,
@@ -369,11 +414,103 @@ fn main() -> ExitCode {
 mod tests {
     use clap::{CommandFactory, Parser};
 
-    use super::{log_target, Cli, LogTarget};
+    use super::{
+        command_name, log_target, requested_compressor, requested_prefetch_flags, Cli, Commands,
+        LogTarget,
+    };
+
+    /// `--compressor` picks the encoder for one session, from the values
+    /// `texture.compressor` takes (#487).
+    #[test]
+    fn run_takes_a_compressor_for_the_session() {
+        for value in xearthlayer::system::CompressorKind::NAMES {
+            let cli = Cli::try_parse_from(["xearthlayer", "run", "--compressor", value]).unwrap();
+            match &cli.command {
+                Some(Commands::Run { compressor, .. }) => {
+                    assert_eq!(compressor.map(|kind| kind.config_value()), Some(value))
+                }
+                _ => panic!("run parsed as another command"),
+            }
+            assert_eq!(
+                requested_compressor(&cli.command).map(|kind| kind.config_value()),
+                Some(value),
+                "the context gets the flag"
+            );
+        }
+        assert!(Cli::try_parse_from(["xearthlayer", "run", "--compressor", "cuda"]).is_err());
+        for argv in [&["xearthlayer", "run"][..], &["xearthlayer"][..]] {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            assert_eq!(requested_compressor(&cli.command), None, "{argv:?}");
+        }
+    }
+
+    /// The compressors are listed once (`CompressorKind::ALL`): `run
+    /// --compressor` offers exactly them, in that order, and `config set
+    /// texture.compressor` accepts exactly them. Catches: a list of values
+    /// written out again and drifting.
+    #[test]
+    fn the_compressors_clap_and_config_set_take_are_compressor_kind_all() {
+        use xearthlayer::config::ConfigKey;
+        use xearthlayer::system::CompressorKind;
+
+        let command = Cli::command();
+        let run = command.find_subcommand("run").expect("run is a subcommand");
+        let flag = run
+            .get_arguments()
+            .find(|arg| arg.get_id() == "compressor")
+            .expect("run takes --compressor");
+        let offered: Vec<String> = flag
+            .get_possible_values()
+            .iter()
+            .map(|value| value.get_name().to_string())
+            .collect();
+        let all: Vec<String> = CompressorKind::ALL.iter().map(|k| k.to_string()).collect();
+        assert_eq!(offered, all, "clap lists CompressorKind::ALL");
+        for kind in CompressorKind::ALL {
+            assert!(
+                ConfigKey::TextureCompressor
+                    .validate(&kind.to_string())
+                    .is_ok(),
+                "config set accepts {kind}"
+            );
+            assert_eq!(kind.to_string().parse::<CompressorKind>(), Ok(kind));
+        }
+        assert!(ConfigKey::TextureCompressor.validate("cuda").is_err());
+        assert!("cuda".parse::<CompressorKind>().is_err());
+    }
+
+    /// `--no-prefetch` and `--no-cache` reach the context, where whether
+    /// prefetch runs is decided (#475).
+    #[test]
+    fn the_prefetch_flags_reach_the_context() {
+        let flags =
+            |argv: &[&str]| requested_prefetch_flags(&Cli::try_parse_from(argv).unwrap().command);
+        assert_eq!(
+            flags(&["xearthlayer", "run", "--no-prefetch"]),
+            (true, false)
+        );
+        assert_eq!(flags(&["xearthlayer", "run", "--no-cache"]), (false, true));
+        assert_eq!(flags(&["xearthlayer", "run"]), (false, false));
+        assert_eq!(flags(&["xearthlayer"]), (false, false));
+        assert_eq!(flags(&["xearthlayer", "diagnostics"]), (false, false));
+    }
 
     fn target_of(argv: &[&str]) -> LogTarget {
         let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
         log_target(&cli.command)
+    }
+
+    /// `config gpu` is named apart from the other `config` commands: the
+    /// GPU detection applies to it alone (#487).
+    #[test]
+    fn config_gpu_is_named_apart() {
+        let name = |argv: &[&str]| command_name(&Cli::try_parse_from(argv).unwrap().command);
+        assert_eq!(name(&["xearthlayer", "config", "gpu"]), "config gpu");
+        assert_eq!(name(&["xearthlayer", "config", "path"]), "config");
+        assert_eq!(
+            target_of(&["xearthlayer", "config", "gpu"]),
+            LogTarget::None
+        );
     }
 
     #[test]
@@ -481,7 +618,6 @@ mod tests {
     }
 
     use super::commands::packages::PackagesCommands;
-    use super::Commands;
 
     fn packages_command(args: &[&str]) -> Result<Option<PackagesCommands>, clap::Error> {
         let argv = ["xearthlayer", "packages"].iter().chain(args);

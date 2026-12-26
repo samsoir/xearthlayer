@@ -130,13 +130,15 @@ pub struct XEarthLayerRuntime {
     /// last tracker while it reads paused would leave prefetch paused forever.
     demand: DemandTracker,
 
+    /// The prefetch lane's admission rate, which a governor sets (#475).
+    /// The sender must outlive the executor, as the gate's does.
+    prefetch_admission: crate::executor::AdmissionControl,
+
     /// Memory pinned by open virtual DDS handles (#246).
     pinned_budget: Arc<PinnedTileBudget>,
 
-    /// Each lane's pools; lets tests check lane isolation.
-    #[cfg(test)]
+    /// Each lane's pools: the Processors pane reads their CPU permits (#475).
     demand_pools: Arc<crate::executor::ResourcePools>,
-    #[cfg(test)]
     prefetch_pools: Arc<crate::executor::ResourcePools>,
 
     /// The demand and prefetch daemon tasks, and the lane-load reporter when
@@ -179,6 +181,21 @@ async fn report_lane_load(
 }
 
 impl XEarthLayerRuntime {
+    /// The prefetch lane's admission (#475): a governor's driver sets its
+    /// rate and reads its admissions.
+    pub fn prefetch_admission(&self) -> crate::executor::AdmissionControl {
+        self.prefetch_admission.clone()
+    }
+
+    /// Both lanes' resource pools, demand first (#475): the Processors pane's
+    /// CPU line reads their CPU permits in use, borrowed ones included.
+    pub fn cpu_pools(&self) -> [Arc<crate::executor::ResourcePools>; 2] {
+        [
+            Arc::clone(&self.demand_pools),
+            Arc::clone(&self.prefetch_pools),
+        ]
+    }
+
     /// Create a new runtime with the given dependencies.
     ///
     /// This starts both executor daemons in background tasks immediately.
@@ -262,8 +279,9 @@ impl XEarthLayerRuntime {
             None => DemandTracker::new(),
         };
 
+        let (rate_tx, rate_rx) = tokio::sync::watch::channel(None);
         let (demand_daemon_config, prefetch_daemon_config) =
-            Self::lane_daemon_configs(daemon_config, &sizing, demand.subscribe());
+            Self::lane_daemon_configs(daemon_config, &sizing, demand.subscribe(), rate_rx);
 
         let (demand_daemon, demand_tx) = Self::build_daemon(
             demand_daemon_config,
@@ -286,13 +304,13 @@ impl XEarthLayerRuntime {
             metrics_client.clone(),
         );
         let prefetch_counts = prefetch_daemon.job_counts();
-        #[cfg(test)]
+        let prefetch_admission =
+            crate::executor::AdmissionControl::new(rate_tx, prefetch_counts.clone());
         let prefetch_pools = prefetch_daemon.resource_pools();
 
         // Created here, before the filesystem exists, because the client is
         // what carries it to the mount (#246).
         let pinned_budget = Arc::new(PinnedTileBudget::new());
-        #[cfg(test)]
         let demand_pools = demand_daemon.resource_pools();
         let dds_client = Arc::new(
             ChannelDdsClient::new(demand_tx).with_pinned_budget(Arc::clone(&pinned_budget)),
@@ -339,10 +357,9 @@ impl XEarthLayerRuntime {
             dds_client,
             prefetch_lane,
             demand,
+            prefetch_admission,
             pinned_budget,
-            #[cfg(test)]
             demand_pools,
-            #[cfg(test)]
             prefetch_pools,
             daemon_handles,
             shutdown_token,
@@ -353,14 +370,16 @@ impl XEarthLayerRuntime {
     /// Daemon configuration for each lane, from the shared base.
     ///
     /// The prefetch lane is gated by demand, sized by the share, registers its
-    /// own tile-generation group (prefetch jobs declare it, and a job in an
-    /// unregistered group is held forever; GC jobs declare no group), and
-    /// waits for executor room so it never sheds a job the coordinator counts
-    /// as submitted.
+    /// own tile-generation group (prefetch jobs declare it, and without it
+    /// they would run with no group limit, held back only by the rate; GC
+    /// jobs declare no group), and waits for executor room so it never sheds
+    /// a job the coordinator counts as submitted, and admits tile jobs at the
+    /// rate a prefetch governor sets, demand never.
     fn lane_daemon_configs(
         daemon_config: ExecutorDaemonConfig,
         sizing: &LaneSizing,
         gate: tokio::sync::watch::Receiver<bool>,
+        rate: tokio::sync::watch::Receiver<Option<f64>>,
     ) -> (ExecutorDaemonConfig, ExecutorDaemonConfig) {
         let mut demand = daemon_config.clone();
         demand.executor.resource_pools = sizing.demand.clone();
@@ -372,7 +391,8 @@ impl XEarthLayerRuntime {
                 .with_group(TILE_GENERATION_GROUP, sizing.prefetch_tile_generation),
             ..prefetch.executor
         }
-        .with_admission_gate(gate);
+        .with_admission_gate(gate)
+        .with_admission_rate(rate);
         prefetch.wait_for_executor = true;
         (demand, prefetch)
     }
@@ -498,8 +518,13 @@ mod tests {
     fn only_the_prefetch_lane_waits_for_executor_room() {
         let sizing = LaneSizing::from_configured_share(0.35);
         let (_gate_tx, gate) = tokio::sync::watch::channel(false);
-        let (demand, prefetch) =
-            XEarthLayerRuntime::lane_daemon_configs(ExecutorDaemonConfig::default(), &sizing, gate);
+        let (_rate_tx, rate) = tokio::sync::watch::channel(None);
+        let (demand, prefetch) = XEarthLayerRuntime::lane_daemon_configs(
+            ExecutorDaemonConfig::default(),
+            &sizing,
+            gate,
+            rate,
+        );
         assert!(prefetch.wait_for_executor, "prefetch must never lose a job");
         assert!(
             !demand.wait_for_executor,
@@ -507,6 +532,14 @@ mod tests {
         );
         assert!(prefetch.executor.admission_gate.is_some());
         assert!(demand.executor.admission_gate.is_none());
+        assert!(
+            prefetch.executor.admission_rate.is_some(),
+            "the governor's rate is the prefetch lane's"
+        );
+        assert!(
+            demand.executor.admission_rate.is_none(),
+            "demand is never limited"
+        );
     }
     use crate::coord::TileCoord;
     use crate::executor::{
@@ -700,8 +733,7 @@ mod tests {
     async fn prefetch_work_never_occupies_the_demand_pools() {
         let runtime = build_test_runtime();
         let lane = runtime.prefetch_lane();
-        let demand_pools = Arc::clone(&runtime.demand_pools);
-        let prefetch_pools = Arc::clone(&runtime.prefetch_pools);
+        let [demand_pools, prefetch_pools] = runtime.cpu_pools();
         assert!(
             !Arc::ptr_eq(&demand_pools, &prefetch_pools),
             "the lanes must not share resource pools"

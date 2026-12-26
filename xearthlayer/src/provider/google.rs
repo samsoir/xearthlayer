@@ -67,11 +67,16 @@ fn build_tile_url(api_key: &str, session_token: &str, row: u32, col: u32, zoom: 
 /// Returns [`ProviderError::InvalidResponse`] if the body is not valid UTF-8
 /// or if the JSON is missing/malformed (e.g. `session` is absent or non-string).
 fn parse_session_response(body: &[u8]) -> Result<String, ProviderError> {
+    // The body can hold the session token, and serde's message can quote a
+    // value from it, so the error names only where parsing failed: it is
+    // logged, and a token must never reach the log.
     let parsed: SessionResponse = serde_json::from_slice(body).map_err(|e| {
-        let preview = String::from_utf8_lossy(body);
         ProviderError::InvalidResponse(format!(
-            "Failed to parse session response ({}): {}",
-            e, preview
+            "Failed to parse session response ({:?} error at line {}, column {}, {} bytes)",
+            e.classify(),
+            e.line(),
+            e.column(),
+            body.len()
         ))
     })?;
     Ok(parsed.session)
@@ -432,6 +437,18 @@ mod tests {
         let body = br#"{"expiry":"2025-01-01T00:00:00Z","session":"reordered"}"#;
         let token = parse_session_response(body).expect("parse should succeed");
         assert_eq!(token, "reordered");
+    }
+
+    #[test]
+    fn a_session_response_that_fails_to_parse_keeps_its_body_out_of_the_error() {
+        // A truncated reply can hold the session token without being JSON;
+        // the error is logged, so it must not carry the body.
+        let body = br#"{"session":"secret-session-token","expiry":"2025-01-"#;
+        let error = parse_session_response(body).expect_err("truncated JSON must fail");
+        assert!(
+            !error.to_string().contains("secret-session-token"),
+            "token in the error: {error}"
+        );
     }
 
     #[test]

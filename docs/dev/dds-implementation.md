@@ -6,8 +6,9 @@ XEarthLayer serves every ortho tile as a DDS (DirectDraw Surface) file: BC1 (DXT
 with the full mipmap chain, 11,184,952 bytes for a 4096×4096 tile with its 13
 levels. BC1 is the only format XEarthLayer encodes; see
 [Supported formats](#supported-formats). The default encoder is ISPC
-(`IspcCompressor`); `texture.compressor` selects `software` or `gpu` instead (see
-`docs/configuration.md`, and `gpu-encoding-design.md` for the GPU).
+(`IspcCompressor`); `texture.compressor` selects `software`, `gpu` or `auto` instead
+(see `docs/configuration.md`, `gpu-encoding-design.md` for the GPU and
+`compute-scheduling-design.md` for `auto`).
 
 ## Encoder layers
 
@@ -15,32 +16,50 @@ A tile goes from the build task to a kernel through three layers (#445, #446):
 
 1. **The encode port.** `BuildAndCacheDdsTask` encodes through
    `TextureEncoderAsync` (`executor/traits.rs`), which `DdsEncoder` implements in
-   `executor/adapters/dds_encoder.rs`. Its `encode` awaits
-   `DdsEncoder::encode_awaiting`, so a GPU encode parks no thread (#422), then runs
-   the CPU work left, `DdsEncoder::encode_on_cpu`, on the task's blocking executor
-   under its CPU permit. A `DdsError` becomes a `TextureEncodeError` once
-   (`From<DdsError>`), so the build task reports a failed encode as
-   `Encoding failed: <the DdsError>`, the prefix once.
-2. **`DdsEncoder`** (`dds/encoder.rs`) holds the format and two backends:
-   `cpu: Arc<dyn ImageCompressor>`, always set (ISPC by default,
-   `SoftwareCompressor` with `texture.compressor = software`), and
-   `gpu: Option<Arc<dyn MipmapCompressor>>`, the GPU channel with
-   `texture.compressor = gpu`, for which `cpu` is the fallback (ISPC, named by the
-   service, #420). It sizes and allocates the file, writes the header, and either
-   compresses each level into its slice with `cpu` or hands the image and the file
-   to `gpu`. `format()`, `has_gpu()` and `expected_size` (FUSE `st_size`) answer
-   what it was built with.
+   `executor/adapters/dds_encoder.rs`. Its `encode_tile` asks the encoder's
+   compute scheduler where the tile goes (`Scheduler::decide`): the CPU route is
+   the chunk-row build below, on the task's blocking executor under its CPU
+   permit, and the GPU route assembles the canvas and awaits the GPU, so a GPU
+   encode parks no thread (#422). An encoder without a scheduler runs the
+   chunk-row build. Its `encode` (the whole image already assembled) runs
+   `DdsEncoder::encode` on the blocking executor. A `DdsError` becomes a
+   `TextureEncodeError` once (`From<DdsError>`), so the build task reports a
+   failed encode as `Encoding failed: <the DdsError>`, the prefix once.
+2. **`DdsEncoder`** (`dds/encoder.rs`) holds the format, the level count, its
+   CPU compressor, `cpu: Arc<dyn ImageCompressor>`, always set (ISPC by default,
+   `SoftwareCompressor` with `texture.compressor = software`, ISPC named by the
+   service with `gpu` and `auto`, #420), and in the service the session's
+   compute units (`ComputeUnits`, the registry holding the GPU units and the
+   scheduler made over them) and its lane (`with_scheduler`, `scheduled()`). It sizes and
+   allocates the file and writes the header. `encode` compresses each level
+   into its slice with `cpu` on the calling thread; `chunk_row_build` makes the
+   chunk-row build; `encode_on_gpu` makes the check at the send and hands the
+   image and the file to the channel it is given, the ticket's
+   (`ComputeUnits::channel`; `GpuEncoderChannel::send_tile`),
+   then checks the file the GPU returns. `format()` and `expected_size` (FUSE
+   `st_size`) answer what it was built with.
 3. **The kernels.** An `ImageCompressor` compresses one level (`IspcCompressor`,
-   `SoftwareCompressor`); a `MipmapCompressor` takes the whole tile
-   (`GpuEncoderChannel`, see `gpu-encoding-design.md`).
+   `SoftwareCompressor`); a GPU unit's worker builds and compresses the whole
+   chain (see `gpu-encoding-design.md`).
 
 The service builds the encoders in `service/builder.rs` `create_encoder`. Its
-`EncoderComponents` holds the demand lane's encoder, the prefetch lane's (the same
-`Arc` on a CPU backend, the prefetch GPU channel on the GPU, #421), the
-`EncoderBackend` built (`Software`, `Ispc` or `Gpu { adapter, warning, health }`,
-which the dashboard's Status pane reads through
-`ServiceOrchestrator::encoder_backend()`, #447) and the GPU worker's handle, which
-the service stops at shutdown.
+`EncoderComponents` holds the demand lane's encoder and the prefetch lane's (one
+each, on one registry of compute units, #421, #475), the `EncoderBackend` built
+(`Software`, `Ispc` or `Scheduled { mode, gpus, note }`, which the dashboard's
+Status pane reads through `ServiceOrchestrator::encoder_backend()`, #447), the GPU
+workers (`gpu_workers`, one `GpuWorker` per GPU unit, its adapter and its
+handle), which the service stops at shutdown, and the registry (`units`).
+
+A `DdsEncoder` built by the service carries the compute units and its lane
+(`with_scheduler`, #475). Its encode port decides each tile's unit before the
+tile is assembled (`Scheduler::decide`): the CPU route is the chunk-row build
+below, and the GPU route the assembled image (`CanvasAssembly`, a chunk row at
+a time with the same lent helpers), whose level 0 the caller writes into one
+of the GPU's upload slots (#486) before it is sent. A prefetch tile routed to
+a GPU first waits its turn to be assembled (at most four per GPU, #532). A
+tile the GPU hands back, or that the check at the send moves to the CPU, is
+encoded whole with the encoder's CPU compressor, ISPC (`DdsEncoder::encode`).
+See [Compute Scheduling](compute-scheduling-design.md).
 
 `dds::bc1` (#448) holds the BC1 primitives the crate shares: `endpoints` and
 `index` read a block, `unpack` and `pack` take a 565 endpoint to and from its three
@@ -79,7 +98,9 @@ A demand tile's build may borrow idle CPU permits for helper threads
 (`ChunkRowHelper`). A helper builds rows into buffers of its own and sends each
 finished row to the owner, which copies it into place and drains them after
 each row of its own. A stop token ends the owner and every helper between chunk
-rows. The GPU path keeps the whole image (`assemble_canvas`).
+rows. The GPU route needs the whole image, which `CanvasAssembly` fills a
+chunk row at a time with the same owner and helpers (`assemble_canvas` is its
+single-thread reference).
 
 ```text
   ChunkRowSource           level 0 (4096x4096)     level 1          ...  level 6 (64x64)
@@ -102,13 +123,25 @@ xearthlayer/src/dds/
 ├── header.rs           - DDS header construction and serialization
 ├── bc1.rs              - BC1 primitives (block fields, 565 endpoints, the D3D-exact palette)
 │                         and the software encoder's block encoder, Bc1Encoder
-├── compressor.rs       - ImageCompressor, MipmapCompressor, ChainOutcome, IspcCompressor,
-│                         SoftwareCompressor, compress_level / compress_level_into (pad one
-│                         level to whole blocks, compress it into a new buffer or a given
-│                         slice), default_compressor, create_gpu_resources
-├── encoder.rs          - DdsEncoder: the CPU compressor, the optional GPU backend, expected_size
+├── compressor.rs       - ImageCompressor, IspcCompressor, SoftwareCompressor,
+│                         compress_level / compress_level_into (pad one level to whole
+│                         blocks, compress it into a new buffer or a given slice),
+│                         default_compressor, create_gpu_device
+├── encoder.rs          - DdsEncoder: the CPU compressor, the compute units and lane,
+│                         encode, chunk_row_build, encode_on_gpu, expected_size
+├── chunk_row.rs        - The chunk-row build (ChunkRowBuild, ChunkRowHelper), CanvasAssembly
+│                         (the GPU route's canvas), assemble_canvas (the reference)
 ├── mipmap.rs           - MipmapGenerator (box filter in linear light), MipmapStream
-├── gpu_channel.rs      - GpuEncoderChannel, the GPU worker loop, WgpuTileProcessor
+├── compute/            - Compute scheduling (#475): Scheduler and ScheduledGpu, routing,
+│                         running estimates, unit load and reservations, ComputeSnapshot;
+│                         names no channel type
+├── units.rs            - ComputeUnits, the registry: the GPU units, the scheduler made
+│                         over them, their pane names, a ticket's channel, the snapshot
+├── lane.rs             - GpuLane (demand, prefetch), below every module that names it
+├── calibration.rs      - The compute library (#477): the synthetic trial tile, TrialReport
+├── gpu_channel.rs      - GpuEncoderChannel and send_tile, TileEnd, GpuUnit and start_gpu_unit,
+│                         the GPU worker loop, WgpuTileProcessor, the start trial
+├── gpu_upload.rs       - Upload slots (#486): UploadSlots, SlotClaim
 ├── gpu_mips.rs/.wgsl   - The GPU mip pass
 ├── gpu_bc1.rs/.wgsl    - The GPU BC1 kernels (Bc1Kernel)
 ├── gpu_health.rs       - SharedGpuHealth, the GPU's health for the session (#420)
@@ -154,14 +187,14 @@ allocated once:
   `memory-telemetry.md`), with a copy of every level on the way. Measured on a
   4096 noise tile with the service's allocator settings (#227): about 1,000 to
   2,700 fewer page faults and 1 to 1.5 ms less per encode, about 3%.
-- Night lighting's `bc1_levels` allocates the lit payload at its exact size and
-  compresses each lit level into its slice with `IspcCompressor` named, then
-  repairs that slice in place.
+- Night lighting's `encode_visible` allocates the lit payload at its exact size
+  and compresses each lit level into its slice with `IspcCompressor` named,
+  then repairs that slice in place (`bc1_level_into`).
 - The GPU path gets the same file: `DdsEncoder` allocates it at `file_len` with
   the header written and moves it through the request
   (`GpuEncodeRequest::output`), and the worker copies the levels' blocks into it
   (#423). A file of any other length coming back is an error, never a file
-  (`DdsEncoder::backend_file`).
+  (`DdsEncoder::gpu_file`).
 
 ## Supported formats
 
@@ -179,8 +212,7 @@ point for future formats:
 - `ImageCompressor::compress(image, format)`
 - `ImageCompressor::compress_into(image, format, out)`
 - `compress_level(kernel, level, format)` and `compress_level_into(kernel, level, format, out)`
-- `MipmapCompressor::compress_mipmap_chain(image, format, count, output)` and
-  `MipmapCompressor::submit_mipmap_chain(image, format, count, output, cancel)`
+- `TileForGpu::format`, the format a tile sent to a GPU (`GpuEncoderChannel::send_tile`) is encoded in
 - `DdsEncoder::new(format)`
 - `TextureConfig::new(format)`
 
@@ -234,7 +266,8 @@ Adding a format requires:
 ## CLI Integration
 
 The encoder has no command-line options. XEarthLayer always encodes BC1 with the full
-mipmap chain; `texture.compressor` chooses the backend (`software`, `ispc` or `gpu`).
+mipmap chain; `texture.compressor` chooses the backend (`software`, `ispc`, `gpu` or
+`auto`), and `run --compressor` for one session.
 See `docs/configuration.md`.
 
 ## Figures
@@ -304,9 +337,10 @@ The whole 4096×4096 chain takes 12.91 to 13.08 ms in place on one core
 (release build, Ryzen 7 9800X3D, `time_the_4096_mip_chain`, glibc's default
 malloc; the table below), against 4.7 ms for the stored-value average and
 about 42 ms for the
-ISPC encode of the tile. The CPU backends,
-ISPC and software, use it through `MipmapStream`, and so does a GPU tile that
-falls back to ISPC.
+ISPC encode of the tile. The chunk-row build calls it a chunk row at a time
+(`downsample_box_2x_into`) down to level 6 and builds levels 7 to 12 through
+`MipmapStream`; a whole-image encode (`DdsEncoder::encode`, which takes a GPU
+tile that falls back to ISPC) uses `MipmapStream` for the whole chain.
 
 **Levels in place:** `MipmapStream` lends one level at a time
 (`next_level`, no longer an `Iterator`) and builds each over the start of the
@@ -379,9 +413,10 @@ Each backend has its own BC1 kernel; the file around the blocks is the same.
 - **ISPC** (`IspcCompressor`, the default): Intel's ISPC Texture Compressor
   kernel, through `intel_tex_2::bc1::compress_blocks_into`, writing straight into
   the level's slice.
-- **GPU** (`texture.compressor = gpu`): the worker's `Bc1Kernel`,
-  `block_compression`'s port of the ISPC kernel by default (see
-  `gpu-encoding-design.md`, "The BC1 kernel").
+- **GPU** (`texture.compressor = gpu` or `auto`): the worker's `Bc1Kernel`,
+  `block_compression`'s port of the ISPC kernel or XEarthLayer's own, whichever
+  the GPU's start trial found faster (see `gpu-encoding-design.md`, "The BC1
+  kernel").
 - **Software** (`SoftwareCompressor`, only with `texture.compressor = software`):
   `dds::bc1::Bc1Encoder`, one block at a time.
   - **Endpoint selection**: the bounding box of the block's colours (min and max

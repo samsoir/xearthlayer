@@ -13,6 +13,7 @@ use crate::provider::http::{
     imagery_builder, max_connecting, pool_max_idle_per_host, request_error,
     DEFAULT_HTTP_TIMEOUT_SECS,
 };
+use crate::provider::redact::{redact_error, redact_url};
 use crate::provider::ProviderError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,8 +121,9 @@ impl Connection for ReqwestConnection {
         // `ProviderError`: it tells #353's connect-limit waits (timeouts
         // while connecting) from connect failures and request failures.
         let response = builder.send().await.map_err(|e| {
+            let e = redact_error(e);
             warn!(
-                url = %request.url,
+                url = %redact_url(&request.url),
                 error = %e,
                 is_connect = e.is_connect(),
                 is_timeout = e.is_timeout(),
@@ -142,12 +144,18 @@ impl Connection for ReqwestConnection {
             // retried); its body is not read by anyone, so losing it does not
             // make the request a transport failure.
             Err(e) if !(200..300).contains(&status) => {
-                debug!(url = %request.url, status, error = %e, "Error status body not read");
+                debug!(
+                    url = %redact_url(&request.url),
+                    status,
+                    error = %redact_error(e),
+                    "Error status body not read"
+                );
                 bytes::Bytes::new()
             }
             Err(e) => {
+                let e = redact_error(e);
                 warn!(
-                    url = %request.url,
+                    url = %redact_url(&request.url),
                     error = %e,
                     is_timeout = e.is_timeout(),
                     "Failed to read response body"
@@ -297,5 +305,25 @@ mod tests {
             matches!(result, Err(ProviderError::Connect(_))),
             "{result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_imagery_client_never_shows_a_credential_in_its_errors() {
+        use crate::provider::AsyncHttpClient;
+        let client =
+            crate::provider::multiplexed::MultiplexedClient::for_imagery(NetworkLevel::High, 64)
+                .unwrap();
+        let url = format!(
+            "{}?z=1&accessKey=secret",
+            crate::provider::http::tests::refused_url()
+        );
+        let text = client.get(&url).await.unwrap_err().to_string();
+        assert!(!text.contains("secret"), "{text}");
+        let text = client
+            .get_with_headers(&url, &[])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!text.contains("secret"), "{text}");
     }
 }

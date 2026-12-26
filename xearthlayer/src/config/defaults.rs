@@ -187,10 +187,13 @@ pub const DEFAULT_CONTROL_PLANE_SEMAPHORE_TIMEOUT_SECS: u64 = 30;
 // chain for any texture size it was not written for.
 
 /// Default texture compressor backend: ISPC SIMD.
-pub const DEFAULT_COMPRESSOR: &str = "ispc";
+pub const DEFAULT_COMPRESSOR: crate::system::CompressorKind = crate::system::CompressorKind::Ispc;
 
-/// Default GPU device selector: prefer integrated GPU.
-pub const DEFAULT_GPU_DEVICE: &str = "integrated";
+/// Default `gpu.devices`: every GPU except X-Plane's (#487).
+pub const DEFAULT_GPU_DEVICES: &str = crate::system::GPU_DEVICES_AUTO;
+
+/// Default `gpu.xplane_device`: empty, X-Plane's GPU assumed (#487).
+pub const DEFAULT_XPLANE_DEVICE: &str = "";
 
 // =============================================================================
 // Executor defaults
@@ -250,8 +253,11 @@ impl Default for ConfigFile {
                 dds_disk_ratio: DEFAULT_DDS_DISK_RATIO,
             },
             texture: TextureSettings {
-                compressor: DEFAULT_COMPRESSOR.to_string(),
-                gpu_device: DEFAULT_GPU_DEVICE.to_string(),
+                compressor: DEFAULT_COMPRESSOR,
+            },
+            gpu: GpuSettings {
+                xplane_device: DEFAULT_XPLANE_DEVICE.to_string(),
+                devices: DEFAULT_GPU_DEVICES.to_string(),
             },
             generation: GenerationSettings {
                 timeout: DEFAULT_GENERATION_TIMEOUT_SECS,

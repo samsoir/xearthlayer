@@ -191,7 +191,11 @@ impl Default for ResourcePoolConfig {
 never takes more than the pool holds, so a busy lane lends nothing. Only the
 demand lane's build task borrows (`DEMAND_BUILD_HELPERS` = 4, through
 `with_build_helpers`; the prefetch lane's factory lends none), and only when the
-encoder `uses_build_helpers` (the CPU encoders, not the GPU). A lent permit is a
+encoder `uses_build_helpers`: every `DdsEncoder` (the trait's default is false).
+The permits are borrowed before the scheduler decides the tile's unit, and both
+routes use them: the CPU route's chunk-row build and the GPU route's canvas
+assembly (`CanvasAssembly`, #475), which returns them once the canvas is
+assembled, before the tile waits for an upload slot. A lent permit is a
 real permit, so the dashboard counts it as CPU in use, and the tokio blocking
 pool, capped at one thread per CPU and disk permit plus headroom (#227), has a
 thread for it. `join!` also waits for a helper closure that has not started yet,
@@ -1012,15 +1016,54 @@ most twice as many requests), `request_timeout_secs` still caps each request,
 and a killed job drops both requests (#300). Prefetch, prewarm and manual
 requests carry no deadline and never hedge; past the deadline nothing hedges.
 
+**Admission.** One decision admits a job, new or waiting (`try_admit`, #475),
+the gate aside: a job with no concurrency group, or naming a group that is not
+configured (logged at debug, `Job names a concurrency group that is not
+configured: no limit`), is admitted; a job of a configured group needs one of
+its permits; a tile job needs a token from the admission rate too (below). A job
+the decision refuses is held in `waiting_for_permit` (`hold`, logged at trace,
+`Job held for admission`); each pass over the waiting jobs reads the clock once
+and takes them in priority order, skipping a job it cannot admit and going on
+with the next.
+
 **Admission gate.** `ExecutorConfig::admission_gate` is an optional
 `watch::Receiver<bool>`. While it reads `true`, the executor admits no queued
-job: new submissions go to `waiting_for_permit` and stay there. Jobs already
+job: new submissions go to `waiting_for_permit` and stay there. A new job is
+decided on the gate as the executor last saw it, so an opening no pass has run
+for yet leaves it queued, and that pass takes the waiting jobs first. Jobs already
 admitted run every one of their tasks, so no job is ever parked between download
 and encode (which would hold chunk data in memory). When the gate clears, the
 executor retries admission. The demand lane has no gate (`None`); the prefetch
 lane is gated by demand. The executor sees only a boolean and knows nothing about
 FUSE. The gate's sender must outlive the executor, because a sender dropped
 while paused leaves the gate paused for good.
+
+**Admission rate.** `ExecutorConfig::admission_rate` (#475) is an optional
+`watch::Receiver<Option<f64>>`, tile jobs a second, set by a prefetch
+governor's driver through `AdmissionControl` (`executor/admission_rate.rs`).
+While it reads `Some`, a job of the tile-generation group
+(`TILE_GENERATION_GROUP`, from `Job::concurrency_group()`) is admitted only
+with a token from a `TokenBucket` refilled at that rate; other jobs (cache GC)
+pass. The token is looked at before the group permit is taken and taken after
+it, so a job held for a token takes no permit and a job held for its permit
+spends no token. The bucket holds at most one second of the rate (at least one
+token), starts with none when a rate is set from open, so a cut takes hold at
+once, and treats a rate that is not a positive, finite number as open. Under a
+rate a new tile job queues behind the tile jobs already waiting, so a token
+that comes due goes to the oldest. The executor wakes on a rate change and at
+the instant the next token is due (`admission_token_due`, from
+`TokenBucket::due`; none without a rate, while the gate is paused, with no
+tile job waiting, or when a token was there at the last pass, the job then
+waiting for its permit, whose release wakes the loop), with no polling; the
+wait is rounded up to a whole nanosecond, at least one. At the top of every
+loop and before a submission it catches up with a change of the rate or the
+gate (`catch_up_admission`), so a job submitted in the same turn does not
+overtake the jobs the change lets in.
+`AdmissionControl` sends only a change, and reads `JobCounts::admitted_tiles`,
+the tile jobs the executor has admitted, which is the governor's measure of
+the rate prefetch runs at. The prefetch lane has one; the demand lane has none,
+so demand is never limited. See
+[Adaptive Prefetch Design](adaptive-prefetch-design.md#frame-rate-governor-475).
 
 **Demand count.** `DemandTracker` (`executor/demand.rs`) counts demand jobs in
 flight. The demand lane takes a `DemandGuard` for each job and the guard is
@@ -1264,12 +1307,18 @@ impl Task for BuildAndCacheDdsTask<..> {
         let source = Arc::new(TileChunks::new(chunks));
 
         // Idle CPU permits of the lane, never waited for (#450); only for an
-        // encoder that builds by chunk row (`uses_build_helpers`).
-        let helpers = ctx.try_borrow_cpu(self.build_helpers);
+        // encoder that can use them (`uses_build_helpers`).
+        let helpers = if self.build_helpers > 0 && encoder.uses_build_helpers() {
+            ctx.try_borrow_cpu(self.build_helpers)
+        } else {
+            Vec::new()
+        };
 
-        // The encode port (TextureEncoderAsync on DdsEncoder, #446): the CPU
-        // path decodes and compresses a chunk row at a time, the owner and
-        // the helpers on blocking threads; a GPU encoder is awaited (#422).
+        // The encode port (TextureEncoderAsync on DdsEncoder, #446): the
+        // compute scheduler picks the tile's unit (#475); the CPU route
+        // decodes and compresses a chunk row at a time, the owner and the
+        // helpers on blocking threads; the GPU route assembles the canvas
+        // with the same helpers and is awaited (#422, #486).
         // The executor's shutdown stops the build between rows; a job's
         // cancel does not (#385).
         let build = TileBuild { source, helpers, stop: ctx.shutdown_token().clone() };
@@ -1295,15 +1344,24 @@ and the three were deleted in #383.
 
 The task encodes through the executor's encode port, `TextureEncoderAsync`
 (`executor/traits.rs`), which `DdsEncoder` implements in
-`executor/adapters/dds_encoder.rs` (#446): `encode` awaits
-`DdsEncoder::encode_awaiting`, so a GPU encode parks no thread, and runs what is
-left for the CPU (`encode_on_cpu`: the whole encode on ISPC or software, or an
-image the GPU handed back) on the task's blocking executor, under its CPU
-permit. Nothing sits between the task and the encoder: the `texture/` module and
-its adapter were deleted in #446. See `dds-implementation.md`, "Encoder layers".
-The build task itself calls `encode_tile` (#449): without a GPU the tile is built
-a chunk row at a time (`chunk-row-build-design.md`), with one `encode_canvas`
-assembles the image and `encode` runs as above.
+`executor/adapters/dds_encoder.rs` (#446). Nothing sits between the task and the
+encoder: the `texture/` module and its adapter were deleted in #446. See
+`dds-implementation.md`, "Encoder layers". The build task calls `encode_tile`
+(#449). Every encoder the service builds has the compute units (#475), whose scheduler
+decides the tile's unit first (`Scheduler::decide`): the CPU route builds the
+tile a chunk row at a time (`chunk-row-build-design.md`); on the GPU route a
+prefetch tile first waits its turn to be assembled (at most four per GPU, #532),
+then the image is assembled a chunk row at a time with the lent helpers
+(`CanvasAssembly`), and `DdsEncoder::encode_on_gpu`, given the ticket's
+channel (`ComputeUnits::channel`), writes level 0 into an upload slot of that GPU under the task's CPU permit (#486) and awaits the GPU,
+so the wait parks no thread; a prefetch tile whose slot went to a demand tile
+claims one again within the same call. An image the GPU hands back, one whose
+slot is refused or cannot be written, or one the CPU is by then expected to
+finish sooner (checked once the image is assembled) is encoded on the CPU
+(`DdsEncoder::encode`, ISPC) on the task's blocking executor, under its CPU
+permit. A prefetch tile whose GPU fails while it waits its turn is built by
+chunk row instead. See `compute-scheduling-design.md`. An encoder without a
+scheduler (tests and measurements only) builds by chunk row.
 
 `TileChunks` decodes each chunk through `chunk_image::decode_into` into one
 reusable 256 KiB `ChunkPixels` per fill and copies it into the build's buffer
@@ -1343,7 +1401,8 @@ xearthlayer/src/
 │   ├── context.rs              # TaskContext for task execution (get_output, take_output)
 │   ├── traits.rs               # The ports: ChunkProvider, TextureEncoderAsync, caches, BlockingExecutor
 │   ├── adapters/               # The ports' implementations (dds_encoder.rs: TextureEncoderAsync on DdsEncoder)
-│   ├── executor.rs             # JobExecutor and ExecutorSubmitter
+│   ├── core.rs                 # JobExecutor
+│   ├── submitter.rs            # JobSubmitter
 │   ├── handle.rs               # JobHandle and JobStatus
 │   ├── policy.rs               # ErrorPolicy, RetryPolicy, Priority
 │   ├── client.rs               # DdsClient trait, ChannelDdsClient
@@ -1363,15 +1422,17 @@ xearthlayer/src/
 │   ├── mod.rs
 │   ├── download_chunks.rs      # DownloadChunksTask
 │   ├── build_and_cache_dds.rs  # BuildAndCacheDdsTask (assemble, encode, cache)
+│   ├── tile_chunks.rs          # TileChunks: the chunks as chunk rows (ChunkRowSource)
+│   ├── chunk_image.rs          # What a usable chunk is: check_header, decode, decode_into
 │   ├── cache_gc_batch.rs       # CacheGcBatchTask
 │   └── cached_tile_probe.rs    # CachedTileProbeTask (prefetch lane admission re-check)
 │
-├── fuse/fuse3/
-│   └── shared.rs               # DdsRequestor trait (supports DdsClient)
-│
-└── prefetch/
-    └── radial.rs               # RadialPrefetcher (supports DdsClient)
+└── fuse/fuse3/
+    └── shared.rs               # DdsRequestor trait (supports DdsClient)
 ```
+
+Prefetch submits through `PrefetchLane` (`runtime/lane.rs`); the
+`RadialPrefetcher` of Phase 4 is gone.
 
 ## Migration Path
 
@@ -1399,16 +1460,25 @@ xearthlayer/src/
 4. ✅ Update FUSE `DdsRequestor` trait with optional DdsClient support
 5. ✅ Update `RadialPrefetcher` with optional DdsClient support
 
-### Phase 5: Wire Up & Remove Legacy (Next)
+### Phase 5: Wire Up & Remove Legacy ✅
 
-1. Wire up `XEarthLayerRuntime` in the service layer
-2. Decouple traits from pipeline module (see Technical Debt below)
-3. Remove legacy pipeline stages and DdsHandler
-4. Integration testing with X-Plane
+1. ✅ Wire up `XEarthLayerRuntime` in the service layer (`service/runtime_builder.rs`)
+2. ✅ Decouple traits from pipeline module (see Technical Debt below)
+3. ✅ Remove legacy pipeline stages (the `pipeline/` module is gone; the
+   `DdsHandler` type alias is still exported by `fuse/support/types.rs`)
+4. ✅ Integration testing with X-Plane
 
-### Technical Debt: Pipeline Module Dependencies
+### Technical Debt: Pipeline Module Dependencies (resolved)
 
-The executor/jobs/tasks modules currently depend on traits defined in `pipeline/`:
+Resolved: the `pipeline/` module no longer exists. The core traits
+(`ChunkProvider`, `TextureEncoderAsync`, `MemoryCache`, `DiskCache`,
+`BlockingExecutor`) live in `executor/traits.rs`, `ChunkResults` in
+`executor/chunk_results.rs`, `RequestCoalescer` in `fuse/coalesce.rs` (the
+executor has its own `DaemonCoalescer` in `executor/daemon.rs`), and
+`DiskIoProfile` was removed in v0.4.7 (#227). The record below is what the
+plan was.
+
+The executor/jobs/tasks modules depended on traits defined in `pipeline/`:
 
 | Module | Dependencies |
 |--------|--------------|

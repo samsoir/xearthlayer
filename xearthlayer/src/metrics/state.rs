@@ -340,6 +340,10 @@ pub struct AggregatedState {
     pub prefetch_lane_running: usize,
     /// Prefetch lane jobs held waiting for admission (gauge, #296).
     pub prefetch_lane_queued: usize,
+    /// The prefetch governor's state, `none` without one (#475).
+    pub prefetch_governor: &'static str,
+    /// Its limit, tiles a second, 0 while open (#475).
+    pub prefetch_governor_limit: f64,
     /// FUSE demand over the last few samples, filled when the state is
     /// published. The TUI's latency line shows it (#481).
     pub fuse_recent: RecentFuseDemand,
@@ -433,6 +437,8 @@ impl AggregatedState {
             prefetch_lane_load: 0.0,
             prefetch_lane_running: 0,
             prefetch_lane_queued: 0,
+            prefetch_governor: "none",
+            prefetch_governor_limit: 0.0,
             fuse_recent: RecentFuseDemand::default(),
             fuse_session_timeouts: 0,
             prefetch_promotions_normal: 0,

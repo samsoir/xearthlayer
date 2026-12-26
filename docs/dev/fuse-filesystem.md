@@ -8,11 +8,10 @@ The following features are **implemented and working**:
 
 | Feature | Status | Description |
 |---------|--------|-------------|
-| PassthroughFS | ✅ Complete | FUSE filesystem that overlays existing scenery packs |
-| UnionFS | ✅ Complete | Union filesystem for consolidated multi-source mounting |
+| OrthoUnionFS | ✅ Complete | The one FUSE mount: every ortho source (patches + packages) as one union filesystem (`Fuse3OrthoUnionFS`; the earlier `Fuse3PassthroughFS` and `Fuse3UnionFS` were deleted in #233) |
 | X-Plane Path Detection | ✅ Complete | Auto-detects X-Plane 12 install from reference file |
 | On-demand DDS Generation | ✅ Complete | Downloads satellite imagery and encodes to BC1 DDS |
-| Multi-provider Support | ✅ Complete | Bing Maps, Google GO2, Google Maps API |
+| Multi-provider Support | ✅ Complete | Bing Maps, Google GO2, Google Maps API, Apple Maps and others |
 | Three-tier Caching | ✅ Complete | Memory, DDS disk, and chunk disk caches for generated textures |
 | Async Pipeline | ✅ Complete | Request coalescing, parallel downloads, async encoding |
 | Graceful Shutdown | ✅ Complete | Auto-unmount on SIGTERM/SIGINT |
@@ -20,7 +19,7 @@ The following features are **implemented and working**:
 | Consolidated Mounting | ✅ Complete | Single mount for all sources (v0.2.11+) |
 | Tile Patches | ✅ Complete | Custom mesh/elevation from airport addons |
 | Overlay Support | ✅ Complete | Consolidated overlay symlinks |
-| Predictive Prefetch | ✅ Complete | Radial prefetcher with X-Plane telemetry |
+| Predictive Prefetch | ✅ Complete | Adaptive prefetch (sliding box, flight phases) with X-Plane telemetry |
 | Scenery Index | ✅ Complete | Fast tile coordinate lookup across packages |
 
 ## Overview
@@ -235,7 +234,7 @@ The regex pattern for recognition:
 
 ### Lit Textures (Night Lighting)
 
-Names ending `_LIT.dds` are lit textures for night lighting. They get their own inode (`LIT_INODE_FLAG`), never reach the DDS client, coalescer or caches, and are served by a `LitTextureSource`, which in phase 1 is the 152-byte black DDS. See [night-lighting-design.md](night-lighting-design.md).
+Names ending `_LIT.dds` are lit textures for night lighting. They get their own inode (`LIT_INODE_FLAG`), never reach the DDS client, coalescer or caches, and are served by a `LitTextureSource`: `NightLitSource`, which generates them, when night lighting is on and the X-Plane installation is found, else the 152-byte black DDS (`manager/mounts.rs` `resolve_night_lit_source`). See [night-lighting-design.md](night-lighting-design.md).
 
 ## FUSE Operations
 
@@ -436,9 +435,6 @@ xearthlayer run --airport KJFK
 
 # Override provider for this session
 xearthlayer run --provider go2
-
-# Advanced: mount single scenery pack (debugging)
-xearthlayer start --source /path/to/scenery
 ```
 
 ## Implementation Modules
@@ -447,11 +443,11 @@ xearthlayer start --source /path/to/scenery
 xearthlayer/src/
 ├── fuse/
 │   ├── mod.rs              # Module exports
-│   ├── fuse3/              # Async multi-threaded FUSE (primary)
+│   ├── fuse3/              # Async multi-threaded FUSE
 │   │   ├── mod.rs          # Fuse3 module exports
-│   │   ├── passthrough_fs.rs   # Single-source passthrough
-│   │   ├── union_fs.rs         # Multi-source union (patches)
-│   │   └── ortho_union_fs.rs   # Consolidated ortho mount
+│   │   ├── shared.rs       # FileAttrBuilder, DdsRequestor
+│   │   └── ortho_union_fs.rs   # The consolidated ortho mount
+│   ├── coalesce.rs         # Request coalescing
 │   ├── filename.rs         # DDS filename parsing
 │   └── placeholder.rs      # Magenta placeholder: header + one BC1 block repeated, built at service start
 ├── ortho_union/
@@ -461,19 +457,20 @@ xearthlayer/src/
 ├── patches/
 │   ├── mod.rs              # Module exports
 │   ├── discovery.rs        # Patch directory scanning
-│   └── index.rs            # PatchUnionIndex
+│   └── union_index.rs      # PatchUnionIndex
 ├── service/
 │   ├── mod.rs              # Module exports
-│   ├── facade.rs           # High-level service API
-│   ├── dds_handler.rs      # DDS request handling
-│   └── fuse_mount.rs       # FUSE mount management
+│   ├── facade.rs           # High-level service API (XEarthLayerService)
+│   ├── builder.rs          # create_encoder: the DDS encoders and GPU units
+│   ├── cache_layer.rs      # CacheLayer: the cache tiers and their budgets
+│   └── runtime_builder.rs  # The runtime and its two executor lanes
 ├── manager/
 │   ├── mod.rs              # Module exports
 │   ├── mounts.rs           # MountManager for consolidated mounting
 │   └── symlinks.rs         # Overlay symlink management
 ├── executor/
 │   ├── mod.rs              # Module exports
-│   ├── daemon.rs           # JobExecutorDaemon (channel-based job processing)
+│   ├── daemon.rs           # ExecutorDaemon (channel-based job processing)
 │   ├── client.rs           # DdsClient trait, job submission
 │   └── resource_pool.rs    # Concurrency limiting by resource type
 ├── runtime/
@@ -485,11 +482,14 @@ xearthlayer/src/
 ├── tasks/
 │   ├── mod.rs              # Module exports
 │   ├── download_chunks.rs  # Parallel chunk downloads
-│   └── build_and_cache_dds.rs  # JPEG decode, chunk-row build, BC1 encode, cache write
+│   ├── tile_chunks.rs      # TileChunks: the chunks as chunk rows
+│   ├── chunk_image.rs      # What a usable chunk is; JPEG and PNG decode
+│   └── build_and_cache_dds.rs  # JPEG decode, chunk-row build or GPU route, BC1 encode, cache write
 ├── prefetch/
 │   ├── mod.rs              # Module exports
 │   ├── strategy.rs         # Prefetcher trait
-│   ├── radial.rs           # RadialPrefetcher (recommended)
+│   └── adaptive/           # AdaptivePrefetchCoordinator (sliding box)
+├── aircraft_position/
 │   └── web_api/            # X-Plane Web API telemetry
 ├── config/                 # Configuration system
 ├── cache/                  # Three-tier caching
@@ -504,8 +504,8 @@ xearthlayer/src/
 | `Fuse3OrthoUnionFS` | `fuse/fuse3/ortho_union_fs.rs` | Consolidated FUSE filesystem |
 | `OrthoUnionIndex` | `ortho_union/index.rs` | Maps files to sources with priority |
 | `MountManager` | `manager/mounts.rs` | Orchestrates consolidated mounting |
-| `DdsHandler` | `service/dds_handler.rs` | Async DDS generation pipeline |
-| `RadialPrefetcher` | `prefetch/radial.rs` | Predictive tile caching |
+| `DdsClient` | `executor/client.rs` | FUSE's demand tile requests to the executor |
+| `AdaptivePrefetchCoordinator` | `prefetch/adaptive/coordinator/core.rs` | Predictive tile caching |
 
 ## Error Handling
 
@@ -532,26 +532,26 @@ XEarthLayer prioritizes availability:
 See [cache-design.md](cache-design.md) for detailed caching architecture.
 
 Summary:
-1. Memory cache for hot tiles (2GB default)
-2. Disk cache for generated DDS files (20GB default)
+1. Memory cache for hot tiles (512 MB default, `cache.memory_size`)
+2. Disk cache for generated DDS files and downloaded chunks (20 GB default, `cache.disk_size`, 60% DDS and 40% chunks by default)
 3. Request coalescing prevents duplicate work
 
 ### Job Executor Daemon
 
 The DDS generation system uses a job/task framework:
 - Jobs (DdsGenerateJob) submitted via DdsClient trait
-- Tasks execute sequentially: Download → Assemble → Encode → Cache
+- Tasks execute sequentially: `DownloadChunksTask`, then `BuildAndCacheDdsTask` (decode and encode, a chunk row at a time on the CPU or as one image on a GPU, then the cache writes)
 - HTTP downloads via tokio + reqwest (non-blocking)
-- CPU-bound work (encode) via spawn_blocking
+- CPU-bound work (decode and encode) via spawn_blocking; a GPU encode is awaited
 - Resource pools limit concurrency by type (Network, CPU, DiskIO)
 
 ### Concurrency Limiting
 
 | Resource | Limiter | Scaling |
 |----------|---------|---------|
-| HTTP | `ConcurrencyLimiter` | `min(cpus * 16, 256)` |
-| CPU (assemble + encode) | `CPUConcurrencyLimiter` | `max(cpus * 1.25, cpus + 2)` |
-| Disk I/O | `StorageConcurrencyLimiter` | Auto-detected by storage type |
+| HTTP (chunk connections) | HTTP semaphore, per lane | 1,024 at `network.connections = max`, scaled to 75%, 50% or 25% (`high`, the default, `medium`, `low`) |
+| CPU (assemble + encode) | CPU `ResourcePool` | `max(cpus * 1.25, cpus + 2)` |
+| Disk I/O | Disk I/O `ResourcePool` | 64 (`DEFAULT_DISK_IO_CAPACITY`), flat |
 
 ## Security Considerations
 

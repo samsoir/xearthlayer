@@ -5,8 +5,8 @@ use std::fmt;
 /// DDS compression format.
 ///
 /// Every encoder interface takes a `DdsFormat` ([`ImageCompressor`],
-/// [`MipmapCompressor`], [`DdsEncoder`], [`compress_level`],
-/// [`compress_level_into`]), and that parameter is the extension point for
+/// [`DdsEncoder`], [`compress_level`], [`compress_level_into`], a tile
+/// sent to a GPU), and that parameter is the extension point for
 /// formats XEarthLayer may support later. **Only BC1 is implemented today**
 /// (#395): every other value is rejected with [`DdsError::UnsupportedFormat`]
 /// when the service builds its encoder (`service::builder::create_encoder`,
@@ -26,7 +26,6 @@ use std::fmt;
 /// user-facing setting. See `docs/dev/dds-implementation.md`.
 ///
 /// [`ImageCompressor`]: crate::dds::ImageCompressor
-/// [`MipmapCompressor`]: crate::dds::MipmapCompressor
 /// [`DdsEncoder`]: crate::dds::DdsEncoder
 /// [`compress_level`]: crate::dds::compress_level
 /// [`compress_level_into`]: crate::dds::compress_level_into

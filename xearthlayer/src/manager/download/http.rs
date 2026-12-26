@@ -17,6 +17,7 @@ use tracing::warn;
 use super::checksum::{calculate_file_checksum, verify_checksum};
 use crate::manager::error::{ManagerError, ManagerResult};
 use crate::manager::traits::{PackageDownloader, ProgressCallback};
+use crate::provider::redact_error;
 
 /// Default timeout for HTTP requests in seconds.
 const DEFAULT_TIMEOUT_SECS: u64 = 300; // 5 minutes
@@ -234,7 +235,7 @@ impl HttpDownloader {
                 .send()
                 .map_err(|e| ManagerError::DownloadFailed {
                     url: url.to_string(),
-                    reason: e.to_string(),
+                    reason: redact_error(e).to_string(),
                 })?;
 
         if !head_response.status().is_success() {
@@ -350,7 +351,7 @@ impl HttpDownloader {
             } else {
                 ManagerError::DownloadFailed {
                     url: url.to_string(),
-                    reason: e.to_string(),
+                    reason: redact_error(e).to_string(),
                 }
             }
         })?;

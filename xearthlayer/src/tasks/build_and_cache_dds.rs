@@ -304,7 +304,8 @@ where
                 let source = Arc::new(TileChunks::new(chunks));
 
                 // Idle CPU permits for helper threads (#450): never waited
-                // for, and only for an encoder that builds by chunk row.
+                // for, and only for an encoder that puts them to work, on
+                // the chunk-row build or on a GPU tile's canvas (#475).
                 let helpers = if self.build_helpers > 0 && self.encoder.uses_build_helpers() {
                     ctx.try_borrow_cpu(self.build_helpers)
                 } else {
@@ -330,8 +331,8 @@ where
                 };
                 // A job's cancel lets the build finish, so a complete tile
                 // is cached (#385); only the executor's shutdown stops it,
-                // between chunk rows (#449). With a GPU encoder the image
-                // is awaited as before (#422).
+                // between chunk rows (#449). A tile sent to a GPU is
+                // awaited, no thread parked (#422).
                 let result = self
                     .encoder
                     .encode_tile(build, ctx.cancellation_token(), self.executor.as_ref())
@@ -1358,11 +1359,14 @@ mod tests {
     // (#422)
     // ------------------------------------------------------------------
 
+    use crate::dds::compute::{GpuUnitLoad, RouteMode};
     use crate::dds::gpu_channel::{
         spawn_tile_worker_with_clock, Clock, GpuEncodeReply, GpuEncodeRequest, GpuEncoderChannel,
-        GpuTileTiming, HangRule, TileProcessor, CHANNEL_CAPACITY,
+        GpuEncoderChannels, GpuLane, GpuTileTiming, GpuUnit, HangRule, TileProcessor,
+        CHANNEL_CAPACITY,
     };
     use crate::dds::gpu_health::SharedGpuHealth;
+    use crate::dds::units::ComputeUnits;
     use crate::dds::DdsError;
 
     type GpuEncoder = DdsEncoder;
@@ -1403,8 +1407,9 @@ mod tests {
     }
 
     /// The real worker loop around [`Gated`], the encoder the service
-    /// builds on its channel, and the channel's raw sender, to queue tiles
-    /// the task did not send.
+    /// builds on a scheduler that sends every tile to that worker's unit,
+    /// and the demand channel's raw sender, to queue tiles the task did not
+    /// send.
     struct GpuRig {
         encoder: GpuEncoder,
         raw: tokio::sync::mpsc::Sender<GpuEncodeRequest>,
@@ -1429,10 +1434,31 @@ mod tests {
             HangRule::default(),
             Arc::clone(&clock),
         );
-        let channel =
-            GpuEncoderChannel::new(tx.clone(), health, CancellationToken::new()).with_clock(clock);
+        // The unit, put together by hand so that the test keeps a sender on
+        // its demand channel. Its prefetch channel is closed: nothing here
+        // is a prefetch tile.
+        let on_clock = |sender| {
+            GpuEncoderChannel::new(sender, health.clone(), CancellationToken::new())
+                .with_clock(Arc::clone(&clock))
+        };
+        let (no_prefetch, _) = tokio::sync::mpsc::channel(1);
+        let unit = GpuUnit {
+            adapter: crate::system::GpuAdapter {
+                name: "Test GPU".to_string(),
+                kind: crate::system::GpuKind::Integrated,
+                backend: "vulkan".to_string(),
+                pci_bus: String::new(),
+            },
+            channels: GpuEncoderChannels {
+                demand: on_clock(tx.clone()),
+                prefetch: on_clock(no_prefetch).on_lane(GpuLane::Prefetch),
+            },
+            load: Arc::new(GpuUnitLoad::new()),
+        };
+        let units = Arc::new(ComputeUnits::new(RouteMode::Forced, vec![unit]));
         let encoder = DdsEncoder::new(DdsFormat::BC1)
-            .with_mipmap_compressor(Arc::new(channel), Arc::new(crate::dds::IspcCompressor));
+            .with_compressor(Arc::new(crate::dds::IspcCompressor))
+            .with_scheduler(units, GpuLane::Demand);
         GpuRig {
             encoder,
             raw: tx,

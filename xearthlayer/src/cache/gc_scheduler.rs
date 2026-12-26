@@ -34,7 +34,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::cache::LruIndex;
+use crate::cache::{LruIndex, TierSizeReporter};
 use crate::executor::JobSubmitter;
 use crate::jobs::CacheGcJob;
 use crate::metrics::MetricsClient;
@@ -76,6 +76,9 @@ pub struct GcSchedulerDaemon {
 
     /// Optional metrics client for eviction reporting.
     metrics: Option<MetricsClient>,
+
+    /// Reports the tier's size after each GC batch.
+    size_reporter: Option<Arc<dyn TierSizeReporter>>,
 }
 
 impl GcSchedulerDaemon {
@@ -102,7 +105,15 @@ impl GcSchedulerDaemon {
             trigger_threshold: DEFAULT_TRIGGER_THRESHOLD,
             target_ratio: DEFAULT_TARGET_RATIO,
             metrics: None,
+            size_reporter: None,
         }
+    }
+
+    /// Sets the reporter GC batches call after deleting, so the tier's size
+    /// gauges follow the LRU index at once (the provider is the reporter).
+    pub fn with_size_reporter(mut self, reporter: Arc<dyn TierSizeReporter>) -> Self {
+        self.size_reporter = Some(reporter);
+        self
     }
 
     /// Sets the metrics client for eviction reporting.
@@ -174,6 +185,10 @@ impl GcSchedulerDaemon {
         // Pass metrics to job for eviction reporting
         if let Some(ref metrics) = self.metrics {
             job = job.with_metrics(metrics.clone());
+        }
+
+        if let Some(ref reporter) = self.size_reporter {
+            job = job.with_size_reporter(Arc::clone(reporter));
         }
 
         match self.job_submitter.try_submit(job) {

@@ -239,6 +239,17 @@ pub trait Cache: Send + Sync {
     fn gc(&self) -> BoxFuture<'_, Result<GcResult, ServiceCacheError>>;
 }
 
+/// Reports a disk tier's current size to the metrics system.
+///
+/// The one statement of "report this tier's size": the provider knows its
+/// tier and its LRU index, so anything that changes the index without going
+/// through the provider (the GC batch task) calls this afterwards instead of
+/// repeating the tier's gauge rules.
+pub trait TierSizeReporter: Send + Sync {
+    /// Sends the tier's gauges, read from its LRU index now.
+    fn report_size(&self);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

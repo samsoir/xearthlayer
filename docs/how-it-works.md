@@ -29,8 +29,8 @@ XEarthLayer solves this by separating the **metadata** (DSF/TER files) from the 
 ┌─────────────────────────────────────────────────────────────────────┐
 │                    XEarthLayer FUSE Mount                           │
 │                                                                     │
-│  Mount Point: Custom Scenery/zzXEL_region_ortho_xel                 │
-│  Source:      Custom Scenery/zzXEL_region_ortho                     │
+│  Mount Point: Custom Scenery/zzXEL_ortho                            │
+│  Sources:     every installed ortho package and patch               │
 │                                                                     │
 │  ┌──────────────────────────────────────────────────────────────┐   │
 │  │ Is this a DDS texture request?                               │   │
@@ -45,11 +45,11 @@ XEarthLayer solves this by separating the **metadata** (DSF/TER files) from the 
 │                    Tile Generation Pipeline                         │
 │                                                                     │
 │  1. Parse filename: 100_200_ZL16.dds → row=100, col=200, zoom=16    │
-│  2. Check cache (memory → disk)                                     │
+│  2. Check cache (memory → DDS disk → chunk disk)                    │
 │  3. If not cached:                                                  │
 │     a. Download 256 satellite image chunks (16×16 grid)             │
-│     b. Composite into 4096×4096 image                               │
-│     c. Encode as BC1 DDS with mipmaps                               │
+│     b. Decode them into the 4096×4096 tile                          │
+│     c. Encode as BC1 DDS with its 13 mipmap levels                  │
 │     d. Cache result                                                 │
 │  4. Return DDS data to X-Plane                                      │
 └─────────────────────────────────────────────────────────────────────┘
@@ -69,7 +69,7 @@ The TER files reference texture filenames like `100_200_ZL16.dds`, but these fil
 ### 2. XEarthLayer Streaming Service
 
 The FUSE virtual filesystem that:
-- Mounts on top of a regional scenery package
+- Mounts one volume, `zzXEL_ortho` in Custom Scenery, over every installed ortho package and patch
 - Passes through all non-DDS files unchanged
 - Intercepts DDS texture requests
 - Generates textures on-demand from satellite imagery providers
@@ -87,7 +87,7 @@ Without XEarthLayer, the package is incomplete - the referenced DDS files don't 
 ```
 Regional Package (installed)          XEarthLayer Service (running)
 ┌────────────────────────┐            ┌────────────────────────┐
-│ zzXEL_region_ortho/    │            │ Satellite Providers    │
+│ zzXEL_eu_ortho/        │            │ Satellite Providers    │
 │ ├── Earth nav data/    │            │ ├── Bing Maps          │
 │ │   └── +40+000/       │            │ ├── Google (GO2)       │
 │ │       └── +48+002.dsf│            │ └── Google Maps API    │
@@ -99,7 +99,7 @@ Regional Package (installed)          XEarthLayer Service (running)
             │                         │ and generates them     │
             ▼                         └────────────────────────┘
 ┌────────────────────────┐                       │
-│ zzXEL_region_ortho_xel/│ ◄──────────────────────
+│ zzXEL_ortho/           │ ◄──────────────────────
 │ (virtual mount point)  │
 │ ├── Earth nav data/    │  ← passthrough
 │ ├── terrain/           │  ← passthrough
@@ -124,19 +124,20 @@ Regional Package (installed)          XEarthLayer Service (running)
 
 2. **Install a regional package**
    ```bash
-   xearthlayer packages install eu-paris
-   # Installs to: Custom Scenery/zzXEL_eu_ortho/
+   xearthlayer packages install <region>
+   # Installs zzXEL_<region>_ortho/ to the packages directory
+   # (packages.install_location), not to Custom Scenery
    ```
 
 3. **Start the streaming service**
    ```bash
-   xearthlayer start --source "Custom Scenery/zzXEL_eu_ortho"
-   # Creates mount: Custom Scenery/zzXEL_eu_ortho_xel/
+   xearthlayer run
+   # Mounts every installed ortho package at Custom Scenery/zzXEL_ortho/
    ```
 
 4. **Configure X-Plane**
-   - Add the `_xel` mount point to `scenery_packs.ini`
-   - The original package folder is NOT used directly
+   - `scenery_packs.ini` must list `Custom Scenery/zzXEL_ortho/` (and `yzXEL_overlay/` for overlays)
+   - The package folders themselves are NOT used directly
 
 5. **Fly!**
    - X-Plane requests textures from the mount point
@@ -181,14 +182,17 @@ XEarthLayer caches generated textures to avoid re-downloading:
 
 ```
 ~/.cache/xearthlayer/
-├── Bing Maps/
-│   └── <zoom>/<row>/<col>_bc1.dds
-└── Google Maps/
-    └── <zoom>/<row>/<col>_bc1.dds
+├── Bing Maps/            one directory per imagery provider
+│   ├── dds/<region>/     encoded tiles, by 1x1 degree region
+│   └── chunks/<region>/  downloaded imagery chunks
+├── Google Maps/
+│   ├── dds/<region>/
+│   └── chunks/<region>/
+└── night/                night lighting textures
 ```
 
-- **Memory cache**: 2 GB default, fastest access
-- **Disk cache**: 20 GB default, persists between sessions
+- **Memory cache**: 512 MB default, fastest access
+- **Disk cache**: 20 GB default, shared by encoded tiles and chunks, persists between sessions
 
 After flying an area once, it loads instantly on future visits.
 

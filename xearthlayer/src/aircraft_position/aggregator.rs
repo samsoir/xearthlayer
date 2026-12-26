@@ -133,7 +133,18 @@ impl StateAggregator {
         let mut state = self.state.write().unwrap();
 
         // Update telemetry tracking
-        state.last_telemetry = Some(Instant::now());
+        let previous = state.last_telemetry.replace(Instant::now());
+        if state.model.telemetry_status() == TelemetryStatus::Disconnected {
+            // Disconnected after a telemetry means a timeout marked it (the
+            // session's first telemetry has no previous one): log the
+            // counterpart of the timeout line, once per gap.
+            if let Some(previous) = previous {
+                tracing::info!(
+                    gap_ms = previous.elapsed().as_millis() as u64,
+                    "Telemetry back, marking as connected"
+                );
+            }
+        }
         state.model.set_telemetry_status(TelemetryStatus::Connected);
 
         // Record position in flight path history
@@ -285,6 +296,71 @@ mod tests {
             120.0,
             10000.0,
         )
+    }
+
+    fn short_timeout_aggregator() -> StateAggregator {
+        let config = StateAggregatorConfig {
+            telemetry_timeout: Duration::from_millis(100),
+            ..Default::default()
+        };
+        let (tx, _rx) = broadcast::channel(16);
+        StateAggregator::with_config(tx, config)
+    }
+
+    #[test]
+    fn test_telemetry_back_is_logged_once_with_the_gap() {
+        let aggregator = short_timeout_aggregator();
+        let log = crate::night::test_log::logged(|| {
+            aggregator.receive_telemetry(make_telemetry_state(53.5, 10.0, 90.0));
+            std::thread::sleep(Duration::from_millis(150));
+            // The timeout is noticed when the status is read.
+            assert_eq!(aggregator.telemetry_status(), TelemetryStatus::Disconnected);
+            aggregator.receive_telemetry(make_telemetry_state(53.5, 10.0, 90.0));
+            aggregator.receive_telemetry(make_telemetry_state(53.5, 10.0, 90.0));
+        });
+        assert_eq!(
+            log.matches("Telemetry timeout, marking as disconnected")
+                .count(),
+            1
+        );
+        assert_eq!(
+            log.matches("Telemetry back, marking as connected").count(),
+            1
+        );
+        assert!(log.contains("gap_ms"), "gap missing: {log}");
+    }
+
+    #[test]
+    fn test_first_telemetry_of_the_session_logs_no_return() {
+        let aggregator = short_timeout_aggregator();
+        let log = crate::night::test_log::logged(|| {
+            aggregator.receive_telemetry(make_telemetry_state(53.5, 10.0, 90.0));
+        });
+        assert!(!log.contains("Telemetry back"), "unexpected: {log}");
+    }
+
+    #[test]
+    fn test_telemetry_without_a_noticed_timeout_logs_no_return() {
+        let aggregator = short_timeout_aggregator();
+        let log = crate::night::test_log::logged(|| {
+            aggregator.receive_telemetry(make_telemetry_state(53.5, 10.0, 90.0));
+            aggregator.receive_telemetry(make_telemetry_state(53.5, 10.0, 90.0));
+        });
+        assert!(!log.contains("Telemetry back"), "unexpected: {log}");
+    }
+
+    #[test]
+    fn test_each_gap_logs_its_own_return() {
+        let aggregator = short_timeout_aggregator();
+        let log = crate::night::test_log::logged(|| {
+            for _ in 0..2 {
+                aggregator.receive_telemetry(make_telemetry_state(53.5, 10.0, 90.0));
+                std::thread::sleep(Duration::from_millis(150));
+                let _ = aggregator.telemetry_status();
+            }
+            aggregator.receive_telemetry(make_telemetry_state(53.5, 10.0, 90.0));
+        });
+        assert_eq!(log.matches("Telemetry back").count(), 2);
     }
 
     #[test]

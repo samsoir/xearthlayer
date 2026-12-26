@@ -23,9 +23,11 @@ Three candidate causes for #209 are still live, and the sample line is designed
 so that a single unattended flight discriminates between them:
 
 1. **Unbounded fire-and-forget cache-write backlog.** `BuildAndCacheDdsTask`
-   issues two ungated `tokio::spawn` calls per completed tile — one memory cache
-   write, one DDS disk cache write — each holding its own clone of the encoded
-   tile (~11.2 MB for BC1 with a full mipmap chain). The disk write reaches
+   issues two ungated `tokio::spawn` calls per completed tile (one memory cache
+   write, one DDS disk cache write), each holding the encoded tile (~11.2 MB
+   for BC1 with a full mipmap chain; each held its own copy when this was
+   written, and since #237 both hold one reference-counted `Bytes` buffer).
+   The disk write reaches
    storage through `tokio::fs`, which queues on the tokio blocking pool. Neither
    spawn is gated by the executor's `tile_generation` concurrency group or by
    any `ResourcePool` permit, so if the blocking pool saturates the queue and its
@@ -64,19 +66,19 @@ mebibyte", not necessarily "nothing".
 | `swap_mb` | `MemoryProbe` → `/proc/self/status` `VmSwap:` | Anonymous memory swapped out to disk. **This is the field that actually caught #209**: at the moment of the kill, `rss_mb` alone read a healthy 9.3 GB while `swap_mb` would have read 54.7 GB. `0` means **not readable on this platform**, not "nothing swapped" — same convention as `threads`. Linux-only; read in the same `/proc/self/status` pass as `threads`, so it costs no extra file open. |
 | `anon_mb` | `/proc/self/status` `RssAnon:` | Anonymous resident memory. **`anon_mb + swap_mb` is the committed footprint — the number to quote.** It is what the OOM killer scores and what a system monitor shows. Prefer it to `vm_mb`; see below. |
 | `heap_mb` | `mallinfo2.arena` | Bytes glibc obtained via `sbrk`. |
-| `mmap_mb` | `mallinfo2.hblkhd` | Bytes glibc obtained via `mmap` for large allocations. Freed on `munmap`, so this tracks *live* large blocks, not retention. It counts a mapping's full length, touched or not: until #393 an encoded tile on the CPU path was a 16 MiB mapping holding 10.67 MiB (the encoder's buffer grew by doubling), so traces from earlier versions count each cached or in-flight tile about half again over its size; the GPU path still does. |
+| `mmap_mb` | `mallinfo2.hblkhd` | Bytes glibc obtained via `mmap` for large allocations. Freed on `munmap`, so this tracks *live* large blocks, not retention. It counts a mapping's full length, touched or not: before 0.5.1 an encoded tile was a 16 MiB mapping holding 10.67 MiB (the encoder's buffer grew by doubling), so traces from earlier versions count each cached or in-flight tile about half again over its size. Since 0.5.1 every path allocates the file at its exact size once: the CPU encoders since #393, the GPU path since #423. |
 | `inuse_mb` | `mallinfo2.uordblks` | Bytes in use **in arenas only** — an mmapped block never appears here. |
 | `heap_free_mb` | `mallinfo2.fordblks` | Free bytes held inside arenas. **This is the retention signal.** |
 | `threads` | `/proc/self/status` `Threads:` | OS thread count. `0` means **not readable on this platform**, not "no threads" — see below. |
 | `tiles_done` | `state.encodes_completed` | Cumulative DDS encodes completed. The load counter: divide by `uptime_s` for tiles/second. |
-| `encodes_active` | `state.encodes_active` | Encodes in flight right now. On the CPU path each one holds about 16 MiB (16.33 MiB measured: its output file, one chunk row at each of levels 0 to 6 and the level 6 image) plus its tile's downloaded chunk bodies, freed a chunk row at a time (#449; the bodies are not in the measurement); with a GPU it holds the whole 4096×4096 RGBA image (64 MiB) plus its output buffer, about 75 MiB, as before (not measured). A demand build lent CPU permits adds about 6 MiB per helper while they are lent (#450). Every encode leaves the gauge however it ends (`metrics::EncodeGuard`, #385); before 0.5.1 a cancelled, failed or panicked encode stayed counted, so the gauge crept up after FUSE timeouts. |
+| `encodes_active` | `state.encodes_active` | Encodes in flight right now. On the CPU path each one holds about 16 MiB (16.33 MiB measured: its output file, one chunk row at each of levels 0 to 6 and the level 6 image) plus its tile's downloaded chunk bodies, freed a chunk row at a time (#449; the bodies are not in the measurement); a tile routed to a GPU holds the whole 4096×4096 RGBA image (64 MiB) plus its output file, about 75 MiB, as before (not measured). A demand build lent CPU permits adds about 6 MiB per helper while they are lent (#450). Every encode leaves the gauge however it ends (`metrics::EncodeGuard`, #385); before 0.5.1 a cancelled, failed or panicked encode stayed counted, so the gauge crept up after FUSE timeouts. |
 | `chunks_ok` | `state.chunks_downloaded` | Cumulative successful chunk downloads. |
 | `chunks_failed` | `state.chunks_failed` | Cumulative failed chunk downloads. A rising count means tiles are being served but not persisted (see issue #180). |
 | `mem_cache_mb` | `state.memory_cache_size_bytes` | Current moka memory cache size. Compare against `cache.memory_size`. |
 | `dds_disk_mb` | `state.dds_disk_cache_size_bytes` | Current DDS disk tier size, from that tier's LRU index. |
 | `chunk_disk_mb` | `state.chunk_disk_cache_size_bytes` | Current chunk disk tier size, from that tier's LRU index. |
 | `gc_evicted_mb` | `state.disk_bytes_evicted` | Cumulative bytes freed by the disk GC daemons, **summed across both disk tiers**. |
-| `chunk_index_entries` | `state.chunk_index_entries` | Live entries in the **chunk** tier's `LruIndex`. The DDS tier does not report this. Refreshed on every chunk-tier set/delete and once at startup (`DiskCacheProvider::report_size_to_metrics`), **but the GC batch task (`tasks/cache_gc_batch.rs`) removes entries from the index directly and does not call it**, so this gauge can lag behind the true index size during heavy GC — a burst of evictions may not be reflected until the next unrelated set/delete nudges a report. See the bytes-per-entry estimate below for translating a raw count into an approximate memory footprint. |
+| `chunk_index_entries` | `state.chunk_index_entries` | Live entries in the **chunk** tier's `LruIndex`. The DDS tier does not report this. Refreshed on every chunk-tier set, on every delete of an indexed entry (whether or not its file could be removed), on a read that finds an indexed file missing or rejects it, after each GC batch (`tasks/cache_gc_batch.rs` calls the provider through `TierSizeReporter`; before, the gauge only moved at the next write) and once at startup (`DiskCacheProvider::report_size_to_metrics`). See the bytes-per-entry estimate below for translating a raw count into an approximate memory footprint. |
 | `disk_writes_active` | `state.disk_writes_active` | Fire-and-forget disk cache writes currently in flight, counting both chunk writes from `DownloadChunksTask` and DDS tile writes from `BuildAndCacheDdsTask`. |
 | `mem_cache_writes_active` | `state.mem_cache_writes_active` | Fire-and-forget **memory**-cache writes currently in flight — the `cache.put()` spawn in `BuildAndCacheDdsTask`, mirroring `disk_writes_active` but for the moka tier. Added specifically because this spawn previously emitted no start/complete pair at all (only `mem_cache_mb`, which only moves after the write completes), which meant a backlog concentrated there was invisible and would misread as candidate 2 (allocator retention). See the decision table below. |
 | `fuse_file_reads` | `state.fuse_file_reads` | FUSE `read()` calls answered from a **real file on disk** — DSF, `.ter`, patch DDS. Not tile requests: the kernel caps every FUSE read at `max_pages * PAGE_SIZE` (1 MiB on Linux), so one X-Plane whole-file read arrives as many calls. |
@@ -333,7 +335,7 @@ against the other four — **both** active-write gauges, not just the disk one
 |---------------------|-----------------------|-----------------------------|-------------------------|---------|
 | climbing | climbing | any | any | **Candidate 1** — the fire-and-forget **DDS-disk** cache-write backlog in `tasks/build_and_cache_dds.rs`. Each queued write pins ~11.2 MB. |
 | climbing | any | climbing | any | **Candidate 1** — the fire-and-forget **memory**-cache-write backlog in the same task. Each queued write pins its own ~11.2 MB clone, separately from the disk-write backlog above. |
-| climbing | flat | flat | climbing | **Candidate 3** — chunk LRU index growth. Cross-check that `chunk_disk_mb` is at its configured ceiling and `gc_evicted_mb` is rising: an index that grows while the tier size is pinned means entries are accumulating faster than GC removes them. Remember `chunk_index_entries` can lag during heavy GC (see field table), so confirm with `gc_evicted_mb` rather than reading a momentarily-flat count as proof nothing changed. |
+| climbing | flat | flat | climbing | **Candidate 3**: chunk LRU index growth. Cross-check that `chunk_disk_mb` is at its configured ceiling and `gc_evicted_mb` is rising: an index that grows while the tier size is pinned means entries are accumulating faster than GC removes them. Confirm with `gc_evicted_mb` rather than reading a momentarily-flat count as proof nothing changed. |
 | climbing | flat | flat | flat | **Candidate 2** — allocator retention. Nothing in the process is holding more logical data, but the resident footprint grows anyway. Confirm by re-running with `MALLOC_MMAP_THRESHOLD_=1048576`; if growth stops, glibc was hoarding freed buffers in per-thread arenas. **This conclusion requires `mem_cache_writes_active` to be flat, not just `disk_writes_active`.** Before `mem_cache_writes_active` existed, this exact disk-flat/index-flat shape was reachable with a backlog concentrated entirely in the uncounted memory-cache spawn — rss climbing while both older gauges sat flat — and would have been misdiagnosed as candidate 2 when it was actually candidate 1. |
 
 Supporting reads:
@@ -345,7 +347,8 @@ Supporting reads:
   starved, the real backlog is larger than the numbers printed — for both
   tiers.
 - **`encodes_active` × 16 MiB is the floor of what CPU encoding costs** (about
-  75 MiB each with `texture.compressor = gpu`). A CPU build (#449) holds its
+  75 MiB for each tile routed to a GPU, under `gpu` or `auto`). A CPU build
+  (#449) holds its
   output file (10.67 MiB), one chunk row at each of levels 0 to 6 (5.33 MiB)
   and the level 6 image: 16.33 MiB measured at the peak, against 74.70 MiB
   measured for the CPU whole-image encode (the 64 MiB canvas plus the file).

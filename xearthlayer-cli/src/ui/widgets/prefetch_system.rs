@@ -1,9 +1,11 @@
 //! Prefetch system status widget.
 //!
 //! Two lines: the prefetcher's state with its flight phase and cycle size,
-//! and the prefetch lane's utilization as a meter, a sparkline of the last
-//! twelve seconds, and its backlog. FUSE latency is a demand-side figure and
-//! lives in the Scenery System pane.
+//! and the prefetch lane's backlog: a burn-down of the last two minutes and
+//! the tiles left. How busy the units are is the Processors pane's; this
+//! pane says how much prefetch work is left, in grey, so it never competes
+//! with that pane's colours. FUSE latency is a demand-side figure and lives
+//! in the Scenery System pane.
 
 use std::time::{Duration, Instant};
 
@@ -16,51 +18,37 @@ use ratatui::{
 };
 use xearthlayer::prefetch::{DetailedPrefetchStats, FlightPhase, PrefetchState};
 
-use super::primitives::{ProgressBar, SparklineHistory};
+use super::primitives::SparklineHistory;
 
 const LABEL_COLOR: Color = Color::DarkGray;
 
-/// Cells in the utilization meter.
-const UTILIZATION_METER_WIDTH: usize = 10;
+/// Cells in the burn-down: one per [`SAMPLE_PERIOD`], two minutes in all.
+/// A batch of a thousand tiles drains in 30 to 60 s in flight, so a dozen
+/// seconds showed a level line, never its fall.
+pub const BACKLOG_SPARKLINE_WIDTH: usize = 24;
 
-/// Cells in the utilization sparkline: one per [`SAMPLE_PERIOD`].
-pub const UTILIZATION_SPARKLINE_WIDTH: usize = 12;
+/// How long one burn-down cell covers: the mean backlog over it.
+const SAMPLE_PERIOD: Duration = Duration::from_secs(5);
 
-/// How much lane time one sparkline cell covers. The dashboard draws every
-/// 100 ms, and twelve draws would show 1.2 s of history: too short to read a
-/// trend from. Each cell is the mean utilization over this period instead.
-const SAMPLE_PERIOD: Duration = Duration::from_secs(1);
-
-/// How full the prefetch lane is: jobs running against its group size, plus
-/// the jobs waiting for admission (a full group or the demand pause).
+/// The prefetch lane's tiles: running, and waiting for admission (a full
+/// group, the demand pause or the governor's rate).
 #[derive(Debug, Clone, Copy)]
 pub struct LaneView {
     pub running: usize,
-    pub group: usize,
     pub queued: usize,
 }
 
 impl LaneView {
-    /// Running jobs as a share of the group, capped at 1.0. Zero while the
-    /// group size is unknown.
-    fn utilization(&self) -> f64 {
-        if self.group == 0 {
-            return 0.0;
-        }
-        (self.running as f64 / self.group as f64).min(1.0)
-    }
-
-    /// Running jobs as a whole percent of the group, capped at 100.
-    fn utilization_percent(&self) -> u64 {
-        (self.utilization() * 100.0).round() as u64
+    /// The tiles the lane has still to finish.
+    fn outstanding(&self) -> usize {
+        self.running + self.queued
     }
 }
 
-/// The lane's utilization over the last [`UTILIZATION_SPARKLINE_WIDTH`]
-/// sample periods, one cell per period, each the mean of the samples the
-/// dashboard recorded during it. The period in progress counts as the
-/// newest cell, so a change shows on the next draw rather than a second
-/// later.
+/// The lane's backlog over the last [`BACKLOG_SPARKLINE_WIDTH`] sample
+/// periods, one cell per period, each the mean of the samples the dashboard
+/// recorded during it. The period in progress counts as the newest cell, so
+/// a change shows on the next draw rather than a period later.
 #[derive(Debug, Clone)]
 pub struct LaneHistory {
     /// Closed periods, oldest first.
@@ -81,7 +69,7 @@ impl Default for LaneHistory {
 impl LaneHistory {
     pub fn new() -> Self {
         Self {
-            closed: SparklineHistory::new(UTILIZATION_SPARKLINE_WIDTH),
+            closed: SparklineHistory::new(BACKLOG_SPARKLINE_WIDTH),
             open_since: None,
             open_sum: 0.0,
             open_count: 0,
@@ -101,7 +89,7 @@ impl LaneHistory {
             Some(_) => {}
             None => self.open_since = Some(now),
         }
-        self.open_sum += lane.utilization();
+        self.open_sum += lane.outstanding() as f64;
         self.open_count += 1;
     }
 
@@ -120,22 +108,23 @@ impl LaneHistory {
             return Vec::new();
         }
         let closed = self.closed.values();
-        let keep = closed.len().min(UTILIZATION_SPARKLINE_WIDTH - 1);
+        let keep = closed.len().min(BACKLOG_SPARKLINE_WIDTH - 1);
         let mut cells = closed[closed.len() - keep..].to_vec();
         cells.push(self.open_mean());
         cells
     }
 
-    /// The cells as a sparkline of fixed width, scaled against a full lane
-    /// rather than the recent peak so the shape agrees with the percentage
-    /// beside it. Padded on the left while the history is short.
+    /// The cells as a sparkline of fixed width, scaled against the highest
+    /// cell in the window, so a burst always starts at full height and its
+    /// fall reads as a burn-down; the count beside it gives its size.
+    /// Padded on the left while the history is short.
     pub fn sparkline(&self) -> String {
         let cells = self.cells();
         if cells.is_empty() {
-            return " ".repeat(UTILIZATION_SPARKLINE_WIDTH);
+            return " ".repeat(BACKLOG_SPARKLINE_WIDTH);
         }
-        let drawn = SparklineHistory::render_sparkline_with_max(&cells, 1.0);
-        let padding = UTILIZATION_SPARKLINE_WIDTH.saturating_sub(drawn.chars().count());
+        let drawn = SparklineHistory::render_sparkline(&cells);
+        let padding = BACKLOG_SPARKLINE_WIDTH.saturating_sub(drawn.chars().count());
         format!("{}{drawn}", " ".repeat(padding))
     }
 }
@@ -165,7 +154,7 @@ impl<'a> PrefetchSystemWidget<'a> {
         }
     }
 
-    /// Show the lane's recent utilization as a sparkline beside the meter.
+    /// Show the lane's recent backlog as a burn-down before the count.
     pub fn with_history(mut self, history: &'a LaneHistory) -> Self {
         self.history = Some(history);
         self
@@ -175,6 +164,7 @@ impl<'a> PrefetchSystemWidget<'a> {
         match self.state {
             PrefetchState::Disabled | PrefetchState::Idle => Color::DarkGray,
             PrefetchState::PausedForDemand => Color::Magenta,
+            PrefetchState::Throttled { .. } => Color::Yellow,
             PrefetchState::HoldingTakeoff | PrefetchState::DeferredLoad => Color::Yellow,
             PrefetchState::Ramping { .. } => Color::Cyan,
             PrefetchState::Active => Color::Green,
@@ -195,35 +185,19 @@ impl<'a> PrefetchSystemWidget<'a> {
         ])
     }
 
-    /// How much of the lane's capacity is in use, as a meter and a whole
-    /// percent, then its recent history when given one, then the jobs
-    /// waiting for admission. Raw job counts against the group size meant
-    /// nothing to a user; a share of capacity does. The label is as wide as
-    /// the state row's so the two rows' values align.
-    fn utilization_line(&self) -> Line<'static> {
-        let mut spans = vec![Span::styled(
-            "Utilization: ",
-            Style::default().fg(LABEL_COLOR),
-        )];
-        spans.extend(
-            ProgressBar::from_usize(self.lane.running, self.lane.group, UTILIZATION_METER_WIDTH)
-                .filled_color(Color::Cyan)
-                .to_spans(),
-        );
-        spans.push(Span::styled(
-            format!(" {:>3}%", self.lane.utilization_percent()),
-            Style::default().fg(Color::White),
-        ));
+    /// The lane's tiles still to finish: the burn-down when given a
+    /// history, then the count, all in grey. The label is as wide as the
+    /// state row's so the two rows' values align.
+    fn backlog_line(&self) -> Line<'static> {
+        let grey = Style::default().fg(LABEL_COLOR);
+        let mut spans = vec![Span::styled("    Backlog: ", grey)];
         if let Some(history) = self.history {
-            spans.push(Span::styled(" │ ", Style::default().fg(LABEL_COLOR)));
-            spans.push(Span::styled(
-                history.sparkline(),
-                Style::default().fg(Color::Cyan),
-            ));
+            spans.push(Span::styled(history.sparkline(), grey));
+            spans.push(Span::styled(" │ ", grey));
         }
         spans.push(Span::styled(
-            format!(" │ {} queued", group_thousands(self.lane.queued)),
-            Style::default().fg(LABEL_COLOR),
+            format!("{} tiles", group_thousands(self.lane.outstanding())),
+            grey,
         ));
         Line::from(spans)
     }
@@ -231,7 +205,7 @@ impl<'a> PrefetchSystemWidget<'a> {
 
 impl Widget for PrefetchSystemWidget<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        let text = vec![self.state_line(), self.utilization_line()];
+        let text = vec![self.state_line(), self.backlog_line()];
         Paragraph::new(text).render(area, buf);
     }
 }
@@ -255,11 +229,10 @@ mod tests {
 
     const LANE: LaneView = LaneView {
         running: 28,
-        group: 30,
         queued: 1_904,
     };
 
-    fn render(widget: PrefetchSystemWidget<'_>) -> String {
+    fn render(widget: PrefetchSystemWidget<'_>) -> (Buffer, String) {
         let area = Rect::new(0, 0, 100, 3);
         let mut buf = Buffer::empty(area);
         widget.render(area, &mut buf);
@@ -270,7 +243,7 @@ mod tests {
             }
             out.push('\n');
         }
-        out
+        (buf, out)
     }
 
     fn widget_with(state: &PrefetchState, lane: LaneView) -> PrefetchSystemWidget<'_> {
@@ -285,18 +258,22 @@ mod tests {
             .trim_end()
     }
 
-    fn lane(running: usize) -> LaneView {
+    /// A lane with `outstanding` tiles, all waiting.
+    fn lane(outstanding: usize) -> LaneView {
         LaneView {
-            running,
-            group: 30,
-            queued: 0,
+            running: 0,
+            queued: outstanding,
         }
+    }
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
     }
 
     #[test]
     fn has_no_latency_row() {
         let state = PrefetchState::Active;
-        let out = render(widget_with(&state, LANE));
+        let (_, out) = render(widget_with(&state, LANE));
         assert!(
             !out.contains("Latency:"),
             "latency lives in Scenery System, got:\n{out}"
@@ -306,130 +283,128 @@ mod tests {
     #[test]
     fn renders_the_state_label() {
         let state = PrefetchState::PausedForDemand;
-        let out = render(widget_with(&state, LANE));
+        let (_, out) = render(widget_with(&state, LANE));
         assert!(out.contains("Paused (demand)"), "got:\n{out}");
     }
 
+    /// The Processors pane shows how busy the units are; this pane shows
+    /// how much prefetch work is left, and no meter.
     #[test]
-    fn renders_lane_utilization_as_a_percentage_meter_with_the_queue() {
+    fn renders_the_backlog_and_no_utilization() {
         let state = PrefetchState::Active;
-        let out = render(widget_with(&state, LANE));
-        // 28 of 30 running is 93%: nine of ten cells filled.
-        assert_eq!(
-            row(&out, "Utilization:"),
-            "Utilization: █████████░  93% │ 1,904 queued"
-        );
-        assert!(!out.contains("28/30"), "no raw job counts, got:\n{out}");
-        assert!(
-            !out.contains("Capacity"),
-            "the meter shows utilization, got:\n{out}"
-        );
+        let (_, out) = render(widget_with(&state, LANE));
+        // Running and waiting tiles: 28 + 1,904.
+        assert_eq!(row(&out, "Backlog:"), "    Backlog: 1,932 tiles");
+        assert!(!out.contains("Utilization"), "got:\n{out}");
+        assert!(!out.contains('%'), "no percentage, got:\n{out}");
     }
 
     #[test]
     fn the_two_rows_align_their_values() {
         let state = PrefetchState::Active;
-        let out = render(widget_with(&state, LANE));
+        let (_, out) = render(widget_with(&state, LANE));
         let prefetch = row(&out, "Prefetch:");
-        let utilization = row(&out, "Utilization:");
+        let backlog = row(&out, "Backlog:");
         let column = |r: &str, label: &str| r.find(label).unwrap() + label.len();
         assert_eq!(
             column(prefetch, "Prefetch: "),
-            column(utilization, "Utilization: "),
-            "rows:\n{prefetch}\n{utilization}"
+            column(backlog, "Backlog: "),
+            "rows:\n{prefetch}\n{backlog}"
         );
     }
 
+    /// The burn-down sits between the label and the count, in the label's
+    /// grey so it never competes with the Processors pane's colours.
     #[test]
-    fn utilization_meter_never_reads_above_100_percent() {
+    fn renders_the_burn_down_in_grey_between_the_label_and_the_count() {
         let state = PrefetchState::Active;
-        let out = render(widget_with(&state, lane(35)));
+        let t0 = Instant::now();
+        let mut history = LaneHistory::new();
+        history.record(lane(1_000), t0);
+        history.record(lane(500), t0 + secs(5));
+        history.record(lane(0), t0 + secs(10));
+        let (buf, out) = render(widget_with(&state, LANE).with_history(&history));
+        let padding = " ".repeat(BACKLOG_SPARKLINE_WIDTH - 3);
         assert_eq!(
-            row(&out, "Utilization:"),
-            "Utilization: ██████████ 100% │ 0 queued"
+            row(&out, "Backlog:"),
+            format!("    Backlog: {padding}█▅▁ │ 1,932 tiles")
+        );
+        let label = "    Backlog: ".chars().count() as u16;
+        let newest = label + BACKLOG_SPARKLINE_WIDTH as u16 - 1;
+        let y = out.lines().position(|l| l.contains("Backlog:")).unwrap() as u16;
+        assert_eq!(buf[(newest - 2, y)].fg, LABEL_COLOR, "the graph is grey");
+        let count = newest + " │ ".chars().count() as u16 + 1;
+        assert_eq!(buf[(count, y)].fg, LABEL_COLOR, "the count is grey");
+    }
+
+    #[test]
+    fn a_cell_is_the_mean_backlog_of_its_five_seconds() {
+        let t0 = Instant::now();
+        let mut history = LaneHistory::new();
+        for second in 0..5 {
+            // 100, 200, 300, 400, 500 tiles: a mean of 300.
+            history.record(lane(100 * (second as usize + 1)), t0 + secs(second));
+        }
+        history.record(lane(40), t0 + secs(5));
+        assert_eq!(history.cells(), vec![300.0, 40.0]);
+    }
+
+    #[test]
+    fn counts_running_and_waiting_tiles() {
+        let t0 = Instant::now();
+        let mut history = LaneHistory::new();
+        history.record(LANE, t0);
+        assert_eq!(history.cells(), vec![1_932.0]);
+    }
+
+    /// A burst always starts at full height, however small: the count
+    /// beside it gives its size.
+    #[test]
+    fn scales_against_the_peak_in_the_window() {
+        let t0 = Instant::now();
+        let mut history = LaneHistory::new();
+        history.record(lane(8), t0);
+        history.record(lane(4), t0 + secs(5));
+        let padding = " ".repeat(BACKLOG_SPARKLINE_WIDTH - 2);
+        assert_eq!(history.sparkline(), format!("{padding}█▅"));
+    }
+
+    #[test]
+    fn keeps_the_last_two_minutes() {
+        assert_eq!(
+            BACKLOG_SPARKLINE_WIDTH as u64 * SAMPLE_PERIOD.as_secs(),
+            120
+        );
+        let t0 = Instant::now();
+        let mut history = LaneHistory::new();
+        for cell in 0..40u64 {
+            // A large burst that drained 30 cells ago, then a small one.
+            let outstanding = match cell {
+                0..5 => 5_000,
+                5..34 => 0,
+                _ => 10,
+            };
+            history.record(lane(outstanding), t0 + secs(cell * 5));
+        }
+        assert_eq!(history.cells().len(), BACKLOG_SPARKLINE_WIDTH);
+        // The large burst has left the window, so the small one is full height.
+        assert!(
+            history.sparkline().ends_with("██████"),
+            "{}",
+            history.sparkline()
         );
     }
 
     #[test]
-    fn utilization_meter_is_empty_when_the_lane_size_is_unknown() {
-        let state = PrefetchState::Idle;
-        let lane = LaneView {
-            running: 0,
-            group: 0,
-            queued: 0,
-        };
-        let out = render(widget_with(&state, lane));
-        assert_eq!(
-            row(&out, "Utilization:"),
-            "Utilization: ░░░░░░░░░░   0% │ 0 queued"
-        );
-    }
-
-    #[test]
-    fn renders_the_utilization_history_between_the_meter_and_the_queue() {
-        let state = PrefetchState::Active;
+    fn an_idle_lane_draws_a_flat_line() {
         let t0 = Instant::now();
         let mut history = LaneHistory::new();
         history.record(lane(0), t0);
-        history.record(lane(30), t0 + Duration::from_secs(1));
-        history.record(lane(15), t0 + Duration::from_secs(2));
-        let widget = widget_with(&state, LANE).with_history(&history);
-        let out = render(widget);
-        // Two closed seconds (0%, 100%) and the live one (50%), padded to
-        // twelve cells on the left.
-        assert_eq!(
-            row(&out, "Utilization:"),
-            "Utilization: █████████░  93% │          ▁█▅ │ 1,904 queued"
+        history.record(lane(0), t0 + secs(5));
+        assert!(
+            history.sparkline().ends_with("▁▁"),
+            "{}",
+            history.sparkline()
         );
-    }
-
-    #[test]
-    fn history_averages_the_samples_of_one_second_into_one_cell() {
-        let t0 = Instant::now();
-        let mut history = LaneHistory::new();
-        for tenth in 0..10 {
-            // Alternating empty and full within the first second: 50%.
-            let running = if tenth % 2 == 0 { 0 } else { 30 };
-            history.record(lane(running), t0 + Duration::from_millis(tenth * 100));
-        }
-        history.record(lane(30), t0 + Duration::from_secs(1));
-        assert_eq!(history.cells(), vec![0.5, 1.0]);
-    }
-
-    #[test]
-    fn history_scales_against_a_full_lane_not_the_recent_peak() {
-        let t0 = Instant::now();
-        let mut history = LaneHistory::new();
-        history.record(lane(15), t0);
-        history.record(lane(15), t0 + Duration::from_secs(1));
-        // Half a lane draws at half height even though it is the peak.
-        assert_eq!(history.sparkline(), "          ▅▅");
-    }
-
-    #[test]
-    fn history_keeps_the_last_twelve_seconds() {
-        let t0 = Instant::now();
-        let mut history = LaneHistory::new();
-        for second in 0..20u64 {
-            let running = if second < 8 { 30 } else { 0 };
-            history.record(lane(running), t0 + Duration::from_secs(second));
-        }
-        assert_eq!(history.cells().len(), UTILIZATION_SPARKLINE_WIDTH);
-        assert_eq!(history.sparkline(), "▁▁▁▁▁▁▁▁▁▁▁▁");
-    }
-
-    #[test]
-    fn history_counts_an_unknown_lane_size_as_idle() {
-        let t0 = Instant::now();
-        let mut history = LaneHistory::new();
-        history.record(
-            LaneView {
-                running: 4,
-                group: 0,
-                queued: 0,
-            },
-            t0,
-        );
-        assert_eq!(history.cells(), vec![0.0]);
     }
 }
