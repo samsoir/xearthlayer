@@ -225,17 +225,23 @@ the primary in every mode.
 its own texture encoder on one compute scheduler (#475), which is only shared
 state: on the CPU each lane encodes on its own CPU pool. With
 `texture.compressor = gpu` or `auto` the lanes share each GPU unit's worker
-(`dds/gpu_channel.rs`) but not a queue (#421): each lane's factory has its own encoder on its own channel
+(`dds/gpu_channel.rs`) and its two upload slots, but not a queue (#421): each
+lane's factory has its own encoder on its own channel
 (`RuntimeBuilder::with_prefetch_encoder`), and the worker takes the demand channel
-first, the prefetch channel only when the demand channel is empty. Prefetch is not
-paused while demand jobs download, so the GPU keeps working for prefetch meanwhile;
-the tile in progress is never preempted, so **a FUSE tile waits behind at most one
-prefetch tile**, the one the GPU is already encoding. That one tile is the bound on
-how much prefetch can delay a demand encode in GPU mode. The prefetch channel holds
-as many requests as the prefetch lane's CPU pool, which cannot have more in flight.
-#420's queue-age valve (a request that waited past the 2 s deadline is encoded on
-the CPU) applies to the demand channel only: prefetch has no deadline, so a
-prefetch tile starved by demand waits for the GPU.
+first, the prefetch channel only when the demand channel is empty and no demand
+tile is coming. Prefetch is not paused while demand jobs download, so the GPU keeps
+working for prefetch meanwhile; the tile in progress is never preempted, so **a
+FUSE tile waits behind at most one prefetch tile**, the one the GPU is already
+encoding. That one tile is the bound on how much prefetch can delay a demand
+encode in GPU mode. The next prefetch tile is written into the other upload slot
+while one is on the GPU, but that slot is only on loan: a demand tile that finds
+no free slot takes it, and the prefetch tile claims one again later (#486). Each
+channel holds one request per upload slot. #420's queue-age valve (a tile that
+waited past the 2 s deadline is encoded on the CPU) applies to demand only:
+prefetch has no deadline, so a prefetch tile starved by demand waits for the GPU.
+At most four prefetch tiles per GPU are assembled ahead of its worker
+(`PREFETCH_ASSEMBLY_AHEAD`, #532); the others wait holding only their JPEG
+chunks, so a long demand burst does not pile up 64 MiB canvases.
 
 **Admission pause.** `DemandTracker` (`executor/demand.rs`) counts demand jobs in
 flight, a job being a FUSE cache miss that has a generation running. The count is
@@ -1167,17 +1173,34 @@ settings:
 - Its reference is the session's high-water mark: the highest prefetch
   admission rate over any full 10 s window (`REFERENCE_WINDOW`) measured while
   open and trusted, kept for the session (a pause, a scene load or a reopen
-  does not forget it) and never falling. Before one full window has been
+  does not forget it) and never falling. The window slides and begins at an
+  admission (observations older than 10 s are dropped, then the leading ones
+  that admitted nothing), and it counts every admitted tile job, those that
+  end at the cached-tile probe included. Before one full window has been
   measured it does not cut, whatever the frame rate. Untrusted ticks clear the
   measuring window, so a prewarm before X-Plane starts and the bursts of a
   scene load do not set the mark.
-- Below 30 fps (`FRAME_RATE_THRESHOLD`) for 2 s (`CUT_AFTER`) it engages at
-  half the reference, then every 2 s while below halves the rate prefetch
-  actually ran at since the last change, never above the limit in force and
-  never below 10% of the reference (`FLOOR`).
-- At 30 fps or more, every 10 s (`RAISE_EVERY`) it raises the limit by 10% of
-  the reference (`RAISE_STEP`), and opens on reaching it.
-- An untrusted or missing frame rate opens it at once.
+- Below the threshold in use for 2 s without a break (`CUT_AFTER`) it engages
+  at half the reference; then each further 2 s below without a break, and 2 s
+  since the last change, it cuts to half the rate prefetch actually ran at
+  since that change, never above the limit in force and never below 10% of
+  the reference (`FLOOR`).
+- The raise clock: each observation at or above the threshold adds the time
+  since the observation before it, at most 1 s (`RAISE_CREDIT_CAP`); one below
+  adds nothing, and a cut sets it back. With 10 s on it (`RAISE_EVERY`) the
+  limit rises by 10% of the reference (`RAISE_STEP`), and it opens on reaching
+  it. A short dip costs its own length, not the whole 10 s.
+- The threshold in use is 30 fps (`FRAME_RATE_THRESHOLD`) until the limit
+  shows it does not help: after 30 s at the floor (`FLOOR_HOLD`) with the
+  frame rate still below, the mean of the frame rates below it there is taken
+  as X-Plane's own rate, and the threshold becomes nine tenths of it
+  (`OWN_RATE_MARGIN`), lowered by a quarter at most per hold
+  (`FLOOR_HOLD_STEP`: 30, 22.5, 16.9, 12.7 fps). So a simulator that never
+  reaches 30 fps (VR, heavy scenery) is not held at a tenth all session, and a
+  stall costs one step. The own rate is forgotten after 30 fps or more for
+  10 s without a break.
+- An untrusted or missing frame rate opens it at once and clears the window;
+  the mark and the own rate are kept.
 
 **The driver** (`GovernorDriver`, every `DRIVER_PERIOD`, 500 ms) trusts the
 frame rate only while X-Plane's telemetry is connected
@@ -1211,12 +1234,18 @@ it comes after `Paused (demand)` and before `Holding (takeoff)` (Disabled,
 Paused (demand), Throttled, Holding (takeoff), Deferred (load), Ramping,
 Active, Idle).
 
-**Log**: INFO when it engages (`Prefetch governor engaged: X-Plane below 30
-fps, prefetch limited`), at each step down (`Prefetch governor: still below 30
-fps, prefetch limited further`) and when it opens again (`Prefetch governor:
-X-Plane at 30 fps or more, prefetch open again`, or `Prefetch governor: no
-frame rate to trust, prefetch open again`), with the frame rate, limit and
-reference where they apply; DEBUG at each step up (`Prefetch governor: raised`). The 60 s
+**Log**: INFO when it engages (`Prefetch governor engaged: X-Plane below
+{threshold} fps, prefetch limited`), at each cut that lowers the limit
+(`Prefetch governor: still below {threshold} fps, prefetch limited further`),
+when it opens again (`Prefetch governor: X-Plane at {threshold} fps or more,
+prefetch open again`, or `Prefetch governor: no frame rate to trust, prefetch
+open again`), when a floor hold takes X-Plane's own rate (`Prefetch governor:
+X-Plane stays short of frames with prefetch at its floor, the frame rate there
+is taken as its own`) and when it forgets it (`Prefetch governor: X-Plane holds
+30 fps or more, its own rate is forgotten`), with the frame rate, the threshold
+in use, the limit and the reference where they apply (`{threshold}` reads `30`
+until an own rate is learned); DEBUG at each step up (`Prefetch governor:
+raised`). The 60 s
 `Prefetch sample` carries `governor` (`none`, `waiting`, `open`, `limiting` or
 `maximum`) and `governor_limit` (tiles a second, 0 while open).
 

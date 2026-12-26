@@ -393,9 +393,12 @@ check once. A missing inventory is `Unsatisfied`, naming `gpu-detect`. On macOS
 with `auto` nothing is enumerated, and `gpu-selection` plans the CPU alone with
 no adapters.
 
-The readers: `run` passes the inventory and the plan to `ServiceConfig`
-(`gpu_inventory`, `gpu_plan`) inside `OrchestratorConfig`, and the service
-opens the planned GPUs and never enumerates or selects; the setup wizard's GPU
+The readers: `run` pairs the inventory and the plan in one `SessionGpus`
+(`with_session_gpus`) and passes it to `ServiceConfig::gpus` inside
+`OrchestratorConfig`; `SessionGpus::new` refuses a plan that names an adapter
+the inventory does not hold, and a plan naming a GPU with no inventory stops
+the run saying `gpu-detect` did not run (`GPU_DETECT_DID_NOT_RUN`). The
+service opens the planned GPUs and never enumerates or selects; the setup wizard's GPU
 step and `xearthlayer diagnostics` read the inventory. Creating a GPU's device
 and starting its worker is construction, not a check: a failure stops `gpu`,
 and `auto` warns and leaves that GPU out. The start trial is a measurement,

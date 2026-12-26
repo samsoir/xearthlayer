@@ -46,7 +46,8 @@ devices = auto       # or a comma-separated list
   list selects no other.
 - `texture.gpu_device` moved to `gpu.devices` in 0.5.2 (`MOVED_KEYS`): the
   parser reads the old setting as the new one, and `config upgrade` moves
-  it.
+  it. An old value holding a comma cannot be one entry of a list, so it is
+  dropped and `gpu.devices` keeps its default.
 - A Mac has no `[gpu]` section: its one GPU renders X-Plane. `auto` encodes
   on the CPU there, and `gpu` on that one GPU, with #203's warning.
 
@@ -77,15 +78,16 @@ before anything is mounted:
 A planned GPU whose device or worker cannot be started stops `gpu`; `auto`
 leaves it out with a warning.
 
-A GPU that fails once XEarthLayer is running is not fatal: every tile from then
-on is encoded on the CPU with ISPC, for the rest of the session (#420). See
-[Failure and Fallback](#failure-and-fallback-420).
+A GPU that fails once XEarthLayer is running is not fatal: for the rest of
+the session no tile goes to it, its tiles go to the GPUs still healthy or to
+the CPU, and every tile it still holds is encoded on the CPU with ISPC (#420).
+See [Failure and Fallback](#failure-and-fallback-420).
 
 ## Architecture
 
-### Trait Hierarchy
+### Encoder and GPU Channel
 
-The encoding pipeline uses two trait layers, reflecting different execution contracts:
+The CPU backends share one trait:
 
 ```rust
 /// Single-level compression (CPU backends)
@@ -97,62 +99,64 @@ pub trait ImageCompressor: Send + Sync {
         -> Result<(), DdsError>;
     fn name(&self) -> &str;
 }
+```
 
-/// Full-pipeline compression (GPU backend)
-pub trait MipmapCompressor: Send + Sync {
-    fn compress_mipmap_chain(
+`SoftwareCompressor` and `IspcCompressor` implement it. A GPU is not a
+compressor behind a trait: a tile routed to a GPU goes through that unit's
+channel, `GpuEncoderChannel`, in one operation:
+
+```rust
+impl GpuEncoderChannel {
+    // Claim an upload slot, write level 0 through `blocking`, seal, send,
+    // await, and claim again for a tile that yielded its slot (#486)
+    pub async fn send_tile<B: BlockingWork>(
         &self,
-        image: RgbaImage,
-        format: DdsFormat,
-        mipmap_count: usize,
-        output: Vec<u8>, // the DDS file at its exact size, header written (#423)
-    ) -> Result<ChainOutcome, DdsError>;
-    // Awaited, with the job's cancellation (#422); the default calls
-    // compress_mipmap_chain
-    fn submit_mipmap_chain(
-        &self,
-        image: RgbaImage,
-        format: DdsFormat,
-        mipmap_count: usize,
-        output: Vec<u8>,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'_, Result<ChainOutcome, DdsError>>;
-    fn name(&self) -> &str;
+        tile: TileForGpu, // image, format, mipmap_count, output, reservation, in_depth
+        cancel: &CancellationToken,
+        blocking: &B,     // the caller's blocking executor, under its CPU permit
+    ) -> Result<Result<TileEnd, DdsError>, B::Error>;
 }
 
-/// What a MipmapCompressor did with an image (#420)
-pub enum ChainOutcome {
-    Compressed(Vec<u8>),                          // the file it was given, every level filled
-    Returned { image: RgbaImage, reason: String }, // not taken: encode it another way
-    Cancelled,                                    // the job was cancelled before it started (#422)
+/// How a tile handed to a GPU ended
+pub enum TileEnd {
+    Encoded(Vec<u8>),                      // the file it was given, every level filled
+    Cpu { image: RgbaImage, why: CpuWhy }, // the CPU encodes it: Sooner (moved at the send)
+                                           // or HandedBack(reason) (#420)
+    Cancelled,                             // the job was cancelled before the GPU started it (#422)
 }
 ```
 
-- `SoftwareCompressor` and `IspcCompressor` implement `ImageCompressor`
-- `GpuEncoderChannel` implements `MipmapCompressor`. When it hands an image back
-  (`ChainOutcome::Returned`), `DdsEncoder` encodes it with its fallback
-  `ImageCompressor`, which the service names explicitly: `IspcCompressor`. The
-  bytes are then exactly those `texture.compressor = ispc` writes.
+`send_tile` owns what a tile is counted as, once: its place in the queue
+depth (from its first wait on the GPU to its end), the cancel rule (a job
+cancelled before the GPU starts its tile ends the tile wherever it waits; a
+tile the GPU does not take is the CPU's unless its job is cancelled by then)
+and the lane's counters. A `TileEnd::Cpu` is encoded by the caller with
+ISPC, which the service names explicitly, so the bytes are exactly those
+`texture.compressor = ispc` writes.
 
 The `format` parameter is the extension point for future formats. Only BC1 is implemented: every backend rejects any other format with `DdsError::UnsupportedFormat`, and `GpuEncoderChannel` does so before the request is sent to the worker, so the worker maps BC1 only. See [Supported formats](dds-implementation.md#supported-formats).
 
-`DdsEncoder` holds both backends (#445):
+`DdsEncoder` holds the CPU compressor and, in the service, the scheduler and
+its lane (#445, #475):
 
 ```rust
 pub struct DdsEncoder {
     format: DdsFormat,
     mipmap_count: Option<usize>,
-    cpu: Arc<dyn ImageCompressor>,          // always set; the GPU backend's fallback
-    gpu: Option<Arc<dyn MipmapCompressor>>, // the GPU channel, with texture.compressor = gpu
+    cpu: Arc<dyn ImageCompressor>,                // always set; encodes what a GPU does not take
+    scheduled: Option<(Arc<Scheduler>, GpuLane)>, // the compute scheduler and this encoder's lane
 }
 ```
 
-- `cpu`: the fused `MipmapStream` loop: borrow each level, compress it into its slice of the file, build the next over it
-- `gpu`: the owned source image and the file go to the GPU worker, one channel round-trip per tile; an image handed back is encoded by `cpu`
+- `encode`: the whole encode on the calling thread with `cpu`, through the
+  fused `MipmapStream` loop (borrow each level, compress it into its slice of
+  the file, build the next over it)
+- `chunk_row_build`: the CPU route, a chunk row at a time
+- `encode_on_gpu`: the check at the send, then `send_tile` on the channel the
+  scheduler's ticket names; it gives the tile its level count and its exactly
+  sized file, and checks the file the GPU returns
 
-The service's encoders set no `gpu` backend since #475: each carries the compute scheduler and its lane (`with_scheduler`), and its encode port sends a tile routed to a GPU through that unit's channel (`encode_on_gpu`). The `gpu` field remains for tests and measurements.
-
-`DdsEncoder` is also the executor's encode port: `TextureEncoderAsync` is implemented on it in `executor/adapters/dds_encoder.rs` (#446). Its `encode` awaits `encode_awaiting` (the GPU) and runs `encode_on_cpu` (what is left for the CPU) on the task's blocking executor. See [Encoder layers](dds-implementation.md#encoder-layers).
+`DdsEncoder` is also the executor's encode port: `TextureEncoderAsync` is implemented on it in `executor/adapters/dds_encoder.rs` (#446). With a scheduler, `encode_tile` asks it where the tile goes: the CPU route is the chunk-row build, and the GPU route assembles the canvas with the lent helpers and calls `encode_on_gpu`, encoding a `TileEnd::Cpu` with `encode` on the task's blocking executor. See [Encoder layers](dds-implementation.md#encoder-layers).
 
 ### Channel-Based GPU Worker
 
@@ -160,38 +164,49 @@ Rather than wrapping the GPU compressor in a `Mutex` (which serializes all GPU w
 
 ```
                                              for each GPU unit:
-demand lane   BuildAndCacheDds ──► demand channel (32)          ──┐
-                                                                  ├─► its GPU worker (thread xel-gpu-encoder)
-prefetch lane BuildAndCacheDds ──► prefetch channel (CPU pool)  ──┘   demand first
+demand lane   BuildAndCacheDds ──► demand channel (one per slot)   ──┐
+                                                                     ├─► its GPU worker (thread xel-gpu-encoder)
+prefetch lane BuildAndCacheDds ──► prefetch channel (one per slot) ──┘   demand first
 ```
 
 **One worker per GPU unit (#475).** Each GPU `gpu.devices` selects has its
-own worker, channels and health. The demand channel holds `CHANNEL_CAPACITY`
-(32) requests: with `gpu` a send waits for room (`DemandChannel::FORCED`),
-with `auto` a full channel hands the tile back (`DemandChannel::SCHEDULED`),
-which the routing makes rare.
+own worker, channels, upload slots and health. Each channel holds one
+request per upload slot (`UploadSlots::count`, two): a request is sent
+holding its slot, so a send never finds its channel full, and a caller's
+wait is for a slot, not for room in a channel. A send that did find one
+full would hand the tile back as `the GPU's channel was full`
+(`CHANNEL_FULL`), a defensive path, counted `fallback`, the health
+untouched. Channels without slots (the tests' processors) hold
+`CHANNEL_CAPACITY` (32) requests, which their senders wait on.
 
-**Two lanes, one GPU (#421).** Each executor lane has its own encoder and
-channel (`GpuEncoderChannels`, `gpu_lanes`), so nothing on the demand side can
-name the prefetch channel. The worker takes from the demand channel whenever it
-is free and from the prefetch channel only when the demand channel is empty
-(`next_take`, a pure function of the two queues' states). The tile in progress
-is never preempted, so a demand tile waits behind at most one prefetch tile.
+**Two lanes, one GPU (#421).** Each executor lane has its own encoder and,
+on each unit, its own channel (`GpuEncoderChannels`, `gpu_lanes`); the
+scheduler's ticket gives an encoder the channel of its own lane. The worker
+takes from the demand channel whenever it is free and from the prefetch
+channel only when the demand channel is empty and no demand tile is coming
+(`next_take`, a pure function of the two queues' states and the slots'
+`LaneState`: while a demand caller waits for a slot or holds one the worker
+has not begun, it holds rather than begin a prefetch tile). The tile in
+progress is never preempted, so a demand tile waits behind at most one
+prefetch tile.
 The queue-age valve and the hand-back behind a late tile apply to the demand
 lane only (`GpuLane::has_deadline`); hand-back after a GPU failure and the drain
 cover both. See the adaptive prefetch design, "What the lanes share".
 
 **Awaited, with the job's cancellation (#422).** `BuildAndCacheDdsTask` awaits
-the GPU reply (`MipmapCompressor::submit_mipmap_chain`) instead of parking a
-blocking thread in `blocking_send`/`blocking_recv`, so a tile waiting for the
-GPU holds its CPU permit but no blocking-pool thread. Each request carries its
+the GPU reply (`GpuEncoderChannel::send_tile`) instead of parking a blocking
+thread in `blocking_send`/`blocking_recv`, so a tile waiting for the GPU holds
+its CPU permit but no blocking-pool thread (the write of level 0 alone runs on
+one). Each request carries its
 job's cancellation token. Worker and caller race for a request through a claim
 (`RequestClaim`, decided by `admit`): a tile not yet started when its job is
 cancelled is skipped by the worker and its caller returns `Cancelled` at once;
 a started tile is finished and cached, as #385 keeps complete tiles (never under
 executor shutdown). An image handed back to the CPU is encoded with ISPC as
 blocking work under the task's CPU permit; one handed back to a cancelled job is
-not encoded and counts as cancelled.
+not encoded and counts as cancelled. A caller that leaves a queued prefetch
+request (its job cancelled, its future dropped) frees the request's slot at
+once, and the worker takes the request only to drop it.
 
 **Kept resources, output in place, no idle poll (#423).** The worker keeps its
 GPU resources (textures, output and readback buffers) across tiles, keyed by size
@@ -214,7 +229,7 @@ struct GpuEncodeRequest {
     image: RgbaImage,       // source image, moved (not cloned)
     format: DdsFormat,
     mipmap_count: usize,
-    sent_at: Instant,       // the caller starting its send, or its slot claim (#486): start of the queue wait
+    sent_at: Instant,       // the caller's slot claim (#486), or its send without slots: start of the queue wait
     output: Vec<u8>,        // the DDS file at its exact size, header written, levels to fill (#423)
     // plus the lane, the job's cancellation token and the claim (#421, #422),
     // and the oneshot the GpuEncodeReply (result and GpuTileTiming) comes back on
@@ -225,7 +240,9 @@ struct GpuEncodeRequest {
 loop (receive, shutdown, `catch_unwind`, drain, reply, timing) around any
 `TileProcessor`, whose one method encodes one tile and fills the tile's
 stage times. `WgpuTileProcessor` (device, queue, the mip and BC1 pipelines) is the
-production processor, and `spawn_gpu_worker` starts the loop with it. Tests
+production processor; the service starts the loop with it for each GPU unit
+through `start_gpu_unit`, which gives the loop the unit's load, its upload
+slots and its start trial. Tests
 drive the real loop with processors that panic, sleep, fail or record their
 order, so the loop's failure handling, shutdown and drain are tested without
 a GPU.
@@ -261,12 +278,15 @@ panicking.
 1. `WgpuTileProcessor` has two resource sets (`free_set`: the first free one,
 so serial work only ever builds one). While the GPU runs tile A, the worker
 begins tile B (writes its level 0, records and submits it), then finishes A.
-`next_begin(depth, begun_lanes, demand, prefetch)` decides, as a pure
-function: it begins another tile only if one is already queued (demand
-first), never past the depth, and **never two prefetch tiles at once**, so a
-demand tile still waits behind at most one prefetch tile (#421). With nothing
-queued, A is finished at once: a finished tile is never held back. Prefetch-only
-bursts therefore run at #424's serial rate; demand bursts gain the overlap.
+`next_begin` decides, as a pure function of the depth, the lanes of the
+tiles begun, the two queues and whether a demand tile is coming: it begins
+another tile only if one is already queued (demand first), never past the
+depth, **never two prefetch tiles at once**, and no prefetch tile while a
+demand tile is coming, so a demand tile still waits behind at most one
+prefetch tile (#421). With nothing queued, A is finished at once: a finished
+tile is never held back. Prefetch bursts gain the overlap too: the next
+prefetch tile's level 0 is written into the other slot while one is on the
+GPU, and the worker begins it as soon as that one finishes.
 Begun tiles keep their image (64 MiB each, at most two) until finished, so
 #420's rules apply per tile in flight: each is judged by its own time,
 from when it becomes the oldest tile in flight (`judged_from(taken,
@@ -297,25 +317,34 @@ tile.
 `with_upload_slots`: `UploadSlots` (`dds/gpu_upload.rs`) has a slot per
 resource set, its persistently mapped upload buffer. After the start trial
 the worker makes both sets and publishes them, mapped (`publish_slots`).
-A caller whose tile is routed to the GPU claims a slot (`claim_slot`:
-demand first, and at most one slot held for prefetch, so #421's ordering
-holds), writes level 0 into it on its own blocking thread under its CPU
-permit (`SlotClaim::write`), and sends the request with the claim. The worker
-takes the slot over with the tile (`PipelinedProcessor::begin_written`) and
+A caller whose tile is routed to the GPU claims a slot (`claim_slot`,
+inside `send_tile`: demand first), writes level 0 into it on its own blocking
+thread under its CPU permit (`SlotClaim::write`), seals it
+(`SlotClaim::seal`) and sends the request with the claim. A prefetch caller
+claims only while no slot is held for a prefetch tile not begun, the unit
+has no demand tile and no void claim is queued: one prefetch tile written
+ahead, no more, and demand sees none of it, because a demand caller that
+finds no free slot takes that prefetch tile's slot (at once if it is sent,
+before its write if the write has not started, at its seal otherwise). The
+prefetch tile is then answered `Yielded` by the worker when it is between
+tiles, or refused at its seal, and claims again, keeping its reservation and
+its image; it is counted `yielded`. The worker takes the slot over with the
+tile (`PipelinedProcessor::begin_written`, after `SlotClaim::secure`) and
 publishes it again once the tile is finished and the buffer mapped again; a
 set that is not mapped in time, or was dropped after a failed tile, is made
 again, and one that cannot be made again fails the GPU. A claim dropped
 unused (the tile went to the CPU, its job was cancelled) frees the slot at
 once. Once the slots are out, `begin` without a slot is refused. The wait for
-a slot is the tile's wait for the GPU: the queue-age valve judges it from the
-claim. A slot that cannot be written fails the GPU and the tile goes to the
-CPU. The slots close whenever the worker ends, and a failed GPU publishes no
-slot again. `create_gpu_encoder_channels` (tests and measurements) keeps the
-worker writing level 0 itself.
+a slot is the tile's wait for the GPU: the queue-age valve judges it when the
+caller's turn for a slot comes (`ClaimRefused::WaitedOut`, before it writes
+64 MiB) and again when the worker takes its request. A slot that cannot be
+written fails the GPU and the tile goes to the CPU. The slots close whenever
+the worker ends, and a failed GPU publishes no slot again. The rules are in
+[Compute Scheduling](compute-scheduling-design.md#level-0-copied-by-the-caller-486).
 
 ### Shared Resource Factory
 
-`create_gpu_device(adapter, health)` creates a `wgpu::Device` and `wgpu::Queue` on an adapter the caller already holds and registers the device's lost callback and error handler; the service calls it on each planned GPU's `GpuInventory::handle`, so it never enumerates (#475). `create_gpu_resources()` enumerates, selects an adapter by a selector and calls `create_gpu_device`, returning the selected adapter with every adapter the host offered (`GpuSelection`): it is left to `create_gpu_encoder_channels`, tests and measurements. The worker builds its mip pipeline (`MipPipeline`) and its BC1 kernel (`Bc1Encoder`: `block_compression`'s `GpuBlockCompressor` or `Bc1Pipeline`, by `Bc1Kernel`) from them. The setup wizard and `xearthlayer diagnostics` read the adapters the `gpu-detect` preflight check enumerated.
+`create_gpu_device(adapter, health)` creates a `wgpu::Device` and `wgpu::Queue` on an adapter the caller already holds and registers the device's lost callback and error handler; the service calls it on each planned GPU's `GpuInventory::handle`, so it never enumerates (#475), and the hardware test suites start a GPU unit the same way, choosing their adapter by the inventory's rules (`tests/support/gpu_adapter.rs`, `tests/support/gpu_unit.rs`). The worker builds its mip pipeline (`MipPipeline`) and its BC1 kernel (`Bc1Encoder`: `block_compression`'s `GpuBlockCompressor` or `Bc1Pipeline`, by `Bc1Kernel`) from them. The setup wizard and `xearthlayer diagnostics` read the adapters the `gpu-detect` preflight check enumerated.
 
 ### Hardening
 
@@ -339,7 +368,8 @@ stays off for the session. It turns Failed on:
   only an explicit `Device::destroy` and does not fail the health by itself.
 - **Three misses in a row** (`HangRule`: `TILE_DEADLINE` 2 s,
   `MISSES_BEFORE_FAILED` 3). A miss is a tile that takes longer than the
-  deadline from when the worker takes it, or a tile that fails before it. A
+  deadline from when it becomes the oldest tile in flight (`judged_from`),
+  or a tile that fails before it. A
   tile that succeeds in time resets the count. Failed tiles count because a
   destroyed Vulkan device under wgpu 30 makes every later tile fail at once,
   with no panic and no stall; counting only slow tiles left such a GPU
@@ -356,18 +386,20 @@ line counts the failed GPUs (#475).
 
 From then on the scheduler routes no tile to that GPU: its tiles go to the
 GPUs still healthy, or to the CPU, and a send that finds the GPU failed hands
-the tile back without sending. Images already queued are **handed back** to their
-callers (`ChainOutcome::Returned`) and encoded on ISPC, not failed: a
-GPU failure costs at most the tile in progress, and tiles keep arriving.
+the tile back without sending. Callers waiting for a slot are refused (the
+slots close), prefetch tiles waiting their turn to be assembled take the CPU
+route, and images already queued are **handed back** to their callers
+(`TileEnd::Cpu`, `CpuWhy::HandedBack`) and encoded on ISPC, not failed: a GPU
+failure costs at most the tile in progress, and tiles keep arriving.
 
-**The queue-age safety valve.** When the worker takes a request that has
-already waited longer than the deadline in the queue (from the caller starting
-its send), it hands the image back instead of processing it
-(`HangRule::waited_out`). It is not a miss and never fails the GPU. A slow but
-never-late GPU with a full queue would otherwise make the last caller wait
-the queue's depth times the tile time, past the FUSE timeout; with the valve
-no caller waits much longer than the deadline plus one tile. This is the one
-place the threshold lives, for #464 to refine.
+**The queue-age safety valve.** A demand tile that has waited longer than
+the deadline for the GPU (from its first ask for an upload slot) is handed
+back instead of processed (`HangRule::waited_out`): when its turn for a slot
+comes, before it writes level 0, and when the worker takes its request. It
+is not a miss and never fails the GPU. A slow but never-late GPU with a
+backlog would otherwise make the last caller wait the backlog times the tile
+time, past the FUSE timeout; with the valve no caller waits much longer than
+the deadline plus one tile. `HangRule` is the one place the threshold lives.
 
 **Draining.** At shutdown and after a failure the worker closes its queue,
 then reads it with `blocking_recv` until no sender holds a slot (`drain()`,
@@ -388,17 +420,11 @@ failed in time drop it normally.
 
 The one-slot demand channel of #502 is gone. With `auto` the compute
 scheduler (`dds::compute`) decides each tile's unit before the tile is
-assembled, from each GPU's measured `L` and `P` and the CPU's `C`: a GPU takes
-a demand tile when its expected finish, `L + P x ahead`, beats `C`, and a
-prefetch tile whenever one is ready. The demand channel holds
-`CHANNEL_CAPACITY` requests again, and `GPU busy` (`GPU_BUSY`) remains only as
-the hand-back of a full channel under `auto`, which the routing makes rare.
-With `gpu` every tile goes to a GPU and a send waits for room, as before
-#502. See [Compute Scheduling](compute-scheduling-design.md).
-
-A `GPU busy` tile is no failure. The GPU's health and the Status pane are
-untouched, the hand-back is logged at debug, and the tile is counted as
-`busy`, not as `fallback` or `failed`.
+assembled, from each GPU's measured `L`, `H` and `P` and the CPU's `C`: a GPU
+takes a demand tile when its expected finish, `L + H + P x ahead`, beats `C`,
+and a prefetch tile whenever one is ready. With `gpu` every tile goes to a
+GPU and waits for an upload slot. A GPU's channels hold one request per slot
+in both modes. See [Compute Scheduling](compute-scheduling-design.md).
 
 What #502 measured, which led to the routing:
 
@@ -441,22 +467,22 @@ Each tile's `GpuTileTiming` comes back in its `GpuEncodeReply`:
 
 | Stage | What it covers |
 |---|---|
-| `queue_wait` | From the caller starting its send, time blocked on a full channel included, to the worker taking the request. With upload slots (#486) it runs from the slot claim, so it includes the wait for a slot and the caller's level-0 write. An idle worker blocks on its channels and wakes for a request (#423): there is no poll interval |
+| `queue_wait` | From the caller's ask for an upload slot (#486; without slots, its send) to the worker taking the request: the wait for a slot and the caller's level-0 write included. An idle worker blocks on its channels and wakes for a request (#423): there is no poll interval |
 | `upload` | Creating the tile's resources when needed, and writing level 0 into the mapped upload buffer (#424). With upload slots the caller writes level 0, so the copy no longer shows here |
 | `gpu` | Recording, the submit and the poll for the whole tile: wall time, driver included. Under #425 the GPU work of a tile mostly runs while the worker uploads the next one, so `gpu` is near zero in bursts |
 | `gpu_mips` | The mip pass alone, from GPU timestamp queries (#424). Under overlap `gpu_mips + gpu_kernel > gpu` is normal |
 | `gpu_kernel` | The BC1 pass alone (one pass for every level since #424), from GPU timestamp queries (`dds/gpu_timestamps.rs`, #476). Present only where the adapter offers `TIMESTAMP_QUERY` with a usable timestamp period. The sample line gives `gpu_kernel_tiles` (how many of the window's tiles carried a kernel time) and `gpu_kernel = timestamps`, `unavailable` or `no tiles`; `unavailable` means no timestamp feature, an unusable period, the timer dropped after its buffer failed to map (warned once; it returns with the resources a failed tile rebuilds), or no usable ticks in the window |
-| `readback` | Receiving the map, copying out of the mapped range and growing the result `Vec` |
+| `readback` | Checking the readback's map and copying the mapped blocks into their place in the DDS file: the payload's one copy (#423) |
 | `process` | The tile's latency on the worker, from taken to finished. Under a backlog it spans about two tile periods (finishing the tile ahead, beginning the next), so it is not a per-tile cost; `upload`, `gpu_mips`, `gpu_kernel` and `readback` are. The deadline is judged by the tile's own time (see Two tiles in flight) |
-| total | On the caller, from its send to the reply |
+| total | On the caller, from the tile's first ask for an upload slot to the reply: its waits for a slot, its write of level 0 and any wait to claim a slot again after yielding one included |
 
 They appear in three places:
 
 - **The profile trace** (`run --profile`): spans `gpu_encode` (caller), `gpu_tile` (worker, with `gpu_kernel_us` and `gpu_mips_us`), and `gpu_buffers`, `gpu_upload`, `gpu_submit`, `gpu_poll` and `gpu_readback`. The debug line `GPU kernel time` gives `bc1_us` and `mips_us` per tile.
 - **The debug log**: one `GPU encode: tile stages` line per tile. Since #423 the worker writes the levels into the DDS file in place, so there is no header assembly copy.
-- **A `GPU encode sample` line every 60 s** at info, for any window that is not idle: a tile, a failure, a `fallback`, a `busy` hand-back, a cancel or a caller still waiting (`GpuSample::is_idle`). It gives p50, p95 and max per stage, tiles, `failed` (every request that came back without a tile: worker errors, a worker not running, a dropped reply), `fallback` (tiles handed back and encoded on ISPC: after a failure, or by the queue-age valve), `busy` (demand tiles handed back for the CPU because the demand channel was full under `auto`; no failure), `rerouted` (demand tiles the check at the send moved to the CPU, #475), `health` (`healthy` or `failed`), `overlapped` (tiles begun while another was in flight, #425) and the queue depth, now and the window's maximum. The service builder starts it, so a channel built in a test has no logger taking its samples. A window keeps at most 10,000 tiles (`WINDOW_CAP`) and counts the rest as `unsampled`.
+- **A `GPU encode sample` line every 60 s** at info, for any window that is not idle: a tile, a failure, a `fallback`, a `yielded` or `rerouted` tile, a cancel or a tile still waiting (`GpuSample::is_idle`). It gives p50, p95 and max per stage, tiles, `unsampled`, `failed` (every request that came back without a tile: worker errors, a worker not running, a dropped reply), `fallback` (tiles the GPU did not take, encoded on ISPC: the GPU failed or its worker was not running, the worker handed its queue back, an upload slot was refused or could not be written, a demand tile waited past the deadline for a slot or in the queue, or a prefetch tile's GPU failed while it waited its turn to be assembled; counted only when the CPU encode follows), `yielded` (prefetch tiles written ahead whose slot went to a demand tile, encoded on the GPU after all; no failure and no fallback), `rerouted` (demand tiles the check at the send moved to the CPU, #475), `cancelled`, `health` (`healthy` or `failed`), `overlapped` (tiles begun while another was in flight, #425) and the queue depth, now and the window's maximum (`depth_now`, `depth_max`). The service builder starts it, so a channel built in a test has no logger taking its samples. A window keeps at most 10,000 tiles (`WINDOW_CAP`) and counts the rest as `unsampled`.
 
-Each lane of each GPU unit has its own `GpuEncodeStats` and its own `GPU encode sample` line, with a `device` field (the GPU's short name, #475), a `lane` field (`demand` or `prefetch`) and a `cancelled` count (#421, #422). The queue depth is raised before the send and lowered when the reply, the failure or the caller's cancel is back, by a guard that drops on every path. It counts callers, including those waiting on a full channel, which the channel's own capacity does not show; a caller that leaves on a cancel stops counting while its request may still be buffered.
+Each lane of each GPU unit has its own `GpuEncodeStats` and its own `GPU encode sample` line, with a `device` field (the GPU's short name, #475), a `lane` field (`demand` or `prefetch`) and a `cancelled` count (#421, #422). The queue depth is the backlog: a tile is in it from its first wait on its GPU (a prefetch tile's wait for its turn to be assembled, else its first ask for an upload slot) to its end, however it ends, by a guard that drops on every path. So tiles waiting their turn, being assembled, waiting for a slot, queued or waiting to claim a slot again all count, which the channel's own count (never past the slot count) does not show; a caller that leaves on a cancel stops counting at once while its request may still be queued.
 
 ## Memory Optimization
 
@@ -481,7 +507,7 @@ impl MipmapStream {
 
 ### GPU Path Zero-Clone
 
-The `MipmapCompressor` trait accepts an owned `RgbaImage`, which is moved (not cloned) into the channel request. Combined with worker-side mipmap iteration, this eliminates the 64 MB per-level clone that previously occurred at the trait boundary.
+The image a tile is assembled into is moved, never cloned: `TileForGpu` owns it, the caller writes it into the upload slot and keeps it only for a hand-back, and the GPU builds the chain. The table is PR #122's, measured on the GPU path of that time (a trait taking an owned image, the chain built level by level on the worker), since deleted:
 
 | Metric | Before | After |
 |--------|--------|-------|
@@ -510,6 +536,8 @@ The `MipmapCompressor` trait accepts an owned `RgbaImage`, which is moved (not c
 | Memory leaked | 23.14 MB | 6.71 MB | **-71%** |
 
 ## Performance
+
+The measurements below are dated records. Each was made on the GPU path of its date, which the service no longer runs: before #424 the worker built the mip chain on the CPU, before #486 it wrote level 0 itself, and until 2026-12-25 the suites drove a whole-tile path (`MipmapCompressor`, `create_gpu_encoder_channels`) that has since been deleted. The hardware suites now start a GPU unit as the service does (upload slots, the scheduler), so figures they give from now on are not comparable with these.
 
 Measured on 2026-11-24 with `tests/gpu_pipeline_stress.rs` (#419), on a quiet Framework 16 laptop (Ryzen AI 9 HX 370, 24 threads, on AC power) with an integrated Radeon 890M and the laptop RTX 5070. **These are reference figures from one laptop, not representative of most systems**: a desktop GPU, CPU or driver can rank the stages and the two paths differently. Use them to compare stages and changes on the same machine, and rerun the stress test on the hardware in question. The tile is a textured 4096×4096 image with its full 13-level chain, encoded to BC1 in a release build. "Lone" is 10 tiles, one at a time, after a warm-up. "Burst" is 15 tiles submitted at once, then 1 s idle, for 40 s. Times are p50 per tile in ms.
 
@@ -574,7 +602,7 @@ Measured on 2026-11-26 with `tests/gpu_calibration.rs` on the same laptop (relea
 ISPC on the same tile: about 32 ms on one thread, about 190 tiles/s on all 24.
 
 - **A demand tile is now served about 3.5 times faster on either GPU than by an ISPC thread**, and a GPU sustains 60 to 70% of all-core ISPC throughput without using the cores.
-- **The CPU still pays for the GPU running.** At an equal GPU rate (30 tiles/s), a concurrent ISPC thread ran 30 to 40% slower before and after, although the worker's own CPU time per tile fell about four times (about 17 ms to 3.5 ms); a control doing the old worker's CPU work without a GPU costs 12 to 15%. The rest is the GPU running at all: shared memory bandwidth on the iGPU and the laptop's power and thermal budget. Uncapped, the slowdown rises with the GPU's doubled rate. Frame time decides whether the scheduler caps the GPU's rate (#475).
+- **The CPU still pays for the GPU running.** At an equal GPU rate (30 tiles/s), a concurrent ISPC thread ran 30 to 40% slower before and after, although the worker's own CPU time per tile fell about four times (about 17 ms to 3.5 ms); a control doing the old worker's CPU work without a GPU costs 12 to 15%. The rest is the GPU running at all: shared memory bandwidth on the iGPU and the laptop's power and thermal budget. Uncapped, the slowdown rises with the GPU's doubled rate. (#475 answered it with the frame-rate governor, which limits prefetch while X-Plane is short of frames, not with a cap on the GPU.)
 - **On the RTX 5070 the level-0 upload is now the limit** (see Future Considerations).
 
 **What followed for phase 2 (#475), as planned before #424 and #425:**
@@ -651,30 +679,32 @@ dashboard's Processors pane and in the log (the `gpu-selection` startup line and
 `service/builder.rs::create_encoder()` parses `config.texture().compressor()` and returns `EncoderComponents { encoder, prefetch_encoder, backend, gpu_workers, scheduler }` (#447, #475). Every compressor builds one encoder per lane (`lane_encoders`) on one `Scheduler`:
 
 - `"software"` and `"ispc"` -> `Scheduler::cpu_only()` with `SoftwareCompressor` or `IspcCompressor` (default), `EncoderBackend::Software` or `EncoderBackend::Ispc`, no GPU worker
-- `"gpu"` and `"auto"` -> one unit per GPU of the plan the `gpu-selection` preflight check made on the adapters `gpu-detect` found (`ServiceConfig::gpu_plan` and `gpu_inventory`; the check logs the line naming X-Plane's GPU and XEarthLayer's, and the service never enumerates or selects). Each is opened with `create_gpu_device` on its `GpuInventory::handle`, given a `WgpuTileProcessor` `with_upload_slots`, and started by `start_gpu_unit` with its own health, channels (`DemandChannel::FORCED` for `gpu`, `SCHEDULED` for `auto`), start trial and `GPU encode sample` logger per lane. A GPU that cannot be started stops `gpu` (the units already started are stopped and joined first) and is left out, warned, by `auto`. The scheduler routes `RouteMode::Forced` for `gpu` and `Auto` for `auto`; with `auto` and a GPU, a thread of its own (`xel-cpu-trial`) seeds the CPU's `C`. The CPU compressor is `IspcCompressor`, so a tile a GPU hands back is ISPC's bytes. `EncoderBackend::Scheduled { mode, gpus, note }` holds one `GpuUnitInfo { adapter, warning, health }` per GPU started and, when `auto` encodes on the CPU alone, why; `gpu_workers` holds the workers, which the service stops at shutdown
+- `"gpu"` and `"auto"` -> one unit per GPU of the plan the `gpu-selection` preflight check made on the adapters `gpu-detect` found (`ServiceConfig::gpus`, a `SessionGpus` holding the inventory and the plan together; the check logs the line naming X-Plane's GPU and XEarthLayer's, and the service never enumerates or selects). Each is opened with `create_gpu_device` on its `GpuInventory::handle`, given a `WgpuTileProcessor` `with_upload_slots`, and started by `start_gpu_unit` with its own health, channels (one request per slot), start trial and `GPU encode sample` logger per lane. A GPU that cannot be started stops `gpu` (the units already started are stopped and joined first) and is left out, warned, by `auto`. The scheduler routes `RouteMode::Forced` for `gpu` and `Auto` for `auto`; with `auto` and a GPU, a thread of its own (`xel-cpu-trial`) seeds the CPU's `C`. The CPU compressor is `IspcCompressor`, so a tile a GPU hands back is ISPC's bytes. `EncoderBackend::Scheduled { mode, gpus, note }` holds one `GpuUnitInfo { adapter, warning, health }` per GPU started and, when `auto` encodes on the CPU alone, why; `gpu_workers` holds one `GpuWorker` (the adapter and its `GpuWorkerHandle`) per GPU started, which the service stops at shutdown (`GpuWorker::stop`, waiting at most `GPU_WORKER_STOP`, 5 s)
 
-The dashboard's Status pane reads the `EncoderBackend` through `ServiceOrchestrator::encoder_backend()`, each GPU's health inside it every tick, and the Processors pane reads `ServiceOrchestrator::compute_snapshot()` (a `ComputeSnapshot`). The Processors pane's GPU names come from `system::pane_names`, made once in `Scheduler::new` (`with_adapters`, against every real adapter of the machine), and the Status pane's Encoding line reads the same names from the snapshot. No task, executor or job code knows the backend: the build task encodes through the encode port on `DdsEncoder`.
+The dashboard's Status pane reads the `EncoderBackend` through `ServiceOrchestrator::encoder_backend()`, each GPU's health inside it every tick, and the Processors pane reads `ServiceOrchestrator::compute_snapshot()` (a `ComputeSnapshot`). The Processors pane's GPU names (`pane_names`) are made once, when the scheduler is built with its adapters, against every real adapter of the machine, and the Status pane's Encoding line reads the same names from the snapshot. No task, executor or job code knows the backend: the build task encodes through the encode port on `DdsEncoder`.
 
 ## Key Files
 
 | File | Purpose |
 |------|---------|
-| `dds/compressor.rs` | `ImageCompressor` and `MipmapCompressor` traits, `SoftwareCompressor`, `IspcCompressor`, `create_gpu_device`, `create_gpu_resources` |
-| `dds/compute/` | Compute scheduling (#475): `Scheduler`, routing (`route`, `still_sooner`), unit load (`GpuUnitLoad`, `CpuUnitLoad`), `ComputeSnapshot` |
+| `dds/compressor.rs` | `ImageCompressor`, `SoftwareCompressor`, `IspcCompressor`, `create_gpu_device` |
+| `dds/compute/` | Compute scheduling (#475): `Scheduler`, routing (`route`, `still_sooner`), unit load (`GpuUnitLoad`, `CpuUnitLoad`), reservations, the prefetch assembly bound, `ComputeSnapshot` |
 | `dds/calibration.rs` | The compute library (#477): the synthetic trial tile, the start trial's figures (`TrialReport`), the CPU trial |
-| `dds/gpu_upload.rs` | Upload slots (#486): `UploadSlots`, `SlotClaim` |
-| `dds/gpu_channel.rs` | `GpuEncoderChannel` (implements `MipmapCompressor`), the worker loop (`spawn_tile_worker`), `TileProcessor` and `WgpuTileProcessor`, `GpuTileTiming` |
+| `dds/gpu_upload.rs` | Upload slots (#486): `UploadSlots`, `SlotClaim`, the slot table's rules |
+| `dds/gpu_channel.rs` | `GpuEncoderChannel` and `send_tile`, the worker loop (`spawn_tile_worker`, `start_gpu_unit`), `TileProcessor`, `PipelinedProcessor` and `WgpuTileProcessor`, `GpuTileTiming`, the start trial |
+| `dds/gpu_health.rs` | `SharedGpuHealth`, `HangRule` (#420) |
 | `dds/gpu_bc1.rs`, `dds/gpu_bc1.wgsl` | The worker's BC1 kernel (#484): pipeline, a bind group per level, one pass per tile |
 | `dds/gpu_stats.rs` | `GpuEncodeStats`: stage windows, failures, queue depth, the `GPU encode sample` line |
 | `tests/gpu_pipeline_stress.rs` | Ignored GPU benchmark: lone tiles and bursts on the production chain, with the ISPC reference |
 | `dds/mipmap.rs` | `MipmapStream` (lends levels, built in place) |
-| `dds/encoder.rs` | `DdsEncoder`: the `cpu` compressor and the optional `gpu` backend (#445) |
+| `dds/encoder.rs` | `DdsEncoder`: the `cpu` compressor, the scheduler and lane, `encode_on_gpu` (#445, #475) |
+| `dds/chunk_row.rs` | The chunk-row build (the CPU route) and `CanvasAssembly` (the GPU route's canvas) |
 | `executor/adapters/dds_encoder.rs` | The executor's encode port, `TextureEncoderAsync`, on `DdsEncoder` (#446) |
-| `service/builder.rs` | `create_encoder`: `EncoderComponents`, `EncoderBackend` (#447) |
+| `service/builder.rs` | `create_encoder`: `EncoderComponents`, `EncoderBackend`, `GpuWorker` (#447, #475) |
 | `config/keys.rs` | `TextureCompressor`, `GpuXplaneDevice`, `GpuDevices` config keys |
 
 ## Future Considerations
 
-- **A rate cap on a GPU**, for the CPU slowdown a shared-memory iGPU causes, if flights show a frame-time cost (#475)
+- **A rate cap on a GPU**, for the CPU slowdown a shared-memory iGPU causes, if flights show a frame-time cost the frame-rate governor does not cover
 - **Upload placement on discrete GPUs**: wgpu places the mapped upload buffer in device-local (resizable BAR) memory, so the 64 MiB write crosses PCIe at about 11 GB/s on the laptop RTX 5070, about 6 ms per tile, which caps it near 140 tiles/s; wgpu offers no control of that placement
 - **Mac Apple Silicon**: iGPU reports as `IntegratedGpu` but is the only GPU; works transparently via Metal backend

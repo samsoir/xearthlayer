@@ -40,15 +40,21 @@ with its load split by lane. `texture.compressor = gpu` becomes a forced mode
   pools: ISPC, or the software encoder) and one **GPU unit** per adapter the
   user selected for XEarthLayer.
 - **Lane**: demand (tiles X-Plane is waiting for) or prefetch.
-- **`L`**: a GPU's latency for a lone tile: the process time of tiles begun
-  with no other in flight.
+- **`L`**: a GPU's latency for a lone tile: the worker's process time of
+  tiles begun with no other in flight.
+- **`H`**: a GPU's hand-off time: the caller's time before the worker has the
+  tile, from its upload slot granted to its request taken (the write of level
+  0 and the hand-off). `L` leaves it out and the CPU route has no such step.
 - **`P`**: a GPU's period under backlog: the time between completions while
   its worker had more work.
-- **`C`**: the CPU's time to compress one tile on one thread (decode is left
-  out: both routes decode on the CPU).
-- **`ahead`**: what a GPU must finish before a new tile: tiles routed to it
-  and not yet taken, tiles in flight, and at most one prefetch tile (the worker
-  never preempts).
+- **`C`**: the CPU's time to compress one tile on one thread. Decode is left
+  out of both sides: both routes decode on the CPU, a chunk row at a time on
+  the tile's thread and the helpers lent to it.
+- **`ahead`**: what a GPU must finish before a new tile: the tiles in flight,
+  the demand tiles routed to it and not yet taken, and for a prefetch tile the
+  prefetch tiles routed to it too. A demand tile waits for no prefetch tile
+  but the one in flight (the worker never preempts). At the send, only the
+  tiles decided before this one count among the waiting.
 - **Start trial**: a short measurement each GPU worker runs before its first
   tile.
 
@@ -98,13 +104,23 @@ calibration).
   by this library; its command line, wizard and report parts belong with the
   benchmark work.
 
-As implemented: the estimates (`RunningEstimate`) move a fifth of the way to
-each sample, 89% of a step after ten tiles. `L` is taken from tiles begun
-with nothing in flight, `P` from a finish that followed another while the
-worker had more work (an idle worker has no backlog, so the wait for work is
-never a period), and `C` from each CPU tile's compress time, summed over its
-threads. While `C` has no figure, a demand tile goes to a GPU only when
-nothing is ahead of it (see Routing). The CPU trial (`xel-cpu-trial`) runs
+As implemented: the estimates (`RunningEstimate`) take their first sample as
+it is and move a fifth of the way to each later one, 89% of a step after ten
+tiles, and each keeps the time of its last sample or seed. `L` is taken from
+tiles begun with nothing in flight, `P` from a finish that followed another
+while the worker had more work (an idle worker has no backlog, so the wait
+for work is never a period), and `C` from each CPU tile's compress time,
+summed over its threads. `H` is taken only from a demand tile whose slot was
+granted as it asked and whose request reached an idle worker
+(`samples_handoff`; the worker records it through
+`GpuUnitLoad::record_handoff`); prefetch tiles never sample it, and it counts
+as zero until its first sample. `L` and `H` are built with
+`RunningEstimate::lowered_at_once_after(LATENCY_STALE_AFTER)` (30 s): a sample
+that comes 30 s or more after the last sample or seed makes the figure the
+lower of that sample and the ordinary average, so one sample undoes a figure
+too high, while a higher late sample is averaged like any other. `P` and `C`
+average every sample. While `C` has no figure, a demand tile goes to a GPU
+only when nothing is ahead of it (see Routing). The CPU trial (`xel-cpu-trial`) runs
 only with `auto` and a GPU; one that times nothing seeds nothing and logs a
 warning, and `C` then comes from the CPU's first tiles. A GPU's trial times
 each BC1 kernel; a kernel whose trial tile fails in time is left out with a
@@ -112,8 +128,11 @@ warning and the GPU carries on with the others. The GPU fails only when every
 kernel fails, the trial panics or times no tile, or a tile runs past the
 deadline; after a panic or a late tile its device is leaked, never dropped. The start trial
 runs with `gpu` too, to choose the kernel; there, tiles that arrive during
-the trial wait for it (the queue-age valve bounds the wait), where `auto`
-sends them to the CPU.
+the trial wait for an upload slot, which the worker publishes once the trial
+is done, where `auto` sends them to the CPU. The queue-age valve does not cut
+that wait short: it is applied when a slot is granted, so a demand tile that
+waited past the deadline is handed to the CPU at the first grant after the
+trial, without writing its level 0.
 
 ## Routing
 
@@ -121,7 +140,7 @@ One pure function from the scheduler's state to a decision, tested state by
 state.
 
 - **A demand tile, with `auto`**: for each healthy GPU whose trial is done,
-  the expected finish is `L + P x ahead`. The soonest GPU takes the tile if
+  the expected finish is `L + H + P x ahead`. The soonest GPU takes the tile if
   its expected finish beats `C`; otherwise the CPU does, on the CPU permit the
   build task already holds. `C` is one thread's figure even though a CPU build
   may borrow helpers (decided 2026-12-15): the GPU takes a tile whenever it is
@@ -131,34 +150,56 @@ state.
   a demand tile goes to the soonest GPU only when nothing is ahead of it, and
   to the CPU otherwise, which gives `C` its first figure: a scene load at the
   start of a session never queues on one GPU.
+- **A stale `L` or `H`** (decided 2026-12-25): both are sampled only by that
+  GPU's own tiles, so a figure too high keeps demand tiles away and is never
+  corrected while no prefetch tile runs there (a scene load, `--no-prefetch`)
+  for `L`, or ever for `H`, which prefetch tiles never sample. When either
+  has had no sample for `LATENCY_STALE_AFTER` (30 s), an `auto` demand tile
+  that would otherwise go to the CPU goes to that GPU, if it is healthy and
+  ready with nothing ahead of it, as while `C` is unknown; its sample may
+  lower the figure at once (see Measurement). Nothing ahead means one such
+  tile at a time. An `H` that has never had a sample is not stale.
 - **The decision is made before the tile is assembled**, and reserves its
-  place (an atomic count per unit), so concurrent decisions see one another
-  and a send never waits with `auto`. The CPU route is the chunk-row build,
-  with no 4096 x 4096 image; the GPU route assembles the image the GPU needs.
-  If at the send the GPU's expected finish no longer beats `C`, the image is
-  encoded on the CPU, byte for byte what `ispc` makes.
-- **A prefetch tile**: the soonest healthy GPU, waiting for that unit's
-  prefetch channel. The prefetch lane's CPU pool encodes only when no GPU is
-  healthy.
+  place, so concurrent decisions see one another. The CPU route is the
+  chunk-row build, with no 4096 x 4096 image; the GPU route assembles the
+  image the GPU needs, a chunk row at a time with the same helpers the CPU
+  route would have. If at the send the GPU's expected finish no longer beats
+  `C`, the image is encoded on the CPU, byte for byte what `ispc` makes.
+- **A prefetch tile**: the soonest ready GPU, whatever its expected finish
+  (prefetch stays on the GPU under `auto`: the CPU is X-Plane's). The prefetch
+  lane's CPU pool encodes only when no GPU is ready (every GPU starting or
+  failed).
 - **#420's queue-age valve stays** as the backstop for a GPU that stalls.
 - **One routing record per encoded tile**: unit, lane, and outcome (GPU; CPU
   because sooner; CPU after a failure or the valve). A tile whose job is
-  cancelled before any encode (during the slot wait, or queued and never
-  taken) records nothing. The Processors pane's counters and the `GPU encode
-  sample` line read these records.
+  cancelled before any encode (while it waits its turn to be assembled or
+  for a slot, or queued and never taken) records nothing. The Processors
+  pane's counters read these records; the `GPU encode sample` line counts
+  the same ends on the channel (`Outcome::of` is the one statement of how
+  the two correspond).
 
 This replaces #502's one-slot demand channel in `auto` (#464's part 2).
 
 As implemented: the decision and the check at the send take one lock
 (`Scheduler::decide`), so each decision sees the reservations made before
-it. `ahead` for a demand tile is the demand tiles waiting plus the tiles in
-flight; for a prefetch tile, all tiles waiting plus those in flight. A tile
-the check at the send moves to the CPU is recorded as `(Gpu(n), lane,
-CpuSooner)` and counted as `rerouted` on that GPU's sample line. The channel
-send never waits with `auto` (a full channel hands the tile back as `GPU
-busy`); the claim of an upload slot may wait, and that wait is part of the
-tile's wait for the GPU. Under `gpu`, while no GPU has finished its trial,
-tiles go to the first healthy GPU and wait for its trial.
+it. A reservation is a place in an ordered set per unit and lane, under a
+small lock, numbered in the order of the decisions (`Reservation::sequence`).
+At the decision `ahead` for a demand tile is the demand tiles waiting plus
+the tiles in flight; for a prefetch tile, all tiles waiting plus those in
+flight. The check at the send (`still_sooner`) judges only an `auto` demand
+tile (`checked_at_the_send`) and counts only the tiles waiting that were
+decided before it (`GpuUnitLoad::waiting_before`) plus the tiles in flight:
+each tile decided after it counted this one when it was decided, so the
+first tiles of a burst are not judged against the whole burst. It reads the
+waiting count before the in-flight count, so a tile the worker takes between
+the two reads is counted twice rather than missed. It keeps a tile sent to
+sample a stale `L` or `H` while that still holds. A tile the check moves to
+the CPU is recorded as `(Gpu(n), lane, CpuSooner)` and counted as `rerouted`
+on that GPU's sample line, by the channel (`moved_at_the_send`). A tile sent
+to a GPU never waits for room in a channel: a unit's channels hold one
+request per upload slot, and a caller waits for the slot, which is part of
+the tile's wait for the GPU. Under `gpu`, while no GPU has finished its
+trial, tiles go to the first healthy GPU and wait for its trial.
 
 ## Level 0 copied by the caller (#486)
 
@@ -168,17 +209,75 @@ caller keeps its image, for a hand-back. A slot is claimed and released with
 the tile's resource set (#425's `free_set`), and #421's ordering is kept.
 
 As implemented (`dds::gpu_upload`): a slot is one of the worker's two
-resource sets, and both sets are made, and published as slots, before the
-first tile. At most one slot is held for prefetch, and a freed slot goes to
-the oldest demand caller first. The wait for a slot is the tile's wait for
-the GPU, which the queue-age valve judges from the claim. The slot table
-enforces ownership: a slot is free, claimed by a caller, or taken over by
-the worker with the tile, and publishing one a caller holds is a debug
-assertion. A slot whose mapped buffer cannot be written fails that GPU (the
-tile goes to the CPU). Once the GPU has failed no set is published again,
-and republishing never waits: a set whose map has not answered is made
-again, and a set that cannot be made again fails the GPU. The slots close at
-every end of the worker, and a worker that unwinds fails its GPU.
+resource sets, and both sets are made, and published as slots, after the
+start trial and before the first tile. A freed slot goes to the oldest demand
+caller first, then to the oldest prefetch caller. The slot table enforces
+ownership: a slot is free, claimed by a caller (being written, or secured by
+the worker), sealed and sent with its request, or taken over by the worker
+with the tile, and publishing one a caller holds is a debug assertion.
+Prefetch writes one tile ahead, and demand sees none of it (decided
+2026-12-25):
+
+- **Prefetch waits for demand.** A prefetch caller claims a slot only while
+  no slot is held for a prefetch tile the worker has not begun, the unit has
+  no demand tile at all (a demand caller waiting, or a slot claimed, sent or
+  taken over for demand), and no void claim is still in a queued request. So
+  the next prefetch tile is written while the one before is on the GPU, and
+  the worker begins it the moment that one finishes.
+- **The written slot is on loan.** A demand caller that finds no free slot
+  gets the slot of the prefetch tile written ahead: at once, without the
+  worker, when that tile is sealed and sent (its queued request's claim is
+  then void); before its write when the write has not started (the claim is
+  recalled); at the end of the write otherwise (its seal is refused). The
+  prefetch tile yields: the worker answers its request `Yielded` as soon as it
+  is between tiles, and its caller claims again, keeping its reservation and
+  its canvas. A yielded tile is neither a fallback nor a failure; it is
+  counted `yielded`. The queued request of a prefetch caller that left (its
+  job cancelled, its future dropped) frees its slot the same way
+  (`SentSlot::caller_left`).
+- **The worker holds.** While a demand tile is coming (its caller waits for a
+  slot, or holds one the worker has not begun) the worker begins no prefetch
+  tile, and it is woken when that ends, also when the demand tile never comes.
+  The slots publish what the worker needs (`UploadSlots::lanes`, a
+  `LaneState`: a demand tile coming, a queued prefetch request void).
+
+The prefetch tile in flight is never touched, so a demand tile waits behind
+one prefetch tile at most, and through a run of demand tiles both slots are
+demand's. The queue-age valve is applied at the grant: a demand caller whose
+wait for a slot is already past the worker's deadline is answered
+`WaitedOut` when its turn comes, and its tile goes to the CPU before it
+writes 64 MiB (the worker gives its rule and clock with
+`UploadSlots::judge_waits`). A slot whose mapped buffer cannot be written
+fails that GPU (the tile goes to the CPU). Once the GPU has failed no set is
+published again, and republishing never waits: a set whose map has not
+answered is made again, and a set that cannot be made again fails the GPU.
+The slots close at every end of the worker, and a worker that unwinds fails
+its GPU.
+
+The claim, the write, the seal, the send and the claim again after a yield
+are one operation of the GPU's channel, `GpuEncoderChannel::send_tile`,
+which also owns the tile's place in the queue depth, the cancel rule and the
+lane's counters (see [GPU Encoding](gpu-encoding-design.md)).
+
+**Prefetch tiles assembled ahead (#532, decided 2026-12-25).** A prefetch
+tile waits for demand however long, and an assembled tile holds a 64 MiB
+canvas while it waits. So a prefetch tile routed to a GPU waits its turn
+before it is assembled (`GpuTicket::wait_to_assemble`): at most
+`PREFETCH_ASSEMBLY_AHEAD` (4) prefetch tiles per GPU are being assembled or
+hold a canvas the worker has not begun; the others hold their JPEG chunks
+only. The place is kept in the tile's reservation, so it goes back when the
+worker has the tile in flight or the tile ends otherwise, and a yielded tile
+keeps it. With the tile in flight a unit holds at most five prefetch
+canvases (320 MiB). Four is counted back from the worker: one tile written
+ahead, one assembled for the slot the next finish frees, and two in assembly
+(about 30 ms on an idle core against a tile every 16 ms on the GPUs
+measured, 60 x 0.030 = 1.8). On a fast GPU this bound, not the slots, is the
+prefetch lane's ceiling: at most about 111 tiles a second (4 / 0.036 s, a
+place held at least for an assembly and a write), nearer 90 to 100 in
+practice. Demand takes no place and waits for none. A tile waiting its turn
+ends unassembled on its job's cancel, is stopped by the executor's shutdown,
+and goes to the CPU route (the chunk-row build) when its GPU fails meanwhile,
+recorded as that GPU's fallback.
 
 ## Configuration
 
@@ -227,10 +326,10 @@ every end of the worker, and a worker that unwinds fails its GPU.
   `config upgrade` do not add the section, a 0.5.1 file's
   `texture.gpu_device` is dropped there, `auto` encodes on the CPU, and `gpu`
   (a comparison mode) uses that one GPU with #203's warning.
-- **`gpu` forces the GPU**: every tile to a GPU (the soonest listed one), the
-  CPU only after a failure or the valve, and the demand channel back to
-  `WhenFull::Wait` and `CHANNEL_CAPACITY`: the behaviour before #502, kept for
-  comparison. The CHANGELOG says that the overflow to the CPU lives in `auto`.
+- **`gpu` forces the GPU**: every tile to a GPU (the soonest ready one), the
+  CPU only after a failure or the valve, and no check at the send: a tile
+  waits for an upload slot as long as the GPU takes, kept for comparison. The
+  CHANGELOG says that the overflow to the CPU lives in `auto`.
   When `gpu.devices` selects no GPU but X-Plane's (a machine with one GPU, or a
   0.5.1 file whose `discrete` is the card X-Plane renders with), `gpu` encodes
   on X-Plane's GPU with #203's warning, as 0.5.1 does: it is an explicit
@@ -248,14 +347,19 @@ every end of the worker, and a worker that unwinds fails its GPU.
   `config set`; a configuration written by 0.5.1 loads unchanged.
 
 As implemented: the moved-key rule is `MOVED_KEYS` in `config/upgrade.rs`
-(a `MovedKey { from, to, renamed }`, `renamed` listing the old values that
-arrive as another: `integrated` as `auto`). An empty old value moves nothing
-(`gpu.devices` stays `auto`), and `config upgrade` reports each move as
-`texture.gpu_device = <old value> is now gpu.devices = <new value>`, for
-example `texture.gpu_device = Integrated is now gpu.devices = auto`, and
-suggests `xearthlayer config gpu`. On macOS the
-`[gpu]` keys do not apply (`ConfigKey::applies_on`), so `config list` omits
-them and `config set` refuses them with a message. `gpu.xplane_device` holds
+(a `MovedKey { from, to, renamed, into_list }`, `renamed` listing the old
+values that arrive as another: `integrated` as `auto`). An empty old value
+moves nothing (`gpu.devices` stays `auto`), and `config upgrade` reports each
+move as `texture.gpu_device = <old value> is now gpu.devices = <new value>`,
+for example `texture.gpu_device = Integrated is now gpu.devices = auto`, and
+suggests `xearthlayer config gpu`. `into_list` says the old key held one
+entry of what the new one lists: an old value holding a comma (a GPU name
+such as llvmpipe's) would arrive as several entries, and the configuration is
+read before any enumeration, so no `pci:` address can replace it; it is
+dropped, `gpu.devices` keeps its default, and `config upgrade` reports the
+drop. On macOS the `[gpu]` keys do not apply (`ConfigKey::applies_on`), so
+`config list` omits them and `config get` and `config set` refuse them with
+a message. `gpu.xplane_device` holds
 one GPU and is refused with a comma. A name matches the adapters named
 exactly (ignoring case) before those whose name contains it, so `RTX 4070`
 is not taken for an `RTX 4070 Ti`. The wizard asks the X-Plane
@@ -292,23 +396,28 @@ The GPU checks are preflight checks, with XEarthLayer's other startup checks
   or no GPU left (it encodes on the CPU). Warnings take the preflight route:
   stderr, the log at WARN with the check's name, and the Status pane's count
   of startup warnings.
-- Both are registered last, after `no-running-instance`, so a refused second
-  instance never waits for an enumeration.
+- Both are registered after `no-running-instance`, so a refused second
+  instance never waits for an enumeration; only `prefetch-governor` comes
+  after them.
 - **The service builds what the plan names.** It receives the adapters and
-  the plan through `OrchestratorConfig` and never enumerates or selects.
+  the plan in its configuration and never enumerates or selects.
   Creating a GPU's device and starting its worker is construction, not a
   check: when it fails, `gpu` stops the run, and `auto` leaves that GPU out
   with a warning and carries on with the other units (the CPU when none is
   left).
 - The start trial is not a preflight check: it is a measurement each worker
-  takes after the mount.
+  takes from the service's start, while the mount is built.
 
 As implemented: the checks live in `xearthlayer-cli/src/preflight/gpu.rs`
 (`GpuDetect`, `GpuSelect`), the rules in `xearthlayer::system`
 (`GpuInventory`, `plan_gpus`, `UnitPlan`). The adapters travel as a
 `GpuInventory` (each adapter described and openable) and the plan as a
-`UnitPlan`, both in the bootstrap context and then in `ServiceConfig`
-(`gpu_inventory`, `gpu_plan`). `gpu-selection` plans in `inspect` (the
+`UnitPlan`, both in the bootstrap context, and then together in
+`ServiceConfig::gpus` as one `SessionGpus`: `SessionGpus::new` refuses a plan
+that names an adapter the inventory does not hold, so the builder never
+looks one up in vain (`run.rs` `with_session_gpus` pairs them; a plan that
+names a GPU with no inventory is refused as `GPU_DETECT_DID_NOT_RUN`, and a
+plan of no GPU needs none). `gpu-selection` plans in `inspect` (the
 policy is pure) and contributes in `remediate`, which logs the startup line;
 everything the plan warns about is one preflight warning, a line each, so
 the Status pane counts it once. On macOS with `auto` neither check
@@ -323,7 +432,7 @@ like any finished run, cleared as stale on the next start.
 
 ## Dashboard
 
-A **Compute** pane between Scenery System and Input/Output, as tall as the
+A **Processors** pane between Scenery System and Input/Output, as tall as the
 units it shows plus two lines. It shows only the units XEarthLayer uses: the
 CPU line always (it decodes every tile, and with `ispc` it is the only line),
 and the GPUs XEarthLayer selected and started this session; never the GPU
@@ -331,10 +440,10 @@ that renders X-Plane or other adapters in the machine. A GPU that failed this
 session keeps its line, in red, with the reason.
 
 ```text
-┌ Compute ─────────────────────────────────────────────────────────────┐
+┌ Processors ──────────────────────────────────────────────────────────┐
 │ CPU    32 thr      ██▓▓░░░░░░  38% ▂▃▅▇▅▃  dem 12/s  pre  0/s  wait 0 │
 │ GPU 1  Radeon 890M ████▓▓▓░░░  71% ▃▅▇▇▆▅  dem 28/s  pre 64/s  wait 1 │
-│ GPU 2  RTX 5070    failed: device lost (Unknown), tiles on CPU        │
+│ GPU 2  RTX 5070    failed: device lost (Unknown)                      │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -345,7 +454,8 @@ session keeps its line, in red, with the reason.
 - The sparkline is 12 cells of one second.
 - `dem` and `pre`: tiles encoded per second on that unit, by lane. `wait`:
   tiles routed to that unit and not yet taken.
-- A GPU shows "starting" while its trial runs. The kernel chosen is not on the
+- A GPU shows `starting: measuring this GPU` while its trial runs, and a
+  failed GPU adds `tiles on CPU` to its reason only when no GPU is left. The kernel chosen is not on the
   line (it is logged at info and shown by `xearthlayer diagnostics`).
 - The Status pane keeps one summary line: `Encoding  auto: CPU + 2 GPUs` (or
   `ispc`, `gpu: Radeon 890M`, ...), with #203's warning for a shared GPU.
@@ -357,7 +467,7 @@ As implemented: the CPU's `wait` is always 0, as a CPU tile is built under
 the permit its task holds. The Status pane's Encoding line counts failed
 GPUs (`1 of 2 GPUs failed`, or `tiles on CPU` when none is left), whose
 reasons are on their Processors lines. The `GPU encode sample` line also gains
-`rerouted`.
+`lane`, `rerouted` and `yielded` (see [GPU Encoding](gpu-encoding-design.md)).
 
 ## Failure
 
@@ -437,7 +547,7 @@ Processors pane against every real adapter of the machine, in at most
 `PANE_NAME_CHARS` (16) characters: the bus and device (`RTX 4090 01:00`), the
 function only when it is not 0 or is needed, `#1`, `#2` without an address,
 and the model cut so the suffix survives (`RTX 4070… 01:00`). The names are
-made once, in `Scheduler::new` (`with_adapters`), and the Status pane's
+made once, when the scheduler is built with its adapters, and the Status pane's
 Encoding line reads them from the Compute snapshot (`EncoderStatus::of`, for
 example `gpu: Radeon iGPU + RTX 5090`). `xearthlayer config gpu`
 (`xearthlayer-cli/src/commands/config_gpu.rs`) shares the wizard's question
@@ -487,20 +597,53 @@ below 30 fps.
 - **`FrameRateGovernor`**, the one implementation:
   - Its reference is the session's high-water mark: the highest prefetch
     admission rate over any full 10 s window measured while open, kept for the
-    session (a pause, a scene load or a reopen does not forget it). Before one
+    session (a pause, a scene load or a reopen does not forget it). The
+    window slides: observations older than 10 s are dropped, then the leading
+    ones that admitted nothing, so a window begins at an admission and a
+    burst after an idle spell is not averaged with the idle time. Before one
     full window has been measured it does not cut (decided 2026-12-16: a
     reference taken from a trickle, after cached cruise or a pause, would put
-    the floor near zero while the aircraft flies into uncached terrain).
-  - Below 30 fps for 2 s: halve the limit from the rate prefetch is actually
-    running at, never below 10% of the reference; again every 2 s while below.
-  - At 30 fps or more: every 10 s raise the limit by 10% of the reference;
-    reaching the reference opens it.
-  - An untrusted or missing frame rate opens it at once.
-  - Fixed constants, no settings: 30 fps, 2 s, 10 s, halving, 10% up, 10%
-    floor.
+    the floor near zero while the aircraft flies into uncached terrain). The
+    mark counts every admitted tile job, those that end at the cached-tile
+    probe included: the unit the token bucket spends.
+  - Below the threshold in use for 2 s without a break: it engages at half
+    the reference. While limiting, each further 2 s below without a break,
+    and 2 s since the last change, it cuts to half the rate prefetch actually
+    ran at since that change, never above the limit in force and never below
+    10% of the reference (the floor). A cut that lowers nothing still sets the
+    raise clock back.
+  - The raise clock: each observation at or above the threshold adds the time
+    since the observation before it, at most 1 s (`RAISE_CREDIT_CAP`, two
+    driver periods, so a stalled driver does not raise in one step); one below
+    adds nothing. With 10 s on the clock the limit rises by 10% of the
+    reference; reaching the reference opens it. A dip costs its own length,
+    not the whole 10 s: a frame rate alternating 29 and 30 fps from engaged
+    opens after 100 s.
+  - The threshold in use is 30 fps, until the limit shows it does not help
+    (decided 2026-12-25): a simulator that stays below 30 fps with prefetch at
+    the floor (VR, heavy scenery) runs at its own rate. After 30 s at the
+    floor (`FLOOR_HOLD`; the floor is reached 8 s after the frame rate falls),
+    on the first observation below the threshold, the mean of the frame rates
+    below it seen there is taken as X-Plane's own rate, and the threshold
+    becomes 0.9 of it (`OWN_RATE_MARGIN`), lowered by a quarter at most
+    (`FLOOR_HOLD_STEP`), so a stall costs one step (30 to 22.5 fps) and a
+    slower simulator is reached over two or three holds (30, 22.5, 16.9,
+    12.7). A steady 25 fps gives an own rate of 25 and a threshold of 22.5.
+    The own rate is forgotten after 30 fps or more for 10 s without a break.
+  - An untrusted or missing frame rate opens it at once and clears the
+    window; the mark and the own rate are kept.
+  - Fixed constants, no settings: `FRAME_RATE_THRESHOLD` 30 fps, `CUT_AFTER`
+    2 s, `RAISE_EVERY` 10 s, `REFERENCE_WINDOW` 10 s, halving, `RAISE_STEP`
+    10%, `FLOOR` 10%, `FLOOR_HOLD` 30 s, `OWN_RATE_MARGIN` 0.9,
+    `FLOOR_HOLD_STEP` 0.75. Accepted limits: within a session the own rate
+    only goes down unless X-Plane holds 30 fps for 10 s; recurring dips can
+    lower it, a bounded step each; and each visit above 30 fps for 10 s costs
+    a descent of about two minutes when the frame rate falls again.
 - **Display.** When a governor is loaded, the Processors pane draws a governor
-  column beside its unit lines, from `GovernorStatus`: whether it is active
-  (reading a frame rate) and how much it limits, plus its notes. Its title is
+  column beside its unit lines, from `GovernorStatus` (`light`, `limit`,
+  `share`, `note`): whether it reads a frame rate and how much it limits,
+  plus its note. `GovernorStatus::is_limiting` (light yellow or red) is the
+  one statement of limiting, read by the column and `PrefetchState`. Its title is
   the governor's name, capitalised (`Frame Rate Governor`), and the line
   below it reads `waiting for X-Plane`, `active, open` or `active, limiting
   25%`. The column starts where the third column of the Scenery System and
@@ -518,15 +661,26 @@ below 30 fps.
   - red: limiting at its maximum (`FrameRateGovernor`: at the floor, 10% of
     the reference). The Prefetch line's state gains `Throttled (frame rate)`
   after `Paused (demand)`.
-- **Log.** INFO when it engages, at each step down and when it opens again
-  (frame rate, limit, reference); DEBUG at each step up; the 60 s prefetch
-  sample carries its state and limit.
+- **Log.** INFO when it engages (`Prefetch governor engaged: X-Plane below
+  {threshold} fps, prefetch limited`), at each cut that lowers the limit
+  (`still below {threshold} fps, prefetch limited further`), when it opens
+  again (`X-Plane at {threshold} fps or more, prefetch open again`, or `no
+  frame rate to trust, prefetch open again`), when a floor hold takes
+  X-Plane's own rate (`X-Plane stays short of frames with prefetch at its
+  floor, the frame rate there is taken as its own`) and when it forgets it
+  (`X-Plane holds 30 fps or more, its own rate is forgotten`), each with the
+  frame rate, the threshold in use, the limit and the reference as they
+  apply; DEBUG at each step up (`Prefetch governor: raised`); the 60 s
+  prefetch sample carries its state and limit.
 
 As implemented: the rate applies to jobs of the tile-generation group
 (`TokenBucket` in `executor::admission_rate`); the bucket holds at most one
 second of the rate (at least one token), starts with none when a rate is set
 from open, so a cut takes hold at once, and only a positive, finite rate
-limits. The executor wakes on a rate change or when the next token is due.
+limits. A tile job held for a token takes no group permit, and one held for
+a permit spends no token (the token is looked at before the permit and taken
+after it). The executor wakes on a rate change or at the instant the next
+token is due (`TokenBucket::due`), and only while a tile job waits for one.
 `AdmissionControl` sends only a change, and counts admitted tile jobs
 (`JobCounts::admitted_tiles`), which the driver reads each tick. The
 reference is the session's high-water mark, as above; untrusted ticks clear
@@ -558,10 +712,17 @@ sample` carries `governor` (`none`, `waiting`, `open`, `limiting` or
   seen twice, a lone virtual adapter, `pci:` with and without the domain),
   `config gpu` through its pure functions, and the migration fold.
 - The governor: `FrameRateGovernor` tick by tick on a fake clock (engaging,
-  halving to the floor, stepping up, reopening, every untrusted case, nothing
-  while open at 30 fps or more); the executor's token bucket (tile jobs wait,
-  GC jobs pass, a new limit wakes it), without sleeps; the preflight check;
+  halving to the floor, stepping up with the raise clock and its cap, dips,
+  reopening, the floor hold and the own rate, every untrusted case, nothing
+  while open at 30 fps or more); the executor's token bucket and admission
+  (tile jobs wait, GC jobs pass, a new limit or a token due wakes it, a job
+  held for a token holds no permit), without sleeps; the preflight check;
   the governor column drawn only with a governor.
+- Upload slots and the send: the slot table's rules (prefetch written ahead,
+  the loan to demand, the hold, the valve at the grant) and
+  `GpuEncoderChannel::send_tile` through the real worker loop with fake
+  processors; the prefetch assembly bound; the hardware suites start a GPU
+  unit as the service does.
 - Flights before the PR: a scene load at EDDK and a cruise, on an iGPU (RADV,
   Mesa 26.2.4) and an RTX 5090, each with `ispc`, `gpu` and `auto`: FUSE
   p50 and p95, XEarthLayer's CPU, X-Plane's frame time, and the share of tiles
@@ -571,10 +732,6 @@ sample` carries `governor` (`none`, `waiting`, `open`, `limiting` or
 
 - A rate cap on a GPU itself: the frame-rate governor limits prefetch, the
   work whose cost the sim feels; demand is never limited.
-- Bounding prefetch tiles parked, each with its 4096 x 4096 image, while they
-  wait for a GPU upload slot under `auto`: measured in the flights (RSS,
-  prefetch tiles per second against `ispc`) before deciding (the owner,
-  2026-12-16).
 - Decoding chunk rows straight into a GPU upload slot: it would drop the
   4096 x 4096 image on the GPU route, but a hand-back needs that image.
 - Running a build's unstarted helpers detached, so a finished tile never waits
