@@ -12,10 +12,11 @@
 //! level 0 the caller writes into an upload slot (#486); with a legacy GPU
 //! backend as one assembled image. On either route of a scheduled encoder
 //! the tile's chunk rows are decoded by an owner and any lent helpers on
-//! blocking threads.
+//! blocking threads. A prefetch tile routed to a GPU first waits its turn
+//! to be assembled (#532).
 
 use crate::dds::compute::{Decision, GpuTicket, Outcome, RoutingRecord, Scheduler, Unit};
-use crate::dds::gpu_channel::{BlockingWork, TileEnd};
+use crate::dds::gpu_channel::{AssemblyTurn, BlockingWork, TileEnd};
 use crate::dds::{AwaitedEncode, CanvasAssembly, CanvasOutcome, ChunkRowOutcome, DdsEncoder};
 use crate::executor::{
     encode_canvas, BlockingExecutor, EncodedTile, ExecutorError, ResourcePermit,
@@ -75,16 +76,12 @@ impl TextureEncoderAsync for DdsEncoder {
         if let Some((scheduler, lane)) = self.scheduled() {
             return match scheduler.decide(lane) {
                 Decision::Cpu(outcome) => {
-                    let built = build_by_chunk_row(self, tile, blocking).await?;
-                    if let Ok(encoded) = &built {
-                        scheduler.record_cpu_compress(encoded.encode);
-                        scheduler.record(RoutingRecord {
-                            unit: Unit::Cpu,
-                            lane,
-                            outcome,
-                        });
-                    }
-                    Ok(built)
+                    let record = RoutingRecord {
+                        unit: Unit::Cpu,
+                        lane,
+                        outcome,
+                    };
+                    build_on_the_cpu(self, scheduler, tile, record, blocking).await
                 }
                 Decision::Gpu(ticket) => {
                     encode_on_its_gpu(self, ticket, tile, cancel, blocking).await
@@ -169,8 +166,26 @@ async fn build_by_chunk_row<X: BlockingExecutor>(
     })
 }
 
+/// A scheduled encoder's tile built on the CPU by chunk row (#475): its
+/// compress time is a sample of `C`, and `record` is made once it is
+/// encoded.
+async fn build_on_the_cpu<X: BlockingExecutor>(
+    encoder: &Arc<DdsEncoder>,
+    scheduler: &Scheduler,
+    tile: TileBuild,
+    record: RoutingRecord,
+    blocking: &X,
+) -> Result<Result<EncodedTile, TextureEncodeError>, ExecutorError> {
+    let built = build_by_chunk_row(encoder, tile, blocking).await?;
+    if let Ok(encoded) = &built {
+        scheduler.record_cpu_compress(encoded.encode);
+        scheduler.record(record);
+    }
+    Ok(built)
+}
+
 /// The error of a build or an assembly the executor's shutdown stopped
-/// between chunk rows.
+/// between chunk rows, or of a tile it found waiting to be assembled.
 fn stopped() -> TextureEncodeError {
     TextureEncodeError::new("build stopped: the executor is shutting down")
 }
@@ -180,16 +195,29 @@ fn skipped() -> TextureEncodeError {
     TextureEncodeError::new("encode skipped: the job was cancelled before it started")
 }
 
-/// A tile routed to a GPU (#475, #486). The image is assembled a chunk row
-/// at a time by an owner and one helper per lent permit ([`with_helpers`]),
-/// as the CPU route builds, so both routes decode on as many threads; the
-/// permits are back once it is assembled, before the tile waits for an
-/// upload slot, and the executor's shutdown stops the assembly between
-/// chunk rows. The image is then handed to `DdsEncoder::encode_on_gpu`:
-/// the check at the send, and the GPU channel's one operation
-/// (`GpuEncoderChannel::send_tile`), which claims an upload slot, writes
-/// level 0 into it on a blocking thread under the task's CPU permit, sends,
-/// and claims again for a prefetch tile that lent its slot to demand.
+/// A tile routed to a GPU (#475, #486).
+///
+/// A prefetch tile first waits its turn to be assembled (#532,
+/// `GpuTicket::wait_to_assemble`): its GPU has `PREFETCH_ASSEMBLY_AHEAD`
+/// places for prefetch tiles assembled and not begun, so a tile that waits
+/// holds its chunks, not a canvas. The place stays with the tile's
+/// reservation: it goes back when the worker has the tile in flight or the
+/// tile ends otherwise, and is kept through a yield. A job cancelled while
+/// its tile waits ends the tile unassembled, the executor's shutdown ends
+/// the wait as it stops a build, and a GPU that fails meanwhile leaves the
+/// tile to the CPU route, the chunk-row build, recorded as a fallback of
+/// that GPU. A demand tile does not wait.
+///
+/// The image is assembled a chunk row at a time by an owner and one helper
+/// per lent permit ([`with_helpers`]), as the CPU route builds, so both
+/// routes decode on as many threads; the permits are back once it is
+/// assembled, before the tile waits for an upload slot, and the executor's
+/// shutdown stops the assembly between chunk rows. The image is then
+/// handed to `DdsEncoder::encode_on_gpu`: the check at the send, and the
+/// GPU channel's one operation (`GpuEncoderChannel::send_tile`), which
+/// claims an upload slot, writes level 0 into it on a blocking thread
+/// under the task's CPU permit, sends, and claims again for a prefetch
+/// tile that lent its slot to demand.
 ///
 /// The channel decides and counts what the tile comes to, the cancel rule
 /// included; this maps that end:
@@ -205,13 +233,33 @@ fn skipped() -> TextureEncodeError {
 /// fails, records nothing: no encode was paid for.
 async fn encode_on_its_gpu<X: BlockingExecutor>(
     encoder: &Arc<DdsEncoder>,
-    ticket: GpuTicket,
+    mut ticket: GpuTicket,
     tile: TileBuild,
     cancel: &CancellationToken,
     blocking: &X,
 ) -> Result<Result<EncodedTile, TextureEncodeError>, ExecutorError> {
     let (gpu, lane) = (ticket.gpu(), ticket.lane());
     let scheduler = Arc::clone(ticket.scheduler());
+    let turn = tokio::select! {
+        biased;
+        _ = tile.stop.cancelled() => return Ok(Err(stopped())),
+        turn = ticket.wait_to_assemble(cancel) => turn,
+    };
+    match turn {
+        Ok(AssemblyTurn::Assemble) => {}
+        Ok(AssemblyTurn::Cancelled) => return Ok(Err(skipped())),
+        Ok(AssemblyTurn::Cpu(_)) => {
+            // The tile's place on the GPU goes back before its build.
+            drop(ticket);
+            let record = RoutingRecord {
+                unit: Unit::Gpu(gpu),
+                lane,
+                outcome: Outcome::CpuFallback,
+            };
+            return build_on_the_cpu(encoder, &scheduler, tile, record, blocking).await;
+        }
+        Err(e) => return Ok(Err(e.into())),
+    }
     let TileBuild {
         source,
         helpers,
@@ -1473,5 +1521,385 @@ mod tests {
         drop(held);
         drop(scheduler);
         let _ = worker.stop(Duration::from_secs(5)).await;
+    }
+
+    // ------------------------------------------------------------------
+    // Prefetch tiles assembled ahead of the worker (#532)
+    // ------------------------------------------------------------------
+
+    use crate::dds::chunk_row::test_sources::Placed;
+    use crate::dds::compute::PREFETCH_ASSEMBLY_AHEAD;
+
+    /// A tile on its way through the port, on a task of its own, and its
+    /// chunk rows.
+    struct Routed {
+        seed: u32,
+        source: Arc<Placed>,
+        cancel: CancellationToken,
+        stop: CancellationToken,
+        task: tokio::task::JoinHandle<Encoded>,
+    }
+
+    impl Gated {
+        /// A tile of `lane` whose chunk rows the test can see.
+        fn routed(&self, lane: GpuLane, seed: u32) -> Routed {
+            let source = Arc::new(Placed::new(seed));
+            let (cancel, stop) = (CancellationToken::new(), CancellationToken::new());
+            let tile = TileBuild {
+                source: source.clone(),
+                helpers: Vec::new(),
+                stop: stop.clone(),
+            };
+            let encoder = on(&self.scheduler, lane);
+            let job = cancel.clone();
+            let task = tokio::spawn(async move {
+                encoder.encode_tile(tile, &job, &TokioExecutor::new()).await
+            });
+            Routed {
+                seed,
+                source,
+                cancel,
+                stop,
+                task,
+            }
+        }
+
+        fn load(&self) -> Arc<crate::dds::compute::GpuUnitLoad> {
+            Arc::clone(&self.scheduler.gpus()[0].load)
+        }
+
+        /// Both upload slots held by demand callers that have not sent,
+        /// and prefetch tiles routed to the GPU until every place is
+        /// taken: each of them is assembled and waits for a slot. Returns
+        /// the demand claims and the tiles.
+        async fn with_every_place_held(&self, first_seed: u32) -> (Vec<SlotClaim>, Vec<Routed>) {
+            let held = vec![self.demand_slot(), self.demand_slot()];
+            let tiles: Vec<Routed> = (0..PREFETCH_ASSEMBLY_AHEAD as u32)
+                .map(|i| self.routed(GpuLane::Prefetch, first_seed + i))
+                .collect();
+            until("every place is held by a tile waiting for a slot", || {
+                self.slots.waiters(GpuLane::Prefetch) == PREFETCH_ASSEMBLY_AHEAD
+            })
+            .await;
+            assert!(tiles.iter().all(|tile| tile.source.assembled()));
+            assert_eq!(self.load().assembled_ahead(), PREFETCH_ASSEMBLY_AHEAD);
+            (held, tiles)
+        }
+
+        /// A prefetch tile routed while every place is held: it has its
+        /// place among the GPU's waiting tiles, the `waiting`th, and waits
+        /// its turn to be assembled.
+        async fn waiting_its_turn(&self, seed: u32, waiting: usize) -> Routed {
+            let tile = self.routed(GpuLane::Prefetch, seed);
+            // Routed and parked in one poll: the decision reserves, and
+            // the wait for a place follows it with no await between.
+            until("the tile is routed to the GPU", || {
+                self.load().waiting(GpuLane::Prefetch) == waiting
+            })
+            .await;
+            assert!(tile.source.untouched(), "not assembled while it waits");
+            tile
+        }
+
+        /// Lets every tile through and expects each encoded on the GPU.
+        async fn finish_on_the_gpu(self, held: Vec<SlotClaim>, tiles: Vec<Routed>) {
+            drop(held);
+            for _ in 0..tiles.len() {
+                let _ = self.open.send(());
+            }
+            for tile in tiles {
+                let seed = tile.seed;
+                let encoded = joined(tile.task).await.unwrap().unwrap();
+                assert!(
+                    encoded.dds == fake_gpu_file(),
+                    "tile {seed}: the GPU's file"
+                );
+            }
+            assert_eq!(self.load().assembled_ahead(), 0, "every place went back");
+            assert_eq!(self.load().waiting(GpuLane::Prefetch), 0);
+            self.stop().await;
+        }
+    }
+
+    /// Six prefetch tiles routed to a GPU whose slots are held: four are
+    /// assembled and wait for a slot, two wait before they are assembled
+    /// and have filled no chunk row. When the worker begins one of the
+    /// four, its place goes to a fifth tile, which is assembled; the tile
+    /// written ahead behind the one in flight keeps its place, so the
+    /// sixth still waits. In the end all six are encoded on the GPU.
+    /// Catches: no bound (six canvases), a place never returned (the
+    /// fifth never assembled), a place returned at the send (the sixth
+    /// assembled while a tile written ahead still holds its canvas).
+    #[tokio::test]
+    async fn at_most_four_prefetch_tiles_are_assembled_ahead_of_a_gpus_worker() {
+        let mut gated = Gated::start().await;
+        let (held, mut tiles) = gated.with_every_place_held(500).await;
+        tiles.push(gated.waiting_its_turn(504, 5).await);
+        tiles.push(gated.waiting_its_turn(505, 6).await);
+        let assembled = |tiles: &[Routed]| tiles.iter().filter(|t| t.source.assembled()).count();
+        let untouched = |tiles: &[Routed]| tiles.iter().filter(|t| t.source.untouched()).count();
+        assert_eq!((assembled(&tiles), untouched(&tiles)), (4, 2));
+
+        drop(held);
+        gated.in_flight().await;
+        until("a fifth tile is assembled and waits for a slot", || {
+            gated.slots.states() == ["prefetch begun", "prefetch sent"]
+                && gated.slots.waiters(GpuLane::Prefetch) == 3
+        })
+        .await;
+        assert_eq!((assembled(&tiles), untouched(&tiles)), (5, 1));
+        assert_eq!(gated.load().assembled_ahead(), PREFETCH_ASSEMBLY_AHEAD);
+
+        let scheduler = Arc::clone(&gated.scheduler);
+        gated.finish_on_the_gpu(Vec::new(), tiles).await;
+        assert_eq!(
+            scheduler.records(Unit::Gpu(0), GpuLane::Prefetch, Outcome::Gpu),
+            6
+        );
+    }
+
+    /// A job cancelled while its tile waits its turn ends the tile there:
+    /// cancelled, counted so, nothing assembled, its place among the
+    /// waiting returned, and no place taken from the tiles that hold one.
+    #[tokio::test]
+    async fn a_tile_cancelled_while_it_waits_its_turn_is_not_assembled() {
+        let gated = Gated::start().await;
+        let (held, tiles) = gated.with_every_place_held(510).await;
+        let waiting = gated.waiting_its_turn(514, 5).await;
+
+        waiting.cancel.cancel();
+        let err = joined(waiting.task).await.unwrap().unwrap_err();
+        assert!(err.message.contains("cancelled"), "{}", err.message);
+        assert!(waiting.source.untouched());
+        assert_eq!(gated.load().waiting(GpuLane::Prefetch), 4);
+        assert_eq!(gated.load().assembled_ahead(), PREFETCH_ASSEMBLY_AHEAD);
+        let sample = gated.scheduler.gpus()[0]
+            .channel(GpuLane::Prefetch)
+            .stats()
+            .take_sample()
+            .expect("the cancelled tile");
+        assert_eq!(
+            (sample.cancelled, sample.fallback, sample.failed),
+            (1, 0, 0)
+        );
+        assert_eq!(gated.records(GpuLane::Prefetch, Outcome::CpuFallback), 0);
+        gated.finish_on_the_gpu(held, tiles).await;
+    }
+
+    /// The executor's shutdown ends a tile's wait for its turn as it stops
+    /// a build: an encode error, nothing assembled, its place returned.
+    #[tokio::test]
+    async fn a_tile_waiting_its_turn_ends_with_the_executors_shutdown() {
+        let gated = Gated::start().await;
+        let (held, tiles) = gated.with_every_place_held(520).await;
+        let waiting = gated.waiting_its_turn(524, 5).await;
+
+        waiting.stop.cancel();
+        let err = joined(waiting.task).await.unwrap().unwrap_err();
+        assert!(err.message.contains("shutting down"), "{}", err.message);
+        assert!(waiting.source.untouched());
+        assert_eq!(gated.load().waiting(GpuLane::Prefetch), 4);
+        gated.finish_on_the_gpu(held, tiles).await;
+    }
+
+    /// A GPU that fails while tiles wait their turn leaves them to the CPU
+    /// route: built by chunk row with no canvas made, ISPC's bytes, each
+    /// recorded once as a fallback of that GPU and counted so, its place
+    /// among the waiting returned. The tiles that held a place go to the
+    /// CPU with their canvas, as any tile whose slot is refused. Catches:
+    /// a waiting tile left waiting, assembled for a GPU that is gone,
+    /// failed, or recorded as a CPU decision.
+    #[tokio::test]
+    async fn a_gpu_failing_while_tiles_wait_their_turn_leaves_them_to_the_cpu() {
+        let gated = Gated::start().await;
+        let (held, mut tiles) = gated.with_every_place_held(530).await;
+        let waiting = [
+            gated.waiting_its_turn(534, 5).await,
+            gated.waiting_its_turn(535, 6).await,
+        ];
+
+        gated.scheduler.gpus()[0]
+            .health()
+            .fail("test: the device was lost");
+        for tile in waiting {
+            let encoded = joined(tile.task).await.unwrap().unwrap();
+            assert_same_bytes(
+                &encoded.dds,
+                &whole_image(&DdsEncoder::new(DdsFormat::BC1), tile.seed),
+            );
+            assert!(
+                !tile.source.in_one_canvas(),
+                "tile {}: built by chunk row, no canvas",
+                tile.seed
+            );
+        }
+        for tile in tiles.drain(..) {
+            let encoded = joined(tile.task).await.unwrap().unwrap();
+            assert_same_bytes(
+                &encoded.dds,
+                &whole_image(&DdsEncoder::new(DdsFormat::BC1), tile.seed),
+            );
+        }
+        assert_eq!(gated.records(GpuLane::Prefetch, Outcome::CpuFallback), 6);
+        assert_eq!(
+            gated
+                .scheduler
+                .records(Unit::Cpu, GpuLane::Prefetch, Outcome::CpuFallback),
+            0
+        );
+        let sample = gated.scheduler.gpus()[0]
+            .channel(GpuLane::Prefetch)
+            .stats()
+            .take_sample()
+            .expect("the tiles handed back");
+        assert_eq!(
+            (sample.fallback, sample.cancelled, sample.failed),
+            (6, 0, 0)
+        );
+        assert_eq!(gated.load().waiting(GpuLane::Prefetch), 0);
+        assert_eq!(gated.load().assembled_ahead(), 0);
+        assert!(gated.seen.lock().unwrap().is_empty(), "the GPU saw no tile");
+        drop(held);
+        gated.stop().await;
+    }
+
+    /// The worker shut down while a tile waits its turn: the tile fails
+    /// with the shutdown, unassembled, as a tile waiting for a slot does.
+    #[tokio::test]
+    async fn a_tile_waiting_its_turn_fails_with_the_shutdown_when_the_worker_stops() {
+        let mut gated = Gated::start().await;
+        let (held, tiles) = gated.with_every_place_held(540).await;
+        let waiting = gated.waiting_its_turn(544, 5).await;
+
+        let _ = gated.worker.stop(Duration::from_secs(5)).await;
+        let err = joined(waiting.task).await.unwrap().unwrap_err();
+        assert!(
+            err.message.contains("GPU worker shut down"),
+            "{}",
+            err.message
+        );
+        assert!(waiting.source.untouched());
+        for tile in tiles {
+            joined(tile.task).await.unwrap().unwrap_err();
+        }
+        assert_eq!(gated.load().waiting(GpuLane::Prefetch), 0);
+        assert_eq!(gated.load().assembled_ahead(), 0);
+        drop(held);
+    }
+
+    /// A tile that gave its slot to demand has its canvas back and keeps
+    /// its place while it waits to claim again: of four more prefetch
+    /// tiles, three are assembled and the fourth waits. Catches: the
+    /// place returned at the send or at the yield (four canvases beside
+    /// the yielded tile's).
+    #[tokio::test]
+    async fn a_yielded_tile_keeps_its_place_while_it_waits_to_claim_again() {
+        let mut gated = Gated::start().await;
+        let (demand, first, ahead) = gated
+            .with_a_yielded_tile_waiting(&CancellationToken::new())
+            .await;
+        assert_eq!(gated.load().assembled_ahead(), 1, "the yielded tile's");
+
+        let more: Vec<Routed> = (0..4)
+            .map(|i| gated.routed(GpuLane::Prefetch, 550 + i))
+            .collect();
+        until(
+            "three more tiles are assembled, the fourth is routed",
+            || {
+                gated.slots.waiters(GpuLane::Prefetch) == 4
+                    && gated.load().waiting(GpuLane::Prefetch) == 5
+            },
+        )
+        .await;
+        assert_eq!(more.iter().filter(|t| t.source.assembled()).count(), 3);
+        assert_eq!(more.iter().filter(|t| t.source.untouched()).count(), 1);
+        assert_eq!(gated.load().assembled_ahead(), PREFETCH_ASSEMBLY_AHEAD);
+
+        drop(demand); // the demand tile never comes
+        joined(first).await.unwrap().unwrap();
+        for _ in 0..5 {
+            let _ = gated.open.send(());
+        }
+        let yielded = joined(ahead).await.unwrap().unwrap();
+        assert!(
+            yielded.dds == fake_gpu_file(),
+            "the yielded tile, on the GPU"
+        );
+        gated.finish_on_the_gpu(Vec::new(), more).await;
+    }
+
+    /// Demand takes no place and waits for none: with four prefetch tiles
+    /// holding every place and a fifth waiting its turn, a demand tile is
+    /// assembled and sent at once, into the slot of the prefetch tile
+    /// written ahead. Catches: demand counted among the tiles assembled
+    /// ahead, or made to wait for a place.
+    #[tokio::test]
+    async fn a_demand_tile_is_assembled_at_once_while_prefetch_holds_every_place() {
+        let mut gated = Gated::start().await;
+        let in_flight = gated.routed(GpuLane::Prefetch, 560);
+        gated.in_flight().await;
+        let mut tiles: Vec<Routed> = (0..PREFETCH_ASSEMBLY_AHEAD as u32)
+            .map(|i| gated.routed(GpuLane::Prefetch, 561 + i))
+            .collect();
+        until(
+            "one tile is written ahead and three wait for a slot",
+            || {
+                gated.slots.states() == ["prefetch begun", "prefetch sent"]
+                    && gated.slots.waiters(GpuLane::Prefetch) == 3
+            },
+        )
+        .await;
+        assert_eq!(gated.load().assembled_ahead(), PREFETCH_ASSEMBLY_AHEAD);
+        tiles.push(gated.waiting_its_turn(565, 5).await);
+
+        let demand = gated.routed(GpuLane::Demand, 566);
+        until("the demand tile is written and sent", || {
+            gated.slots.states() == ["prefetch begun", "demand sent"]
+        })
+        .await;
+        assert!(demand.source.assembled());
+        assert!(tiles[4].source.untouched(), "prefetch still waits its turn");
+        assert_eq!(gated.load().assembled_ahead(), PREFETCH_ASSEMBLY_AHEAD);
+
+        for _ in 0..2 {
+            let _ = gated.open.send(());
+        }
+        let encoded = joined(demand.task).await.unwrap().unwrap();
+        assert!(
+            encoded.dds == fake_gpu_file(),
+            "the demand tile, on the GPU"
+        );
+        tiles.push(in_flight);
+        gated.finish_on_the_gpu(Vec::new(), tiles).await;
+    }
+
+    /// A tile whose encode is dropped gives up what it had: dropped while
+    /// it waits its turn, its place among the waiting; dropped while it
+    /// holds a place, the place, which the next waiting tile takes and is
+    /// assembled. Catches: a place leaked by a dropped future.
+    #[tokio::test]
+    async fn a_dropped_encode_gives_its_turn_or_its_place_back() {
+        let gated = Gated::start().await;
+        let (held, mut tiles) = gated.with_every_place_held(570).await;
+        let left = gated.waiting_its_turn(574, 5).await;
+        let next = gated.waiting_its_turn(575, 6).await;
+
+        left.task.abort();
+        assert!(left.task.await.unwrap_err().is_cancelled());
+        assert_eq!(gated.load().waiting(GpuLane::Prefetch), 5);
+        assert!(next.source.untouched(), "no place was freed");
+
+        let holder = tiles.remove(0);
+        holder.task.abort();
+        assert!(holder.task.await.unwrap_err().is_cancelled());
+        until("the next tile takes the place and is assembled", || {
+            gated.slots.waiters(GpuLane::Prefetch) == PREFETCH_ASSEMBLY_AHEAD
+        })
+        .await;
+        assert!(next.source.assembled());
+        assert!(left.source.untouched());
+        assert_eq!(gated.load().assembled_ahead(), PREFETCH_ASSEMBLY_AHEAD);
+        tiles.push(next);
+        gated.finish_on_the_gpu(held, tiles).await;
     }
 }

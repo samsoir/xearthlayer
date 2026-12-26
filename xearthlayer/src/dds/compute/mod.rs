@@ -34,4 +34,4 @@ pub use route::{
 };
 pub use scheduler::{Decision, GpuTicket, Scheduler};
 pub use snapshot::{ComputeSnapshot, CpuUnitSnapshot, GpuUnitSnapshot, GpuUnitState};
-pub use unit::{CpuUnitLoad, GpuUnit, GpuUnitLoad, Reservation};
+pub use unit::{CpuUnitLoad, GpuUnit, GpuUnitLoad, Reservation, PREFETCH_ASSEMBLY_AHEAD};

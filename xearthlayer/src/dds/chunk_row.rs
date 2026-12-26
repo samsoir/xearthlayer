@@ -734,6 +734,54 @@ pub(crate) mod test_sources {
         }
     }
 
+    /// Fills like `NoiseSource` and keeps where each chunk row was written:
+    /// the rows of a canvas lie one after another in one allocation, while
+    /// a chunk-row build fills every row into a thread's one scratch row.
+    pub(crate) struct Placed {
+        pub(crate) inner: NoiseSource,
+        at: Vec<AtomicU64>,
+    }
+
+    impl Placed {
+        pub(crate) fn new(seed: u32) -> Self {
+            Self {
+                inner: NoiseSource::new(seed),
+                at: (0..CHUNK_ROWS).map(|_| AtomicU64::new(0)).collect(),
+            }
+        }
+
+        /// Where chunk row `chunk_row` was last filled; 0 if it never was.
+        pub(crate) fn row_address(&self, chunk_row: usize) -> u64 {
+            self.at[chunk_row].load(Ordering::SeqCst)
+        }
+
+        /// Whether every chunk row was filled in its place in one canvas.
+        pub(crate) fn in_one_canvas(&self) -> bool {
+            let base = self.row_address(0);
+            base != 0
+                && (0..CHUNK_ROWS as usize)
+                    .all(|row| self.row_address(row) == base + (row * CHUNK_ROW_LEN) as u64)
+        }
+
+        /// Whether the tile was assembled as a canvas: every chunk row
+        /// filled, once, in its place in one canvas.
+        pub(crate) fn assembled(&self) -> bool {
+            self.in_one_canvas() && self.inner.fill_counts().iter().all(|&fills| fills == 1)
+        }
+
+        /// Whether no chunk row was filled at all.
+        pub(crate) fn untouched(&self) -> bool {
+            self.inner.fill_counts().iter().all(|&fills| fills == 0)
+        }
+    }
+
+    impl ChunkRowSource for Placed {
+        fn fill(&self, chunk_row: u32, pixels: &mut [u8]) {
+            self.at[chunk_row as usize].store(pixels.as_ptr() as u64, Ordering::SeqCst);
+            self.inner.fill(chunk_row, pixels);
+        }
+    }
+
     /// The canvas `source`'s chunk rows make, assembled by an owner and
     /// `helpers` threads beside it.
     pub(crate) fn canvas_with_helpers(
@@ -764,7 +812,9 @@ pub(crate) mod test_sources {
 
 #[cfg(test)]
 mod tests {
-    use super::test_sources::{assert_same_bytes, canvas_with_helpers, Hooked, NoiseSource};
+    use super::test_sources::{
+        assert_same_bytes, canvas_with_helpers, Hooked, NoiseSource, Placed,
+    };
     use super::*;
     use crate::dds::{DdsEncoder, IspcCompressor, SoftwareCompressor};
 
@@ -1103,19 +1153,6 @@ mod tests {
         assert_eq!(source.fill_counts(), vec![1; CHUNK_ROWS as usize]);
     }
 
-    /// Fills like `NoiseSource` and keeps where each chunk row was written.
-    struct Placed {
-        inner: NoiseSource,
-        at: Vec<AtomicU64>,
-    }
-
-    impl ChunkRowSource for Placed {
-        fn fill(&self, chunk_row: u32, pixels: &mut [u8]) {
-            self.at[chunk_row as usize].store(pixels.as_ptr() as u64, Ordering::SeqCst);
-            self.inner.fill(chunk_row, pixels);
-        }
-    }
-
     /// Every chunk row is filled where it lies in the canvas that comes
     /// out, by the owner and by a helper alike: nothing is copied into
     /// place, and the canvas is the one allocation the rows were cut from.
@@ -1124,10 +1161,7 @@ mod tests {
     #[test]
     fn each_chunk_row_is_filled_in_its_place_in_the_canvas() {
         for helper_first in [false, true] {
-            let source = Arc::new(Placed {
-                inner: NoiseSource::new(457),
-                at: (0..CHUNK_ROWS).map(|_| AtomicU64::new(0)).collect(),
-            });
+            let source = Arc::new(Placed::new(457));
             let assembly = CanvasAssembly::new(
                 Arc::clone(&source) as Arc<dyn ChunkRowSource>,
                 CancellationToken::new(),
@@ -1138,14 +1172,12 @@ mod tests {
             let CanvasOutcome::Assembled(canvas) = assembly.run().unwrap() else {
                 panic!("the assembly stopped");
             };
-            let base = canvas.image.as_raw().as_ptr() as u64;
-            for (chunk_row, at) in source.at.iter().enumerate() {
-                assert_eq!(
-                    at.load(Ordering::SeqCst),
-                    base + (chunk_row * CHUNK_ROW_LEN) as u64,
-                    "chunk row {chunk_row}, helper first: {helper_first}"
-                );
-            }
+            assert!(source.in_one_canvas(), "helper first: {helper_first}");
+            assert_eq!(
+                source.row_address(0),
+                canvas.image.as_raw().as_ptr() as u64,
+                "the canvas that came out, helper first: {helper_first}"
+            );
             assert_eq!(canvas.image.as_raw().capacity(), CANVAS_LEN);
         }
     }

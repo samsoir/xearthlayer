@@ -14,7 +14,9 @@ use super::route::{
 };
 use super::snapshot::{ComputeSnapshot, CpuUnitSnapshot, GpuUnitSnapshot, GpuUnitState};
 use super::unit::{CpuUnitLoad, GpuUnit, Reservation};
-use crate::dds::gpu_channel::{GpuEncoderChannel, GpuLane};
+use crate::dds::gpu_channel::{AssemblyTurn, GpuEncoderChannel, GpuLane};
+use crate::dds::DdsError;
+use tokio_util::sync::CancellationToken;
 
 /// Records of one unit, by lane and outcome.
 type Counts = [[AtomicU64; 3]; 2];
@@ -313,6 +315,24 @@ impl GpuTicket {
     /// The tile's place, for the request to carry to the worker.
     pub fn take_reservation(&mut self) -> Option<Reservation> {
         self.reservation.take()
+    }
+
+    /// The tile's turn to be assembled (#532), before any of it is
+    /// ([`GpuEncoderChannel::wait_to_assemble`]): a prefetch tile waits for
+    /// one of its GPU's places, which its reservation then keeps.
+    ///
+    /// # Errors
+    ///
+    /// The GPU's worker was shut down while the tile waited.
+    pub async fn wait_to_assemble(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<AssemblyTurn, DdsError> {
+        let channel = self.scheduler.gpus[self.gpu].channel(self.lane);
+        match self.reservation.as_mut() {
+            Some(reservation) => channel.wait_to_assemble(reservation, cancel).await,
+            None => Ok(AssemblyTurn::Assemble),
+        }
     }
 }
 

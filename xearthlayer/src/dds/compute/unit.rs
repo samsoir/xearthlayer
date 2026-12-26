@@ -7,10 +7,38 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
 use super::estimate::RunningEstimate;
 use super::route::LATENCY_STALE_AFTER;
 use crate::dds::gpu_channel::{GpuEncoderChannel, GpuEncoderChannels, GpuLane};
 use crate::dds::gpu_health::SharedGpuHealth;
+
+/// How many prefetch tiles one GPU unit may have assembled ahead of its
+/// worker (#532): being assembled, or holding an assembled canvas (64 MiB)
+/// the worker has not begun, whether it waits for an upload slot, is being
+/// written into one, or is written ahead and sent. The others wait before
+/// they are assembled ([`Reservation::wait_to_assemble`]), holding their
+/// JPEG chunks only. Without the bound every prefetch CPU permit could
+/// hold a canvas at the slot claim: 14 of them, 896 MiB, on the flight
+/// that showed it.
+///
+/// Four, counted back from the worker. The tile the worker has in flight
+/// holds no place (with it, a unit holds at most five prefetch canvases).
+/// Behind it:
+///
+/// - one tile written ahead, which the worker begins the moment the tile
+///   in flight finishes;
+/// - one tile assembled, for the upload slot that finish frees;
+/// - the tiles being assembled: a prefetch tile has no helpers and takes
+///   about 30 ms on one thread, and the GPUs measured take a tile about
+///   every 16 ms (60 a second), so 60 x 0.030 = 1.8 tiles are in assembly
+///   at any time: two.
+///
+/// A faster GPU is fed what four places allow: a tile holds one for its
+/// assembly and its write at least, about 36 ms, so about 110 tiles a
+/// second. Not a setting.
+pub const PREFETCH_ASSEMBLY_AHEAD: usize = 4;
 
 /// When a GPU had tiles in flight: the total of the periods that ended, and
 /// the start of the one under way.
@@ -64,6 +92,10 @@ pub struct GpuUnitLoad {
     /// The tiles' process times summed, by lane: the dashboard splits the
     /// busy time by lane with them.
     tile_nanos: [AtomicU64; 2],
+    /// The unit's [`PREFETCH_ASSEMBLY_AHEAD`] places, first come first
+    /// served. Here, beside the reservations, because a tile keeps its
+    /// place exactly as long as its reservation.
+    assembly: Arc<Semaphore>,
     /// Tests only: how many times the worker has gone idle, counted once
     /// it has cleared its backlog and before it waits.
     #[cfg(test)]
@@ -81,6 +113,7 @@ impl Default for GpuUnitLoad {
             period: RunningEstimate::new(),
             busy: Mutex::default(),
             tile_nanos: Default::default(),
+            assembly: Arc::new(Semaphore::new(PREFETCH_ASSEMBLY_AHEAD)),
             #[cfg(test)]
             idles: AtomicUsize::default(),
         }
@@ -111,7 +144,14 @@ impl GpuUnitLoad {
             load: Arc::clone(self),
             lane,
             sequence,
+            assembly: None,
         }
+    }
+
+    /// Prefetch tiles holding one of the unit's [`PREFETCH_ASSEMBLY_AHEAD`]
+    /// places: assembled, or being assembled, and not begun by the worker.
+    pub fn assembled_ahead(&self) -> usize {
+        PREFETCH_ASSEMBLY_AHEAD.saturating_sub(self.assembly.available_permits())
     }
 
     /// Tiles of `lane` routed to the unit and not yet taken.
@@ -198,6 +238,9 @@ pub struct Reservation {
     load: Arc<GpuUnitLoad>,
     lane: GpuLane,
     sequence: u64,
+    /// A prefetch tile's place among the unit's tiles assembled ahead, once
+    /// it has waited for it ([`wait_to_assemble`](Self::wait_to_assemble)).
+    assembly: Option<OwnedSemaphorePermit>,
 }
 
 impl Reservation {
@@ -210,6 +253,22 @@ impl Reservation {
     /// together: a lower one was decided before it.
     pub fn sequence(&self) -> u64 {
         self.sequence
+    }
+
+    /// A prefetch tile's turn to be assembled (#532): waits for one of its
+    /// unit's [`PREFETCH_ASSEMBLY_AHEAD`] places, and keeps it for as long
+    /// as this reservation lives. So the place is given back when the
+    /// worker has the tile in flight, or when the tile goes elsewhere (its
+    /// job cancelled, the tile handed to the CPU, its future dropped), and
+    /// it is kept by a tile that gave its upload slot to demand, which has
+    /// its canvas back and waits to claim again. A demand tile takes no
+    /// place and never waits. A wait that is dropped holds nothing.
+    pub async fn wait_to_assemble(&mut self) {
+        if self.lane != GpuLane::Prefetch || self.assembly.is_some() {
+            return;
+        }
+        // Never closed, so never refused.
+        self.assembly = Arc::clone(&self.load.assembly).acquire_owned().await.ok();
     }
 }
 
@@ -297,6 +356,42 @@ mod tests {
         assert_eq!(load.waiting(GpuLane::Prefetch), 0);
         drop(second);
         assert_eq!(load.waiting(GpuLane::Demand), 0);
+    }
+
+    /// At most [`PREFETCH_ASSEMBLY_AHEAD`] prefetch tiles of a unit hold a
+    /// place to be assembled; the next waits until one of them is taken by
+    /// the worker or goes elsewhere (its reservation dropped). A demand
+    /// tile takes no place and does not wait, and a wait given up holds
+    /// nothing. Catches: demand counted or made to wait, a place kept
+    /// after its reservation, a second place for one tile.
+    #[test]
+    fn prefetch_tiles_take_turns_to_be_assembled_and_demand_takes_no_place() {
+        use futures::FutureExt;
+
+        let load = Arc::new(GpuUnitLoad::new());
+        let mut held = Vec::new();
+        for _ in 0..PREFETCH_ASSEMBLY_AHEAD {
+            let mut tile = load.reserve(GpuLane::Prefetch);
+            assert!(tile.wait_to_assemble().now_or_never().is_some());
+            assert!(tile.wait_to_assemble().now_or_never().is_some(), "again");
+            held.push(tile);
+        }
+        assert_eq!(load.assembled_ahead(), PREFETCH_ASSEMBLY_AHEAD);
+
+        let mut demand = load.reserve(GpuLane::Demand);
+        assert!(demand.wait_to_assemble().now_or_never().is_some());
+        assert_eq!(load.assembled_ahead(), PREFETCH_ASSEMBLY_AHEAD);
+
+        let mut fifth = load.reserve(GpuLane::Prefetch);
+        assert!(fifth.wait_to_assemble().now_or_never().is_none(), "waits");
+        assert_eq!(load.assembled_ahead(), PREFETCH_ASSEMBLY_AHEAD);
+
+        held.pop();
+        assert_eq!(load.assembled_ahead(), PREFETCH_ASSEMBLY_AHEAD - 1);
+        assert!(fifth.wait_to_assemble().now_or_never().is_some());
+        assert_eq!(load.assembled_ahead(), PREFETCH_ASSEMBLY_AHEAD);
+        drop((held, fifth, demand));
+        assert_eq!(load.assembled_ahead(), 0);
     }
 
     /// A tile waits behind the tiles decided before it, not behind those

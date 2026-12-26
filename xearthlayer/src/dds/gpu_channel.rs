@@ -144,6 +144,18 @@
 //! demand tile waits behind one prefetch tile at most, and through a run
 //! of demand tiles both slots are demand's: each tile is written while the
 //! one before is on the GPU.
+//!
+//! # Prefetch tiles assembled ahead (#532)
+//!
+//! A prefetch tile waits for demand, however long, and a tile assembled
+//! holds a 64 MiB canvas while it does. So a prefetch tile waits its turn
+//! before it is assembled ([`GpuEncoderChannel::wait_to_assemble`]): at
+//! most `PREFETCH_ASSEMBLY_AHEAD` prefetch tiles of a unit are being
+//! assembled or hold a canvas the worker has not begun, and the others
+//! hold their chunks only. The place is kept in the tile's [`Reservation`],
+//! so it goes back when the worker has the tile in flight or the tile
+//! ends otherwise, and a yielded tile, which has its canvas back, keeps
+//! it. Demand takes no place and waits for none.
 
 mod inner {
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -1320,6 +1332,22 @@ mod inner {
         Cancelled,
     }
 
+    /// What a tile's wait for its turn to be assembled came to
+    /// ([`GpuEncoderChannel::wait_to_assemble`], #532).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum AssemblyTurn {
+        /// Assemble the tile, then send it.
+        Assemble,
+        /// The GPU failed, for this reason, before the tile was assembled:
+        /// the tile is the CPU's, to build as a CPU tile is built, no
+        /// canvas made. Counted `fallback`, and recorded as any tile its
+        /// GPU handed back.
+        Cpu(String),
+        /// The job was cancelled before the tile was assembled: nothing is
+        /// assembled or encoded. Counted `cancelled`.
+        Cancelled,
+    }
+
     impl GpuEncoderChannel {
         /// Create a new channel handle wrapping the given sender, with the
         /// health its worker publishes and the token that shuts the worker
@@ -1386,6 +1414,58 @@ mod inner {
                         ))
                     }
                 },
+            }
+        }
+
+        /// A prefetch tile's turn to be assembled (#532), awaited before
+        /// any of the tile is: the wait for one of its unit's
+        /// `PREFETCH_ASSEMBLY_AHEAD` places, which `reservation` then keeps
+        /// (`Reservation::wait_to_assemble`). A tile that waits holds its
+        /// chunks only. A demand tile does not wait: nothing is read or
+        /// counted for it here, and its ends are
+        /// [`send_tile`](Self::send_tile)'s.
+        ///
+        /// A tile that ends while it waits is counted here, as
+        /// [`send_tile`](Self::send_tile) counts a tile waiting for a slot,
+        /// and by the same cancel rule ([`is_the_cpus`](Self::is_the_cpus)):
+        /// a job cancelled meanwhile ends the tile; a GPU that fails
+        /// meanwhile, or had failed already, leaves the tile to the CPU.
+        ///
+        /// # Errors
+        ///
+        /// The worker was shut down while the tile waited: the tile fails,
+        /// as one waiting for a slot does, and is counted `failed`.
+        pub async fn wait_to_assemble(
+            &self,
+            reservation: &mut Reservation,
+            cancel: &CancellationToken,
+        ) -> Result<AssemblyTurn, DdsError> {
+            if self.lane != GpuLane::Prefetch {
+                return Ok(AssemblyTurn::Assemble);
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    self.stats.record_cancelled();
+                    Ok(AssemblyTurn::Cancelled)
+                }
+                _ = self.shutdown.cancelled() => {
+                    self.stats.record_failed();
+                    Err(DdsError::CompressionFailed(SHUT_DOWN.to_string()))
+                }
+                _ = self.health.failed() => {
+                    let reason = self.health.failure().unwrap_or_default().to_string();
+                    tracing::debug!(
+                        reason = %reason,
+                        "GPU encode: the GPU failed before the tile was assembled"
+                    );
+                    Ok(if self.is_the_cpus(cancel) {
+                        AssemblyTurn::Cpu(reason)
+                    } else {
+                        AssemblyTurn::Cancelled
+                    })
+                }
+                _ = reservation.wait_to_assemble() => Ok(AssemblyTurn::Assemble),
             }
         }
 
@@ -1486,9 +1566,11 @@ mod inner {
         /// # Errors
         ///
         /// The outer error is `blocking`'s: the write could not be run, and
-        /// the image is lost with it. The inner one is the tile's: an
-        /// unsupported format, a worker shut down, a reply never sent, or
-        /// the GPU's own failure on the tile. Both are counted `failed`.
+        /// the image is lost with it; counted `failed`. The inner one is
+        /// the tile's. An unsupported format is refused before the tile is
+        /// in the depth or any counter is touched. A worker shut down, a
+        /// reply never sent and the GPU's own failure on the tile are each
+        /// counted `failed`.
         ///
         /// [`moved_at_the_send`]: Self::moved_at_the_send
         pub async fn send_tile<B: BlockingWork>(
@@ -1895,36 +1977,48 @@ mod inner {
 
         /// A job cancelled before the GPU started its tile: counted, and
         /// nothing encoded. One half of the cancel rule
-        /// ([`handed_back`](Self::handed_back) is the other).
+        /// ([`is_the_cpus`](Self::is_the_cpus) is the other).
         fn cancelled(&self) -> ChainOutcome {
             self.stats.record_cancelled();
             ChainOutcome::Cancelled
         }
 
-        /// An image the GPU did not take, answered and counted. The cancel
-        /// rule for such a tile, stated here and nowhere else on the
-        /// scheduled path: it is the CPU's, unless its job is already
-        /// cancelled, when nothing is encoded, since a CPU encode is no more
-        /// paid for than the GPU's was. So it counts as a `fallback` only
-        /// when the answer is `Returned`, and a `Returned` answer is always
-        /// followed by its CPU encode: the caller does not ask again.
+        /// Whether a tile the GPU did not take is the CPU's, counted. The
+        /// cancel rule for such a tile, stated here and nowhere else on the
+        /// scheduled path: it is the CPU's (`true`, a `fallback`), unless
+        /// its job is already cancelled, when nothing is encoded (`false`,
+        /// `cancelled`), since a CPU encode is no more paid for than the
+        /// GPU's was. A `true` is always followed by the tile's CPU encode:
+        /// the caller does not ask again.
         ///
         /// The rule's other cases: a job cancelled before the GPU started
         /// its tile is [`cancelled`](Self::cancelled); a tile the GPU
         /// started is finished and kept whatever its job (#385); a tile
         /// moved to the CPU at the send is encoded whatever its job, for
         /// the cache ([`moved_at_the_send`](Self::moved_at_the_send)).
+        fn is_the_cpus(&self, cancel: &CancellationToken) -> bool {
+            if cancel.is_cancelled() {
+                self.stats.record_cancelled();
+                false
+            } else {
+                self.stats.record_fallback();
+                true
+            }
+        }
+
+        /// An image the GPU did not take, answered and counted by the
+        /// cancel rule ([`is_the_cpus`](Self::is_the_cpus)): `Returned`
+        /// for the CPU, a `fallback`, or `Cancelled`.
         fn handed_back(
             &self,
             image: RgbaImage,
             reason: String,
             cancel: &CancellationToken,
         ) -> ChainOutcome {
-            if cancel.is_cancelled() {
-                self.cancelled()
-            } else {
-                self.stats.record_fallback();
+            if self.is_the_cpus(cancel) {
                 ChainOutcome::Returned { image, reason }
+            } else {
+                ChainOutcome::Cancelled
             }
         }
     }
