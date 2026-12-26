@@ -920,15 +920,16 @@ mod gpu_tests {
         let gpu_device =
             std::env::var("XEL_TEST_GPU_DEVICE").unwrap_or_else(|_| "integrated".to_string());
         let health = SharedGpuHealth::new();
-        let opened = crate::dds::gpu_adapter::SuiteGpu::select(&gpu_device)
-            .and_then(|gpu| gpu.open(&health));
-        let (device, _queue) = match opened {
-            Ok(resources) => resources,
+        // Skipped only when the host has no adapter for the test; an
+        // adapter that cannot be opened fails it.
+        let gpu = match crate::dds::gpu_adapter::SuiteGpu::select(&gpu_device) {
+            Ok(gpu) => gpu,
             Err(e) => {
                 eprintln!("Skipping: no usable GPU ({e})");
                 return;
             }
         };
+        let (device, _queue) = gpu.open(&health).expect("the GPU opens");
         eprintln!("Destroying the device of {}", device.adapter_info().name);
         let (_, events) = crate::dds::gpu_health::tests::capture(|| {
             device.destroy();

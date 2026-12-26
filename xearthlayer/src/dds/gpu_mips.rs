@@ -583,16 +583,18 @@ mod tests {
 
     /// A device on `XEL_TEST_GPU_DEVICE` (`integrated` by default),
     /// selected by a session's rules and opened as the service opens a GPU
-    /// (`tests/support/gpu_adapter.rs`), or `None` when the host has no
-    /// such GPU.
+    /// (`tests/support/gpu_adapter.rs`). `None`, with the reason on
+    /// stderr, only when the host has no such GPU: the test skips. An
+    /// adapter that cannot be opened panics: the test must not pass
+    /// without it.
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
         let selector =
             std::env::var("XEL_TEST_GPU_DEVICE").unwrap_or_else(|_| "integrated".to_string());
         let health = crate::dds::gpu_health::SharedGpuHealth::new();
-        crate::dds::gpu_adapter::SuiteGpu::select(&selector)
-            .and_then(|gpu| gpu.open(&health))
+        let gpu = crate::dds::gpu_adapter::SuiteGpu::select(&selector)
             .map_err(|e| eprintln!("no usable GPU: {e}"))
-            .ok()
+            .ok()?;
+        Some(gpu.open(&health).expect("the GPU opens"))
     }
 
     /// The chain the shader builds from `image` with `filter`: every level

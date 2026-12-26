@@ -9836,11 +9836,16 @@ mod tests {
 
     /// A device and queue on the hardware tests' adapter, opened as the
     /// service opens a GPU, for the tests of the processor itself.
+    ///
+    /// `None` only when the host has no adapter for the tests
+    /// ([`test_gpu`]): the test skips. An adapter that cannot be opened
+    /// panics: a test of the GPU must not pass without it.
     fn gpu_resources_or_skip() -> Option<(wgpu::Device, wgpu::Queue)> {
-        test_gpu()?
-            .open(&SharedGpuHealth::new())
-            .map_err(|e| eprintln!("Skipping: no usable GPU ({e})"))
-            .ok()
+        Some(
+            test_gpu()?
+                .open(&SharedGpuHealth::new())
+                .expect("the GPU opens"),
+        )
     }
 
     /// A slotted processor and the tile the worker writes itself, for a

@@ -50,11 +50,6 @@ impl Scheduler {
         }
     }
 
-    /// The CPU alone: `ispc` and `software`, and `auto` with no GPU.
-    pub fn cpu_only() -> Self {
-        Self::new(RouteMode::Auto, Vec::new())
-    }
-
     pub fn mode(&self) -> RouteMode {
         self.mode
     }
@@ -647,7 +642,8 @@ mod tests {
 
     #[test]
     fn with_no_gpu_every_tile_is_the_cpus() {
-        let scheduler = Arc::new(Scheduler::cpu_only());
+        // As `ComputeUnits::cpu_only` makes it.
+        let scheduler = Arc::new(Scheduler::new(RouteMode::Auto, Vec::new()));
         for lane in GpuLane::ALL {
             assert!(matches!(
                 scheduler.decide(lane),

@@ -35,9 +35,11 @@
 //! publish here, and nothing of channels, requests, upload slots, workers
 //! or adapters. So what joins the two is stated on the unit's side:
 //!
-//! - a GPU unit (its adapter, its channels, its load) and the registry of
-//!   the session's units, with the scheduler made over them and the names
-//!   the dashboard shows: `dds::units` (`GpuUnit`, `ComputeUnits`);
+//! - a GPU unit (its adapter, its channels, its load):
+//!   `dds::gpu_channel` (`GpuUnit`, started by `start_gpu_unit`);
+//! - the registry of the session's units, with the scheduler made over
+//!   them and the names the dashboard shows: `dds::units`
+//!   (`ComputeUnits`);
 //! - the way from a [`GpuTicket`] to its GPU's channel, and the wait of a
 //!   prefetch tile for its turn to be assembled:
 //!   `ComputeUnits::channel` and `ComputeUnits::wait_to_assemble`;

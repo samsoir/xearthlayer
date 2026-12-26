@@ -291,23 +291,36 @@ async fn kept_resources_do_not_change_a_tile() {
     assert!(back_to_back[1] == fresh_second[0], "the second tile, bytes");
 }
 
-/// Encodes `images` on one new GPU unit, all sent at once, full chain
-/// each: the replies in the order of `images`, and how many of the tiles
-/// the worker began while another was in flight (#425).
+/// Sends `images` on `units`' one GPU, all at once, full chain each: the
+/// replies in the order of `images`, and how many of the tiles the worker
+/// began while another was in flight (#425).
 ///
 /// The last tile goes on the demand lane and the others on the prefetch
 /// lane, each from a thread of its own, which writes its level 0, as a
-/// session's callers do. The worker never has two prefetch tiles in flight
-/// and prefetch claims one upload slot at a time, so one prefetch tile and
-/// the demand tile are written together, a slot each, and the other
-/// prefetch tiles wait. While the demand tile is being written the worker
-/// begins no prefetch tile (#486), so it takes the demand tile first and
-/// begins the prefetch tile beside it; if the demand tile is sent first,
-/// the prefetch tile follows within the time of its own write. The overlap
-/// is missed only if the two writes, started together, end further apart
-/// than the GPU takes for a tile.
-async fn sent_at_once(images: &[RgbaImage]) -> Option<(Vec<Vec<u8>>, u64)> {
-    let (units, mut worker) = unit_for(4096, Some(Bc1Kernel::default()))?;
+/// session's callers do. Whether the worker has two tiles in flight then
+/// depends on the order the threads reach the upload slots, which nothing
+/// here decides (`Table::allows`, `next_begin`):
+///
+/// - A prefetch tile claims a slot first and the demand tile claims the
+///   other before that prefetch write ends: the worker begins no prefetch
+///   tile while a demand tile is coming, so it takes the demand tile once
+///   it is sent, finds the prefetch tile queued and begins it beside it.
+///   The tiles overlap.
+/// - The demand tile claims first: prefetch claims no slot while the unit
+///   has a demand tile, being written or in flight, so the prefetch tiles
+///   are written only after it finishes. No overlap.
+/// - A prefetch tile claims first but the demand tile's write ends first:
+///   the worker begins the demand tile, finds the prefetch channel empty
+///   and finishes the demand tile before it looks again; a prefetch tile
+///   arriving meanwhile waits for that. No overlap.
+///
+/// The other prefetch tiles wait for a slot, and the worker never has two
+/// prefetch tiles in flight, so they follow one at a time.
+async fn burst(units: &Arc<ComputeUnits>, images: &[RgbaImage]) -> (Vec<Vec<u8>>, u64) {
+    // The samples so far are another burst's: closed and dropped.
+    for lane in GpuLane::ALL {
+        channel_of(units, lane).stats().take_sample();
+    }
     // Images and files are made before any is sent, so nothing but the
     // writes of level 0 stands between the sends.
     let prepared: Vec<_> = images
@@ -329,7 +342,7 @@ async fn sent_at_once(images: &[RgbaImage]) -> Option<(Vec<Vec<u8>>, u64)> {
             } else {
                 GpuLane::Prefetch
             };
-            let units = Arc::clone(&units);
+            let units = Arc::clone(units);
             tokio::task::spawn_blocking(move || {
                 pollster::block_on(send(channel_of(&units, lane), image, levels, file))
             })
@@ -343,61 +356,90 @@ async fn sent_at_once(images: &[RgbaImage]) -> Option<(Vec<Vec<u8>>, u64)> {
     }
     let samples: Vec<_> = GpuLane::ALL
         .iter()
-        .filter_map(|lane| channel_of(&units, *lane).stats().take_sample())
+        .filter_map(|lane| channel_of(units, *lane).stats().take_sample())
         .collect();
     let overlapped: u64 = samples.iter().map(|s| s.overlapped).sum();
     eprintln!(
         "{} tiles, {overlapped} begun behind another",
         samples.iter().map(|s| s.tiles()).sum::<u64>()
     );
-    worker.stop(std::time::Duration::from_secs(10)).await;
-    Some((together, overlapped))
+    (together, overlapped)
 }
 
-/// Each of `images` encoded alone, full chain, on a fresh worker.
-async fn each_alone(images: &[RgbaImage]) -> Vec<Vec<u8>> {
+/// Each of `images` encoded alone, full chain, on a fresh GPU unit; `None`
+/// when the host has no adapter for the suite (`unit_for`): the test
+/// skips.
+async fn each_alone(images: &[RgbaImage]) -> Option<Vec<Vec<u8>>> {
     let mut alone = Vec::new();
     for image in images {
-        let (mut bytes, overlapped) = sent_at_once(std::slice::from_ref(image))
-            .await
-            .expect("the GPU again");
+        let started = unit_for(4096, Some(Bc1Kernel::default()));
+        // Only the first unit may find no adapter: the host does not lose
+        // its GPU between two.
+        let (units, mut worker) = if alone.is_empty() {
+            started?
+        } else {
+            started.expect("the GPU again")
+        };
+        let (mut bytes, overlapped) = burst(&units, std::slice::from_ref(image)).await;
+        worker.stop(std::time::Duration::from_secs(10)).await;
         assert_eq!(overlapped, 0, "a lone tile has nothing beside it");
         alone.push(bytes.remove(0));
     }
-    alone
+    Some(alone)
 }
 
+/// How many bursts `tiles_in_flight_together_do_not_change_a_tile` sends
+/// at most, looking for one in which the worker had two tiles in flight:
+/// whether a burst overlaps depends on the order its callers' threads
+/// reach the upload slots (`burst`), which the test does not decide.
+const MAX_BURSTS: usize = 20;
+
 /// The acceptance test of #425's byte identity through the worker: four
-/// different 4096 tiles sent at once (`sent_at_once`: the last on the
-/// demand lane, the others on the prefetch lane), so the worker has the
-/// demand tile and a prefetch tile on the GPU together, on its two resource
-/// sets; each matches the same tile encoded alone on a fresh worker, byte
-/// for byte. The worker's stats show the overlap happened.
+/// different 4096 tiles sent at once (`burst`: the last on the demand
+/// lane, the others on the prefetch lane) each match the same tile encoded
+/// alone on a fresh worker, byte for byte, in every burst sent. Bursts are
+/// sent on one unit until one shows, in the worker's stats, a tile begun
+/// while another was in flight, at most `MAX_BURSTS`. A burst with no
+/// overlap is a legal order of the callers (`burst`), not a failure; none
+/// in `MAX_BURSTS` fails the test, since the overlap it is for was then
+/// never tested.
 #[tokio::test]
 #[ignore]
 async fn tiles_in_flight_together_do_not_change_a_tile() {
     let images: Vec<RgbaImage> = (10..14).map(textured).collect();
-    let Some((together, overlapped)) = sent_at_once(&images).await else {
+    let Some(alone) = each_alone(&images).await else {
         return;
     };
+    let (units, mut worker) = unit_for(4096, Some(Bc1Kernel::default())).expect("the GPU again");
+    let mut bursts = 0;
+    let mut overlapped = 0;
+    while overlapped == 0 && bursts < MAX_BURSTS {
+        bursts += 1;
+        let (together, begun_behind) = burst(&units, &images).await;
+        for (i, (together, alone)) in together.iter().zip(&alone).enumerate() {
+            assert!(together == alone, "burst {bursts}, tile {i}, bytes");
+        }
+        overlapped = begun_behind;
+    }
+    worker.stop(std::time::Duration::from_secs(10)).await;
     assert!(
         overlapped >= 1,
-        "at least one tile was begun while another was in flight"
+        "no burst of {MAX_BURSTS} had two tiles in flight: every tile matched \
+         its encode alone, but the overlap this test is for never happened"
     );
-    let alone = each_alone(&images).await;
-    for (i, (together, alone)) in together.iter().zip(&alone).enumerate() {
-        assert!(together == alone, "tile {i}, bytes");
-    }
+    eprintln!("overlap in burst {bursts} of at most {MAX_BURSTS}");
 }
 
 /// Whether the suite's adapter gives a device that can time its kernels
-/// (#476), opened as a unit's is; `None` when the host has no such adapter.
+/// (#476), opened as a unit's is. `None`, with the reason on stderr, only
+/// when the host has no adapter for the suite: the test skips. An adapter
+/// that cannot be opened panics: the test must not pass without it.
 fn kernel_timing_available() -> Option<bool> {
     use xearthlayer::dds::gpu_timestamps::KernelTimer;
-    let (device, queue) = SuiteGpu::select(&gpu_device())
-        .and_then(|gpu| gpu.open(&SharedGpuHealth::new()))
+    let gpu = SuiteGpu::select(&gpu_device())
         .map_err(|e| eprintln!("no usable GPU: {e}"))
         .ok()?;
+    let (device, queue) = gpu.open(&SharedGpuHealth::new()).expect("the GPU opens");
     Some(KernelTimer::available(&device, &queue))
 }
 
