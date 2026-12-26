@@ -43,17 +43,20 @@ pub const RAISE_STEP: f64 = 0.10;
 pub const FLOOR: f64 = 0.10;
 /// At the floor this long with the frame rate still below the threshold,
 /// the limit is not what holds X-Plane back: the frame rate it ran at
-/// there is its own. 30 s because the floor is reached 8 s after the frame
-/// rate falls and a scene's worst passes in a few seconds, so half a
-/// minute below with prefetch at a tenth is the simulator and not a
-/// moment; and longer would keep prefetch at a tenth for that long on
-/// every simulator that never reaches the threshold, whose tiles then
-/// arrive on demand.
+/// there when it was short of frames is its own. 30 s because the floor is
+/// reached 8 s after the frame rate falls and a scene's worst passes in a
+/// few seconds, so half a minute below with prefetch at a tenth is the
+/// simulator and not a moment; and longer would keep prefetch at a tenth
+/// for that long on every simulator that never reaches the threshold,
+/// whose tiles then arrive on demand.
 pub const FLOOR_HOLD: Duration = Duration::from_secs(30);
 /// X-Plane is short of frames below this share of its own rate. A tenth
 /// under it, so that the frame rate's own wander (a frame or two at
 /// 25 fps) is not read as prefetch costing frames, while a fifth lost to
-/// prefetch (25 fps to 20) is.
+/// prefetch (25 fps to 20) is. The own rate is the mean of frame rates
+/// below the threshold, so this share of it is always below the threshold
+/// it was learned under: learning one always lowers the threshold, by a
+/// tenth at least.
 pub const OWN_RATE_MARGIN: f64 = 0.9;
 /// Rates this close are equal: limits are sums of tenths.
 const EPSILON: f64 = 1e-9;
@@ -65,12 +68,14 @@ fn shown(threshold: f64) -> f64 {
     (threshold * 10.0).round() / 10.0
 }
 
-/// The time at the floor, and the frame rate seen there.
+/// The time at the floor, and the frame rate X-Plane ran at there when it
+/// was short of frames.
 #[derive(Debug, Clone, Copy)]
 struct FloorHold {
     /// When the limit reached the floor, or the last hold ended.
     since: Instant,
-    /// The frame rates observed since, summed, and how many.
+    /// The frame rates observed since that were below the threshold,
+    /// summed, and how many.
     frames: u64,
     samples: u32,
 }
@@ -82,11 +87,6 @@ impl FloorHold {
             frames: 0,
             samples: 0,
         }
-    }
-
-    /// The mean frame rate seen, `None` before the first.
-    fn mean(&self) -> Option<f64> {
-        (self.samples > 0).then(|| self.frames as f64 / f64::from(self.samples))
     }
 }
 
@@ -158,13 +158,16 @@ impl Limiting {
 ///
 /// **The threshold** is [`FRAME_RATE_THRESHOLD`], until the limit has
 /// shown that it does not help: at the floor for [`FLOOR_HOLD`] with the
-/// frame rate still below the threshold, the mean frame rate seen there is
-/// X-Plane's own rate, and the threshold is [`OWN_RATE_MARGIN`] of it. So
-/// the limit steps back up, and is cut again only when prefetch takes the
+/// frame rate still below the threshold, the mean of the frame rates seen
+/// there that were below the threshold is X-Plane's own rate, what it
+/// manages when it is short of frames with prefetch at its floor (the
+/// observations at or above the threshold are not short of frames, and
+/// are left out), and the threshold is [`OWN_RATE_MARGIN`] of it. So the
+/// limit steps back up, and is cut again only when prefetch takes the
 /// simulator below what it manages without prefetch. The own rate is kept
 /// across untrusted periods and while open, learned downward by another
-/// floor hold, and forgotten when the frame rate holds
-/// [`FRAME_RATE_THRESHOLD`] or more for [`RAISE_EVERY`].
+/// floor hold (never upward: see `hold_at_floor`), and forgotten when the
+/// frame rate holds [`FRAME_RATE_THRESHOLD`] or more for [`RAISE_EVERY`].
 ///
 /// An untrusted or missing frame rate opens it at once.
 #[derive(Debug, Default)]
@@ -176,8 +179,8 @@ pub struct FrameRateGovernor {
     /// The highest admission rate over a full window while open, tiles a
     /// second, kept for the session.
     high_water: Option<f64>,
-    /// The frame rate X-Plane ran at with prefetch at the floor, once a
-    /// floor hold has shown one that lowers the threshold.
+    /// The frame rate X-Plane ran at when short of frames with prefetch at
+    /// the floor, once a floor hold has shown one.
     own_rate: Option<f64>,
     /// Since when the frame rate has been below the threshold.
     below_since: Option<Instant>,
@@ -381,12 +384,20 @@ impl FrameRateGovernor {
         true
     }
 
-    /// The floor hold: while the limit is the floor, the frame rate seen
-    /// there; and once it has been there [`FLOOR_HOLD`] with the frame rate
-    /// below the threshold, the mean seen is X-Plane's own rate when that
-    /// lowers the threshold (so a floor that helps, where the mean is well
-    /// above the threshold, teaches nothing, and a later hold only learns
-    /// downward). Then the hold starts again.
+    /// The floor hold: while the limit is the floor, the frame rates below
+    /// the threshold seen there; and on the first observation below the
+    /// threshold once it has been there [`FLOOR_HOLD`], their mean is
+    /// X-Plane's own rate. Then the hold starts again.
+    ///
+    /// The hold ends on an observation below the threshold, which is in
+    /// the mean: never a mean over nothing. And every frame rate in the
+    /// mean was below the threshold in use when it was seen, which cannot
+    /// have fallen since (it falls only here, where the hold starts again;
+    /// forgetting the own rate raises it), so the mean is below the
+    /// threshold in use now. A hold therefore always lowers the threshold,
+    /// and with an own rate held the new one is below
+    /// [`OWN_RATE_MARGIN`] of it: the own rate is learned downward only,
+    /// with no check to make it so.
     fn hold_at_floor(&mut self, limiting: &mut Limiting, below: bool, now: Instant, fps: u16) {
         if !limiting.at_floor() {
             limiting.floor_hold = None;
@@ -396,16 +407,17 @@ impl FrameRateGovernor {
             limiting.floor_hold = Some(FloorHold::starting(now));
             return;
         };
-        hold.frames += u64::from(fps);
-        hold.samples += 1;
-        if !below || now.saturating_duration_since(hold.since) < FLOOR_HOLD {
+        if !below {
             return;
         }
-        let seen = hold.mean();
-        limiting.floor_hold = Some(FloorHold::starting(now));
-        let Some(own_rate) = seen.filter(|rate| rate * OWN_RATE_MARGIN < self.threshold()) else {
+        hold.frames += u64::from(fps);
+        hold.samples += 1;
+        if now.saturating_duration_since(hold.since) < FLOOR_HOLD {
             return;
-        };
+        }
+        let own_rate = hold.frames as f64 / f64::from(hold.samples);
+        debug_assert!(own_rate < self.threshold(), "a mean of rates below it");
+        limiting.floor_hold = Some(FloorHold::starting(now));
         self.own_rate = Some(own_rate);
         tracing::info!(
             frame_rate = fps,
@@ -752,9 +764,8 @@ mod tests {
     /// earn half the time: the limit leaves the floor after 20 s, before a
     /// floor hold completes, rises every 20 s and opens 180 s after the
     /// floor was reached, with no own rate learned on the way. Catches: a
-    /// raise clock that earns nothing here, so that the floor hold learns
-    /// the mean, 30 fps, judges against 27 and leaves 25 fps below it and
-    /// the limit red at the floor for good.
+    /// raise clock that earns nothing from alternation, which leaves the
+    /// limit at the floor until a floor hold releases it.
     #[test]
     fn alternating_at_the_floor_raises_and_opens() {
         let mut run = Run::floored();
@@ -962,11 +973,10 @@ mod tests {
         assert_eq!(run.ticks(1, 20, 4), Limit::TilesPerSecond(16.0));
     }
 
-    /// A floor hold never raises the own rate: at the floor for 30 s at
-    /// 24 fps, below the 25 fps learned before and still at or above nine
-    /// tenths of it, is not a floor hold at all (24 fps raises), and one at
-    /// 22 fps learns 22. Catches: an own rate taken from the last hold
-    /// whatever it was.
+    /// With 25 fps learned, 24 fps is within a tenth of it and not short
+    /// of frames: the limit rises and no floor hold runs. 22 fps is: cut
+    /// to the floor, and 30 s there teach 22 fps, judged against 19.8.
+    /// Catches: a frame rate within the margin read as short of frames.
     #[test]
     fn the_own_rate_is_only_learned_downward() {
         let mut run = Run::released_at_25();
@@ -1033,54 +1043,118 @@ mod tests {
         assert_eq!(run.ticks(1, 20, 40), Limit::TilesPerSecond(40.0));
     }
 
-    /// A floor that helps is kept: at the floor X-Plane is back at 30 fps
-    /// or more between dips, so the mean there, 47 fps, is no own rate
-    /// below 30 fps, and none is recorded however long it lasts; the limit
-    /// rises as ever, and 25 fps later cuts as ever. Catches: an own rate
-    /// recorded (and logged) from a floor hold that lowers no threshold.
+    /// At a floor that helps, X-Plane at 60 fps between dips of 2.5 s to
+    /// 29 fps that keep the limit there, the hold completes on a dip and
+    /// learns from the dips alone: 29 fps, judged against 26.1, so the dips
+    /// stop being cuts. And 10 s at 30 fps or more forget it: 25 fps then
+    /// cuts as ever. Catches: an own rate from the mean of everything seen
+    /// at the floor (47 fps here, which lowers no threshold and keeps the
+    /// dips cutting), and one kept once X-Plane holds 30 fps.
     #[test]
-    fn a_floor_that_helps_teaches_no_own_rate() {
+    fn a_floor_that_helps_learns_from_its_dips_and_30_fps_forgets_it() {
         let mut run = Run::floored();
-        // Dips of 2 s keep it at the floor for 36 s, above 30 fps between.
-        for _ in 0..6 {
+        // Dips of 2 s keep it at the floor: five rounds are the 30 s.
+        for round in 1..=6 {
             assert_eq!(run.ticks(7, 60, 4), Limit::TilesPerSecond(8.0));
             assert_eq!(run.ticks(5, 29, 4), Limit::TilesPerSecond(8.0));
+            let learned = (round >= 5).then_some(29.0);
+            assert_eq!(run.governor.own_rate, learned, "round {round}");
         }
-        assert!(run.governor.own_rate.is_none());
-        assert_eq!(run.governor.threshold(), 30.0);
-        assert_eq!(run.ticks(19, 60, 4), Limit::TilesPerSecond(8.0));
+        assert!((run.governor.threshold() - 26.1).abs() < 1e-9);
+        // The sixth round's 6 s were all at or above 26.1 fps: 4 s more.
+        assert_eq!(run.ticks(7, 60, 4), Limit::TilesPerSecond(8.0));
         assert_eq!(run.ticks(1, 60, 4), Limit::TilesPerSecond(16.0));
+        // 10 s at 60 fps, on the 21st observation there.
+        assert_eq!(run.ticks(12, 60, 4), Limit::TilesPerSecond(16.0));
+        assert_eq!(run.governor.own_rate, Some(29.0), "9.5 s");
+        assert_eq!(run.ticks(1, 60, 4), Limit::TilesPerSecond(16.0));
+        assert_eq!(run.governor.own_rate, None, "10 s at 30 fps or more");
+        assert_eq!(run.governor.threshold(), 30.0);
         assert_eq!(run.ticks(4, 25, 4), Limit::TilesPerSecond(16.0));
         assert_eq!(run.ticks(1, 25, 4), Limit::TilesPerSecond(8.0));
     }
 
-    /// A floor hold never raises the own rate. With 25 fps learned
+    /// A later floor hold only lowers the own rate. With 25 fps learned
     /// (judged against 22.5), 30 s at the floor in rounds of 3.5 s at
     /// 60 fps and 2.5 s at 20 fps (dips long enough to cut, so the limit
     /// stays at the floor; runs too short to raise it or to forget the own
-    /// rate) end below 22.5 fps with a mean of 43 fps: not learned, 25 fps
-    /// is still its own rate, and 25 fps then raises the limit. Catches:
-    /// an own rate taken from any floor hold, which here would put the
-    /// threshold back at 30 fps and 25 fps below it again.
+    /// rate) teach what X-Plane ran at when it was short of frames there,
+    /// 20 fps, judged against 18: not the 43 fps it averaged, which would
+    /// put the threshold back at 30 fps. Then 20 fps raises the limit.
     #[test]
-    fn a_floor_hold_never_raises_the_own_rate() {
+    fn a_later_floor_hold_only_lowers_the_own_rate() {
         let mut run = Run::released_at_25();
-        for _ in 0..5 {
+        for round in 1..=5 {
             assert_eq!(run.ticks(7, 60, 4), Limit::TilesPerSecond(8.0));
             assert_eq!(run.ticks(5, 20, 4), Limit::TilesPerSecond(8.0));
+            let own_rate = if round < 5 { 25.0 } else { 20.0 };
+            assert_eq!(run.governor.own_rate, Some(own_rate), "round {round}");
         }
+        assert_eq!(run.governor.threshold(), 18.0);
+        assert_eq!(run.ticks(19, 20, 4), Limit::TilesPerSecond(8.0));
+        assert_eq!(run.ticks(1, 20, 4), Limit::TilesPerSecond(16.0));
+    }
+
+    /// At the floor, X-Plane swinging between 25 and 35 fps every 2.5 s:
+    /// every dip is a cut, so the raise clock never reaches 10 s, and the
+    /// first observation below 30 fps once 30 s have passed completes the
+    /// hold: its own rate is what it ran at when short of frames, 25 fps,
+    /// not the 30 fps it averaged. Judged against 22.5 the dips stop being
+    /// cuts, and it rises and opens 118 s after the floor was reached.
+    /// Catches: an own rate from the mean of everything seen at the floor,
+    /// 30 fps, judged against 27 with every dip still below it: red at the
+    /// floor for good.
+    #[test]
+    fn long_swings_at_the_floor_are_released() {
+        let mut run = Run::floored();
+        let swing = |run: &mut Run, rounds: u32| {
+            let mut limit = Limit::Open;
+            for _ in 0..rounds {
+                run.ticks(5, 25, 4);
+                limit = run.ticks(5, 35, 4);
+            }
+            limit
+        };
+        assert_eq!(swing(&mut run, 6), Limit::TilesPerSecond(8.0), "30 s");
+        assert_eq!(run.governor.own_rate, None);
+        assert_eq!(swing(&mut run, 1), Limit::TilesPerSecond(8.0));
         assert_eq!(run.governor.own_rate, Some(25.0));
         assert_eq!(run.governor.threshold(), 22.5);
-        assert_eq!(run.ticks(19, 25, 4), Limit::TilesPerSecond(8.0));
-        assert_eq!(run.ticks(1, 25, 4), Limit::TilesPerSecond(16.0));
+        assert_eq!(swing(&mut run, 16), Limit::TilesPerSecond(72.0), "115 s");
+        assert_eq!(run.status().light, GovernorLight::Yellow);
+        assert_eq!(swing(&mut run, 1), Limit::Open, "118 s, in this round");
+        assert_eq!(run.governor.own_rate, Some(25.0), "kept while open");
+    }
+
+    /// Dips of one observation teach nothing: with 25 fps learned, X-Plane
+    /// alternating 22 and 25 fps about the 22.5 it is judged against is
+    /// never 2 s below, earns half the time, and leaves the floor after
+    /// 20 s, before a floor hold completes; it opens after 180 s with
+    /// 25 fps still its own rate. Catches: an own rate lowered by noise.
+    #[test]
+    fn single_observation_dips_teach_nothing() {
+        let mut run = Run::released_at_25();
+        let alternate = |run: &mut Run, rounds: u32| {
+            let mut limit = Limit::Open;
+            for _ in 0..rounds {
+                run.ticks(1, 22, 4);
+                limit = run.ticks(1, 25, 4);
+            }
+            limit
+        };
+        assert_eq!(alternate(&mut run, 19), Limit::TilesPerSecond(8.0), "19 s");
+        assert_eq!(alternate(&mut run, 1), Limit::TilesPerSecond(16.0), "20 s");
+        assert_eq!(alternate(&mut run, 159), Limit::TilesPerSecond(72.0));
+        assert_eq!(alternate(&mut run, 1), Limit::Open, "180 s");
+        assert_eq!(run.governor.own_rate, Some(25.0));
     }
 
     /// X-Plane hovering at 29 and 30 fps with dips of 2 s and more is cut
     /// to the floor, and 30 s there with the frame rate below 30 again
-    /// teach its own rate, the mean it ran at there, 29.5 fps: judged
-    /// against 26.55 fps it steps up and opens. Catches: a floor hold that
-    /// starts again at every sample at 30 fps, which keeps such a sim at
-    /// the floor for the flight.
+    /// teach its own rate, what it ran at there when below 30 fps, 29 fps:
+    /// judged against 26.1 fps it steps up and opens. Catches: a floor
+    /// hold that starts again at every sample at 30 fps, which keeps such
+    /// a sim at the floor for the flight.
     #[test]
     fn a_sim_hovering_with_longer_dips_is_released_too() {
         let mut run = Run::engaged();
@@ -1092,7 +1166,8 @@ mod tests {
             assert_eq!(run.ticks(5, 30, 4), Limit::TilesPerSecond(8.0));
         }
         assert_eq!(run.ticks(5, 29, 4), Limit::TilesPerSecond(8.0));
-        assert!((run.governor.threshold() - 26.55).abs() < 1e-9);
+        assert_eq!(run.governor.own_rate, Some(29.0));
+        assert!((run.governor.threshold() - 26.1).abs() < 1e-9);
         let mut limit = Limit::TilesPerSecond(8.0);
         for _ in 0..20 {
             run.ticks(5, 30, 4);
