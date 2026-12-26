@@ -109,7 +109,7 @@ fn get_in(path: &std::path::Path, key: &str, apple: bool) -> Result<String, CliE
             ConfigKeyError::NotOnThisPlatform(config_key.name().to_string()).to_string(),
         ));
     }
-    let config = super::common::load_config_from(path)?;
+    let config = super::common::load_config_from_on(path, apple)?;
     Ok(config_key.get(&config))
 }
 
@@ -132,11 +132,11 @@ fn set_in(path: &std::path::Path, key: &str, value: &str) -> Result<(), CliError
 /// apply there is refused (`ConfigKey::set_on`).
 fn set_in_on(path: &std::path::Path, key: &str, value: &str, apple: bool) -> Result<(), CliError> {
     let config_key = parse_key(key)?;
-    let mut config = super::common::load_config_from(path)?;
+    let mut config = super::common::load_config_from_on(path, apple)?;
     config_key
         .set_on(&mut config, value, apple)
         .map_err(|e| CliError::Config(e.to_string()))?;
-    config.save_to(path)?;
+    config.save_to_on(path, apple)?;
     Ok(())
 }
 
