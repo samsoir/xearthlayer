@@ -5,9 +5,10 @@
 //!   that compresses one level at a time through [`compress_level_into`],
 //!   each straight into its place in one buffer of the file's exact size; the
 //!   encoder manages mipmap iteration via [`MipmapStream`].
-//! - the compute scheduler and the encoder's lane, optional (#475): with
-//!   them the executor's encode port routes each tile to the CPU or to a
-//!   GPU unit, whose worker owns the full mipmap pipeline; the encoder gives
+//! - the session's compute units, with their scheduler, and the encoder's
+//!   lane, optional (#475): with them the executor's encode port routes
+//!   each tile to the CPU or to a GPU unit, whose worker owns the full
+//!   mipmap pipeline; the encoder gives
 //!   the tile its level count and its file, and checks the file that comes
 //!   back ([`DdsEncoder::encode_on_gpu`]). The CPU compressor encodes what a
 //!   GPU does not take (a failed GPU, a tile that waited past its deadline,
@@ -21,12 +22,14 @@
 
 use crate::dds::chunk_row::{ChunkRowBuild, ChunkRowSource, TILE_PIXELS};
 use crate::dds::compressor::{compress_level_into, default_compressor, ImageCompressor};
-use crate::dds::compute::{GpuTicket, Scheduler};
-use crate::dds::gpu_channel::{BlockingWork, GpuLane, TileEnd, TileForGpu};
+use crate::dds::compute::GpuTicket;
+use crate::dds::gpu_channel::{BlockingWork, GpuEncoderChannel, TileEnd, TileForGpu};
 use crate::dds::gpu_stats::DepthGuard;
+use crate::dds::lane::GpuLane;
 use crate::dds::layout;
 use crate::dds::mipmap::MipmapStream;
 use crate::dds::types::{DdsError, DdsFormat, DdsHeader};
+use crate::dds::units::ComputeUnits;
 use image::RgbaImage;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -53,9 +56,10 @@ pub struct DdsEncoder {
     /// The CPU compressor: always set, and what encodes a tile a GPU does
     /// not take.
     cpu: Arc<dyn ImageCompressor>,
-    /// The compute scheduler and this encoder's lane (#475): when set, the
-    /// encode port routes each tile to the CPU or a GPU.
-    scheduled: Option<(Arc<Scheduler>, GpuLane)>,
+    /// The session's compute units, with their scheduler, and this
+    /// encoder's lane (#475): when set, the encode port routes each tile to
+    /// the CPU or a GPU.
+    scheduled: Option<(Arc<ComputeUnits>, GpuLane)>,
 }
 
 impl DdsEncoder {
@@ -167,39 +171,39 @@ impl DdsEncoder {
         ))
     }
 
-    /// The same encoder, routing each tile of `lane` through `scheduler`
-    /// (#475). Its CPU compressor is the CPU unit's, and encodes anything a
-    /// GPU hands back.
-    pub fn with_scheduler(mut self, scheduler: Arc<Scheduler>, lane: GpuLane) -> Self {
-        self.scheduled = Some((scheduler, lane));
+    /// The same encoder, routing each tile of `lane` through the scheduler
+    /// of `units` (#475), to the CPU or to one of their GPUs. Its CPU
+    /// compressor is the CPU unit's, and encodes anything a GPU hands back.
+    pub fn with_scheduler(mut self, units: Arc<ComputeUnits>, lane: GpuLane) -> Self {
+        self.scheduled = Some((units, lane));
         self
     }
 
-    /// The scheduler and lane, when the encoder routes its tiles.
-    pub fn scheduled(&self) -> Option<(&Arc<Scheduler>, GpuLane)> {
-        self.scheduled
-            .as_ref()
-            .map(|(scheduler, lane)| (scheduler, *lane))
+    /// The compute units, whose scheduler routes, and the lane, when the
+    /// encoder routes its tiles.
+    pub fn scheduled(&self) -> Option<(&Arc<ComputeUnits>, GpuLane)> {
+        self.scheduled.as_ref().map(|(units, lane)| (units, *lane))
     }
 
-    /// Encodes `image` on the GPU `ticket` names (#475, #486): the check at
-    /// the send, then the one operation of that GPU's channel
+    /// Encodes `image` on the GPU `ticket` names, through `channel`, that
+    /// GPU's channel of the tile's lane (`ComputeUnits::channel`) (#475,
+    /// #486): the check at the send, then the channel's one operation
     /// ([`GpuEncoderChannel::send_tile`]), which claims the upload slot,
     /// writes level 0 through `blocking`, sends, and decides and counts what
     /// the tile comes to. The encoder gives the tile its level count and
     /// its file, and checks the file the GPU returns. A [`TileEnd::Cpu`] is
     /// for [`encode`](Self::encode), with nothing more to check. `in_depth`
     /// is the tile's place in the lane's queue depth when it waited its
-    /// turn to be assembled (`GpuTicket::wait_to_assemble`): it goes with
-    /// the tile, to its end.
+    /// turn to be assembled (`ComputeUnits::wait_to_assemble`): it goes
+    /// with the tile, to its end.
     ///
     /// # Errors
     ///
     /// The outer error is `blocking`'s; the inner one the tile's.
     ///
-    /// [`GpuEncoderChannel::send_tile`]: crate::dds::gpu_channel::GpuEncoderChannel::send_tile
     pub async fn encode_on_gpu<B: BlockingWork>(
         &self,
+        channel: &GpuEncoderChannel,
         mut ticket: GpuTicket,
         in_depth: Option<DepthGuard>,
         image: RgbaImage,
@@ -214,7 +218,7 @@ impl DdsEncoder {
         if !ticket.still_sooner() {
             // The ticket drops here, and the tile's place with it, before
             // the CPU encode.
-            return Ok(Ok(ticket.channel().moved_at_the_send(image)));
+            return Ok(Ok(channel.moved_at_the_send(image)));
         }
         let tile = TileForGpu {
             image,
@@ -224,7 +228,6 @@ impl DdsEncoder {
             reservation: ticket.take_reservation(),
             in_depth,
         };
-        let channel = ticket.channel();
         let end = channel.send_tile(tile, cancel, blocking).await?;
         Ok(end.and_then(|end| match end {
             TileEnd::Encoded(file) => self

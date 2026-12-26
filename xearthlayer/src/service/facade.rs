@@ -63,9 +63,9 @@ pub struct XEarthLayerService {
     /// Handle to the Tokio runtime
     runtime_handle: Handle,
 
-    /// The compute scheduler both lanes route through (#475), for the
-    /// dashboard's Processors pane.
-    scheduler: Arc<crate::dds::compute::Scheduler>,
+    /// The session's compute units and the scheduler both lanes route
+    /// through (#475), for the dashboard's Processors pane.
+    units: Arc<crate::dds::units::ComputeUnits>,
 
     /// Texture encoder for DDS generation
     dds_encoder: Arc<DdsEncoder>,
@@ -182,7 +182,7 @@ impl XEarthLayerService {
         let prefetch_encoder = encoder_components.prefetch_encoder;
         let encoder_backend = encoder_components.backend;
         let gpu_workers = encoder_components.gpu_workers;
-        let scheduler = Arc::clone(&encoder_components.scheduler);
+        let units = Arc::clone(&encoder_components.units);
 
         // 6. Create XEarthLayer runtime with cache bridges
         // Clone metrics_client before passing to RuntimeBuilder (we need it for GC daemon)
@@ -295,7 +295,7 @@ impl XEarthLayerService {
             max_zoom,
             _owned_runtime: None, // Caller owns the runtime
             runtime_handle,
-            scheduler,
+            units,
             dds_encoder,
             metrics_system: Some(metrics_system),
             xearthlayer_runtime: Some(xel_runtime),
@@ -559,7 +559,7 @@ impl XEarthLayerService {
             .as_ref()
             .map(XEarthLayerRuntime::cpu_pools);
         with_cpu_pools(
-            self.scheduler.snapshot(std::time::Instant::now()),
+            self.units.snapshot(std::time::Instant::now()),
             pools.as_ref(),
             self.threads,
         )
@@ -602,10 +602,12 @@ mod tests {
             demand.try_acquire(ResourceType::CPU).unwrap(),
             prefetch.try_acquire(ResourceType::CPU).unwrap(),
         ];
-        let scheduler = crate::dds::compute::Scheduler::cpu_only();
-        scheduler.record_cpu_compress(std::time::Duration::from_millis(30));
+        let units = crate::dds::units::ComputeUnits::cpu_only();
+        units
+            .scheduler()
+            .record_cpu_compress(std::time::Duration::from_millis(30));
         let snapshot = with_cpu_pools(
-            scheduler.snapshot(std::time::Instant::now()),
+            units.snapshot(std::time::Instant::now()),
             Some(&[demand, prefetch]),
             32,
         );
@@ -616,7 +618,7 @@ mod tests {
             snapshot.cpu.compress,
             Some(std::time::Duration::from_millis(30))
         );
-        let alone = with_cpu_pools(scheduler.snapshot(std::time::Instant::now()), None, 8);
+        let alone = with_cpu_pools(units.snapshot(std::time::Instant::now()), None, 8);
         assert_eq!((alone.cpu.in_use, alone.cpu.capacity), ([0, 0], 0));
     }
 

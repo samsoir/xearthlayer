@@ -44,12 +44,13 @@ mod gpu_stress {
     use image::RgbaImage;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
-    use xearthlayer::dds::compute::{Decision, Outcome, Scheduler};
+    use xearthlayer::dds::compute::{Decision, Outcome};
     use xearthlayer::dds::gpu_channel::{
         GpuLane, TileEnd, TileForGpu, MISSES_BEFORE_FAILED, TILE_DEADLINE,
     };
     use xearthlayer::dds::gpu_health::SharedGpuHealth;
     use xearthlayer::dds::gpu_stats::GpuSample;
+    use xearthlayer::dds::units::ComputeUnits;
     use xearthlayer::dds::{layout, Bc1Kernel, DdsEncoder, DdsError, DdsFormat, IspcCompressor};
     use xearthlayer::metrics::LatencySummary;
 
@@ -118,10 +119,10 @@ mod gpu_stress {
     }
 
     /// One tile of `levels` levels sent on `lane`'s channel of the one unit
-    /// of `scheduler`, from the calling thread, which writes its level 0:
+    /// of `units`, from the calling thread, which writes its level 0:
     /// the channel's one operation, blocking until the tile ends.
     fn send_on(
-        scheduler: &Scheduler,
+        units: &ComputeUnits,
         lane: GpuLane,
         image: RgbaImage,
         levels: usize,
@@ -135,7 +136,7 @@ mod gpu_stress {
             in_depth: None,
         };
         let cancel = tokio_util::sync::CancellationToken::new();
-        let sent = pollster::block_on(scheduler.gpus()[0].channel(lane).send_tile(
+        let sent = pollster::block_on(units.gpus()[0].channel(lane).send_tile(
             tile,
             &cancel,
             &OnThisThread,
@@ -222,14 +223,14 @@ mod gpu_stress {
             let (device, queue) = gpu.open(&health)?;
             start_unit(&gpu, device, queue, health.clone(), image_size, None)
         });
-        let (scheduler, mut worker) = match started {
+        let (units, mut worker) = match started {
             Ok(started) => started,
             Err(e) => {
                 eprintln!("Skipping stress test: {e}");
                 return;
             }
         };
-        let unit = &scheduler.gpus()[0];
+        let unit = &units.gpus()[0];
 
         // Each burst goes on the prefetch lane, whose tiles wait for an
         // upload slot however long, so every one is the GPU's. The worker
@@ -253,11 +254,11 @@ mod gpu_stress {
 
         // One tile sent from a blocking thread, which writes its level 0.
         let lone = |what: &'static str| {
-            let scheduler = Arc::clone(&scheduler);
+            let units = Arc::clone(&units);
             let img = (*source).clone();
             async move {
                 let end = tokio::task::spawn_blocking(move || {
-                    send_on(&scheduler, GpuLane::Prefetch, img, levels)
+                    send_on(&units, GpuLane::Prefetch, img, levels)
                 })
                 .await
                 .unwrap();
@@ -316,10 +317,10 @@ mod gpu_stress {
                 } else {
                     GpuLane::Prefetch
                 };
-                let scheduler = Arc::clone(&scheduler);
+                let units = Arc::clone(&units);
                 handles.push(tokio::task::spawn_blocking(move || {
                     let t = Instant::now();
-                    let result = send_on(&scheduler, lane, img, levels);
+                    let result = send_on(&units, lane, img, levels);
                     (result, t.elapsed())
                 }));
             }
@@ -556,7 +557,7 @@ mod gpu_stress {
         let started = SuiteGpu::select(&gpu_device()).and_then(|gpu| {
             let (device, queue) = gpu.open(&health)?;
             let killer = device.clone();
-            let (scheduler, worker) = start_unit(
+            let (units, worker) = start_unit(
                 &gpu,
                 device,
                 queue,
@@ -564,20 +565,20 @@ mod gpu_stress {
                 image_size,
                 Some(Bc1Kernel::default()),
             )?;
-            Ok((killer, scheduler, worker))
+            Ok((killer, units, worker))
         });
-        let (killer, scheduler, mut worker) = match started {
+        let (killer, units, mut worker) = match started {
             Ok(started) => started,
             Err(e) => {
                 eprintln!("Skipping: no usable GPU ({e})");
                 return;
             }
         };
-        let channel = scheduler.gpus()[0].channel(GpuLane::Demand);
+        let channel = units.gpus()[0].channel(GpuLane::Demand);
         let encoder = Arc::new(
             DdsEncoder::new(DdsFormat::BC1)
                 .with_compressor(Arc::new(IspcCompressor))
-                .with_scheduler(Arc::clone(&scheduler), GpuLane::Demand)
+                .with_scheduler(Arc::clone(&units), GpuLane::Demand)
                 .with_mipmap_count(levels),
         );
         // One tile through the encoder, from a blocking thread, which
@@ -596,7 +597,7 @@ mod gpu_stress {
             .unwrap();
         eprintln!(
             "Device loss: adapter={}, burst={burst_size}, {image_size}x{image_size}, {levels} levels",
-            scheduler.gpus()[0].adapter
+            units.gpus()[0].adapter
         );
 
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
@@ -709,7 +710,7 @@ mod gpu_stress {
         );
         assert!(
             matches!(
-                scheduler.decide(GpuLane::Demand),
+                units.scheduler().decide(GpuLane::Demand),
                 Decision::Cpu(Outcome::CpuFallback)
             ),
             "every later tile is the CPU's, after the GPU's failure"

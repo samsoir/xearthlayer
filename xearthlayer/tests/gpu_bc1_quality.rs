@@ -113,12 +113,12 @@ fn quality_of(kernel: Bc1Kernel) {
     let adapter = SuiteGpu::select(&selector).expect("the GPU");
     let health = SharedGpuHealth::new();
     let (device, queue) = adapter.open(&health).expect("the GPU opens");
-    let (scheduler, mut worker) =
+    let (units, mut worker) =
         start_unit(&adapter, device, queue, health, TILE_PIXELS, Some(kernel))
             .expect("the GPU unit");
     let gpu = DdsEncoder::new(DdsFormat::BC1)
         .with_compressor(Arc::new(IspcCompressor))
-        .with_scheduler(Arc::clone(&scheduler), GpuLane::Demand)
+        .with_scheduler(Arc::clone(&units), GpuLane::Demand)
         .with_mipmap_count(LEVELS);
     let ispc = DdsEncoder::new(DdsFormat::BC1)
         .with_compressor(Arc::new(IspcCompressor))
@@ -160,7 +160,7 @@ fn quality_of(kernel: Bc1Kernel) {
             ));
         }
     }
-    let channel = scheduler.gpus()[0].channel(GpuLane::Demand);
+    let channel = units.gpus()[0].channel(GpuLane::Demand);
     if let Some(s) = channel.stats().take_sample() {
         eprintln!(
             "  tiles={} failed={} fallback={}",

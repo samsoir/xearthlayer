@@ -53,8 +53,8 @@ const PERIOD: Duration = Duration::from_secs(1);
 /// The name column's least width: the CPU's `32 thr` and most GPU names.
 const NAME_CHARS: usize = 11;
 /// Characters of a GPU's name on its line, and the name column's greatest
-/// width (final review, Ruling 42): the width the scheduler fits names into
-/// (`system::pane_names`), so a name is never cut here. At 16 a unit line
+/// width (final review, Ruling 42): the width the unit registry fits names
+/// into (`system::pane_names`), so a name is never cut here. At 16 a unit line
 /// with a two-digit `wait` is 82 columns, so at 110 the governor column
 /// starts just past it rather than in the third column.
 const MAX_NAME_CHARS: usize = xearthlayer::system::PANE_NAME_CHARS;
@@ -82,7 +82,7 @@ pub enum UnitState {
 pub struct UnitLine {
     /// `CPU`, `GPU 1`, ...
     pub label: String,
-    /// The CPU's threads, a GPU's name as the scheduler made it.
+    /// The CPU's threads, a GPU's name as the unit registry made it.
     pub detail: String,
     pub state: UnitState,
     /// Share of the unit's capacity in use, by lane: demand, prefetch.

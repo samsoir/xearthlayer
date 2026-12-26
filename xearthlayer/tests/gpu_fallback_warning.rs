@@ -21,11 +21,12 @@ use std::time::Instant;
 use image::RgbaImage;
 use scheduled_encode::encode_scheduled;
 use tokio_util::sync::CancellationToken;
-use xearthlayer::dds::compute::{RouteMode, Scheduler};
+use xearthlayer::dds::compute::RouteMode;
 use xearthlayer::dds::gpu_channel::{
     start_gpu_unit, Clock, GpuLane, GpuTileTiming, SharedClock, TileProcessor, UnitSpec,
 };
 use xearthlayer::dds::gpu_health::{device_lost, SharedGpuHealth};
+use xearthlayer::dds::units::ComputeUnits;
 use xearthlayer::dds::{DdsEncoder, DdsError, DdsFormat, IspcCompressor};
 use xearthlayer::system::{GpuAdapter, GpuKind};
 
@@ -107,11 +108,11 @@ async fn a_gpu_failure_logs_one_warning_however_many_tiles_fall_back() {
         health.clone(),
     )
     .expect("a worker thread");
-    let scheduler = Arc::new(Scheduler::new(RouteMode::Forced, vec![unit]));
+    let units = Arc::new(ComputeUnits::new(RouteMode::Forced, vec![unit]));
     let encoder = Arc::new(
         DdsEncoder::new(DdsFormat::BC1)
             .with_compressor(Arc::new(IspcCompressor))
-            .with_scheduler(Arc::clone(&scheduler), GpuLane::Demand),
+            .with_scheduler(Arc::clone(&units), GpuLane::Demand),
     );
     // One tile from a blocking thread, as a job's encode.
     let encode = |encoder: &Arc<DdsEncoder>| {
@@ -155,7 +156,7 @@ async fn a_gpu_failure_logs_one_warning_however_many_tiles_fall_back() {
     // The GPU encoded nothing and lost one tile. Its channel counts as
     // `fallback` only the tiles it handed back, the burst's other five at
     // most: once the GPU has failed the scheduler sends it no tile.
-    let channel = scheduler.gpus()[0].channel(GpuLane::Demand);
+    let channel = units.gpus()[0].channel(GpuLane::Demand);
     let sample = channel.stats().take_sample().expect("a busy sample");
     assert_eq!((sample.tiles(), sample.failed), (0, 1));
     assert!(sample.fallback <= 5, "{} handed back", sample.fallback);

@@ -1,6 +1,7 @@
 //! What a compute unit shares with the scheduler (#475): a GPU unit's
 //! tiles waiting, in the order they were decided, and in flight, its `L`,
-//! `H` and `P`, its busy time; the CPU unit's `C`. And what a GPU unit
+//! `H` and `P`, its busy time; the CPU unit's `C`; and a GPU unit as the
+//! scheduler holds it ([`ScheduledGpu`]: health and load). And what a GPU unit
 //! shares among its prefetch tiles (#532): its places for the tiles
 //! assembled ahead of its worker ([`PREFETCH_ASSEMBLY_AHEAD`]), one of
 //! which a prefetch tile's [`Reservation`] holds once the tile has waited
@@ -15,8 +16,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::estimate::RunningEstimate;
 use super::route::LATENCY_STALE_AFTER;
-use crate::dds::gpu_channel::{GpuEncoderChannel, GpuEncoderChannels, GpuLane};
 use crate::dds::gpu_health::SharedGpuHealth;
+use crate::dds::lane::GpuLane;
 
 /// How many prefetch tiles one GPU unit may have assembled ahead of its
 /// worker (#532): being assembled, or holding an assembled canvas (64 MiB)
@@ -300,29 +301,15 @@ pub struct CpuUnitLoad {
     pub compress: RunningEstimate,
 }
 
-/// A GPU unit (#475): its adapter, its worker's two channels and its load.
-/// Started by `gpu_channel::start_gpu_unit`.
-pub struct GpuUnit {
-    /// Its place among the GPUs `gpu.devices` selects, from 0.
-    pub index: usize,
-    pub adapter: crate::system::GpuAdapter,
-    pub channels: GpuEncoderChannels,
+/// A GPU unit as the scheduler knows it (#475): whether it has failed, and
+/// its load. Who the unit is (its adapter) and how a tile reaches it (its
+/// channels) are the unit registry's, `dds::units::ComputeUnits`, which
+/// makes one of these per unit it holds, in the same order.
+#[derive(Debug, Clone)]
+pub struct ScheduledGpu {
+    /// The unit's health, which its channels share with its worker (#420).
+    pub health: SharedGpuHealth,
     pub load: Arc<GpuUnitLoad>,
-}
-
-impl GpuUnit {
-    /// The channel of `lane`.
-    pub fn channel(&self, lane: GpuLane) -> &GpuEncoderChannel {
-        match lane {
-            GpuLane::Demand => &self.channels.demand,
-            GpuLane::Prefetch => &self.channels.prefetch,
-        }
-    }
-
-    /// Its health, which both channels share with its worker (#420).
-    pub fn health(&self) -> &SharedGpuHealth {
-        self.channels.demand.health()
-    }
 }
 
 #[cfg(test)]

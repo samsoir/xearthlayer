@@ -88,7 +88,7 @@ impl XworldProStatus {
 impl EncoderStatus {
     /// What `backend` selected, read once when the dashboard starts. The
     /// GPUs are named as the Processors pane names them, from `compute`, the
-    /// scheduler's snapshot (Ruling 44: one source for GPU names on the
+    /// compute units' snapshot (Ruling 44: one source for GPU names on the
     /// dashboard, told apart from every GPU of the machine); without one,
     /// by [`pane_names`] among the GPUs started.
     pub fn of(backend: &EncoderBackend, compute: Option<&ComputeSnapshot>) -> Self {
@@ -808,7 +808,7 @@ mod tests {
         );
     }
 
-    /// The Encoding line names the GPUs from the scheduler's snapshot,
+    /// The Encoding line names the GPUs from the compute units' snapshot,
     /// the Processors pane's names (Ruling 44): XEarthLayer on the RTX 4090
     /// beside X-Plane's twin reads with its address, an APU and an RTX 5090
     /// as the pane reads them. Catches: names made apart from the pane's.

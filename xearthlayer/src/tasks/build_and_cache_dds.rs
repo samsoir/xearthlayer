@@ -1359,12 +1359,14 @@ mod tests {
     // (#422)
     // ------------------------------------------------------------------
 
-    use crate::dds::compute::{GpuUnit, GpuUnitLoad, RouteMode, Scheduler};
+    use crate::dds::compute::{GpuUnitLoad, RouteMode};
     use crate::dds::gpu_channel::{
         spawn_tile_worker_with_clock, Clock, GpuEncodeReply, GpuEncodeRequest, GpuEncoderChannel,
-        GpuEncoderChannels, GpuLane, GpuTileTiming, HangRule, TileProcessor, CHANNEL_CAPACITY,
+        GpuEncoderChannels, GpuLane, GpuTileTiming, GpuUnit, HangRule, TileProcessor,
+        CHANNEL_CAPACITY,
     };
     use crate::dds::gpu_health::SharedGpuHealth;
+    use crate::dds::units::ComputeUnits;
     use crate::dds::DdsError;
 
     type GpuEncoder = DdsEncoder;
@@ -1454,10 +1456,10 @@ mod tests {
             },
             load: Arc::new(GpuUnitLoad::new()),
         };
-        let scheduler = Arc::new(Scheduler::new(RouteMode::Forced, vec![unit]));
+        let units = Arc::new(ComputeUnits::new(RouteMode::Forced, vec![unit]));
         let encoder = DdsEncoder::new(DdsFormat::BC1)
             .with_compressor(Arc::new(crate::dds::IspcCompressor))
-            .with_scheduler(scheduler, GpuLane::Demand);
+            .with_scheduler(units, GpuLane::Demand);
         GpuRig {
             encoder,
             raw: tx,

@@ -81,7 +81,8 @@ use std::time::{Duration, Instant};
 use image::RgbaImage;
 use tokio::sync::{oneshot, watch};
 
-use super::gpu_channel::{GpuLane, HangRule, SharedClock};
+use super::gpu_channel::{HangRule, SharedClock};
+use super::lane::GpuLane;
 use super::DdsError;
 
 /// The memory a slot's level 0 is written into: the mapped upload buffer in

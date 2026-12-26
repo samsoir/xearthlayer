@@ -595,7 +595,7 @@ mod tests {
             ComputeSnapshot, CpuUnitSnapshot, GpuUnitSnapshot, GpuUnitState,
         };
 
-        // Names as the scheduler makes them, as wide as the name column
+        // Names as the unit registry makes them, as wide as the name column
         // gets (`RTX 4090 01:00.0`, 16), so every line is drawn at its
         // widest (#475, Ruling 42).
         let functions: Vec<xearthlayer::system::GpuAdapter> = (0..3)

@@ -64,10 +64,10 @@ use gpu_bench::*;
 use gpu_unit::start_unit;
 use image::RgbaImage;
 use scheduled_encode::{encode_scheduled, OnThisThread};
-use xearthlayer::dds::compute::Scheduler;
 use xearthlayer::dds::gpu_channel::{GpuEncoderChannel, GpuLane, TileEnd, TileForGpu};
 use xearthlayer::dds::gpu_health::SharedGpuHealth;
 use xearthlayer::dds::gpu_stats::{GpuEncodeStats, GpuSample};
+use xearthlayer::dds::units::ComputeUnits;
 use xearthlayer::dds::{
     layout, DdsEncoder, DdsFormat, IspcCompressor, MipmapGenerator, MipmapStream, TILE_PIXELS,
 };
@@ -195,12 +195,12 @@ fn ispc_encoder() -> DdsEncoder {
         .with_mipmap_count(LEVELS)
 }
 
-/// The encoder of `lane` on `scheduler`, as the service builds it
+/// The encoder of `lane` on `units`, as the service builds it
 /// (`service::builder::lane_encoders`): ISPC for what a GPU hands back.
-fn gpu_encoder(scheduler: &Arc<Scheduler>, lane: GpuLane) -> DdsEncoder {
+fn gpu_encoder(units: &Arc<ComputeUnits>, lane: GpuLane) -> DdsEncoder {
     DdsEncoder::new(DdsFormat::BC1)
         .with_compressor(Arc::new(IspcCompressor))
-        .with_scheduler(Arc::clone(scheduler), lane)
+        .with_scheduler(Arc::clone(units), lane)
         .with_mipmap_count(LEVELS)
 }
 
@@ -377,11 +377,11 @@ fn calibrate_the_encode_pipelines() {
         let started = SuiteGpu::select(&selector).and_then(|gpu| {
             let (device, queue) = gpu.open(&health)?;
             let info = device.adapter_info();
-            let (scheduler, worker) =
+            let (units, worker) =
                 start_unit(&gpu, device, queue, health.clone(), TILE_PIXELS, None)?;
-            Ok((info, scheduler, worker))
+            Ok((info, units, worker))
         });
-        let (info, scheduler, mut worker) = match started {
+        let (info, units, mut worker) = match started {
             Ok(started) => started,
             Err(e) => {
                 eprintln!("\nSkipping `{selector}`: {e}");
@@ -389,10 +389,10 @@ fn calibrate_the_encode_pipelines() {
             }
         };
         eprintln!("\n== GPU `{selector}`: {} ==", adapter_label(&info));
-        let unit = &scheduler.gpus()[0];
+        let unit = &units.gpus()[0];
         let prefetch_channel = unit.channel(GpuLane::Prefetch);
         let stats = Arc::clone(unit.channel(GpuLane::Demand).stats());
-        let encoder = gpu_encoder(&scheduler, GpuLane::Demand);
+        let encoder = gpu_encoder(&units, GpuLane::Demand);
         let nv = || nvidia_state().unwrap_or_else(|| "-".into());
 
         // Warm-up: shader compilation, the kept resources.
@@ -438,7 +438,7 @@ fn calibrate_the_encode_pipelines() {
         // The same bursts on the prefetch lane: the worker never has two
         // prefetch tiles in flight (#425), so this is the serial rate.
         {
-            let prefetch = gpu_encoder(&scheduler, GpuLane::Prefetch);
+            let prefetch = gpu_encoder(&units, GpuLane::Prefetch);
             let mut tiles = 0;
             let mut wall = Duration::ZERO;
             for _ in 0..bursts {

@@ -51,7 +51,7 @@
 
 use std::time::Duration;
 
-use crate::dds::gpu_channel::{CpuWhy, GpuLane, TileEnd};
+use crate::dds::lane::GpuLane;
 
 /// How long a GPU's `L` or `H` stands without a sample before a demand
 /// tile is sent to measure them again, and after which a sample lower
@@ -156,7 +156,9 @@ pub enum Unit {
     Gpu(usize),
 }
 
-/// What became of a routed tile.
+/// What became of a routed tile. For a tile sent to a GPU it follows from
+/// how that GPU's channel ended the tile (`gpu_channel::TileEnd::outcome`,
+/// on the channel's side: this module names no channel type).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     /// Encoded on the GPU it was routed to.
@@ -180,41 +182,6 @@ impl Outcome {
             Self::Gpu => 0,
             Self::CpuSooner => 1,
             Self::CpuFallback => 2,
-        }
-    }
-
-    /// The outcome of a tile sent to a GPU, by how that GPU's channel ended
-    /// it (`GpuEncoderChannel::send_tile` and `moved_at_the_send`). The one
-    /// statement of how the routing records and a lane's `GPU encode
-    /// sample` counters correspond: the channel counts each end as it
-    /// decides it, and the record is made from the same end.
-    ///
-    /// | The tile's end | Record | The lane's counter |
-    /// |---|---|---|
-    /// | Encoded on the GPU | `Gpu` | a tile |
-    /// | The CPU's, moved at the send | `CpuSooner` | `rerouted` |
-    /// | The CPU's, handed back | `CpuFallback` | `fallback` |
-    /// | GPU failed before the tile was assembled | `CpuFallback` | `fallback` |
-    /// | Cancelled, or failed | none | `cancelled`, `failed` |
-    ///
-    /// A record is made once the tile is encoded, so a handed-back tile
-    /// whose CPU encode fails is a `fallback` with no record. The tile of
-    /// the fourth row has no [`TileEnd`]: it ended in the wait for its turn
-    /// to be assembled (`GpuEncoderChannel::wait_to_assemble`, a prefetch
-    /// tile's, #532), which counted it, and its caller makes the record
-    /// once the CPU has built it from its chunks.
-    pub fn of(end: &TileEnd) -> Option<Self> {
-        match end {
-            TileEnd::Encoded(_) => Some(Self::Gpu),
-            TileEnd::Cpu {
-                why: CpuWhy::Sooner,
-                ..
-            } => Some(Self::CpuSooner),
-            TileEnd::Cpu {
-                why: CpuWhy::HandedBack(_),
-                ..
-            } => Some(Self::CpuFallback),
-            TileEnd::Cancelled => None,
         }
     }
 }
@@ -336,36 +303,6 @@ pub fn still_sooner(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The join of a tile's end on a GPU's channel with its routing record,
-    /// stated once: encoded is the GPU's tile, moved at the send is
-    /// `CpuSooner` (the lane's `rerouted`), handed back is `CpuFallback`
-    /// (its `fallback`), and a cancelled tile has no record. Catches: a
-    /// hand-back recorded as a reroute, or a cancel recorded as a tile.
-    #[test]
-    fn a_tile_is_recorded_by_how_its_channel_ended_it() {
-        let image = || image::RgbaImage::new(4, 4);
-        for (end, record) in [
-            (TileEnd::Encoded(vec![0; 8]), Some(Outcome::Gpu)),
-            (
-                TileEnd::Cpu {
-                    image: image(),
-                    why: CpuWhy::Sooner,
-                },
-                Some(Outcome::CpuSooner),
-            ),
-            (
-                TileEnd::Cpu {
-                    image: image(),
-                    why: CpuWhy::HandedBack("the GPU failed".to_string()),
-                },
-                Some(Outcome::CpuFallback),
-            ),
-            (TileEnd::Cancelled, None),
-        ] {
-            assert_eq!(Outcome::of(&end), record, "{end:?}");
-        }
-    }
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)

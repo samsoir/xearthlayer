@@ -1,8 +1,14 @@
 //! The scheduler (#475): decides under one lock, so concurrent decisions
 //! see one another's reservations, reserves the tile's place on the GPU it
 //! chose, and counts one record per encoded tile. The decision itself is
-//! [`route`]; this holds the units' state it reads, and is where the clock
-//! is read: a view carries the age of each GPU's `L` and `H`, never a time.
+//! [`route`]; this holds the units' state it reads (the CPU's `C`, and each
+//! GPU's health and load, a [`ScheduledGpu`]), and is where the clock is
+//! read: a view carries the age of each GPU's `L` and `H`, never a time.
+//!
+//! It decides and counts, nothing more. Who the GPUs are, what the
+//! dashboard calls them and how a tile reaches the one it was routed to
+//! are the unit registry's (`dds::units::ComputeUnits`), which holds the
+//! scheduler made over its units.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -12,11 +18,8 @@ use super::route::{
     checked_at_the_send, route, still_sooner, GpuView, Outcome, Route, RouteMode, RoutingRecord,
     ScheduleView, Unit,
 };
-use super::snapshot::{ComputeSnapshot, CpuUnitSnapshot, GpuUnitSnapshot, GpuUnitState};
-use super::unit::{CpuUnitLoad, GpuUnit, Reservation};
-use crate::dds::gpu_channel::{AssemblyTurn, GpuEncoderChannel, GpuLane};
-use crate::dds::DdsError;
-use tokio_util::sync::CancellationToken;
+use super::unit::{CpuUnitLoad, Reservation, ScheduledGpu};
+use crate::dds::lane::GpuLane;
 
 /// Records of one unit, by lane and outcome.
 type Counts = [[AtomicU64; 3]; 2];
@@ -25,45 +28,23 @@ type Counts = [[AtomicU64; 3]; 2];
 pub struct Scheduler {
     mode: RouteMode,
     cpu: CpuUnitLoad,
-    gpus: Vec<GpuUnit>,
-    /// The Processors pane's name of each GPU, made once (final review).
-    names: Vec<String>,
-    /// Index 0 the CPU, `n + 1` GPU `n`.
+    /// The GPUs it decides among, in the unit registry's order: GPU `n` is
+    /// [`Unit::Gpu`]`(n)`.
+    gpus: Vec<ScheduledGpu>,
+    /// Index 0 the CPU, `n + 1` GPU `n` ([`Self::place`]).
     counts: Vec<Counts>,
     /// Held by a decision and by a check at the send.
     turn: Mutex<()>,
 }
 
 impl Scheduler {
-    /// A scheduler over the CPU and `gpus`, in `gpu.devices` order, their
-    /// names told apart among themselves.
-    pub fn new(mode: RouteMode, gpus: Vec<GpuUnit>) -> Self {
-        Self::with_adapters(mode, gpus, &[])
-    }
-
-    /// [`new`](Self::new), the GPUs' names on the Processors pane told apart
-    /// from every real adapter of `machine` too (Ruling 43): a unit whose
-    /// twin is X-Plane's GPU shows its address, as the startup line names
-    /// it.
-    pub fn with_adapters(
-        mode: RouteMode,
-        gpus: Vec<GpuUnit>,
-        machine: &[crate::system::GpuAdapter],
-    ) -> Self {
+    /// A scheduler over the CPU and `gpus`, in `gpu.devices` order.
+    pub fn new(mode: RouteMode, gpus: Vec<ScheduledGpu>) -> Self {
         let counts = (0..=gpus.len()).map(|_| Counts::default()).collect();
-        let names = crate::system::pane_names(
-            &gpus
-                .iter()
-                .map(|gpu| gpu.adapter.clone())
-                .collect::<Vec<_>>(),
-            machine,
-            crate::system::PANE_NAME_CHARS,
-        );
         Self {
             mode,
             cpu: CpuUnitLoad::default(),
             gpus,
-            names,
             counts,
             turn: Mutex::new(()),
         }
@@ -78,7 +59,8 @@ impl Scheduler {
         self.mode
     }
 
-    pub fn gpus(&self) -> &[GpuUnit] {
+    /// The GPUs it decides among: each one's health and load.
+    pub fn gpus(&self) -> &[ScheduledGpu] {
         &self.gpus
     }
 
@@ -90,7 +72,7 @@ impl Scheduler {
         self.gpus
             .iter()
             .map(|gpu| GpuView {
-                healthy: !gpu.health().is_failed(),
+                healthy: !gpu.health.is_failed(),
                 ready: gpu.load.is_ready(),
                 latency: gpu.load.latency.get(),
                 latency_age: gpu.load.latency.age(now),
@@ -153,16 +135,35 @@ impl Scheduler {
         })
     }
 
-    /// One encoded tile's record. For a tile sent to a GPU the outcome is
-    /// [`Outcome::of`] its end on that GPU's channel, which has counted the
-    /// same end in the lane's `GPU encode sample`.
-    pub fn record(&self, record: RoutingRecord) {
-        let slot = match record.unit {
+    /// A unit's place in the records: 0 the CPU, `n + 1` GPU `n`.
+    fn place(unit: Unit) -> usize {
+        match unit {
             Unit::Cpu => 0,
             Unit::Gpu(gpu) => gpu + 1,
-        };
-        if let Some(counts) = self.counts.get(slot) {
-            counts[record.lane.index()][record.outcome.index()].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The count of the tiles of `lane` routed to the unit at `place` that
+    /// came to `outcome`; `None` for a unit the scheduler does not have.
+    fn count(&self, place: usize, lane: GpuLane, outcome: Outcome) -> Option<&AtomicU64> {
+        self.counts
+            .get(place)
+            .map(|counts| &counts[lane.index()][outcome.index()])
+    }
+
+    /// How many tiles that count holds; none for a unit it does not have.
+    fn counted(&self, place: usize, lane: GpuLane, outcome: Outcome) -> u64 {
+        self.count(place, lane, outcome)
+            .map_or(0, |count| count.load(Ordering::Relaxed))
+    }
+
+    /// One encoded tile's record. For a tile sent to a GPU the outcome is
+    /// that of its end on that GPU's channel (`gpu_channel`'s
+    /// `TileEnd::outcome`), which has counted the same end in the lane's
+    /// `GPU encode sample`.
+    pub fn record(&self, record: RoutingRecord) {
+        if let Some(count) = self.count(Self::place(record.unit), record.lane, record.outcome) {
+            count.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -172,64 +173,24 @@ impl Scheduler {
         self.cpu.compress.record(took);
     }
 
-    /// Records of tiles of `lane` routed to `unit` that came to `outcome`.
-    pub fn records(&self, unit: Unit, lane: GpuLane, outcome: Outcome) -> u64 {
-        let slot = match unit {
-            Unit::Cpu => 0,
-            Unit::Gpu(gpu) => gpu + 1,
-        };
-        self.counts.get(slot).map_or(0, |c| {
-            c[lane.index()][outcome.index()].load(Ordering::Relaxed)
-        })
+    /// Tests only: records of tiles of `lane` routed to `unit` that came to
+    /// `outcome`. The dashboard reads [`encoded`](Self::encoded).
+    #[cfg(test)]
+    pub(crate) fn records(&self, unit: Unit, lane: GpuLane, outcome: Outcome) -> u64 {
+        self.counted(Self::place(unit), lane, outcome)
     }
 
     /// Tiles of `lane` encoded on `unit`: a GPU's own, or, for the CPU,
     /// every tile that ended on the CPU whatever unit was chosen.
     pub fn encoded(&self, unit: Unit, lane: GpuLane) -> u64 {
-        let read = |slot: usize, outcome: Outcome| {
-            self.counts.get(slot).map_or(0, |c| {
-                c[lane.index()][outcome.index()].load(Ordering::Relaxed)
-            })
-        };
         match unit {
-            Unit::Gpu(gpu) => read(gpu + 1, Outcome::Gpu),
+            Unit::Gpu(_) => self.counted(Self::place(unit), lane, Outcome::Gpu),
             Unit::Cpu => (0..self.counts.len())
-                .map(|slot| read(slot, Outcome::CpuSooner) + read(slot, Outcome::CpuFallback))
-                .sum(),
-        }
-    }
-
-    /// The units now, for the dashboard. The CPU's threads and permits are
-    /// the service's to fill.
-    pub fn snapshot(&self, now: Instant) -> ComputeSnapshot {
-        ComputeSnapshot {
-            cpu: CpuUnitSnapshot {
-                encoded: GpuLane::ALL.map(|lane| self.encoded(Unit::Cpu, lane)),
-                compress: self.cpu.compress.get(),
-                ..CpuUnitSnapshot::default()
-            },
-            gpus: self
-                .gpus
-                .iter()
-                .enumerate()
-                .map(|(i, gpu)| GpuUnitSnapshot {
-                    name: self.names.get(i).cloned().unwrap_or_default(),
-                    state: match gpu.health().failure() {
-                        Some(reason) => GpuUnitState::Failed(reason.to_string()),
-                        None if gpu.load.is_ready() => GpuUnitState::Ready,
-                        None => GpuUnitState::Starting,
-                    },
-                    busy: gpu.load.busy(now),
-                    tile_time: GpuLane::ALL.map(|lane| gpu.load.tile_time(lane)),
-                    encoded: GpuLane::ALL.map(|lane| self.encoded(Unit::Gpu(i), lane)),
-                    waiting: GpuLane::ALL
-                        .iter()
-                        .map(|&lane| gpu.load.waiting(lane))
-                        .sum(),
-                    latency: gpu.load.latency.get(),
-                    period: gpu.load.period.get(),
+                .map(|place| {
+                    self.counted(place, lane, Outcome::CpuSooner)
+                        + self.counted(place, lane, Outcome::CpuFallback)
                 })
-                .collect(),
+                .sum(),
         }
     }
 }
@@ -243,7 +204,8 @@ pub enum Decision {
     Gpu(GpuTicket),
 }
 
-/// A tile routed to a GPU: its place there, and the way to its channel.
+/// A tile routed to a GPU: which one, and its place there. The way to that
+/// GPU's channel is the unit registry's (`dds::units::ComputeUnits::channel`).
 pub struct GpuTicket {
     scheduler: Arc<Scheduler>,
     gpu: usize,
@@ -273,13 +235,9 @@ impl GpuTicket {
         self.lane
     }
 
+    /// The scheduler that decided it.
     pub fn scheduler(&self) -> &Arc<Scheduler> {
         &self.scheduler
-    }
-
-    /// The GPU's channel of the tile's lane.
-    pub fn channel(&self) -> &GpuEncoderChannel {
-        self.scheduler.gpus[self.gpu].channel(self.lane)
     }
 
     /// At the send: whether the GPU still finishes first ([`still_sooner`]),
@@ -317,103 +275,41 @@ impl GpuTicket {
         self.reservation.take()
     }
 
-    /// The tile's turn to be assembled (#532), before any of it is
-    /// ([`GpuEncoderChannel::wait_to_assemble`]): a prefetch tile waits for
-    /// one of its GPU's places, which its reservation then keeps, and is in
-    /// its lane's queue depth from this wait.
-    ///
-    /// # Errors
-    ///
-    /// The GPU's worker was shut down while the tile waited.
-    pub async fn wait_to_assemble(
-        &mut self,
-        cancel: &CancellationToken,
-    ) -> Result<AssemblyTurn, DdsError> {
-        let channel = self.scheduler.gpus[self.gpu].channel(self.lane);
-        match self.reservation.as_mut() {
-            Some(reservation) => channel.wait_to_assemble(reservation, cancel).await,
-            None => Ok(AssemblyTurn::Assemble(None)),
-        }
+    /// The tile's place while the ticket still has it, for the wait that
+    /// comes before the tile is assembled (#532): a prefetch tile's turn,
+    /// which the place then keeps (`Reservation::wait_to_assemble`, awaited
+    /// through the GPU's channel by `ComputeUnits::wait_to_assemble`).
+    pub fn reservation_mut(&mut self) -> Option<&mut Reservation> {
+        self.reservation.as_mut()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{ComputeSnapshot, GpuUnitLoad, GpuUnitState};
     use super::*;
-    use crate::dds::gpu_channel::{gpu_lanes, WorkerQueues};
     use crate::dds::gpu_health::SharedGpuHealth;
-    use crate::system::{GpuAdapter, GpuKind};
-    use tokio_util::sync::CancellationToken;
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
     }
 
-    /// A ready unit with `L` and `P`, on channels no worker reads (the
-    /// queues are returned to keep them open).
-    fn unit(index: usize, latency: u64, period: u64) -> (GpuUnit, WorkerQueues) {
-        let (channels, queues) = gpu_lanes(4, 4, SharedGpuHealth::new(), CancellationToken::new());
-        let unit = GpuUnit {
-            index,
-            adapter: GpuAdapter {
-                name: format!("Test GPU {index}"),
-                kind: GpuKind::Discrete,
-                backend: "vulkan".to_string(),
-                pci_bus: String::new(),
-            },
-            channels,
-            load: Arc::new(super::super::GpuUnitLoad::new()),
+    /// A ready, healthy GPU with `L` and `P`.
+    fn unit(latency: u64, period: u64) -> ScheduledGpu {
+        let unit = ScheduledGpu {
+            health: SharedGpuHealth::new(),
+            load: Arc::new(GpuUnitLoad::new()),
         };
         unit.load.latency.record(ms(latency));
         unit.load.period.record(ms(period));
         unit.load.mark_ready();
-        (unit, queues)
+        unit
     }
 
-    fn auto(units: Vec<GpuUnit>, cpu: u64) -> Arc<Scheduler> {
+    fn auto(units: Vec<ScheduledGpu>, cpu: u64) -> Arc<Scheduler> {
         let scheduler = Scheduler::new(RouteMode::Auto, units);
         scheduler.record_cpu_compress(ms(cpu));
         Arc::new(scheduler)
-    }
-
-    /// The pane's names are made once, with the scheduler, from its units'
-    /// adapters (final review: not every tick).
-    #[test]
-    fn the_snapshot_names_each_gpu_as_the_pane_shows_it() {
-        let (mut first, _q1) = unit(0, 10, 10);
-        let (mut second, _q2) = unit(1, 10, 10);
-        first.adapter.name = "NVIDIA GeForce RTX 4090".to_string();
-        first.adapter.pci_bus = "0000:01:00.0".to_string();
-        second.adapter.name = "NVIDIA GeForce RTX 4090".to_string();
-        second.adapter.pci_bus = "0000:02:00.0".to_string();
-        let scheduler = auto(vec![first, second], 30);
-        let names: Vec<String> = scheduler
-            .snapshot(Instant::now())
-            .gpus
-            .into_iter()
-            .map(|g| g.name)
-            .collect();
-        assert_eq!(names, vec!["RTX 4090 01:00", "RTX 4090 02:00"]);
-    }
-
-    /// With the machine's adapters, a unit whose twin is X-Plane's GPU is
-    /// named with its address, as the startup line names it (Ruling 43).
-    /// Catches: the names told apart among the units alone.
-    #[test]
-    fn a_unit_beside_x_planes_twin_is_named_with_its_address() {
-        let (mut unit, _queues) = unit(0, 10, 10);
-        unit.adapter.name = "NVIDIA GeForce RTX 4090".to_string();
-        unit.adapter.pci_bus = "0000:02:00.0".to_string();
-        let xplane = GpuAdapter {
-            pci_bus: "0000:01:00.0".to_string(),
-            ..unit.adapter.clone()
-        };
-        let machine = [xplane, unit.adapter.clone()];
-        let scheduler = Scheduler::with_adapters(RouteMode::Auto, vec![unit], &machine);
-        assert_eq!(
-            scheduler.snapshot(Instant::now()).gpus[0].name,
-            "RTX 4090 02:00"
-        );
     }
 
     /// Each decision's reservation counts in the next: L = P = 10 ms against
@@ -421,7 +317,7 @@ mod tests {
     /// Catches: a decision that does not reserve.
     #[test]
     fn decisions_reserve_their_place_and_see_the_ones_before() {
-        let (gpu, _queues) = unit(0, 10, 10);
+        let gpu = unit(10, 10);
         let scheduler = auto(vec![gpu], 35);
         let tickets: Vec<GpuTicket> = (0..3)
             .map(|_| match scheduler.decide(GpuLane::Demand) {
@@ -446,7 +342,7 @@ mod tests {
     /// decision sees the reservations made before it.
     #[test]
     fn concurrent_decisions_see_one_another() {
-        let (gpu, _queues) = unit(0, 10, 10);
+        let gpu = unit(10, 10);
         let scheduler = auto(vec![gpu], 35);
         let start = std::sync::Barrier::new(8);
         let decisions: Vec<Decision> = std::thread::scope(|scope| {
@@ -473,7 +369,7 @@ mod tests {
     /// Catches: `H` recorded and never read.
     #[test]
     fn the_recorded_hand_off_reaches_the_decision() {
-        let (gpu, _queues) = unit(0, 17, 17);
+        let gpu = unit(17, 17);
         let scheduler = auto(vec![gpu], 22);
         assert!(matches!(
             scheduler.decide(GpuLane::Demand),
@@ -498,7 +394,7 @@ mod tests {
     /// about ten more samples, 30 s apart.
     #[test]
     fn one_late_sample_brings_demand_back_after_an_outlier() {
-        let (gpu, _queues) = unit(0, 10, 10);
+        let gpu = unit(10, 10);
         let scheduler = auto(vec![gpu], 33);
         let sampled = Instant::now();
         let latency = &scheduler.gpus()[0].load.latency;
@@ -531,7 +427,7 @@ mod tests {
     /// decision.
     #[test]
     fn a_stale_hand_off_is_sampled_and_demand_comes_back() {
-        let (gpu, _queues) = unit(0, 17, 17);
+        let gpu = unit(17, 17);
         let scheduler = auto(vec![gpu], 33);
         let load = &scheduler.gpus()[0].load;
         let sampled = Instant::now();
@@ -584,7 +480,7 @@ mod tests {
     /// Catches: the age of `L` not reaching the decision or the send.
     #[test]
     fn a_stale_latency_is_sampled_by_one_demand_tile() {
-        let (gpu, _queues) = unit(0, 50, 50);
+        let gpu = unit(50, 50);
         let scheduler = auto(vec![gpu], 40);
         let sampled = Instant::now();
         scheduler.gpus()[0].load.latency.record_at(ms(50), sampled);
@@ -625,9 +521,9 @@ mod tests {
 
     #[test]
     fn a_failed_gpu_leaves_the_schedule() {
-        let (first, _q1) = unit(0, 10, 10);
-        let (second, _q2) = unit(1, 10, 10);
-        first.health().fail("test: device lost");
+        let first = unit(10, 10);
+        let second = unit(10, 10);
+        first.health.fail("test: device lost");
         let scheduler = auto(vec![first, second], 35);
         match scheduler.decide(GpuLane::Demand) {
             Decision::Gpu(ticket) => assert_eq!(ticket.gpu(), 1),
@@ -640,7 +536,7 @@ mod tests {
     /// waiting, and the tiles in flight.
     #[test]
     fn the_check_at_the_send_reads_the_units_again() {
-        let (gpu, _queues) = unit(0, 10, 10);
+        let gpu = unit(10, 10);
         let scheduler = auto(vec![gpu], 25);
         let earlier = scheduler.gpus()[0].load.reserve(GpuLane::Demand);
         let Decision::Gpu(ticket) = scheduler.decide(GpuLane::Demand) else {
@@ -654,10 +550,6 @@ mod tests {
         );
         drop(earlier);
         assert!(ticket.still_sooner(), "the tile before it has gone");
-        assert!(std::ptr::eq(
-            ticket.channel(),
-            &scheduler.gpus()[0].channels.demand
-        ));
     }
 
     /// B7: tiles decided after this one are not ahead of it. Each of them
@@ -669,7 +561,7 @@ mod tests {
     /// Catches: the check at the send leaving out only the tile's own place.
     #[test]
     fn tiles_decided_later_do_not_turn_a_routed_tile_back_at_the_send() {
-        let (gpu, _queues) = unit(0, 10, 10);
+        let gpu = unit(10, 10);
         let scheduler = auto(vec![gpu], 25);
         let Decision::Gpu(ticket) = scheduler.decide(GpuLane::Demand) else {
             panic!("the GPU is sooner");
@@ -690,7 +582,7 @@ mod tests {
     /// tile that ended on it.
     #[test]
     fn records_count_the_tiles_each_unit_encoded() {
-        let (gpu, _queues) = unit(0, 10, 10);
+        let gpu = unit(10, 10);
         let scheduler = auto(vec![gpu], 35);
         let record = |unit, lane, outcome| {
             scheduler.record(RoutingRecord {
@@ -719,14 +611,14 @@ mod tests {
 
     #[test]
     fn the_snapshot_shows_each_units_state() {
-        let (ready, _q1) = unit(0, 10, 12);
-        let (starting, _q2) = unit(1, 10, 10);
-        let (failed, _q3) = unit(2, 10, 10);
-        let starting = GpuUnit {
-            load: Arc::new(super::super::GpuUnitLoad::new()),
+        let ready = unit(10, 12);
+        let starting = unit(10, 10);
+        let failed = unit(10, 10);
+        let starting = ScheduledGpu {
+            load: Arc::new(GpuUnitLoad::new()),
             ..starting
         };
-        failed.health().fail("GPU device lost: test");
+        failed.health.fail("GPU device lost: test");
         let scheduler = auto(vec![ready, starting, failed], 30);
         let _waiting = scheduler.gpus()[0].load.reserve(GpuLane::Prefetch);
         scheduler.record(RoutingRecord {
@@ -734,7 +626,8 @@ mod tests {
             lane: GpuLane::Prefetch,
             outcome: Outcome::Gpu,
         });
-        let snapshot = scheduler.snapshot(Instant::now());
+        let names = ["Test GPU 0", "Test GPU 1", "Test GPU 2"].map(String::from);
+        let snapshot = ComputeSnapshot::of(&scheduler, &names, Instant::now());
         assert_eq!(snapshot.cpu.compress, Some(ms(30)));
         let states: Vec<_> = snapshot.gpus.iter().map(|g| g.state.clone()).collect();
         assert_eq!(
@@ -761,6 +654,8 @@ mod tests {
                 Decision::Cpu(Outcome::CpuSooner)
             ));
         }
-        assert!(scheduler.snapshot(Instant::now()).gpus.is_empty());
+        assert!(ComputeSnapshot::of(&scheduler, &[], Instant::now())
+            .gpus
+            .is_empty());
     }
 }

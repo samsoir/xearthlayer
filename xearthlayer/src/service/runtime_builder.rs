@@ -461,9 +461,10 @@ mod tests {
     /// encoders through the factories the runtime is built with.
     #[tokio::test]
     async fn each_lane_factory_encodes_on_its_own_gpu_channel() {
-        use crate::dds::compute::{GpuUnit, GpuUnitLoad, RouteMode, Scheduler};
-        use crate::dds::gpu_channel::{gpu_lanes, GpuEncodeReply, GpuTileTiming};
+        use crate::dds::compute::{GpuUnitLoad, RouteMode};
+        use crate::dds::gpu_channel::{gpu_lanes, GpuEncodeReply, GpuTileTiming, GpuUnit};
         use crate::dds::gpu_health::SharedGpuHealth;
+        use crate::dds::units::ComputeUnits;
         use crate::executor::{TextureEncoderAsync, TileBuild};
         use tokio_util::sync::CancellationToken;
 
@@ -483,11 +484,15 @@ mod tests {
         unit.load.latency.seed(Duration::from_millis(1));
         unit.load.period.seed(Duration::from_millis(1));
         unit.load.mark_ready();
-        let scheduler = Arc::new(Scheduler::new(RouteMode::Auto, vec![unit]));
-        scheduler.cpu().compress.seed(Duration::from_secs(1));
+        let units = Arc::new(ComputeUnits::new(RouteMode::Auto, vec![unit]));
+        units
+            .scheduler()
+            .cpu()
+            .compress
+            .seed(Duration::from_secs(1));
         let encoders = crate::service::builder::lane_encoders(
             Arc::new(crate::dds::IspcCompressor),
-            &scheduler,
+            &units,
             DdsFormat::BC1,
         );
         let temp_dir = tempfile::tempdir().unwrap();

@@ -107,24 +107,25 @@ pub struct EncoderComponents {
     /// stop each at shutdown ([`GpuWorker::stop`]) so the GPUs' resources
     /// are released.
     pub gpu_workers: Vec<GpuWorker>,
-    /// The scheduler both lanes' encoders route through (#475).
-    pub scheduler: Arc<crate::dds::compute::Scheduler>,
+    /// The session's compute units (#475): the GPU units started, and the
+    /// scheduler both lanes' encoders route through.
+    pub units: Arc<crate::dds::units::ComputeUnits>,
 }
 
-/// Both lanes' encoders on one scheduler (#475), `cpu` the CPU unit's
-/// compressor: ISPC whenever a GPU may hand a tile back, so a failed GPU's
-/// tiles are ISPC's bytes (#420).
+/// Both lanes' encoders on one scheduler, that of `units` (#475), `cpu` the
+/// CPU unit's compressor: ISPC whenever a GPU may hand a tile back, so a
+/// failed GPU's tiles are ISPC's bytes (#420).
 pub(crate) fn lane_encoders(
     cpu: Arc<dyn crate::dds::ImageCompressor>,
-    scheduler: &Arc<crate::dds::compute::Scheduler>,
+    units: &Arc<crate::dds::units::ComputeUnits>,
     format: crate::dds::DdsFormat,
 ) -> (Arc<DdsEncoder>, Arc<DdsEncoder>) {
-    use crate::dds::gpu_channel::GpuLane;
+    use crate::dds::GpuLane;
     let on = |lane| {
         Arc::new(
             DdsEncoder::new(format)
                 .with_compressor(Arc::clone(&cpu))
-                .with_scheduler(Arc::clone(scheduler), lane),
+                .with_scheduler(Arc::clone(units), lane),
         )
     };
     (on(GpuLane::Demand), on(GpuLane::Prefetch))
@@ -157,14 +158,14 @@ pub fn create_encoder(config: &ServiceConfig) -> Result<EncoderComponents, Servi
 
     let format = config.texture().format();
     let cpu_only = |compressor: Arc<dyn crate::dds::ImageCompressor>, backend| {
-        let scheduler = Arc::new(crate::dds::compute::Scheduler::cpu_only());
-        let (encoder, prefetch_encoder) = lane_encoders(compressor, &scheduler, format);
+        let units = Arc::new(crate::dds::units::ComputeUnits::cpu_only());
+        let (encoder, prefetch_encoder) = lane_encoders(compressor, &units, format);
         EncoderComponents {
             encoder,
             prefetch_encoder,
             backend,
             gpu_workers: Vec::new(),
-            scheduler,
+            units,
         }
     };
 
@@ -191,8 +192,8 @@ fn scheduled_components(
     kind: crate::system::CompressorKind,
 ) -> Result<EncoderComponents, ServiceError> {
     use crate::dds::calibration::TrialTile;
-    use crate::dds::compute::Scheduler;
     use crate::dds::gpu_channel::WgpuTileProcessor;
+    use crate::dds::units::ComputeUnits;
     use crate::dds::{Bc1Kernel, IspcCompressor, TILE_PIXELS};
 
     let gpus = config.gpus().ok_or_else(|| {
@@ -223,17 +224,14 @@ fn scheduled_components(
     )?;
 
     let note = cpu_alone_note(kind, plan, started.units.len());
-    let scheduler = Arc::new(Scheduler::with_adapters(
+    let units = Arc::new(ComputeUnits::with_adapters(
         mode,
         started.units,
         inventory.adapters(),
     ));
-    start_cpu_trial_for_auto(&scheduler, tile);
-    let (encoder, prefetch_encoder) = lane_encoders(
-        Arc::new(IspcCompressor),
-        &scheduler,
-        config.texture().format(),
-    );
+    start_cpu_trial_for_auto(units.scheduler(), tile);
+    let (encoder, prefetch_encoder) =
+        lane_encoders(Arc::new(IspcCompressor), &units, config.texture().format());
     Ok(EncoderComponents {
         encoder,
         prefetch_encoder,
@@ -243,7 +241,7 @@ fn scheduled_components(
             note,
         },
         gpu_workers: started.workers,
-        scheduler,
+        units,
     })
 }
 
@@ -381,7 +379,7 @@ impl GpuWorker {
 /// The GPU units [`start_units`] started, in the plan's order.
 #[derive(Default)]
 struct StartedUnits {
-    units: Vec<crate::dds::compute::GpuUnit>,
+    units: Vec<crate::dds::gpu_channel::GpuUnit>,
     workers: Vec<GpuWorker>,
     infos: Vec<GpuUnitInfo>,
 }
@@ -426,7 +424,8 @@ fn start_units<P: crate::dds::gpu_channel::PipelinedProcessor + 'static>(
             ));
             return Err(refuse(started, error));
         };
-        // Its place among the units started: the scheduler's index.
+        // Its place among the units started: its number in the registry
+        // and in the scheduler.
         let place = started.units.len();
         let health = SharedGpuHealth::new();
         let mut spec = UnitSpec::new(place, adapter.clone());
@@ -605,9 +604,9 @@ mod tests {
                 assert!(note.is_none());
                 assert_eq!(gpus.len(), plan.gpus.len(), "one unit per planned GPU");
                 assert_eq!(components.gpu_workers.len(), gpus.len());
-                assert_eq!(components.scheduler.gpus().len(), gpus.len());
+                assert_eq!(components.units.gpus().len(), gpus.len());
                 assert_eq!(
-                    components.scheduler.mode(),
+                    components.units.scheduler().mode(),
                     crate::dds::compute::RouteMode::Forced
                 );
                 let debug = format!("{:?}", components.encoder);
@@ -646,16 +645,16 @@ mod tests {
         };
         assert_eq!(*mode, crate::system::CompressorKind::Auto);
         assert_eq!(
-            components.scheduler.mode(),
+            components.units.scheduler().mode(),
             crate::dds::compute::RouteMode::Auto
         );
         assert!(gpus.len() <= plan.gpus.len());
         assert_eq!(components.gpu_workers.len(), gpus.len());
-        assert_eq!(components.scheduler.gpus().len(), gpus.len());
+        assert_eq!(components.units.gpus().len(), gpus.len());
         assert_eq!(note.is_some(), gpus.is_empty(), "{note:?}");
         if !gpus.is_empty() {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-            while components.scheduler.cpu().compress.get().is_none() {
+            while components.units.scheduler().cpu().compress.get().is_none() {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "the CPU trial seeds C"
@@ -683,11 +682,11 @@ mod tests {
             Err(_) => return, // No GPU available
         };
         let mut workers = components.gpu_workers;
-        // Drop both lanes' encoders and the scheduler, which holds the
+        // Drop both lanes' encoders and the unit registry, which holds the
         // units' channels too: the channels close and the worker exits.
         drop(components.encoder);
         drop(components.prefetch_encoder);
-        drop(components.scheduler);
+        drop(components.units);
         let mut worker_handle = workers.remove(0).handle;
 
         // The worker must end. The bound is a guard against a hang, not a
@@ -713,7 +712,7 @@ mod tests {
             let (demand, demand_lane) = components.encoder.scheduled().expect("scheduled");
             let (prefetch, prefetch_lane) =
                 components.prefetch_encoder.scheduled().expect("scheduled");
-            assert!(Arc::ptr_eq(demand, prefetch) && Arc::ptr_eq(demand, &components.scheduler));
+            assert!(Arc::ptr_eq(demand, prefetch) && Arc::ptr_eq(demand, &components.units));
             assert_eq!(
                 (demand_lane, prefetch_lane),
                 (
@@ -722,7 +721,7 @@ mod tests {
                 ),
                 "{compressor}"
             );
-            assert!(components.scheduler.gpus().is_empty());
+            assert!(components.units.gpus().is_empty());
             assert!(components.gpu_workers.is_empty());
         }
     }
@@ -840,9 +839,9 @@ mod tests {
         };
         assert_eq!(*mode, crate::system::CompressorKind::Auto);
         assert!(gpus.is_empty() && components.gpu_workers.is_empty());
-        assert!(components.scheduler.gpus().is_empty());
+        assert!(components.units.gpus().is_empty());
         assert_eq!(
-            components.scheduler.mode(),
+            components.units.scheduler().mode(),
             crate::dds::compute::RouteMode::Auto
         );
         let note = note.as_deref().expect("says why");
@@ -869,7 +868,7 @@ mod tests {
             panic!("auto reports the scheduled backend");
         };
         assert!(gpus.is_empty() && components.gpu_workers.is_empty());
-        assert!(components.scheduler.gpus().is_empty());
+        assert!(components.units.gpus().is_empty());
         assert!(
             note.as_deref().is_some_and(|n| n.contains("CPU")),
             "{note:?}"
@@ -1028,11 +1027,11 @@ mod tests {
         );
     }
 
-    /// A scheduler in `kind`'s mode over one started `SlottedProcessor`
-    /// unit (no GPU), and its worker to stop.
+    /// One started `SlottedProcessor` unit (no GPU) under a scheduler in
+    /// `kind`'s mode, and its worker to stop.
     fn one_fake_unit(
         kind: crate::system::CompressorKind,
-    ) -> (Arc<crate::dds::compute::Scheduler>, GpuWorker) {
+    ) -> (crate::dds::units::ComputeUnits, GpuWorker) {
         use crate::dds::gpu_upload::test_slots::SlottedProcessor;
         let (inventory, mut plan) = both_gpus_planned();
         plan.gpus.truncate(1);
@@ -1045,21 +1044,19 @@ mod tests {
         )
         .expect("started");
         let worker = started.workers.remove(0);
-        let scheduler = Arc::new(crate::dds::compute::Scheduler::new(
-            routing_of(kind),
-            started.units,
-        ));
-        (scheduler, worker)
+        let units = crate::dds::units::ComputeUnits::new(routing_of(kind), started.units);
+        (units, worker)
     }
 
     /// Under `auto` with a GPU the CPU's trial runs on its own thread and
     /// seeds `C` (#475).
     #[tokio::test]
     async fn auto_with_a_gpu_seeds_c_from_the_cpu_trial() {
-        let (scheduler, worker) = one_fake_unit(crate::system::CompressorKind::Auto);
+        let (units, worker) = one_fake_unit(crate::system::CompressorKind::Auto);
+        let scheduler = units.scheduler();
         assert_eq!(scheduler.cpu().compress.get(), None);
         assert!(start_cpu_trial_for_auto(
-            &scheduler,
+            scheduler,
             crate::dds::calibration::TrialTile::new(64)
         ));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -1077,9 +1074,10 @@ mod tests {
     /// unknown; nor under `auto` with no GPU (#475).
     #[tokio::test]
     async fn gpu_and_auto_without_a_gpu_start_no_cpu_trial() {
-        let (scheduler, worker) = one_fake_unit(crate::system::CompressorKind::Gpu);
+        let (units, worker) = one_fake_unit(crate::system::CompressorKind::Gpu);
+        let scheduler = units.scheduler();
         assert!(!start_cpu_trial_for_auto(
-            &scheduler,
+            scheduler,
             crate::dds::calibration::TrialTile::new(64)
         ));
         assert_eq!(scheduler.cpu().compress.get(), None);

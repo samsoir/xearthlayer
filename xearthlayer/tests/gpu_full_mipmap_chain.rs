@@ -35,11 +35,11 @@ use image::RgbaImage;
 use scheduled_encode::{encode_scheduled, OnThisThread};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
-use xearthlayer::dds::compute::Scheduler;
 use xearthlayer::dds::gpu_channel::{
     GpuEncoderChannel, GpuLane, GpuWorkerHandle, TileEnd, TileForGpu,
 };
 use xearthlayer::dds::gpu_health::SharedGpuHealth;
+use xearthlayer::dds::units::ComputeUnits;
 use xearthlayer::dds::{layout, Bc1Kernel, DdsEncoder, DdsError, DdsFormat, IspcCompressor};
 
 /// The adapter these tests run on; read by the test, never the library.
@@ -51,7 +51,7 @@ fn gpu_device() -> String {
 /// the service starts one: with `kernel`, or with the start trial's choice
 /// of kernel when `None`. `None`, with the reason on stderr, when the host
 /// has no usable GPU.
-fn unit_for(tile: u32, kernel: Option<Bc1Kernel>) -> Option<(Arc<Scheduler>, GpuWorkerHandle)> {
+fn unit_for(tile: u32, kernel: Option<Bc1Kernel>) -> Option<(Arc<ComputeUnits>, GpuWorkerHandle)> {
     let health = SharedGpuHealth::new();
     let started = SuiteGpu::select(&gpu_device()).and_then(|gpu| {
         let (device, queue) = gpu.open(&health)?;
@@ -62,9 +62,9 @@ fn unit_for(tile: u32, kernel: Option<Bc1Kernel>) -> Option<(Arc<Scheduler>, Gpu
         .ok()
 }
 
-/// The channel of `lane` on the one unit of `scheduler`.
-fn channel_of(scheduler: &Scheduler, lane: GpuLane) -> &GpuEncoderChannel {
-    scheduler.gpus()[0].channel(lane)
+/// The channel of `lane` on the one unit of `units`.
+fn channel_of(units: &ComputeUnits, lane: GpuLane) -> &GpuEncoderChannel {
+    units.gpus()[0].channel(lane)
 }
 
 /// The DDS file of a `width` x `height` BC1 encode of `levels` levels, its
@@ -141,10 +141,10 @@ async fn the_fit_refine_kernel_fills_the_full_chain() {
 }
 
 async fn full_chain_for_4096_tile(kernel: Bc1Kernel) {
-    let Some((scheduler, mut worker)) = unit_for(4096, Some(kernel)) else {
+    let Some((units, mut worker)) = unit_for(4096, Some(kernel)) else {
         return;
     };
-    let channel = channel_of(&scheduler, GpuLane::Demand);
+    let channel = channel_of(&units, GpuLane::Demand);
 
     let levels = layout::full_chain_levels(4096, 4096) as usize;
     assert_eq!(levels, 13, "4096x4096 must yield 13 levels");
@@ -153,7 +153,7 @@ async fn full_chain_for_4096_tile(kernel: Bc1Kernel) {
     // level count and its file: the whole DDS comes back.
     let encoder = DdsEncoder::new(DdsFormat::BC1)
         .with_compressor(Arc::new(IspcCompressor))
-        .with_scheduler(Arc::clone(&scheduler), GpuLane::Demand);
+        .with_scheduler(Arc::clone(&units), GpuLane::Demand);
     let dds = encode_scheduled(&encoder, RgbaImage::new(4096, 4096))
         .await
         .expect("GPU compression of the full chain must not fail");
@@ -207,10 +207,10 @@ async fn full_chain_for_4096_tile(kernel: Bc1Kernel) {
 #[tokio::test]
 #[ignore]
 async fn gpu_worker_survives_sub_block_levels() {
-    let Some((scheduler, mut worker)) = unit_for(64, None) else {
+    let Some((units, mut worker)) = unit_for(64, None) else {
         return;
     };
-    let channel = channel_of(&scheduler, GpuLane::Demand);
+    let channel = channel_of(&units, GpuLane::Demand);
 
     // 64x64 -> 7 levels, reaching 4x4, 2x2 and 1x1.
     let levels = layout::full_chain_levels(64, 64) as usize;
@@ -257,8 +257,8 @@ fn textured(seed: u64) -> RgbaImage {
 
 /// Encodes `images` back to back, full chain, on one new GPU unit.
 async fn on_one_worker(images: Vec<RgbaImage>) -> Option<Vec<Vec<u8>>> {
-    let (scheduler, mut worker) = unit_for(4096, Some(Bc1Kernel::default()))?;
-    let channel = channel_of(&scheduler, GpuLane::Demand);
+    let (units, mut worker) = unit_for(4096, Some(Bc1Kernel::default()))?;
+    let channel = channel_of(&units, GpuLane::Demand);
     let levels = layout::full_chain_levels(4096, 4096) as usize;
     let mut out = Vec::new();
     for image in images {
@@ -306,7 +306,7 @@ async fn kept_resources_do_not_change_a_tile() {
 /// is missed only if the two writes, started together, end further apart
 /// than the GPU takes for a tile.
 async fn sent_at_once(images: &[RgbaImage]) -> Option<(Vec<Vec<u8>>, u64)> {
-    let (scheduler, mut worker) = unit_for(4096, Some(Bc1Kernel::default()))?;
+    let (units, mut worker) = unit_for(4096, Some(Bc1Kernel::default()))?;
     // Images and files are made before any is sent, so nothing but the
     // writes of level 0 stands between the sends.
     let prepared: Vec<_> = images
@@ -328,9 +328,9 @@ async fn sent_at_once(images: &[RgbaImage]) -> Option<(Vec<Vec<u8>>, u64)> {
             } else {
                 GpuLane::Prefetch
             };
-            let scheduler = Arc::clone(&scheduler);
+            let units = Arc::clone(&units);
             tokio::task::spawn_blocking(move || {
-                pollster::block_on(send(channel_of(&scheduler, lane), image, levels, file))
+                pollster::block_on(send(channel_of(&units, lane), image, levels, file))
             })
         })
         .collect();
@@ -342,7 +342,7 @@ async fn sent_at_once(images: &[RgbaImage]) -> Option<(Vec<Vec<u8>>, u64)> {
     }
     let samples: Vec<_> = GpuLane::ALL
         .iter()
-        .filter_map(|lane| channel_of(&scheduler, *lane).stats().take_sample())
+        .filter_map(|lane| channel_of(&units, *lane).stats().take_sample())
         .collect();
     let overlapped: u64 = samples.iter().map(|s| s.overlapped).sum();
     eprintln!(
@@ -465,8 +465,8 @@ async fn every_tile_carries_its_kernel_time_on_a_device_with_timestamps() {
 
     // A full chain, and the same size truncated, through the same slots.
     {
-        let (scheduler, mut worker) = unit_for(4096, None).expect("the GPU that was just opened");
-        let channel = channel_of(&scheduler, GpuLane::Demand);
+        let (units, mut worker) = unit_for(4096, None).expect("the GPU that was just opened");
+        let channel = channel_of(&units, GpuLane::Demand);
         for (case, levels) in [("4096, full chain", full(4096)), ("4096, 5 levels", 5)] {
             gpu_bytes(
                 encode_on(channel, 4096, levels, file(4096, 4096, levels))
@@ -479,8 +479,8 @@ async fn every_tile_carries_its_kernel_time_on_a_device_with_timestamps() {
     }
 
     // A smaller tile, on a unit whose slots are made for it.
-    let (scheduler, mut worker) = unit_for(1024, None).expect("the GPU again");
-    let channel = channel_of(&scheduler, GpuLane::Demand);
+    let (units, mut worker) = unit_for(1024, None).expect("the GPU again");
+    let channel = channel_of(&units, GpuLane::Demand);
     gpu_bytes(
         encode_on(channel, 1024, full(1024), file(1024, 1024, full(1024)))
             .await

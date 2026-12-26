@@ -58,9 +58,9 @@
 //! a slot) to its end, the cancel rule (`is_the_cpus`), and the lane's
 //! counters, each through the one helper that counts it. Its end is a
 //! [`TileEnd`], or an [`AssemblyTurn`] for a tile that ended before it was
-//! assembled, which the caller maps (the routing record is `Outcome::of`
-//! it) and never second-guesses: a tile the CPU is to encode comes back
-//! with its image, and is encoded.
+//! assembled, which the caller maps (the routing record is
+//! [`TileEnd::outcome`]) and never second-guesses: a tile the CPU is to
+//! encode comes back with its image, and is encoded.
 //!
 //! # Two lanes, one GPU (#421)
 //!
@@ -180,7 +180,7 @@ mod inner {
     use tokio_util::sync::CancellationToken;
 
     use crate::dds::calibration::{kernel_name, median, KernelRun, StartTrial, TrialReport};
-    use crate::dds::compute::{GpuUnitLoad, Reservation};
+    use crate::dds::compute::{GpuUnitLoad, Outcome, Reservation};
     use crate::dds::gpu_bc1::{Bc1Encoder, Bc1Kernel};
     use crate::dds::gpu_health::SharedGpuHealth;
     use crate::dds::gpu_mips::{
@@ -192,6 +192,7 @@ mod inner {
     use crate::dds::gpu_upload::{
         ClaimRefused, LaneState, SentSlot, SlotClaim, UploadSlots, Yielded,
     };
+    pub use crate::dds::lane::GpuLane;
     use crate::dds::layout;
     use crate::dds::{DdsError, DdsFormat};
 
@@ -206,48 +207,6 @@ mod inner {
     /// channel full all the same. Never, by construction: a unit's channels
     /// hold one request per slot.
     pub const CHANNEL_FULL: &str = "the GPU's channel was full";
-
-    /// Which executor lane a GPU channel serves (#421). The worker takes a
-    /// demand request whenever it is free, and a prefetch request only while
-    /// the demand channel is empty and no demand tile is coming
-    /// ([`next_take`]).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum GpuLane {
-        /// FUSE: X-Plane is waiting for the tile.
-        Demand,
-        /// Prefetch: nobody is waiting yet.
-        Prefetch,
-    }
-
-    impl GpuLane {
-        /// Both lanes, demand first.
-        pub const ALL: [GpuLane; 2] = [GpuLane::Demand, GpuLane::Prefetch];
-
-        /// The lane's place in per-lane arrays: demand 0, prefetch 1.
-        pub fn index(self) -> usize {
-            match self {
-                Self::Demand => 0,
-                Self::Prefetch => 1,
-            }
-        }
-
-        /// The lane's name in the log.
-        pub fn name(self) -> &'static str {
-            match self {
-                Self::Demand => "demand",
-                Self::Prefetch => "prefetch",
-            }
-        }
-
-        /// Whether the lane's requests have a deadline: only demand, for
-        /// the FUSE timeout (#421). The queue-age valve
-        /// ([`HangRule::waited_out`]) and the hand-back of the queue behind
-        /// a late tile apply to such a lane only; a prefetch request waits
-        /// for the GPU.
-        pub fn has_deadline(self) -> bool {
-            matches!(self, Self::Demand)
-        }
-    }
 
     /// What one of the worker's channels holds when it looks (#421).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1340,6 +1299,45 @@ mod inner {
         /// in the queue, its slot could not be written, a tile ahead of it
         /// ran late. Counted `fallback`.
         HandedBack(String),
+    }
+
+    impl TileEnd {
+        /// The routing record's outcome for a tile that ended this way
+        /// ([`send_tile`](GpuEncoderChannel::send_tile) and
+        /// [`moved_at_the_send`](GpuEncoderChannel::moved_at_the_send)).
+        /// The one statement of how the routing records and a lane's `GPU
+        /// encode sample` counters correspond: the channel counts each end
+        /// as it decides it, and the record is made from the same end.
+        ///
+        /// | The tile's end | Record | The lane's counter |
+        /// |---|---|---|
+        /// | Encoded on the GPU | `Gpu` | a tile |
+        /// | The CPU's, moved at the send | `CpuSooner` | `rerouted` |
+        /// | The CPU's, handed back | `CpuFallback` | `fallback` |
+        /// | GPU failed before the tile was assembled | `CpuFallback` | `fallback` |
+        /// | Cancelled, or failed | none | `cancelled`, `failed` |
+        ///
+        /// A record is made once the tile is encoded, so a handed-back tile
+        /// whose CPU encode fails is a `fallback` with no record. The tile
+        /// of the fourth row has no `TileEnd`: it ended in the wait for its
+        /// turn to be assembled
+        /// ([`wait_to_assemble`](GpuEncoderChannel::wait_to_assemble), a
+        /// prefetch tile's, #532), which counted it, and its caller makes
+        /// the record once the CPU has built it from its chunks.
+        pub fn outcome(&self) -> Option<Outcome> {
+            match self {
+                Self::Encoded(_) => Some(Outcome::Gpu),
+                Self::Cpu {
+                    why: CpuWhy::Sooner,
+                    ..
+                } => Some(Outcome::CpuSooner),
+                Self::Cpu {
+                    why: CpuWhy::HandedBack(_),
+                    ..
+                } => Some(Outcome::CpuFallback),
+                Self::Cancelled => None,
+            }
+        }
     }
 
     impl std::fmt::Debug for TileEnd {
@@ -4719,6 +4717,34 @@ mod inner {
             .expect("the OS starts the GPU worker's thread")
     }
 
+    /// A GPU unit (#475): its adapter, its worker's two channels and its
+    /// load. Started by [`start_gpu_unit`]. The session's units are held by
+    /// the unit registry (`dds::units::ComputeUnits`), in whose list a
+    /// unit's place is its number; the scheduler is given each unit's
+    /// health and load only.
+    pub struct GpuUnit {
+        /// Its place among the GPUs `gpu.devices` selects, from 0.
+        pub index: usize,
+        pub adapter: crate::system::GpuAdapter,
+        pub channels: GpuEncoderChannels,
+        pub load: Arc<GpuUnitLoad>,
+    }
+
+    impl GpuUnit {
+        /// The channel of `lane`.
+        pub fn channel(&self, lane: GpuLane) -> &GpuEncoderChannel {
+            match lane {
+                GpuLane::Demand => &self.channels.demand,
+                GpuLane::Prefetch => &self.channels.prefetch,
+            }
+        }
+
+        /// Its health, which both channels share with its worker (#420).
+        pub fn health(&self) -> &SharedGpuHealth {
+            self.channels.demand.health()
+        }
+    }
+
     /// What a GPU unit is started with (#475).
     pub struct UnitSpec {
         /// Its place among the GPUs `gpu.devices` selects, from 0.
@@ -4772,7 +4798,7 @@ mod inner {
         spec: UnitSpec,
         shutdown: CancellationToken,
         health: SharedGpuHealth,
-    ) -> std::io::Result<(crate::dds::compute::GpuUnit, GpuWorkerHandle)> {
+    ) -> std::io::Result<(GpuUnit, GpuWorkerHandle)> {
         let load = Arc::new(GpuUnitLoad::new());
         let slots = processor.upload_slots();
         let capacity = slots
@@ -4805,7 +4831,7 @@ mod inner {
             },
         )?;
         Ok((
-            crate::dds::compute::GpuUnit {
+            GpuUnit {
                 index: spec.index,
                 adapter: spec.adapter,
                 channels,
@@ -4874,6 +4900,37 @@ mod tests {
             kind: crate::system::GpuKind::Integrated,
             backend: "vulkan".to_string(),
             pci_bus: String::new(),
+        }
+    }
+
+    /// The join of a tile's end on a GPU's channel with its routing record,
+    /// stated once: encoded is the GPU's tile, moved at the send is
+    /// `CpuSooner` (the lane's `rerouted`), handed back is `CpuFallback`
+    /// (its `fallback`), and a cancelled tile has no record. Catches: a
+    /// hand-back recorded as a reroute, or a cancel recorded as a tile.
+    #[test]
+    fn a_tile_is_recorded_by_how_its_channel_ended_it() {
+        use crate::dds::compute::Outcome;
+        let image = || image::RgbaImage::new(4, 4);
+        for (end, record) in [
+            (TileEnd::Encoded(vec![0; 8]), Some(Outcome::Gpu)),
+            (
+                TileEnd::Cpu {
+                    image: image(),
+                    why: CpuWhy::Sooner,
+                },
+                Some(Outcome::CpuSooner),
+            ),
+            (
+                TileEnd::Cpu {
+                    image: image(),
+                    why: CpuWhy::HandedBack("the GPU failed".to_string()),
+                },
+                Some(Outcome::CpuFallback),
+            ),
+            (TileEnd::Cancelled, None),
+        ] {
+            assert_eq!(end.outcome(), record, "{end:?}");
         }
     }
 
@@ -10048,7 +10105,7 @@ mod tests {
     /// adapter, started as the service starts one
     /// (`tests/support/gpu_unit.rs`): the production processor with its
     /// upload slots, the worker, a channel per lane, the start trial.
-    fn gpu_unit(tile: u32) -> Option<(Arc<crate::dds::compute::Scheduler>, GpuWorkerHandle)> {
+    fn gpu_unit(tile: u32) -> Option<(Arc<crate::dds::units::ComputeUnits>, GpuWorkerHandle)> {
         let gpu = test_gpu()?;
         let health = SharedGpuHealth::new();
         gpu.open(&health)
@@ -10058,11 +10115,11 @@ mod tests {
     }
 
     /// One empty `size` x `size` tile of one level through the demand
-    /// channel of `scheduler`'s unit, as a session sends it: a slot
+    /// channel of the one unit of `units`, as a session sends it: a slot
     /// claimed, level 0 written into it on the calling thread, sent. The
     /// DDS file; a tile the GPU does not encode fails the test.
     async fn through_a_slot(
-        scheduler: &crate::dds::compute::Scheduler,
+        units: &crate::dds::units::ComputeUnits,
         size: u32,
     ) -> Result<Vec<u8>, DdsError> {
         let tile = TileForGpu {
@@ -10073,7 +10130,7 @@ mod tests {
             reservation: None,
             in_depth: None,
         };
-        let channel = scheduler.gpus()[0].channel(GpuLane::Demand);
+        let channel = units.gpus()[0].channel(GpuLane::Demand);
         let sent = channel
             .send_tile(tile, &CancellationToken::new(), &Inline)
             .await;
@@ -10091,10 +10148,10 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires GPU hardware
     async fn test_pipeline_single_request() {
-        let Some((scheduler, mut worker)) = gpu_unit(4) else {
+        let Some((units, mut worker)) = gpu_unit(4) else {
             return;
         };
-        let data = through_a_slot(&scheduler, 4)
+        let data = through_a_slot(&units, 4)
             .await
             .expect("pipeline compress should succeed");
         // 1 block × 8 bytes for BC1
@@ -10106,11 +10163,11 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires GPU hardware
     async fn test_pipeline_sequential_requests() {
-        let Some((scheduler, mut worker)) = gpu_unit(4) else {
+        let Some((units, mut worker)) = gpu_unit(4) else {
             return;
         };
         for i in 0..3 {
-            let data = through_a_slot(&scheduler, 4)
+            let data = through_a_slot(&units, 4)
                 .await
                 .unwrap_or_else(|e| panic!("request {i} should succeed: {e}"));
             assert_eq!(data.len(), file_len_of(4));
@@ -10122,10 +10179,10 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires GPU hardware
     async fn test_pipeline_concurrent_submissions() {
-        let Some((scheduler, mut worker)) = gpu_unit(4) else {
+        let Some((units, mut worker)) = gpu_unit(4) else {
             return;
         };
-        let sent = futures::future::join_all((0..6).map(|_| through_a_slot(&scheduler, 4))).await;
+        let sent = futures::future::join_all((0..6).map(|_| through_a_slot(&units, 4))).await;
         for result in sent {
             let data = result.expect("concurrent pipeline compress should succeed");
             assert_eq!(data.len(), file_len_of(4));
@@ -10137,14 +10194,14 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires GPU hardware
     async fn test_pipeline_worker_shutdown() {
-        let Some((scheduler, mut worker)) = gpu_unit(4) else {
+        let Some((units, mut worker)) = gpu_unit(4) else {
             return;
         };
 
-        // The scheduler holds the unit and its channels: dropped, both
+        // The registry holds the unit and its channels: dropped, both
         // channels close. 10 s only guards a hang, a real device's release
         // may be slow.
-        drop(scheduler);
+        drop(units);
 
         worker
             .wait(std::time::Duration::from_secs(10))
@@ -10157,10 +10214,10 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires GPU hardware
     async fn test_pipeline_full_tile_4096x4096() {
-        let Some((scheduler, mut worker)) = gpu_unit(4096) else {
+        let Some((units, mut worker)) = gpu_unit(4096) else {
             return;
         };
-        let data = through_a_slot(&scheduler, 4096)
+        let data = through_a_slot(&units, 4096)
             .await
             .expect("GPU compression should succeed");
         // BC1: 1024×1024 blocks × 8 bytes = 8388608 bytes
@@ -11366,7 +11423,7 @@ mod tests {
     /// A GPU unit on the real loop around a [`SlottedProcessor`] whose
     /// finishes are gated.
     struct GatedUnit {
-        unit: crate::dds::compute::GpuUnit,
+        unit: GpuUnit,
         worker: GpuWorkerHandle,
         slots: Arc<crate::dds::gpu_upload::UploadSlots>,
         /// What each slot was last written with.

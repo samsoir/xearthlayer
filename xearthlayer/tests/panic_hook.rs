@@ -104,11 +104,12 @@ fn a_gpu_worker_panic_is_reported_and_tiles_fall_back_to_the_cpu() {
 
     use image::RgbaImage;
     use tokio_util::sync::CancellationToken;
-    use xearthlayer::dds::compute::{RouteMode, Scheduler};
+    use xearthlayer::dds::compute::RouteMode;
     use xearthlayer::dds::gpu_channel::{
         start_gpu_unit, Clock, GpuLane, GpuTileTiming, SharedClock, TileProcessor, UnitSpec,
     };
     use xearthlayer::dds::gpu_health::SharedGpuHealth;
+    use xearthlayer::dds::units::ComputeUnits;
     use xearthlayer::dds::{DdsEncoder, DdsError, DdsFormat, IspcCompressor};
     use xearthlayer::system::{GpuAdapter, GpuKind};
 
@@ -164,11 +165,11 @@ fn a_gpu_worker_panic_is_reported_and_tiles_fall_back_to_the_cpu() {
         )
         .expect("a worker thread")
     };
-    let scheduler = Arc::new(Scheduler::new(RouteMode::Forced, vec![unit]));
+    let units = Arc::new(ComputeUnits::new(RouteMode::Forced, vec![unit]));
     let encoder = Arc::new(
         DdsEncoder::new(DdsFormat::BC1)
             .with_compressor(Arc::new(IspcCompressor))
-            .with_scheduler(scheduler, GpuLane::Demand),
+            .with_scheduler(units, GpuLane::Demand),
     );
 
     let encode = |encoder: &Arc<DdsEncoder>| {

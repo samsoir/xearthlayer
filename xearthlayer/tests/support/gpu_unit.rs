@@ -3,8 +3,9 @@
 //! `start_units`): the production processor on the opened device with its
 //! two upload slots (#486), [`start_gpu_unit`] (the worker thread, a channel
 //! per lane holding one request per slot, the unit's load), the start trial
-//! that keeps the faster BC1 kernel (#484), and a scheduler over the one
-//! unit. So what a suite measures is the path that ships.
+//! that keeps the faster BC1 kernel (#484), and the unit registry with its
+//! scheduler over the one unit (`ComputeUnits`). So what a suite measures
+//! is the path that ships.
 //!
 //! Two things a suite chooses that a session does not:
 //!
@@ -26,9 +27,10 @@ use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 use xearthlayer::dds::calibration::{StartTrial, TrialTile};
-use xearthlayer::dds::compute::{RouteMode, Scheduler};
+use xearthlayer::dds::compute::RouteMode;
 use xearthlayer::dds::gpu_channel::{start_gpu_unit, GpuWorkerHandle, UnitSpec, WgpuTileProcessor};
 use xearthlayer::dds::gpu_health::SharedGpuHealth;
+use xearthlayer::dds::units::ComputeUnits;
 use xearthlayer::dds::Bc1Kernel;
 
 use super::gpu_adapter::SuiteGpu;
@@ -43,9 +45,9 @@ const STOP_WITHIN: Duration = Duration::from_secs(10);
 
 /// Starts a unit on `gpu` for `tile` x `tile` tiles, on the `device` and
 /// `queue` opened on it with `health` ([`SuiteGpu::open`]), and waits until
-/// it is ready for its first tile. Returns the scheduler that holds the
+/// it is ready for its first tile. Returns the registry that holds the
 /// unit (`gpus()[0]`: its adapter, health, load and each lane's channel)
-/// and the worker's handle, which the caller stops.
+/// with its scheduler, and the worker's handle, which the caller stops.
 ///
 /// # Errors
 ///
@@ -58,7 +60,7 @@ pub fn start_unit(
     health: SharedGpuHealth,
     tile: u32,
     kernel: Option<Bc1Kernel>,
-) -> Result<(Arc<Scheduler>, GpuWorkerHandle), String> {
+) -> Result<(Arc<ComputeUnits>, GpuWorkerHandle), String> {
     let adapters = gpu.inventory.adapters();
     let processor = WgpuTileProcessor::new(device, queue, kernel.unwrap_or_default())
         .with_upload_slots(tile, health.clone());
@@ -85,6 +87,6 @@ pub fn start_unit(
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    let scheduler = Scheduler::with_adapters(RouteMode::Forced, vec![unit], adapters);
-    Ok((Arc::new(scheduler), worker))
+    let units = ComputeUnits::with_adapters(RouteMode::Forced, vec![unit], adapters);
+    Ok((Arc::new(units), worker))
 }

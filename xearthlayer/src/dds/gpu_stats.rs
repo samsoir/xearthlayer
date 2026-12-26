@@ -31,8 +31,9 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use super::gpu_channel::{GpuLane, GpuTileTiming};
+use super::gpu_channel::GpuTileTiming;
 use super::gpu_health::SharedGpuHealth;
+use super::lane::GpuLane;
 use crate::metrics::{LatencySummary, LatencyWindow, MEMORY_SAMPLE_INTERVAL};
 
 /// Tiles one window summarises at most. Past it a tile is only counted

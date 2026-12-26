@@ -51,10 +51,10 @@ impl BlockingWork for OnThisThread {
 ///
 /// `encoder` has no scheduler.
 pub async fn encode_scheduled(encoder: &DdsEncoder, image: RgbaImage) -> Result<Vec<u8>, DdsError> {
-    let (scheduler, lane) = encoder
+    let (units, lane) = encoder
         .scheduled()
         .expect("the encoder routes its tiles through a scheduler");
-    let mut ticket = match scheduler.decide(lane) {
+    let mut ticket = match units.scheduler().decide(lane) {
         Decision::Cpu(_) => return encoder.encode(image),
         Decision::Gpu(ticket) => ticket,
     };
@@ -62,7 +62,7 @@ pub async fn encode_scheduled(encoder: &DdsEncoder, image: RgbaImage) -> Result<
     let cancelled = || DdsError::CompressionFailed("the tile was cancelled".to_string());
     // A prefetch tile's place in its lane's queue depth, from its wait to
     // its end.
-    let in_depth = match ticket.wait_to_assemble(&cancel).await? {
+    let in_depth = match units.wait_to_assemble(&mut ticket, &cancel).await? {
         AssemblyTurn::Assemble(in_depth) => in_depth,
         AssemblyTurn::Cpu(_) => {
             // The tile's place on the GPU goes back before its encode.
@@ -72,7 +72,14 @@ pub async fn encode_scheduled(encoder: &DdsEncoder, image: RgbaImage) -> Result<
         AssemblyTurn::Cancelled => return Err(cancelled()),
     };
     let sent = encoder
-        .encode_on_gpu(ticket, in_depth, image, &cancel, &OnThisThread)
+        .encode_on_gpu(
+            units.channel(&ticket),
+            ticket,
+            in_depth,
+            image,
+            &cancel,
+            &OnThisThread,
+        )
         .await;
     let end = match sent {
         Ok(end) => end?,

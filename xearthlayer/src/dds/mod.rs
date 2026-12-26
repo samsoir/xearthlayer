@@ -67,11 +67,16 @@
 //! night lighting, which names [`IspcCompressor`]. [`compress_level`] is the
 //! same into a buffer of its own.
 //!
-//! A GPU unit ([`gpu_channel`], [`compute`]), the full pipeline of a tile:
-//! its worker builds the mip chain and compresses every level of a tile sent
-//! through its [`GpuEncoderChannel`](gpu_channel::GpuEncoderChannel), which
-//! `DdsEncoder` reaches through the compute scheduler
-//! ([`DdsEncoder::with_scheduler`]).
+//! A GPU unit ([`gpu_channel`]), the full pipeline of a tile: its worker
+//! builds the mip chain and compresses every level of a tile sent through
+//! its [`GpuEncoderChannel`](gpu_channel::GpuEncoderChannel). Which unit
+//! encodes a tile is the compute scheduler's decision ([`compute`]), and
+//! the session's units, with their scheduler, are held by their registry
+//! ([`units`]), which `DdsEncoder` is given
+//! ([`DdsEncoder::with_scheduler`]). The dependency points one way:
+//! [`units`] names [`gpu_channel`] and [`compute`], [`gpu_channel`] names
+//! [`compute`]'s load and routing types, and [`compute`] names neither;
+//! a tile's lane ([`GpuLane`]) is below them all.
 //!
 //! A GPU may leave a tile to the CPU instead of encoding it
 //! ([`gpu_channel::TileEnd::Cpu`]): when its worker has failed (#420,
@@ -112,9 +117,11 @@ pub mod gpu_timestamps;
 pub(crate) mod gpu_unit;
 pub mod gpu_upload;
 mod header;
+mod lane;
 pub mod layout;
 mod mipmap;
 mod types;
+pub mod units;
 
 // Public API
 pub use chunk_row::{
@@ -128,6 +135,7 @@ pub use compressor::{
 };
 pub use encoder::DdsEncoder;
 pub use gpu_bc1::Bc1Kernel;
+pub use lane::GpuLane;
 pub use types::{DdsError, DdsFormat, DdsHeader};
 
 // Public for the integration tests (`tests/gpu_*.rs`), which compare the GPU
