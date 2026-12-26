@@ -4946,9 +4946,11 @@ mod tests {
     use crate::dds::compressor::tests::varied;
     use crate::dds::compressor::{ChainOutcome, MipmapCompressor};
     use crate::dds::compute::{GpuUnitLoad, Reservation};
+    use crate::dds::gpu_adapter::SuiteGpu;
     use crate::dds::gpu_bc1::{Bc1Encoder, Bc1Kernel};
     use crate::dds::gpu_health::{device_lost, GpuHealth, SharedGpuHealth};
     use crate::dds::gpu_stats::GpuEncodeStats;
+    use crate::dds::gpu_unit::start_unit;
     use crate::dds::gpu_upload::test_slots::{Level0, SlottedProcessor, Step};
     use crate::dds::gpu_upload::LaneState;
     use crate::dds::layout;
@@ -9957,13 +9959,22 @@ mod tests {
         std::env::var("XEL_TEST_GPU_DEVICE").unwrap_or_else(|_| "integrated".to_string())
     }
 
-    /// Helper to create GPU resources for pipeline tests.
+    /// The hardware tests' adapter, selected by a session's rules
+    /// (`tests/support/gpu_adapter.rs`); `None`, with the reason on stderr,
+    /// when the host has none: the test skips.
+    fn test_gpu() -> Option<SuiteGpu> {
+        SuiteGpu::select(&test_gpu_device())
+            .map_err(|e| eprintln!("Skipping: no usable GPU ({e})"))
+            .ok()
+    }
+
+    /// A device and queue on the hardware tests' adapter, opened as the
+    /// service opens a GPU, for the tests of the processor itself.
     fn gpu_resources_or_skip() -> Option<(wgpu::Device, wgpu::Queue)> {
-        use crate::dds::create_gpu_resources;
-        match create_gpu_resources(&test_gpu_device(), &SharedGpuHealth::new()) {
-            Ok((device, queue, _name)) => Some((device, queue)),
-            Err(_) => None, // Skip if no GPU
-        }
+        test_gpu()?
+            .open(&SharedGpuHealth::new())
+            .map_err(|e| eprintln!("Skipping: no usable GPU ({e})"))
+            .ok()
     }
 
     /// A slotted processor and the tile the worker writes itself, for a
@@ -10138,138 +10149,108 @@ mod tests {
         assert!(rig.tile() == rig.want, "the re-made slot's tile differs");
     }
 
-    /// A channel on a real GPU worker.
-    fn gpu_channel(
-        device: wgpu::Device,
-        queue: wgpu::Queue,
-    ) -> (GpuEncoderChannel, GpuWorkerHandle) {
-        let (tx, rx) = mpsc::channel::<GpuEncodeRequest>(CHANNEL_CAPACITY);
+    /// A real GPU unit for `tile` x `tile` tiles on the hardware tests'
+    /// adapter, started as the service starts one
+    /// (`tests/support/gpu_unit.rs`): the production processor with its
+    /// upload slots, the worker, a channel per lane, the start trial.
+    fn gpu_unit(tile: u32) -> Option<(Arc<crate::dds::compute::Scheduler>, GpuWorkerHandle)> {
+        let gpu = test_gpu()?;
         let health = SharedGpuHealth::new();
-        let shutdown = CancellationToken::new();
-        let worker = spawn_gpu_worker(
-            device,
-            queue,
-            Bc1Kernel::default(),
-            rx,
-            shutdown.clone(),
-            health.clone(),
-        )
-        .expect("a worker thread");
-        (GpuEncoderChannel::new(tx, health, shutdown), worker)
+        gpu.open(&health)
+            .and_then(|(device, queue)| start_unit(&gpu, device, queue, health, tile, None))
+            .map_err(|e| eprintln!("Skipping: no usable GPU ({e})"))
+            .ok()
     }
 
-    /// Single request through the pipeline worker with overlap loop.
+    /// One empty `size` x `size` tile of one level through the demand
+    /// channel of `scheduler`'s unit, as a session sends it: a slot
+    /// claimed, level 0 written into it on the calling thread, sent. The
+    /// DDS file; a tile the GPU does not encode fails the test.
+    async fn through_a_slot(
+        scheduler: &crate::dds::compute::Scheduler,
+        size: u32,
+    ) -> Result<Vec<u8>, DdsError> {
+        let tile = TileForGpu {
+            image: RgbaImage::new(size, size),
+            format: DdsFormat::BC1,
+            mipmap_count: 1,
+            output: file(size, size, 1),
+            reservation: None,
+            in_depth: None,
+        };
+        let channel = scheduler.gpus()[0].channel(GpuLane::Demand);
+        let sent = channel
+            .send_tile(tile, &CancellationToken::new(), &Inline)
+            .await;
+        let end = match sent {
+            Ok(end) => end?,
+            Err(never) => match never {},
+        };
+        match end {
+            TileEnd::Encoded(file) => Ok(file),
+            other => panic!("the GPU did not encode the tile: {other:?}"),
+        }
+    }
+
+    /// Single request through a unit's upload slot and its worker.
     #[tokio::test]
     #[ignore] // Requires GPU hardware
     async fn test_pipeline_single_request() {
-        let (device, queue) = match gpu_resources_or_skip() {
-            Some(r) => r,
-            None => return,
+        let Some((scheduler, mut worker)) = gpu_unit(4) else {
+            return;
         };
-        let (channel, _worker) = gpu_channel(device, queue);
-
-        let result = tokio::task::spawn_blocking(move || {
-            let image = RgbaImage::new(4, 4);
-            channel.compress_mipmap_chain(image, DdsFormat::BC1, 1, file(4, 4, 1))
-        })
-        .await
-        .unwrap();
-
-        let data = compressed(result).expect("pipeline compress should succeed");
+        let data = through_a_slot(&scheduler, 4)
+            .await
+            .expect("pipeline compress should succeed");
         // 1 block × 8 bytes for BC1
         assert_eq!(data.len(), file_len_of(4));
+        worker.stop(Duration::from_secs(10)).await;
     }
 
-    /// Multiple sequential requests exercise the full-tile streaming path.
+    /// Multiple sequential requests reuse the slots the first ones used.
     #[tokio::test]
     #[ignore] // Requires GPU hardware
     async fn test_pipeline_sequential_requests() {
-        let (device, queue) = match gpu_resources_or_skip() {
-            Some(r) => r,
-            None => return,
+        let Some((scheduler, mut worker)) = gpu_unit(4) else {
+            return;
         };
-        let (channel, _worker) = gpu_channel(device, queue);
-        let channel = Arc::new(channel);
-
         for i in 0..3 {
-            let ch = Arc::clone(&channel);
-            let result = tokio::task::spawn_blocking(move || {
-                let image = RgbaImage::new(4, 4);
-                ch.compress_mipmap_chain(image, DdsFormat::BC1, 1, file(4, 4, 1))
-            })
-            .await
-            .unwrap();
-
-            let data =
-                compressed(result).unwrap_or_else(|e| panic!("request {i} should succeed: {e}"));
+            let data = through_a_slot(&scheduler, 4)
+                .await
+                .unwrap_or_else(|e| panic!("request {i} should succeed: {e}"));
             assert_eq!(data.len(), file_len_of(4));
         }
+        worker.stop(Duration::from_secs(10)).await;
     }
 
-    /// Concurrent submissions from multiple threads exercise backpressure.
+    /// Concurrent submissions wait their turn for the unit's two slots.
     #[tokio::test]
     #[ignore] // Requires GPU hardware
     async fn test_pipeline_concurrent_submissions() {
-        let (device, queue) = match gpu_resources_or_skip() {
-            Some(r) => r,
-            None => return,
+        let Some((scheduler, mut worker)) = gpu_unit(4) else {
+            return;
         };
-        let (channel, _worker) = gpu_channel(device, queue);
-        let channel = Arc::new(channel);
-        let mut handles = vec![];
-
-        for _ in 0..6 {
-            let ch = Arc::clone(&channel);
-            handles.push(tokio::task::spawn_blocking(move || {
-                let image = RgbaImage::new(4, 4);
-                ch.compress_mipmap_chain(image, DdsFormat::BC1, 1, file(4, 4, 1))
-            }));
-        }
-
-        for handle in handles {
-            let result = handle.await.unwrap();
-            let data = compressed(result).expect("concurrent pipeline compress should succeed");
+        let sent = futures::future::join_all((0..6).map(|_| through_a_slot(&scheduler, 4))).await;
+        for result in sent {
+            let data = result.expect("concurrent pipeline compress should succeed");
             assert_eq!(data.len(), file_len_of(4));
         }
+        worker.stop(Duration::from_secs(10)).await;
     }
 
-    /// A single BC1 block through the pipeline.
-    #[tokio::test]
-    #[ignore] // Requires GPU hardware
-    async fn test_pipeline_single_bc1_block() {
-        let (device, queue) = match gpu_resources_or_skip() {
-            Some(r) => r,
-            None => return,
-        };
-        let (channel, _worker) = gpu_channel(device, queue);
-        let channel = Arc::new(channel);
-
-        // BC1: 8 bytes per 4×4 block
-        let ch = Arc::clone(&channel);
-        let bc1 = tokio::task::spawn_blocking(move || {
-            let image = RgbaImage::new(4, 4);
-            ch.compress_mipmap_chain(image, DdsFormat::BC1, 1, file(4, 4, 1))
-        })
-        .await
-        .unwrap();
-        assert_eq!(compressed(bc1).unwrap().len(), file_len_of(4));
-    }
-
-    /// Worker shuts down cleanly when channel is closed.
+    /// Worker shuts down cleanly when its channels are closed.
     #[tokio::test]
     #[ignore] // Requires GPU hardware
     async fn test_pipeline_worker_shutdown() {
-        let (device, queue) = match gpu_resources_or_skip() {
-            Some(r) => r,
-            None => return,
+        let Some((scheduler, mut worker)) = gpu_unit(4) else {
+            return;
         };
-        let (channel, worker) = gpu_channel(device, queue);
 
-        // Drop sender to close channel: 10 s only guards a hang, a real
-        // device's release may be slow.
-        drop(channel);
+        // The scheduler holds the unit and its channels: dropped, both
+        // channels close. 10 s only guards a hang, a real device's release
+        // may be slow.
+        drop(scheduler);
 
-        let mut worker = worker;
         worker
             .wait(std::time::Duration::from_secs(10))
             .await
@@ -10281,21 +10262,15 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires GPU hardware
     async fn test_pipeline_full_tile_4096x4096() {
-        let (device, queue) = match gpu_resources_or_skip() {
-            Some(r) => r,
-            None => return,
+        let Some((scheduler, mut worker)) = gpu_unit(4096) else {
+            return;
         };
-        let (channel, _worker) = gpu_channel(device, queue);
-        let result = tokio::task::spawn_blocking(move || {
-            let image = RgbaImage::new(4096, 4096);
-            channel.compress_mipmap_chain(image, DdsFormat::BC1, 1, file(4096, 4096, 1))
-        })
-        .await
-        .unwrap();
-
-        let data = compressed(result).expect("GPU compression should succeed");
+        let data = through_a_slot(&scheduler, 4096)
+            .await
+            .expect("GPU compression should succeed");
         // BC1: 1024×1024 blocks × 8 bytes = 8388608 bytes
         assert_eq!(data.len(), crate::dds::layout::HEADER_LEN + 8_388_608);
+        worker.stop(Duration::from_secs(10)).await;
     }
 
     /// A tile that fails on the GPU leaves nothing behind for the next

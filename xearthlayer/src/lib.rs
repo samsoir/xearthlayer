@@ -18,6 +18,13 @@
 //! let handle = service.mount_package_async(package_path).await?;
 //! ```
 
+// The crate under its own name, for the test support that the crate's
+// tests share with the hardware suites under `tests/`
+// (`tests/support/gpu_adapter.rs`, `gpu_unit.rs`): those files name the
+// library as an integration test does.
+#[cfg(test)]
+extern crate self as xearthlayer;
+
 pub mod aircraft_position;
 pub mod airport;
 pub mod cache;

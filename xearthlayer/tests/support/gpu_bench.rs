@@ -6,9 +6,11 @@
 //! Environment variables, read by these tests only, never by the library:
 //!
 //! - `XEL_BENCH_GPUS`: the adapters to measure, comma-separated, each as
-//!   an entry of `gpu.devices` takes it (`integrated`, `discrete`, or the
-//!   name or part of it). Default `integrated,discrete`; an adapter the host
-//!   lacks is skipped with a note.
+//!   an entry of `gpu.devices` takes it (`integrated`, `discrete`, a `pci:`
+//!   address, or the name or part of it), selected by a session's rules
+//!   (`support/gpu_adapter.rs`, included beside this file). Default
+//!   `integrated,discrete`; an adapter the host lacks is skipped with a
+//!   note.
 //! - `XEL_BENCH_CHUNKS` and `XEL_BENCH_TILE`: a real ortho tile to measure
 //!   on besides the synthetic one, from a chunk cache directory (a region
 //!   directory such as `.../Apple Maps/chunks/+37-123`) and the tile's
@@ -21,6 +23,8 @@ use std::time::{Duration, Instant};
 
 use image::RgbaImage;
 use xearthlayer::dds::gpu_timestamps::KernelTimer;
+
+use super::gpu_adapter::SuiteGpu;
 
 /// The synthetic tile and the median live in the library now (#477), where
 /// the start trial uses them; re-exported so the measurement tests read as
@@ -123,14 +127,6 @@ pub fn adapter_label(info: &wgpu::AdapterInfo) -> String {
         "{} ({:?}, {:?}, driver {} {})",
         info.name, info.device_type, info.backend, info.driver, info.driver_info
     )
-}
-
-/// The adapter `selector` names, as an entry of `gpu.devices` would pick it.
-pub fn adapter_info(selector: &str) -> Option<wgpu::AdapterInfo> {
-    let adapters = xearthlayer::system::enumerate_gpus_raw();
-    xearthlayer::system::find_gpu(&adapters, selector)
-        .ok()
-        .map(wgpu::Adapter::get_info)
 }
 
 /// The NVIDIA GPU's performance state, memory clock, temperature and
@@ -428,21 +424,22 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    /// The adapter `selector` names (as an entry of `gpu.devices`), its device
-    /// requested with the features production requests: timestamp queries
-    /// when the adapter has them. `None` when the host has no such adapter.
+    /// The adapter `selector` names, by a session's rules
+    /// ([`SuiteGpu::select`]), opened as the service opens a GPU: timestamp
+    /// queries when the adapter has them. `None`, with the reason on
+    /// stderr, when the host has no such adapter or it does not open.
     pub fn open(selector: &str) -> Option<Self> {
-        let adapters = xearthlayer::system::enumerate_gpus_raw();
-        let adapter = xearthlayer::system::find_gpu(&adapters, selector).ok()?;
-        let info = adapter.get_info();
-        let required_features =
-            xearthlayer::dds::gpu_timestamps::requested_features(adapter.features());
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("xel-bench"),
-            required_features,
-            ..Default::default()
-        }))
-        .ok()?;
+        let opened = SuiteGpu::select(selector)
+            .and_then(|gpu| gpu.open(&xearthlayer::dds::gpu_health::SharedGpuHealth::new()));
+        let (device, queue) = opened
+            .map_err(|e| eprintln!("GPU `{selector}`: {e}"))
+            .ok()?;
+        // A validation error stops a measurement, as wgpu's own handler
+        // does; the service's, set when the device was opened, only logs.
+        device.on_uncaptured_error(std::sync::Arc::new(|error| {
+            panic!("wgpu uncaptured error: {error}")
+        }));
+        let info = device.adapter_info();
         Some(Self {
             device,
             queue,

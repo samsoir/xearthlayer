@@ -581,15 +581,18 @@ mod tests {
     // The shader on hardware (ignored)
     // =========================================================================
 
-    /// A device on `XEL_TEST_GPU_DEVICE` (`integrated` by default), or
-    /// `None` when the host has no such GPU.
+    /// A device on `XEL_TEST_GPU_DEVICE` (`integrated` by default),
+    /// selected by a session's rules and opened as the service opens a GPU
+    /// (`tests/support/gpu_adapter.rs`), or `None` when the host has no
+    /// such GPU.
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
         let selector =
             std::env::var("XEL_TEST_GPU_DEVICE").unwrap_or_else(|_| "integrated".to_string());
         let health = crate::dds::gpu_health::SharedGpuHealth::new();
-        crate::dds::create_gpu_resources(&selector, &health)
+        crate::dds::gpu_adapter::SuiteGpu::select(&selector)
+            .and_then(|gpu| gpu.open(&health))
+            .map_err(|e| eprintln!("no usable GPU: {e}"))
             .ok()
-            .map(|(device, queue, _)| (device, queue))
     }
 
     /// The chain the shader builds from `image` with `filter`: every level

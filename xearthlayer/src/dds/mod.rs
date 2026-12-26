@@ -88,17 +88,26 @@
 
 pub(crate) mod bc1;
 pub mod calibration;
+// The ignored GPU tests' way to a real GPU: the support the hardware suites
+// under `tests/` use, compiled here from the same source, so the crate's
+// tests and the suites select an adapter and start a unit in one way.
 pub(crate) mod chunk_row;
 mod compressor;
 pub mod compute;
 mod conversion;
 mod encoder;
+#[cfg(test)]
+#[path = "../../tests/support/gpu_adapter.rs"]
+pub(crate) mod gpu_adapter;
 mod gpu_bc1;
 pub mod gpu_channel;
 pub mod gpu_health;
 mod gpu_mips;
 pub mod gpu_stats;
 pub mod gpu_timestamps;
+#[cfg(test)]
+#[path = "../../tests/support/gpu_unit.rs"]
+pub(crate) mod gpu_unit;
 pub mod gpu_upload;
 mod header;
 pub mod layout;
