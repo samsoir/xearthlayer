@@ -324,6 +324,13 @@ impl GpuTicket {
     pub fn take_reservation(&mut self) -> Option<Reservation> {
         self.reservation.take()
     }
+
+    /// The tile's place again, when its request came back without the
+    /// worker taking the tile (#486, a tile that yielded its upload slot):
+    /// it is still routed to this GPU, and its next request carries it.
+    pub fn keep_reservation(&mut self, reservation: Option<Reservation>) {
+        self.reservation = reservation;
+    }
 }
 
 #[cfg(test)]

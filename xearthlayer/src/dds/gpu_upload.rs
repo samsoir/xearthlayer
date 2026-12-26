@@ -5,31 +5,56 @@
 //! A slot is one of the worker's resource sets (#425): its persistently
 //! mapped upload buffer, behind an [`UploadTarget`]. The worker publishes a
 //! slot when the set is free and its buffer mapped; a caller claims it,
-//! writes level 0 and sends its request with the claim; the worker takes the
-//! slot over with the tile and publishes it again once the tile is finished
-//! and the buffer mapped again. A claim dropped unused (the tile went to the
-//! CPU, its job was cancelled, the worker handed it back) frees the slot at
-//! once: the worker never unmapped it.
+//! writes level 0, seals it and sends its request with the claim; the worker
+//! takes the slot over with the tile and publishes it again once the tile is
+//! finished and the buffer mapped again. A claim dropped unused (the tile
+//! went to the CPU, its job was cancelled, the worker handed it back) frees
+//! the slot at once: the worker never unmapped it.
 //!
-//! # Demand first, and prefetch one tile ahead
+//! # Demand first, and prefetch one tile ahead, on loan
 //!
 //! #421's ordering holds through the claims. A freed slot goes to a demand
-//! caller first. Prefetch may hold every slot, but only one of them claimed
-//! and not yet begun by the worker: the next prefetch tile is written while
-//! the one before is on the GPU, so the worker begins it the moment that one
+//! caller first. Prefetch may hold every slot, but only one of them not yet
+//! begun by the worker: the next prefetch tile is written while the one
+//! before is on the GPU, so the worker begins it the moment that one
 //! finishes, and no prefetch tile is written further ahead than that.
 //!
-//! With every slot held for prefetch, a demand caller waits for the slot of
-//! the prefetch tile in flight, and the written prefetch tile must not be
-//! begun ahead of it. So the slots publish whether a demand tile is coming
-//! ([`UploadSlots::demand_coming`]): a demand caller waits for a slot, or
-//! holds one the worker has not begun. While one is coming the worker takes
-//! no prefetch request, and it is woken when that changes, also when the
-//! demand tile never comes (its claim dropped, its caller gone, the slots
-//! closed). A demand tile still waits behind one prefetch tile at most: the
-//! one in flight when its caller asked. The written prefetch tile keeps its
-//! slot while it is held, so until the demand tiles pause, demand has the
-//! other slots only.
+//! The slots publish what the worker acts on ([`UploadSlots::lanes`],
+//! [`LaneState`]). A demand tile is coming while a demand caller waits for
+//! a slot, or holds one the worker has not begun. While one is coming:
+//!
+//! - prefetch claims no slot. A prefetch caller waits in the queue until no
+//!   demand tile is coming, so nothing is written ahead while demand tiles
+//!   arrive.
+//! - the worker begins no prefetch tile (`gpu_channel`), and it is woken
+//!   when that changes, also when the demand tile never comes (its claim
+//!   dropped, its caller gone, the slots closed).
+//!
+//! The slot of a prefetch tile written ahead is on loan: a demand caller
+//! that finds no free slot gets it.
+//!
+//! - Written and sent ([`SlotClaim::seal`]): the slot goes to the demand
+//!   caller at once, with no wait and without the worker. The prefetch
+//!   claim, still in its queued request, is void: it names no slot. The
+//!   worker is told ([`LaneState::prefetch_void`]), takes the request as
+//!   soon as it is between tiles, finds its claim void
+//!   ([`SlotClaim::secure`]) and answers the tile as yielded; its caller
+//!   claims again.
+//! - Still being written: a slot cannot change hands under a write, so the
+//!   demand caller waits, and the prefetch claim is refused at its seal;
+//!   its caller drops it, the demand caller gets the slot, and the prefetch
+//!   caller claims again.
+//!
+//! The claim of a queued prefetch request whose caller left (its job was
+//! cancelled) is void in the same way ([`SentSlot::caller_left`]): its slot
+//! is free at once, and the worker takes the request to drop it.
+//!
+//! No prefetch claim is granted while a void claim is still in its queued
+//! request, so a lane's channel never holds more requests than there are
+//! slots, and the queued prefetch request the worker is told of is the void
+//! one. A slot the worker has secured or taken over is never taken back:
+//! the prefetch tile in flight is not touched. So a demand tile waits behind
+//! one prefetch tile at most, and it is written meanwhile.
 //!
 //! # The queue-age valve at the grant
 //!
@@ -64,9 +89,17 @@ enum Slot {
     Gone,
     /// Free, its memory ready to write.
     Free(Arc<dyn UploadTarget>),
-    /// Claimed by a caller of this lane, who holds a [`SlotClaim`]: being
-    /// written, or written and sent, and not begun by the worker.
+    /// Claimed by a caller of this lane, whose [`SlotClaim`] has the memory:
+    /// being written by its caller, or secured by the worker, which is
+    /// about to begin its tile.
     Claimed(GpuLane),
+    /// Written and sent ([`SlotClaim::seal`]): its claim is in a queued
+    /// request, nobody writes it, and the table keeps the memory, so a sent
+    /// prefetch slot can go to a demand caller at once.
+    Sent {
+        lane: GpuLane,
+        target: Arc<dyn UploadTarget>,
+    },
     /// Taken over by the worker with the tile of a caller of this lane, until
     /// the worker publishes it again: the tile is begun.
     TakenOver(GpuLane),
@@ -74,22 +107,31 @@ enum Slot {
 
 impl Slot {
     /// The state's name: `gone`, `free`, `demand` or `prefetch` (the lane
-    /// that claimed it), `demand begun` or `prefetch begun` (taken over).
+    /// that claimed it), `demand sent` or `prefetch sent` (written and
+    /// sent), `demand begun` or `prefetch begun` (taken over).
     fn name(&self) -> &'static str {
         match self {
             Slot::Gone => "gone",
             Slot::Free(_) => "free",
             Slot::Claimed(GpuLane::Demand) => "demand",
             Slot::Claimed(GpuLane::Prefetch) => "prefetch",
+            Slot::Sent {
+                lane: GpuLane::Demand,
+                ..
+            } => "demand sent",
+            Slot::Sent {
+                lane: GpuLane::Prefetch,
+                ..
+            } => "prefetch sent",
             Slot::TakenOver(GpuLane::Demand) => "demand begun",
             Slot::TakenOver(GpuLane::Prefetch) => "prefetch begun",
         }
     }
 
-    /// Whether a caller of `lane` holds it and the worker has not begun
-    /// its tile.
-    fn claimed_for(&self, lane: GpuLane) -> bool {
-        matches!(self, Slot::Claimed(by) if *by == lane)
+    /// Whether a caller of `lane` holds it, written or not, sent or not,
+    /// and the worker has not begun its tile.
+    fn held_for(&self, lane: GpuLane) -> bool {
+        matches!(self, Slot::Claimed(by) | Slot::Sent { lane: by, .. } if *by == lane)
     }
 }
 
@@ -110,6 +152,11 @@ pub enum ClaimRefused {
     },
 }
 
+/// A prefetch tile's slot went to a demand tile ([`SlotClaim::secure`]):
+/// the tile was not begun, and its caller claims a slot again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Yielded;
+
 /// A caller waiting for a slot.
 struct Waiter {
     /// Its name in the queue, for the caller to leave by.
@@ -128,6 +175,15 @@ struct Valve {
 
 struct Table {
     slots: Vec<Slot>,
+    /// How many times each slot changed hands: granted to a caller, or
+    /// taken back from a queued request whose caller left. A claim carries
+    /// the count of its own grant, and names its slot only while the two
+    /// agree; after that it is void.
+    turns: Vec<u64>,
+    /// Void claims still in a queued prefetch request: a sent prefetch slot
+    /// that went to a demand caller, or whose caller left. While there is
+    /// one, no prefetch claim is granted.
+    void: usize,
     /// By lane (`GpuLane::index`), oldest first.
     waiting: [VecDeque<Waiter>; 2],
     /// The next waiter's id.
@@ -138,46 +194,83 @@ struct Table {
 }
 
 impl Table {
-    /// Whether a caller of `lane` may claim a slot now: demand always,
-    /// prefetch only while no slot is claimed for prefetch and not begun.
-    /// A prefetch slot the worker took over does not count: its tile is in
-    /// flight, and the next one is written meanwhile.
+    /// Whether a caller of `lane` may claim a slot now. Demand always.
+    /// Prefetch only while no slot is held for a prefetch tile not begun
+    /// (one tile written ahead, no more; a slot the worker took over does
+    /// not count: its tile is in flight, and the next one is written
+    /// meanwhile), no demand tile is coming (nothing is written ahead while
+    /// demand tiles arrive) and no void claim is still queued (its request
+    /// holds a place in the prefetch channel).
     fn allows(&self, lane: GpuLane) -> bool {
-        lane == GpuLane::Demand || !self.slots.iter().any(|s| s.claimed_for(GpuLane::Prefetch))
+        lane == GpuLane::Demand
+            || (!self.slots.iter().any(|s| s.held_for(GpuLane::Prefetch))
+                && self.void == 0
+                && !self.demand_coming())
     }
 
-    /// The first free slot, taken for `lane`, and its memory.
-    fn take_free(&mut self, lane: GpuLane) -> Option<(usize, Arc<dyn UploadTarget>)> {
-        let index = self.slots.iter().position(|s| matches!(s, Slot::Free(_)))?;
-        match std::mem::replace(&mut self.slots[index], Slot::Claimed(lane)) {
-            Slot::Free(target) => Some((index, target)),
+    /// A slot for a caller of `lane`, claimed, and its memory: the first
+    /// free slot, or, for a demand caller, a prefetch slot written and
+    /// sent, which is on loan. The prefetch claim is then void.
+    fn take_for(&mut self, lane: GpuLane) -> Option<(usize, Arc<dyn UploadTarget>)> {
+        let free = self.slots.iter().position(|s| matches!(s, Slot::Free(_)));
+        let on_loan = || {
+            self.slots.iter().position(|s| {
+                matches!(
+                    s,
+                    Slot::Sent {
+                        lane: GpuLane::Prefetch,
+                        ..
+                    }
+                )
+            })
+        };
+        let index = match (free, lane) {
+            (Some(index), _) => index,
+            (None, GpuLane::Demand) => on_loan()?,
+            (None, GpuLane::Prefetch) => return None,
+        };
+        let target = match std::mem::replace(&mut self.slots[index], Slot::Claimed(lane)) {
+            Slot::Free(target) => target,
+            Slot::Sent { target, .. } => {
+                self.void += 1;
+                target
+            }
             other => {
                 self.slots[index] = other;
-                None
+                return None;
             }
+        };
+        self.turns[index] += 1;
+        Some((index, target))
+    }
+
+    /// What the worker acts on, as the table stands.
+    fn lanes(&self) -> LaneState {
+        LaneState {
+            demand_coming: self.demand_coming(),
+            prefetch_void: self.closed.is_none() && self.void > 0,
         }
     }
 
     /// Whether a demand tile is coming to the worker: a demand caller
-    /// holds a slot the worker has not begun (being written, or sent and
-    /// queued), or waits for one. Never once the slots are closed: no
+    /// waits for a slot, or holds one the worker has not begun (being
+    /// written, or sent and queued). Never once the slots are closed: no
     /// tile comes through them any more. The one place this is decided.
     ///
-    /// A waiting caller counts only while some slot is not a written
-    /// prefetch tile's: that slot comes to it without the worker's help
-    /// (its tile finishes, or its claim is sent or dropped). When every
-    /// slot is claimed for prefetch and not begun, which takes a unit of
-    /// one slot, the caller's slot is freed only by the worker beginning
-    /// that prefetch tile, so holding it for the caller would hold both
-    /// for good.
+    /// A waiting caller always gets a slot without the worker beginning a
+    /// prefetch tile: every slot it can wait on is in flight, held for
+    /// another demand tile, or being written for prefetch, and that one is
+    /// given up at its seal.
     fn demand_coming(&self) -> bool {
-        if self.closed.is_some() {
-            return false;
-        }
-        let waits = !self.waiting[GpuLane::Demand.index()].is_empty();
-        let all_written_prefetch = self.slots.iter().all(|s| s.claimed_for(GpuLane::Prefetch));
-        self.slots.iter().any(|s| s.claimed_for(GpuLane::Demand))
-            || (waits && !all_written_prefetch)
+        self.closed.is_none()
+            && (!self.waiting[GpuLane::Demand.index()].is_empty()
+                || self.slots.iter().any(|s| s.held_for(GpuLane::Demand)))
+    }
+
+    /// Whether a prefetch claim that has finished writing gives its slot up
+    /// instead of sending: a demand caller waits for one.
+    fn recalls(&self, lane: GpuLane) -> bool {
+        lane == GpuLane::Prefetch && !self.waiting[GpuLane::Demand.index()].is_empty()
     }
 
     /// The valve's answer for a waiter of `lane` whose turn for a slot has
@@ -198,13 +291,28 @@ impl Table {
     }
 }
 
-/// The table, locked. When the lock is given up, whether a demand tile is
-/// coming is published if it changed: every change to the table is made
-/// through this guard, so no path can leave the worker holding a prefetch
-/// tile for a demand tile that is no longer coming.
+/// What the worker acts on, of its upload slots (#486).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LaneState {
+    /// A demand tile is coming: a demand caller waits for a slot, or holds
+    /// one the worker has not begun. The worker begins no prefetch tile
+    /// meanwhile.
+    pub demand_coming: bool,
+    /// A queued prefetch request's claim is void: its slot went to a demand
+    /// caller, or its caller left. The worker takes that request now,
+    /// whatever else it holds back, to answer or drop it: it will not be
+    /// begun. No prefetch claim is granted while this is set, so the
+    /// request is the only one of its lane that holds a claim.
+    pub prefetch_void: bool,
+}
+
+/// The table, locked. When the lock is given up, what the worker acts on
+/// is published if it changed: every change to the table is made through
+/// this guard, so no path can leave the worker holding a prefetch tile for
+/// a demand tile that is no longer coming, or unaware of a void request.
 struct Locked<'a> {
     table: MutexGuard<'a, Table>,
-    coming: &'a watch::Sender<bool>,
+    lanes: &'a watch::Sender<LaneState>,
 }
 
 impl Deref for Locked<'_> {
@@ -225,8 +333,8 @@ impl Drop for Locked<'_> {
     fn drop(&mut self) {
         // Published under the table's lock, so the values are published in
         // the order the table took them.
-        let now = self.table.demand_coming();
-        self.coming
+        let now = self.table.lanes();
+        self.lanes
             .send_if_modified(|was| std::mem::replace(was, now) != now);
     }
 }
@@ -234,9 +342,9 @@ impl Drop for Locked<'_> {
 /// A GPU unit's upload slots, shared by its worker and its callers.
 pub struct UploadSlots {
     table: Mutex<Table>,
-    /// Whether a demand tile is coming ([`Table::demand_coming`]), for the
-    /// worker to read and to wait on.
-    coming: watch::Sender<bool>,
+    /// What the worker acts on ([`Table::lanes`]), for it to read and to
+    /// wait on.
+    lanes: watch::Sender<LaneState>,
 }
 
 impl UploadSlots {
@@ -245,19 +353,21 @@ impl UploadSlots {
         Arc::new(Self {
             table: Mutex::new(Table {
                 slots: (0..count).map(|_| Slot::Gone).collect(),
+                turns: vec![0; count],
+                void: 0,
                 waiting: Default::default(),
                 next_waiter: 0,
                 closed: None,
                 valve: None,
             }),
-            coming: watch::Sender::new(false),
+            lanes: watch::Sender::new(LaneState::default()),
         })
     }
 
     fn lock(&self) -> Locked<'_> {
         Locked {
             table: self.table.lock().unwrap_or_else(PoisonError::into_inner),
-            coming: &self.coming,
+            lanes: &self.lanes,
         }
     }
 
@@ -267,15 +377,14 @@ impl UploadSlots {
         self.lock().slots.len()
     }
 
-    /// Whether a demand tile is coming to the worker: a demand caller
-    /// holds a slot the worker has not begun, or waits for one that will
-    /// come to it without the worker beginning a prefetch tile. The worker
-    /// takes no prefetch request while it reads `true`, and waits on the
+    /// What the worker acts on ([`LaneState`]): whether a demand tile is
+    /// coming, and whether a queued prefetch request's claim is void. The
+    /// worker reads it before each take and each begin and waits on the
     /// receiver's change, which every way the answer can change reaches: a
-    /// claim, a claim dropped unused, a tile begun, a waiter gone, the
-    /// close.
-    pub fn demand_coming(&self) -> watch::Receiver<bool> {
-        self.coming.subscribe()
+    /// claim, a claim dropped unused, a tile begun, a waiter gone, a caller
+    /// that left its queued request, the close.
+    pub fn lanes(&self) -> watch::Receiver<LaneState> {
+        self.lanes.subscribe()
     }
 
     /// The worker's queue-age valve (#420): from now on a waiter of a lane
@@ -289,8 +398,9 @@ impl UploadSlots {
     }
 
     /// A slot for a tile of `lane`, whose caller asked at `asked_at` (the
-    /// start of its wait for the GPU): at once when one is free and the lane
-    /// allows it, else after the callers before it.
+    /// start of its wait for the GPU): at once when the lane allows it and
+    /// a slot is free, or, for a demand caller, on loan to a prefetch tile
+    /// written and sent; else after the callers before it.
     ///
     /// Callers are queued at the future's first poll, so "before it" is by
     /// arrival, not by `asked_at`: pass the current instant as `asked_at`.
@@ -313,14 +423,8 @@ impl UploadSlots {
                 return Err(ClaimRefused::Closed(reason.clone()));
             }
             if table.waiting[lane.index()].is_empty() && table.allows(lane) {
-                if let Some((index, target)) = table.take_free(lane) {
-                    return Ok(SlotClaim {
-                        slots: Arc::clone(self),
-                        index,
-                        lane,
-                        target: Some(target),
-                        asked_at,
-                    });
+                if let Some((index, target)) = table.take_for(lane) {
+                    return Ok(self.granted(&table, index, lane, target, asked_at));
                 }
             }
             let id = table.next_waiter;
@@ -348,11 +452,32 @@ impl UploadSlots {
         })
     }
 
+    /// The claim of slot `index`, just granted to a caller of `lane`.
+    fn granted(
+        self: &Arc<Self>,
+        table: &Table,
+        index: usize,
+        lane: GpuLane,
+        target: Arc<dyn UploadTarget>,
+        asked_at: Instant,
+    ) -> SlotClaim {
+        SlotClaim {
+            slots: Arc::clone(self),
+            index,
+            lane,
+            turn: table.turns[index],
+            hold: Hold::Writing(target),
+            asked_at,
+        }
+    }
+
     /// The caller named `id` stopped waiting for a slot of `lane` before it
     /// was answered: it is out of the queue, so it no longer counts as a
-    /// demand tile coming.
-    fn leave(&self, lane: GpuLane, id: u64) {
-        self.lock().waiting[lane.index()].retain(|waiter| waiter.id != id);
+    /// demand tile coming, and a prefetch caller it kept waiting may claim.
+    fn leave(self: &Arc<Self>, lane: GpuLane, id: u64) {
+        let mut table = self.lock();
+        table.waiting[lane.index()].retain(|waiter| waiter.id != id);
+        self.serve(&mut table);
     }
 
     /// The worker: slot `index` is free, `target` its memory, ready to
@@ -373,15 +498,56 @@ impl UploadSlots {
         self.make_free(&mut table, index, target);
     }
 
-    /// A claim dropped unused: its slot is free again.
-    fn release(self: &Arc<Self>, index: usize, target: Arc<dyn UploadTarget>) {
+    /// A claim dropped before the worker took its slot over. `written`:
+    /// the memory of a claim not sealed; a sealed claim's is the table's.
+    /// The slot is free again, unless the claim is void: then only the
+    /// void claim is gone, and prefetch may claim again.
+    fn release(self: &Arc<Self>, index: usize, turn: u64, written: Option<Arc<dyn UploadTarget>>) {
         let mut table = self.lock();
-        debug_assert!(
-            matches!(table.slots[index], Slot::Claimed(_)),
-            "upload slot {index} released while {}",
-            table.slots[index].name()
-        );
+        if table.turns[index] != turn {
+            debug_assert!(written.is_none(), "only a sent claim is made void");
+            table.void = table.void.saturating_sub(1);
+            self.serve(&mut table);
+            return;
+        }
+        let target = match (written, &table.slots[index]) {
+            (Some(target), Slot::Claimed(_)) => target,
+            (None, Slot::Sent { target, .. }) => Arc::clone(target),
+            _ => {
+                debug_assert!(
+                    false,
+                    "upload slot {index} released while {}",
+                    table.slots[index].name()
+                );
+                return;
+            }
+        };
         self.make_free(&mut table, index, target);
+    }
+
+    /// The caller of the queued request that holds the claim of slot
+    /// `index` made at `turn` left it (its job was cancelled). A prefetch
+    /// slot is free at once and its claim void, so the worker is told to
+    /// take the request and drop it; the slot does not wait in the channel
+    /// with it. Nothing for a claim the worker already has, a void one, or
+    /// a demand slot, whose request the worker takes before any other.
+    fn caller_left(self: &Arc<Self>, index: usize, turn: u64) {
+        let mut table = self.lock();
+        let on_loan = matches!(
+            table.slots[index],
+            Slot::Sent {
+                lane: GpuLane::Prefetch,
+                ..
+            }
+        );
+        if table.turns[index] != turn || !on_loan {
+            return;
+        }
+        if let Slot::Sent { target, .. } = std::mem::replace(&mut table.slots[index], Slot::Gone) {
+            table.turns[index] += 1;
+            table.void += 1;
+            self.make_free(&mut table, index, target);
+        }
     }
 
     /// Slot `index` is free with `target`, or gone after the close.
@@ -394,11 +560,15 @@ impl UploadSlots {
         self.serve(table);
     }
 
-    /// Hands free slots to the waiters: the oldest demand caller first, then
-    /// the oldest prefetch caller the lane rule allows. A waiter the valve
+    /// Hands slots to the waiters: the oldest demand caller first, then the
+    /// oldest prefetch caller the lane rule allows. A waiter the valve
     /// refuses is answered without a slot, and a waiter that left gives the
-    /// slot to the next.
+    /// slot to the next. Called after every change that can free a slot or
+    /// let prefetch claim.
     fn serve(self: &Arc<Self>, table: &mut Table) {
+        if table.closed.is_some() {
+            return;
+        }
         loop {
             let lane = if !table.waiting[GpuLane::Demand.index()].is_empty() {
                 GpuLane::Demand
@@ -409,7 +579,7 @@ impl UploadSlots {
             } else {
                 return;
             };
-            let Some((index, target)) = table.take_free(lane) else {
+            let Some((index, target)) = table.take_for(lane) else {
                 return;
             };
             let Some(waiter) = table.waiting[lane.index()].pop_front() else {
@@ -423,17 +593,11 @@ impl UploadSlots {
                 let _ = waiter.answer.send(Err(refused));
                 continue;
             }
-            let claim = SlotClaim {
-                slots: Arc::clone(self),
-                index,
-                lane,
-                target: Some(target),
-                asked_at: waiter.asked_at,
-            };
+            let claim = self.granted(table, index, lane, target, waiter.asked_at);
             if let Err(Ok(mut unsent)) = waiter.answer.send(Ok(claim)) {
                 // The caller left: its slot goes to the next waiter. Taken
                 // out of the claim first, so its drop does not lock the table.
-                if let Some(target) = unsent.target.take() {
+                if let Hold::Writing(target) = std::mem::replace(&mut unsent.hold, Hold::Gone) {
                     table.slots[index] = Slot::Free(target);
                 }
             }
@@ -468,12 +632,18 @@ impl UploadSlots {
     pub(crate) fn states(&self) -> Vec<&'static str> {
         self.lock().slots.iter().map(Slot::name).collect()
     }
+
+    /// How many callers of `lane` wait for a slot, for tests.
+    #[cfg(test)]
+    pub(crate) fn waiters(&self, lane: GpuLane) -> usize {
+        self.lock().waiting[lane.index()].len()
+    }
 }
 
 /// A caller in the queue for a slot: dropped before its answer came (its
 /// job was cancelled), it leaves the queue.
 struct Waiting<'a> {
-    slots: &'a UploadSlots,
+    slots: &'a Arc<UploadSlots>,
     lane: GpuLane,
     /// `None` once answered.
     id: Option<u64>,
@@ -487,15 +657,46 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// A caller's slot: write level 0 into it, then send it with the request.
-/// Dropped before the worker takes it over, it is free again.
+/// What a [`SlotClaim`] still has of its slot.
+enum Hold {
+    /// The slot's memory: its caller writes it, or the worker has secured
+    /// it and is about to begin its tile.
+    Writing(Arc<dyn UploadTarget>),
+    /// Sealed: written and sent. The table has the memory.
+    Sent,
+    /// Nothing: the worker took the slot over, or the claim was answered as
+    /// yielded. The drop frees nothing.
+    Gone,
+}
+
+/// A caller's slot: write level 0 into it, seal it, then send it with the
+/// request. Dropped before the worker takes it over, it is free again.
 pub struct SlotClaim {
     slots: Arc<UploadSlots>,
     index: usize,
     lane: GpuLane,
-    /// `None` once taken over (or handed on): the drop then frees nothing.
-    target: Option<Arc<dyn UploadTarget>>,
+    /// The slot's turn when it was claimed ([`Table::turns`]): the claim
+    /// names the slot while the slot is still at this turn.
+    turn: u64,
+    hold: Hold,
     asked_at: Instant,
+}
+
+/// A sent claim, as the caller that sent it knows it once the claim is in
+/// its queued request ([`SlotClaim::sent`]).
+pub struct SentSlot {
+    slots: Arc<UploadSlots>,
+    index: usize,
+    turn: u64,
+}
+
+impl SentSlot {
+    /// The caller left its queued request (its job was cancelled): a
+    /// prefetch slot is free at once, and the worker is told to take the
+    /// request and drop it.
+    pub fn caller_left(&self) {
+        self.slots.caller_left(self.index, self.turn);
+    }
 }
 
 impl SlotClaim {
@@ -515,25 +716,106 @@ impl SlotClaim {
         self.asked_at
     }
 
+    /// The claim as its caller knows it after sending it: what the caller
+    /// keeps to say it left the queued request.
+    pub fn sent(&self) -> SentSlot {
+        SentSlot {
+            slots: Arc::clone(&self.slots),
+            index: self.index,
+            turn: self.turn,
+        }
+    }
+
     /// Writes `image` as level 0. CPU work: run it on a blocking thread.
     pub fn write(&self, image: &RgbaImage) -> Result<(), DdsError> {
-        match &self.target {
-            Some(target) => target.write(image),
-            None => Err(DdsError::CompressionFailed(
-                "the upload slot was already taken over".to_string(),
+        match &self.hold {
+            Hold::Writing(target) => target.write(image),
+            Hold::Sent | Hold::Gone => Err(DdsError::CompressionFailed(
+                "the upload slot was already sent".to_string(),
             )),
         }
     }
 
+    /// Seals the slot before its request is sent: it is written, and is not
+    /// written again. `false` for a prefetch claim while a demand caller
+    /// waits for a slot: the claim is not sealed and must not be sent; its
+    /// caller drops it, which gives the slot to that demand caller, and
+    /// claims again.
+    ///
+    /// A sealed prefetch slot is on loan until the worker secures it
+    /// ([`secure`](Self::secure)): a demand caller that finds no free slot
+    /// gets it, and this claim is then void.
+    #[must_use = "a claim that is not sealed must not be sent"]
+    pub fn seal(&mut self) -> bool {
+        if !matches!(self.hold, Hold::Writing(_)) {
+            return matches!(self.hold, Hold::Sent);
+        }
+        let slots = Arc::clone(&self.slots);
+        let mut table = slots.lock();
+        if table.recalls(self.lane) {
+            return false;
+        }
+        if let Hold::Writing(target) = std::mem::replace(&mut self.hold, Hold::Sent) {
+            debug_assert!(
+                matches!(table.slots[self.index], Slot::Claimed(_)),
+                "upload slot {} sealed while {}",
+                self.index,
+                table.slots[self.index].name()
+            );
+            table.slots[self.index] = Slot::Sent {
+                lane: self.lane,
+                target,
+            };
+        }
+        true
+    }
+
+    /// The worker, about to begin the tile: from here the slot cannot go
+    /// to a demand caller, and the claim has its memory again.
+    ///
+    /// # Errors
+    ///
+    /// [`Yielded`]: the claim is void, its slot already went to a demand
+    /// caller. The tile is not begun; its caller claims a slot again.
+    pub fn secure(mut self) -> Result<Self, Yielded> {
+        if !matches!(self.hold, Hold::Sent) {
+            return Ok(self);
+        }
+        let slots = Arc::clone(&self.slots);
+        let mut table = slots.lock();
+        if table.turns[self.index] != self.turn {
+            self.hold = Hold::Gone;
+            table.void = table.void.saturating_sub(1);
+            slots.serve(&mut table);
+            return Err(Yielded);
+        }
+        match std::mem::replace(&mut table.slots[self.index], Slot::Claimed(self.lane)) {
+            Slot::Sent { target, .. } => self.hold = Hold::Writing(target),
+            other => {
+                debug_assert!(
+                    false,
+                    "upload slot {} secured while {}",
+                    self.index,
+                    other.name()
+                );
+                table.slots[self.index] = other;
+            }
+        }
+        drop(table);
+        Ok(self)
+    }
+
     /// The worker takes the slot with its tile, which is begun: it stays
     /// held until the worker publishes it again, not freed by this claim. A
-    /// prefetch tile begun makes room for the next prefetch claim.
+    /// prefetch tile begun makes room for the next prefetch claim. The
+    /// claim of a sent slot must be [`secure`](Self::secure)d first.
     pub fn take_over(mut self) -> usize {
-        self.target = None;
+        self.hold = Hold::Gone;
         let slots = Arc::clone(&self.slots);
         let mut table = slots.lock();
         debug_assert!(
-            matches!(table.slots[self.index], Slot::Claimed(_)),
+            table.turns[self.index] == self.turn
+                && matches!(table.slots[self.index], Slot::Claimed(_)),
             "upload slot {} taken over while {}",
             self.index,
             table.slots[self.index].name()
@@ -546,8 +828,10 @@ impl SlotClaim {
 
 impl Drop for SlotClaim {
     fn drop(&mut self) {
-        if let Some(target) = self.target.take() {
-            self.slots.release(self.index, target);
+        match std::mem::replace(&mut self.hold, Hold::Gone) {
+            Hold::Writing(target) => self.slots.release(self.index, self.turn, Some(target)),
+            Hold::Sent => self.slots.release(self.index, self.turn, None),
+            Hold::Gone => {}
         }
     }
 }
@@ -811,7 +1095,9 @@ mod tests {
         for lane in GpuLane::ALL {
             let (slots, _) = two_free();
             let a = now_claim(&slots, GpuLane::Demand).unwrap();
-            let _b = now_claim(&slots, GpuLane::Demand).unwrap();
+            // In flight: no demand tile is coming once `a` is dropped, so
+            // a prefetch waiter may claim.
+            now_claim(&slots, GpuLane::Demand).unwrap().take_over();
             let mut older = Box::pin(slots.claim(lane, Instant::now()));
             assert!((&mut older).now_or_never().is_none());
             let mut younger = Box::pin(slots.claim(lane, Instant::now()));
@@ -852,11 +1138,16 @@ mod tests {
     // Whether a demand tile is coming
     // ---------------------------------------------------------------------
 
-    /// Whether a demand tile is coming now, and whether that changed since
-    /// the receiver was last read.
-    fn coming(rx: &mut watch::Receiver<bool>) -> (bool, bool) {
+    /// Whether a demand tile is coming now, and whether what the slots say
+    /// changed since the receiver was last read.
+    fn coming(rx: &mut watch::Receiver<LaneState>) -> (bool, bool) {
         let changed = rx.has_changed().expect("the slots are alive");
-        (*rx.borrow_and_update(), changed)
+        (rx.borrow_and_update().demand_coming, changed)
+    }
+
+    /// Whether a queued prefetch request's claim is void now.
+    fn void(slots: &Arc<UploadSlots>) -> bool {
+        slots.lanes().borrow().prefetch_void
     }
 
     /// Catches: a demand claim that is being written, or was sent and is
@@ -866,7 +1157,7 @@ mod tests {
     #[test]
     fn a_demand_tile_is_coming_from_its_claim_until_the_worker_begins_it() {
         let (slots, _) = two_free();
-        let mut rx = slots.demand_coming();
+        let mut rx = slots.lanes();
         assert_eq!(coming(&mut rx), (false, false));
         let prefetch = now_claim(&slots, GpuLane::Prefetch).unwrap();
         assert_eq!(coming(&mut rx), (false, false), "prefetch is not demand");
@@ -882,7 +1173,7 @@ mod tests {
     #[test]
     fn a_demand_claim_dropped_unsent_is_no_longer_coming() {
         let (slots, _) = two_free();
-        let mut rx = slots.demand_coming();
+        let mut rx = slots.lanes();
         let demand = now_claim(&slots, GpuLane::Demand).unwrap();
         assert_eq!(coming(&mut rx), (true, true));
         drop(demand);
@@ -898,7 +1189,7 @@ mod tests {
     #[test]
     fn a_demand_caller_waiting_is_coming_until_it_leaves() {
         let (slots, _) = two_free();
-        let mut rx = slots.demand_coming();
+        let mut rx = slots.lanes();
         now_claim(&slots, GpuLane::Prefetch).unwrap().take_over();
         let _written = now_claim(&slots, GpuLane::Prefetch).unwrap();
         assert_eq!(slots.states(), vec!["prefetch begun", "prefetch"]);
@@ -913,35 +1204,36 @@ mod tests {
         assert_eq!(coming(&mut rx), (false, true));
     }
 
-    /// With every slot a written prefetch tile's (one slot), only the
-    /// worker beginning that tile frees a slot for the waiting demand
-    /// caller, so the tile is not held for it. Catches: the worker and the
-    /// caller waiting for each other.
+    /// One slot, held by a prefetch tile the worker has not begun: a demand
+    /// caller never waits on the worker beginning that tile. Sent, the
+    /// slot is the demand caller's at once; still being written, it is
+    /// given up at its seal. Catches: the worker holding the prefetch tile
+    /// for a demand caller that waits for the tile's slot (each waiting
+    /// for the other).
     #[test]
-    fn a_demand_caller_waiting_on_written_prefetch_tiles_alone_holds_nothing() {
+    fn with_one_slot_a_demand_caller_never_waits_for_the_worker() {
         let slots = UploadSlots::new(1);
-        let target = Arc::new(VecTarget::default());
-        slots.publish(0, target.clone());
-        let mut rx = slots.demand_coming();
-        let written = now_claim(&slots, GpuLane::Prefetch).unwrap();
+        slots.publish(0, Arc::new(VecTarget::default()));
+        let mut rx = slots.lanes();
+
+        let mut sent = now_claim(&slots, GpuLane::Prefetch).unwrap();
+        assert!(sent.seal());
+        let demand = now_claim(&slots, GpuLane::Demand).expect("the sent slot, at once");
+        assert_eq!(slots.states(), vec!["demand"]);
+        assert_eq!(coming(&mut rx), (true, true));
+        assert_eq!(sent.secure().unwrap_err(), Yielded);
+        demand.take_over();
+        slots.publish(0, Arc::new(VecTarget::default()));
+
+        let mut writing = now_claim(&slots, GpuLane::Prefetch).unwrap();
         let mut waiter = Box::pin(slots.claim(GpuLane::Demand, Instant::now()));
-        assert!((&mut waiter).now_or_never().is_none());
-        assert_eq!(
-            coming(&mut rx),
-            (false, false),
-            "the worker begins the tile"
+        assert!(
+            (&mut waiter).now_or_never().is_none(),
+            "it is being written"
         );
-        let index = written.take_over();
-        assert_eq!(
-            coming(&mut rx),
-            (true, true),
-            "its slot comes to the caller"
-        );
-        slots.publish(index, target);
-        let claim = waiter.now_or_never().expect("served").unwrap();
-        assert_eq!(coming(&mut rx), (true, false));
-        drop(claim);
-        assert_eq!(coming(&mut rx), (false, true));
+        assert!(!writing.seal(), "given up at its seal");
+        drop(writing);
+        assert_eq!(waiter.now_or_never().expect("served").unwrap().index(), 0);
     }
 
     /// Catches: a waiter served and then dropped, whose claim is freed by
@@ -949,7 +1241,7 @@ mod tests {
     #[test]
     fn a_demand_waiter_served_and_then_dropped_is_no_longer_coming() {
         let (slots, _) = two_free();
-        let mut rx = slots.demand_coming();
+        let mut rx = slots.lanes();
         let a = now_claim(&slots, GpuLane::Prefetch).unwrap();
         let b = now_claim(&slots, GpuLane::Demand).unwrap();
         let mut waiter = Box::pin(slots.claim(GpuLane::Demand, Instant::now()));
@@ -967,7 +1259,7 @@ mod tests {
     #[test]
     fn closing_ends_the_demand_tile_coming() {
         let (slots, _) = two_free();
-        let mut rx = slots.demand_coming();
+        let mut rx = slots.lanes();
         let _held = now_claim(&slots, GpuLane::Demand).unwrap();
         let _other = now_claim(&slots, GpuLane::Demand).unwrap();
         let mut waiter = Box::pin(slots.claim(GpuLane::Demand, Instant::now()));
@@ -1035,7 +1327,7 @@ mod tests {
         let clock = TestClock::new();
         slots.judge_waits(RULE, clock.clone());
         let a = now_claim(&slots, GpuLane::Demand).unwrap();
-        let _b = now_claim(&slots, GpuLane::Demand).unwrap();
+        now_claim(&slots, GpuLane::Demand).unwrap().take_over();
         let mut waiter = Box::pin(slots.claim(GpuLane::Prefetch, clock.now()));
         assert!((&mut waiter).now_or_never().is_none());
         clock.advance(RULE.deadline * 10);
@@ -1055,6 +1347,301 @@ mod tests {
         assert!((&mut waiter).now_or_never().is_none());
         drop(a);
         assert_eq!(waiter.now_or_never().unwrap().unwrap().index(), 0);
+    }
+
+    // ---------------------------------------------------------------------
+    // Prefetch waits for demand, and its written slot is on loan
+    // ---------------------------------------------------------------------
+
+    /// Catches: a prefetch tile written ahead while demand tiles arrive,
+    /// which a demand caller would then have to take back, again and again
+    /// through a burst.
+    #[test]
+    fn prefetch_claims_no_slot_while_a_demand_tile_is_coming() {
+        let (slots, _) = two_free();
+        let demand = now_claim(&slots, GpuLane::Demand).unwrap();
+        let mut prefetch = Box::pin(slots.claim(GpuLane::Prefetch, Instant::now()));
+        assert!(
+            (&mut prefetch).now_or_never().is_none(),
+            "a slot is free, but a demand tile is coming"
+        );
+        demand.take_over();
+        let claim = prefetch.now_or_never().expect("served").unwrap();
+        assert_eq!((claim.index(), claim.lane()), (1, GpuLane::Prefetch));
+    }
+
+    /// Catches: a prefetch caller kept waiting when the demand tile it
+    /// waited for never comes (a demand claim dropped, a demand waiter
+    /// gone): no slot is freed by either, so nothing else would serve it.
+    #[test]
+    fn a_prefetch_waiter_is_served_when_the_demand_tile_stops_coming() {
+        let (slots, _) = two_free();
+        let demand = now_claim(&slots, GpuLane::Demand).unwrap();
+        let mut prefetch = Box::pin(slots.claim(GpuLane::Prefetch, Instant::now()));
+        assert!((&mut prefetch).now_or_never().is_none());
+        drop(demand);
+        assert_eq!(prefetch.now_or_never().expect("served").unwrap().index(), 0);
+
+        // The same when what is coming is a caller waiting for a slot.
+        let (slots, _) = two_free();
+        now_claim(&slots, GpuLane::Prefetch).unwrap().take_over();
+        now_claim(&slots, GpuLane::Demand).unwrap().take_over();
+        let mut demand = Box::pin(slots.claim(GpuLane::Demand, Instant::now()));
+        assert!((&mut demand).now_or_never().is_none());
+        let mut prefetch = Box::pin(slots.claim(GpuLane::Prefetch, Instant::now()));
+        assert!((&mut prefetch).now_or_never().is_none());
+        slots.publish(0, Arc::new(VecTarget::default()));
+        let served = demand.now_or_never().expect("demand first").unwrap();
+        assert!((&mut prefetch).now_or_never().is_none());
+        slots.publish(1, Arc::new(VecTarget::default()));
+        assert!(
+            (&mut prefetch).now_or_never().is_none(),
+            "a slot is free, but a demand tile is coming"
+        );
+        drop(served);
+        assert!(prefetch.now_or_never().expect("served").is_ok());
+    }
+
+    /// The loan (R2): with one prefetch tile in flight and one written and
+    /// sent, a demand caller gets the sent one's slot at once, and may
+    /// write it; the prefetch claim names nothing, frees nothing when it
+    /// is dropped, and is answered as yielded when the worker comes to it.
+    /// Catches: the demand caller made to wait for the tile in flight
+    /// before it can write, and the yielded claim freeing or taking over
+    /// the demand caller's slot.
+    #[test]
+    fn a_sent_prefetch_slot_goes_to_a_demand_caller_at_once() {
+        let (slots, targets) = two_free();
+        now_claim(&slots, GpuLane::Prefetch).unwrap().take_over();
+        let mut ahead = now_claim(&slots, GpuLane::Prefetch).unwrap();
+        ahead.write(&RgbaImage::new(1, 1)).unwrap();
+        assert!(ahead.seal(), "no demand caller waits");
+        assert_eq!(slots.states(), vec!["prefetch begun", "prefetch sent"]);
+        assert!(ahead.write(&RgbaImage::new(1, 1)).is_err(), "sealed");
+
+        let demand = now_claim(&slots, GpuLane::Demand).expect("at once");
+        assert_eq!(demand.index(), 1);
+        assert_eq!(slots.states(), vec!["prefetch begun", "demand"]);
+        demand.write(&RgbaImage::new(2, 1)).unwrap();
+        assert_eq!(targets[1].0.lock().unwrap().len(), 8, "the same memory");
+
+        assert!(void(&slots), "the worker is told to take the request");
+        assert_eq!(ahead.secure().unwrap_err(), Yielded);
+        assert!(!void(&slots));
+        assert_eq!(slots.states(), vec!["prefetch begun", "demand"]);
+        drop(demand);
+        assert_eq!(slots.states(), vec!["prefetch begun", "free"]);
+    }
+
+    /// Catches: a yielded claim dropped in its request (its job cancelled,
+    /// the queue drained) freeing the slot the demand caller now holds.
+    #[test]
+    fn a_yielded_claim_dropped_frees_nothing() {
+        let (slots, _) = two_free();
+        now_claim(&slots, GpuLane::Prefetch).unwrap().take_over();
+        let mut ahead = now_claim(&slots, GpuLane::Prefetch).unwrap();
+        assert!(ahead.seal());
+        let demand = now_claim(&slots, GpuLane::Demand).expect("at once");
+        drop(ahead);
+        assert!(!void(&slots), "the void claim is gone");
+        assert_eq!(slots.states(), vec!["prefetch begun", "demand"]);
+        demand.write(&RgbaImage::new(1, 1)).unwrap();
+        assert_eq!(demand.take_over(), 1);
+    }
+
+    /// Catches: a second prefetch tile written and sent while the yielded
+    /// one's request is still queued: the prefetch channel, which holds one
+    /// request per slot, would then be asked for more.
+    #[test]
+    fn prefetch_claims_no_slot_while_a_yielded_claim_is_still_queued() {
+        let (slots, targets) = two_free();
+        now_claim(&slots, GpuLane::Prefetch).unwrap().take_over();
+        let mut ahead = now_claim(&slots, GpuLane::Prefetch).unwrap();
+        assert!(ahead.seal());
+        now_claim(&slots, GpuLane::Demand)
+            .expect("at once")
+            .take_over();
+        slots.publish(0, targets[0].clone());
+        let mut next = Box::pin(slots.claim(GpuLane::Prefetch, Instant::now()));
+        assert!(
+            (&mut next).now_or_never().is_none(),
+            "no demand tile is coming and a slot is free, but the yielded claim is queued"
+        );
+        assert_eq!(ahead.secure().unwrap_err(), Yielded);
+        assert_eq!(next.now_or_never().expect("served").unwrap().index(), 0);
+
+        // The same when the yielded claim is dropped unanswered.
+        let (slots, targets) = two_free();
+        now_claim(&slots, GpuLane::Prefetch).unwrap().take_over();
+        let mut ahead = now_claim(&slots, GpuLane::Prefetch).unwrap();
+        assert!(ahead.seal());
+        now_claim(&slots, GpuLane::Demand)
+            .expect("at once")
+            .take_over();
+        slots.publish(0, targets[0].clone());
+        let mut next = Box::pin(slots.claim(GpuLane::Prefetch, Instant::now()));
+        assert!((&mut next).now_or_never().is_none());
+        drop(ahead);
+        assert!(next.now_or_never().expect("served").is_ok());
+    }
+
+    /// A queued prefetch request whose caller left (its job was cancelled)
+    /// gives its slot up at once: the slot is free, the claim in the
+    /// request void, and the worker is told to take the request. Catches:
+    /// the slot kept in the channel with a request nobody waits for, for
+    /// as long as the worker holds prefetch back.
+    #[test]
+    fn a_sent_prefetch_slot_is_free_at_once_when_its_caller_leaves() {
+        let (slots, _) = two_free();
+        let mut sent = now_claim(&slots, GpuLane::Prefetch).unwrap();
+        assert!(sent.seal());
+        let caller = sent.sent();
+        assert_eq!(slots.states(), vec!["prefetch sent", "free"]);
+        caller.caller_left();
+        assert_eq!(slots.states(), vec!["free", "free"]);
+        assert!(void(&slots));
+        let mut next = Box::pin(slots.claim(GpuLane::Prefetch, Instant::now()));
+        assert!(
+            (&mut next).now_or_never().is_none(),
+            "its request still holds a place in the channel"
+        );
+        // Told twice, it is one void claim.
+        caller.caller_left();
+        drop(sent); // the worker took the request and dropped it
+        assert!(!void(&slots));
+        assert_eq!(slots.states(), vec!["prefetch", "free"]);
+        assert!(next.now_or_never().expect("served").is_ok());
+    }
+
+    /// Catches: a caller that leaves after the worker has its tile (or
+    /// after its slot went to a demand caller) taking the slot away from
+    /// whoever holds it now, and a demand slot freed under a request the
+    /// worker is about to take.
+    #[test]
+    fn a_caller_that_left_frees_only_its_own_sent_prefetch_slot() {
+        let (slots, targets) = two_free();
+        // Secured by the worker: the tile is being begun.
+        let mut sent = now_claim(&slots, GpuLane::Prefetch).unwrap();
+        assert!(sent.seal());
+        let caller = sent.sent();
+        let secured = sent.secure().expect("its own");
+        caller.caller_left();
+        assert_eq!(slots.states(), vec!["prefetch", "free"]);
+        let index = secured.take_over();
+        caller.caller_left();
+        assert_eq!(slots.states(), vec!["prefetch begun", "free"]);
+        // Finished, and granted to someone else.
+        slots.publish(index, targets[index].clone());
+        let other = now_claim(&slots, GpuLane::Demand).unwrap();
+        assert_eq!(other.index(), index);
+        caller.caller_left();
+        assert_eq!(slots.states(), vec!["demand", "free"]);
+        assert!(!void(&slots));
+        // A demand slot is left to the worker, which takes demand first.
+        let mut demand = other;
+        assert!(demand.seal());
+        demand.sent().caller_left();
+        assert_eq!(slots.states(), vec!["demand sent", "free"]);
+    }
+
+    /// The loan while the prefetch claim is still being written: the slot
+    /// cannot change hands under the write, so the demand caller waits, the
+    /// claim is refused at its seal, and its drop gives the demand caller
+    /// the slot. Catches: the tile sent all the same (it would be begun
+    /// behind the demand tile only after the worker's hold, with the demand
+    /// caller still waiting for its slot).
+    #[test]
+    fn a_prefetch_slot_being_written_is_given_up_at_its_seal() {
+        let (slots, _) = two_free();
+        now_claim(&slots, GpuLane::Prefetch).unwrap().take_over();
+        let mut writing = now_claim(&slots, GpuLane::Prefetch).unwrap();
+        let mut demand = Box::pin(slots.claim(GpuLane::Demand, Instant::now()));
+        assert!((&mut demand).now_or_never().is_none(), "under a write");
+        writing.write(&RgbaImage::new(1, 1)).unwrap();
+        assert!(!writing.seal());
+        assert_eq!(slots.states(), vec!["prefetch begun", "prefetch"]);
+        drop(writing);
+        let demand = demand.now_or_never().expect("served").unwrap();
+        assert_eq!(demand.index(), 1);
+        // The prefetch caller claims again, and waits for demand.
+        let mut again = Box::pin(slots.claim(GpuLane::Prefetch, Instant::now()));
+        assert!((&mut again).now_or_never().is_none());
+        demand.take_over();
+        assert!(
+            (&mut again).now_or_never().is_none(),
+            "both slots are in flight"
+        );
+    }
+
+    /// Catches: a demand claim refused at its seal, or a prefetch claim
+    /// refused because a demand tile is merely coming (its caller holds a
+    /// slot and waits for none).
+    #[test]
+    fn a_seal_is_refused_only_for_prefetch_while_a_demand_caller_waits() {
+        let (slots, _) = two_free();
+        let mut prefetch = now_claim(&slots, GpuLane::Prefetch).unwrap();
+        let mut demand = now_claim(&slots, GpuLane::Demand).unwrap();
+        assert!(prefetch.seal(), "the demand caller has its slot");
+        assert!(demand.seal());
+        assert_eq!(slots.states(), vec!["prefetch sent", "demand sent"]);
+        // A second demand caller takes the prefetch slot, not the demand one.
+        let second = now_claim(&slots, GpuLane::Demand).expect("the loan");
+        assert_eq!(second.index(), 0);
+        let mut third = Box::pin(slots.claim(GpuLane::Demand, Instant::now()));
+        assert!(
+            (&mut third).now_or_never().is_none(),
+            "a sent demand slot is not on loan"
+        );
+        let mut second = second;
+        assert!(second.seal(), "a demand claim is sealed whoever waits");
+    }
+
+    /// The prefetch tile the worker is about to begin is not touched: a
+    /// secured slot is no longer on loan. Catches: a slot taken from under
+    /// the worker between its decision to begin the tile and the take-over.
+    #[test]
+    fn a_secured_slot_is_not_on_loan() {
+        let (slots, targets) = two_free();
+        now_claim(&slots, GpuLane::Demand).unwrap().take_over();
+        let mut sent = now_claim(&slots, GpuLane::Prefetch).unwrap();
+        sent.write(&RgbaImage::new(1, 1)).unwrap();
+        assert!(sent.seal());
+        let secured = sent.secure().expect("nobody took it");
+        assert_eq!(slots.states(), vec!["demand begun", "prefetch"]);
+        let mut demand = Box::pin(slots.claim(GpuLane::Demand, Instant::now()));
+        assert!((&mut demand).now_or_never().is_none());
+        assert_eq!(secured.take_over(), 1);
+        assert_eq!(slots.states(), vec!["demand begun", "prefetch begun"]);
+        slots.publish(0, targets[0].clone());
+        assert_eq!(demand.now_or_never().expect("served").unwrap().index(), 0);
+    }
+
+    /// A sent claim dropped (its request skipped or drained) frees its
+    /// slot, and one secured and dropped (a processor without slots) too.
+    #[test]
+    fn a_sent_claim_dropped_frees_its_slot() {
+        let (slots, _) = two_free();
+        let mut sent = now_claim(&slots, GpuLane::Demand).unwrap();
+        assert!(sent.seal());
+        assert_eq!(slots.states(), vec!["demand sent", "free"]);
+        drop(sent);
+        assert_eq!(slots.states(), vec!["free", "free"]);
+        let mut sent = now_claim(&slots, GpuLane::Prefetch).unwrap();
+        assert!(sent.seal());
+        drop(sent.secure().expect("its own"));
+        assert_eq!(slots.states(), vec!["free", "free"]);
+    }
+
+    /// Catches: a sent slot left behind by the close.
+    #[test]
+    fn a_sent_claim_dropped_after_the_close_is_gone() {
+        let (slots, _) = two_free();
+        let mut sent = now_claim(&slots, GpuLane::Prefetch).unwrap();
+        assert!(sent.seal());
+        slots.close("stopped");
+        assert_eq!(slots.states(), vec!["prefetch sent", "gone"]);
+        drop(sent);
+        assert_eq!(slots.states(), vec!["gone", "gone"]);
     }
 
     #[test]
@@ -1085,7 +1672,7 @@ mod tests {
     #[should_panic(expected = "upload slot 0 released while free")]
     fn releasing_a_free_slot_is_a_violation() {
         let (slots, targets) = two_free();
-        slots.release(0, targets[0].clone());
+        slots.release(0, 0, Some(targets[0].clone()));
     }
 
     #[test]

@@ -18,7 +18,9 @@
 //! With upload slots (#486) a tile's queue stage runs from its slot claim
 //! (`SlotClaim::asked_at`), so it includes the wait for a slot and the
 //! caller's own write of level 0, and the copy into the upload buffer no
-//! longer shows as `upload`.
+//! longer shows as `upload`. A prefetch tile written ahead whose slot went
+//! to a demand tile is counted `yielded` on the prefetch lane: it claims
+//! again and is a tile when the GPU has encoded it.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, Weak};
@@ -97,6 +99,11 @@ pub struct GpuSample {
     /// past the deadline (`HangRule::waited_out`), for an upload slot or
     /// in the queue. Neither tiles nor failures.
     pub fallback: u64,
+    /// Prefetch tiles written ahead whose upload slot went to a demand tile
+    /// before the worker began them (#486): each claims a slot again and is
+    /// encoded on the GPU after all, so it is neither a tile yet, nor a
+    /// fallback, nor a failure. One tile yielded twice counts twice.
+    pub yielded: u64,
     /// Demand tiles routed to this GPU that the check before the send moved
     /// to the CPU, because it was by then expected to finish first (#475).
     pub rerouted: u64,
@@ -149,6 +156,7 @@ impl GpuSample {
         self.tiles() == 0
             && self.failed == 0
             && self.fallback == 0
+            && self.yielded == 0
             && self.rerouted == 0
             && self.cancelled == 0
             && self.depth_max == 0
@@ -163,6 +171,7 @@ pub struct GpuEncodeStats {
     window: Mutex<StageWindows>,
     failed: AtomicU64,
     fallback: AtomicU64,
+    yielded: AtomicU64,
     rerouted: AtomicU64,
     device: std::sync::OnceLock<String>,
     cancelled: AtomicU64,
@@ -208,6 +217,12 @@ impl GpuEncodeStats {
     /// Records one image the GPU did not take, handed back to the caller.
     pub fn record_fallback(&self) {
         self.fallback.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one tile that gave its upload slot to a demand tile and
+    /// claims again (#486).
+    pub fn record_yielded(&self) {
+        self.yielded.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Records one tile the check before the send moved to the CPU (#475).
@@ -256,6 +271,7 @@ impl GpuEncodeStats {
         let depth_max = self.depth_peak.swap(depth_now, Ordering::Relaxed);
         let failed = self.failed.swap(0, Ordering::Relaxed);
         let fallback = self.fallback.swap(0, Ordering::Relaxed);
+        let yielded = self.yielded.swap(0, Ordering::Relaxed);
         let rerouted = self.rerouted.swap(0, Ordering::Relaxed);
         let cancelled = self.cancelled.swap(0, Ordering::Relaxed);
         let mut w = self.window.lock().ok()?;
@@ -273,6 +289,7 @@ impl GpuEncodeStats {
             overlapped: std::mem::take(&mut w.overlapped),
             failed,
             fallback,
+            yielded,
             rerouted,
             cancelled,
             depth_now,
@@ -313,6 +330,7 @@ impl GpuEncodeStats {
             overlapped = s.overlapped,
             failed = s.failed,
             fallback = s.fallback,
+            yielded = s.yielded,
             rerouted = s.rerouted,
             cancelled = s.cancelled,
             health = if health.is_failed() {
@@ -590,6 +608,26 @@ mod tests {
         assert_eq!(line.get("rerouted").map(String::as_str), Some("1"));
     }
 
+    /// Catches: a window in which tiles only yielded their slots logged
+    /// nothing, and a yield counted as a fallback or a failure.
+    #[test]
+    fn yielded_tiles_are_counted_apart_and_make_a_sample_not_idle() {
+        let stats = GpuEncodeStats::default();
+        stats.record_yielded();
+        stats.record_yielded();
+        let s = stats.take_sample().expect("a yield is not idle");
+        assert_eq!((s.tiles(), s.failed, s.fallback, s.yielded), (0, 0, 0, 2));
+        assert!(stats.take_sample().is_none());
+        stats.record_yielded();
+        let events =
+            capture_events(|| stats.log_sample(GpuLane::Prefetch, &SharedGpuHealth::new()));
+        let line = events
+            .iter()
+            .find(|e| e.get("message").map(String::as_str) == Some("GPU encode sample"))
+            .expect("a sample line");
+        assert_eq!(line.get("yielded").map(String::as_str), Some("1"));
+    }
+
     #[test]
     fn a_sample_of_failures_only_is_not_idle() {
         let stats = GpuEncodeStats::default();
@@ -667,6 +705,7 @@ mod tests {
             ("overlapped", "0"),
             ("failed", "0"),
             ("fallback", "0"),
+            ("yielded", "0"),
             ("cancelled", "0"),
             ("health", "\"healthy\""),
             ("depth_now", "0"),

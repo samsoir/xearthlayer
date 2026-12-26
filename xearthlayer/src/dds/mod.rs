@@ -115,7 +115,7 @@ pub use compressor::{
     default_compressor, ChainOutcome, ImageCompressor, IspcCompressor, MipmapCompressor,
     SoftwareCompressor,
 };
-pub use encoder::{AwaitedEncode, DdsEncoder};
+pub use encoder::{AwaitedEncode, DdsEncoder, GpuEncode};
 pub use gpu_bc1::Bc1Kernel;
 pub use gpu_channel::create_gpu_encoder_channels;
 pub use types::{DdsError, DdsFormat, DdsHeader};

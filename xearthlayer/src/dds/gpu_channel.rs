@@ -50,10 +50,10 @@
 //! takes a demand request, and a prefetch request only while the demand
 //! channel is empty and no demand tile is on its way to it (see "A prefetch
 //! tile written ahead" below). The tile in progress is never preempted, so
-//! the most a prefetch tile can delay a demand tile is the one prefetch
-//! tile the worker may already be encoding when the demand tile arrives:
-//! that one tile is the residual of the no-harm contract in GPU mode.
-//! Prefetch may starve under sustained demand; that is the intended trade.
+//! the most a prefetch tile can delay a demand tile is one prefetch tile on
+//! the GPU: that one tile is the residual of the no-harm contract in GPU
+//! mode. Prefetch may starve under sustained demand; that is the intended
+//! trade.
 //!
 //! The deadline machinery that exists for the FUSE timeout applies to the
 //! demand channel only: a demand request that waited past the deadline is
@@ -65,7 +65,9 @@
 //!
 //! No policy decides what a full channel does: a unit's channels hold one
 //! request per upload slot, and a request is sent holding its slot, so its
-//! place in the channel is its slot's. What a caller waits for is the slot
+//! place in the channel is its slot's (the one prefetch request whose slot
+//! went to a demand tile keeps its place until the worker takes it, and no
+//! prefetch slot is claimed meanwhile). What a caller waits for is the slot
 //! (`gpu_upload`): demand first, the queue-age valve applied when its turn
 //! comes. A full channel on that path is a broken invariant, answered by
 //! handing the tile back for the CPU with a warning, never by a wait. Only
@@ -87,28 +89,46 @@
 //! demand tile begun behind it, as it hands back the demand queue, and a
 //! shutdown finishes every tile begun before it fails the queue.
 //!
-//! # A prefetch tile written ahead, held for demand (#486)
+//! # A prefetch tile written ahead, on loan to demand (#486)
 //!
 //! With upload slots, prefetch tiles never overlap on the GPU, but the
 //! next one is written into the second slot while the one before is in
 //! flight, and the worker begins it the moment that one finishes: the GPU
-//! does not idle through a 64 MiB write between prefetch tiles. That
-//! written tile must not get ahead of a demand tile. So while a demand
-//! tile is coming (its caller waits for a slot, or holds one the worker
-//! has not begun: `UploadSlots::demand_coming`) the worker takes no
-//! prefetch request ([`next_take`] answers [`NextTake::Hold`], `next_begin`
-//! nothing): it finishes what it has begun and then blocks, woken by the
-//! demand request or by the demand tile no longer coming (its claim
-//! dropped, its caller cancelled, the slots closed). The held request
-//! stays in its channel, so a shutdown, a failed GPU and the drain answer
-//! it as any queued request. A demand tile therefore waits behind one
-//! prefetch tile at most: the one in flight when its caller asked.
+//! does not idle through a 64 MiB write between prefetch tiles. Demand
+//! must see none of it. Three rules, the first two the slots'
+//! (`gpu_upload`), which publish what the worker needs
+//! (`UploadSlots::lanes`):
 //!
-//! The held tile keeps its upload slot until it is begun, at the first
-//! moment no demand tile is coming. Until then demand tiles are written
-//! into the other slot only, one after the other, so through a run of
-//! demand tiles with no pause between them the second tile's write does
-//! not overlap the first tile's time on the GPU.
+//! - **Prefetch waits for demand.** While a demand tile is coming (its
+//!   caller waits for a slot, or holds one the worker has not begun)
+//!   prefetch claims no slot, so nothing is written ahead while demand
+//!   tiles arrive.
+//! - **The written slot is on loan.** A demand caller that finds no free
+//!   slot gets the slot of the prefetch tile written ahead, at once when
+//!   that tile is written and sent, at the end of its write otherwise, so
+//!   it writes while the prefetch tile in flight is still on the GPU. The
+//!   prefetch tile yields: its request, if it was sent, is void, the
+//!   worker takes it as soon as it is between tiles and answers
+//!   [`GpuEncodeReply::Yielded`], and its caller claims a slot again,
+//!   which waits for demand by the first rule. A yielded tile is not
+//!   encoded on the CPU and is no failure: it is counted `yielded`. The
+//!   request of a prefetch caller that left (its job cancelled) is void
+//!   the same way: its slot is free at once, and the worker takes the
+//!   request to drop it, whatever it holds back.
+//! - **The hold.** While a demand tile is coming the worker begins no
+//!   prefetch tile ([`next_take`] answers [`NextTake::Hold`], `next_begin`
+//!   nothing): it finishes what it has begun and then blocks, woken by the
+//!   demand request or by a change in what the slots say (the demand tile
+//!   no longer coming: its claim dropped, its caller cancelled, the slots
+//!   closed; or the held request void). A held request stays in its
+//!   channel, so a shutdown, a failed GPU and the drain answer it as any
+//!   queued request.
+//!
+//! The prefetch tile in flight is never touched, and a slot the worker has
+//! secured for a tile it is about to begin is no longer on loan. So a
+//! demand tile waits behind one prefetch tile at most, and through a run
+//! of demand tiles both slots are demand's: each tile is written while the
+//! one before is on the GPU.
 
 mod inner {
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -133,7 +153,7 @@ mod inner {
     };
     use crate::dds::gpu_stats::GpuEncodeStats;
     use crate::dds::gpu_timestamps::{KernelTimer, TimerError};
-    use crate::dds::gpu_upload::{ClaimRefused, SlotClaim, UploadSlots};
+    use crate::dds::gpu_upload::{ClaimRefused, LaneState, SlotClaim, UploadSlots, Yielded};
     use crate::dds::layout;
     use crate::dds::{DdsError, DdsFormat};
 
@@ -223,7 +243,7 @@ mod inner {
     /// empty.
     ///
     /// `demand_coming`: a demand caller waits for an upload slot, or holds
-    /// one the worker has not begun (`UploadSlots::demand_coming`, #486).
+    /// one the worker has not begun (`LaneState::demand_coming`, #486).
     /// The prefetch request is then held for it, so a prefetch tile written
     /// ahead never gets between a demand tile and the GPU. Not once the
     /// demand channel is closed: nothing can come through it.
@@ -289,6 +309,9 @@ mod inner {
     }
 
     /// What [`WorkerQueues::take`] found.
+    // Returned and matched at once, one at a time: a boxed request would
+    // be an allocation a tile to save bytes nothing keeps.
+    #[allow(clippy::large_enum_variant)]
     enum Taken {
         Request(GpuLane, GpuEncodeRequest),
         /// Nothing to take now, and at least one channel still open:
@@ -620,11 +643,13 @@ mod inner {
         /// request dropped whole releases its place before its caller wakes
         /// with `Dropped`.
         pub reservation: Option<Reservation>,
-        /// The upload slot its caller wrote level 0 into (#486), taken over
-        /// by the worker when the tile begins, freed otherwise. `None`: the
-        /// worker writes level 0. Declared after `reservation` and before
-        /// `response`, so a request dropped whole frees its slot before its
-        /// caller wakes with `Dropped`.
+        /// The upload slot its caller wrote level 0 into (#486), sealed:
+        /// secured and taken over by the worker when the tile begins, freed
+        /// otherwise. A prefetch request's may be void by then (its slot
+        /// went to a demand tile, or its caller left): the tile is not
+        /// begun. `None`: the worker writes level 0. Declared after
+        /// `reservation` and before `response`, so a request dropped whole
+        /// frees its slot before its caller wakes with `Dropped`.
         pub slot: Option<SlotClaim>,
         /// One-shot channel for returning the compressed data (or error).
         pub response: oneshot::Sender<GpuEncodeReply>,
@@ -742,6 +767,49 @@ mod inner {
         /// The request's job was cancelled before the worker took it, so the
         /// tile was not encoded (#422).
         Cancelled,
+        /// The tile's upload slot went to a demand tile before the worker
+        /// came to it (#486): the tile was not begun and comes back to
+        /// claim a slot again. A prefetch tile written ahead only.
+        Yielded(YieldedTile),
+    }
+
+    /// A tile that gave its upload slot to a demand tile (#486): what its
+    /// caller needs to claim a slot again, write level 0 again and send it
+    /// again. Not a failure and not a fallback: the tile is still the
+    /// GPU's.
+    pub struct YieldedTile {
+        /// The request's image, as it was sent.
+        pub image: RgbaImage,
+        /// The tile's place in its unit's waiting tiles, which it keeps: it
+        /// is still routed there and not yet taken.
+        pub reservation: Option<Reservation>,
+    }
+
+    /// What [`GpuEncoderChannel::submit_tile`] came to.
+    pub enum TileOutcome {
+        /// The worker's answer, or the channel's own (a failed GPU, a
+        /// closed channel, a cancel).
+        Answered(ChainOutcome),
+        /// The tile gave its upload slot to a demand tile, before it was
+        /// sent or while it was queued.
+        Yielded(YieldedTile),
+    }
+
+    impl std::fmt::Debug for TileOutcome {
+        /// A yielded image by its size: its pixels would fill the screen.
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Answered(outcome) => f.debug_tuple("Answered").field(outcome).finish(),
+                Self::Yielded(tile) => f
+                    .debug_tuple("Yielded")
+                    .field(&format_args!(
+                        "{}x{}",
+                        tile.image.width(),
+                        tile.image.height()
+                    ))
+                    .finish(),
+            }
+        }
     }
 
     impl GpuEncodeReply {
@@ -771,6 +839,14 @@ mod inner {
                     .field("reason", reason)
                     .finish(),
                 Self::Cancelled => f.write_str("Cancelled"),
+                Self::Yielded(tile) => f
+                    .debug_tuple("Yielded")
+                    .field(&format_args!(
+                        "{}x{}",
+                        tile.image.width(),
+                        tile.image.height()
+                    ))
+                    .finish(),
             }
         }
     }
@@ -1035,6 +1111,10 @@ mod inner {
     /// A request that holds an upload slot is sent without waiting: its
     /// channel holds one request per slot. A request without one waits for
     /// room in the channel, which is then its only bound.
+    ///
+    /// A prefetch tile written ahead lends its slot to demand (#486): the
+    /// send answers [`TileOutcome::Yielded`] when a demand tile took it,
+    /// and the caller claims again ([`submit_tile`](Self::submit_tile)).
     pub struct GpuEncoderChannel {
         sender: mpsc::Sender<GpuEncodeRequest>,
         stats: Arc<GpuEncodeStats>,
@@ -1061,6 +1141,9 @@ mod inner {
         /// The job was cancelled before the worker started the tile, and
         /// the caller left.
         Left,
+        /// The slot was given up at its seal: a demand caller waits for it
+        /// (#486). Nothing was sent.
+        Recalled(YieldedTile),
         Replied(GpuEncodeReply),
     }
 
@@ -1152,6 +1235,12 @@ mod inner {
             self.sender.max_capacity()
         }
 
+        /// How many requests are in the channel now, for tests.
+        #[cfg(test)]
+        pub(super) fn queued(&self) -> usize {
+            self.sender.max_capacity() - self.sender.capacity()
+        }
+
         /// The same handle on `clock`, which must be its worker's
         /// ([`spawn_tile_worker_with_clock`]): requests are stamped on it, and
         /// the worker measures their wait on it. Production keeps the
@@ -1178,7 +1267,10 @@ mod inner {
 
         /// Sends one scheduled tile (#475): what
         /// [`submit_mipmap_chain`](MipmapCompressor::submit_mipmap_chain)
-        /// does, with `extras` carried to the worker.
+        /// does, with `extras` carried to the worker. A prefetch tile whose
+        /// slot went to a demand tile comes back [`TileOutcome::Yielded`]
+        /// (#486): its caller claims a slot again, writes level 0 again
+        /// and submits again, with the reservation it is given back.
         pub async fn submit_tile(
             &self,
             image: RgbaImage,
@@ -1187,7 +1279,7 @@ mod inner {
             output: Vec<u8>,
             cancel: CancellationToken,
             extras: RequestExtras,
-        ) -> Result<ChainOutcome, DdsError> {
+        ) -> Result<TileOutcome, DdsError> {
             let span = tracing::debug_span!(
                 target: "profiling",
                 "gpu_encode",
@@ -1201,7 +1293,14 @@ mod inner {
         }
 
         /// Sends one tile to the worker and awaits its answer (#422): the
-        /// one implementation behind both forms of [`MipmapCompressor`].
+        /// one implementation behind [`submit_tile`](Self::submit_tile) and
+        /// both forms of [`MipmapCompressor`].
+        ///
+        /// A slot is sealed before its request is sent (#486). A prefetch
+        /// slot a demand caller waits for is given up there, and one a
+        /// demand caller took while its request was queued is found gone
+        /// when the worker comes to it: either way the tile is answered
+        /// [`TileOutcome::Yielded`] and counted as `yielded`.
         async fn encode_chain(
             &self,
             image: RgbaImage,
@@ -1210,12 +1309,13 @@ mod inner {
             output: Vec<u8>,
             cancel: CancellationToken,
             extras: RequestExtras,
-        ) -> Result<ChainOutcome, DdsError> {
+        ) -> Result<TileOutcome, DdsError> {
+            let answered = |outcome| Ok(TileOutcome::Answered(outcome));
             // Refused on the caller's side: the worker never sees it.
             format.ensure_supported()?;
             // A failed GPU takes nothing more: not sent at all.
             if let Some(reason) = self.health.failure() {
-                return Ok(self.handed_back(image, reason.to_string(), &cancel));
+                return answered(self.handed_back(image, reason.to_string(), &cancel));
             }
             let sender = &self.sender;
 
@@ -1235,6 +1335,9 @@ mod inner {
             request.reservation = extras.reservation;
             request.slot = extras.slot;
             let claim = request.claim.clone();
+            // What the caller keeps of its slot once the claim is in the
+            // queued request: to say it left.
+            let sent_slot = request.slot.as_ref().map(SlotClaim::sent);
 
             // The reply wait, once the request is in the channel.
             let await_reply = async {
@@ -1242,8 +1345,15 @@ mod inner {
                     biased;
                     reply = &mut resp_rx => reply.map_or(Sent::Dropped, Sent::Replied),
                     // Left only if the worker has not started the tile:
-                    // a tile already being encoded is paid for (#385).
+                    // a tile already being encoded is paid for (#385). A
+                    // prefetch request left in the channel may be held
+                    // there for a demand tile: its slot is freed now, and
+                    // the worker is told to take the request and drop it
+                    // (#486).
                     _ = cancel.cancelled() => if claim.abandon() {
+                        if let Some(slot) = &sent_slot {
+                            slot.caller_left();
+                        }
                         Sent::Left
                     } else {
                         (&mut resp_rx).await.map_or(Sent::Dropped, Sent::Replied)
@@ -1255,6 +1365,18 @@ mod inner {
             // `await_reply`.
             let sent = if cancel.is_cancelled() {
                 Sent::Left
+            } else if request.slot.as_mut().is_some_and(|slot| !slot.seal()) {
+                // A demand caller waits for this slot, which was not yet
+                // sent: dropped here with the rest of the request, it is
+                // that caller's.
+                let GpuEncodeRequest {
+                    image,
+                    reservation,
+                    slot,
+                    ..
+                } = request;
+                drop(slot);
+                Sent::Recalled(YieldedTile { image, reservation })
             } else {
                 match sender.try_send(request) {
                     Ok(()) => await_reply.await,
@@ -1293,7 +1415,7 @@ mod inner {
                         "GPU encode: the channel was full for a tile holding an upload slot; \
                          the tile is encoded on the CPU"
                     );
-                    return Ok(self.handed_back(image, CHANNEL_FULL.to_string(), &cancel));
+                    return answered(self.handed_back(image, CHANNEL_FULL.to_string(), &cancel));
                 }
                 Sent::Refused(image) => {
                     // The worker closes its channel when it is shut down or
@@ -1305,7 +1427,7 @@ mod inner {
                         self.health.fail(WORKER_STOPPED);
                     }
                     let reason = self.health.failure().unwrap_or("GPU worker is not running");
-                    return Ok(self.handed_back(image, reason.to_string(), &cancel));
+                    return answered(self.handed_back(image, reason.to_string(), &cancel));
                 }
                 Sent::Dropped => {
                     self.stats.record_failed();
@@ -1320,11 +1442,20 @@ mod inner {
                         height,
                         "GPU encode: job cancelled before its tile started"
                     );
-                    return Ok(ChainOutcome::Cancelled);
+                    return answered(ChainOutcome::Cancelled);
+                }
+                Sent::Recalled(tile) | Sent::Replied(GpuEncodeReply::Yielded(tile)) => {
+                    tracing::debug!(
+                        width,
+                        height,
+                        "GPU encode: tile gave its upload slot to a demand tile"
+                    );
+                    self.stats.record_yielded();
+                    return Ok(TileOutcome::Yielded(tile));
                 }
                 Sent::Replied(GpuEncodeReply::Returned { image, reason }) => {
                     tracing::debug!(width, height, reason = %reason, "GPU encode: tile handed back");
-                    return Ok(self.handed_back(image, reason, &cancel));
+                    return answered(self.handed_back(image, reason, &cancel));
                 }
                 Sent::Replied(GpuEncodeReply::Processed { result, timing }) => (result, timing),
             };
@@ -1355,7 +1486,22 @@ mod inner {
                 total_us = us(total),
                 "GPU encode: tile stages"
             );
-            result.map(ChainOutcome::Compressed)
+            result.map(|file| TileOutcome::Answered(ChainOutcome::Compressed(file)))
+        }
+
+        /// The outcome of a tile sent without an upload slot, which has
+        /// none to yield.
+        fn without_a_slot(&self, outcome: TileOutcome, cancel: &CancellationToken) -> ChainOutcome {
+            match outcome {
+                TileOutcome::Answered(outcome) => outcome,
+                // Never: only a tile holding a slot is yielded. Its image
+                // is the CPU's rather than lost.
+                TileOutcome::Yielded(tile) => self.handed_back(
+                    tile.image,
+                    "a tile without an upload slot was yielded".to_string(),
+                    cancel,
+                ),
+            }
         }
 
         /// An image the GPU did not take, answered and counted: for the
@@ -1418,14 +1564,19 @@ mod inner {
                 levels = mipmap_count,
             );
             Box::pin(
-                self.encode_chain(
-                    image,
-                    format,
-                    mipmap_count,
-                    output,
-                    cancel,
-                    RequestExtras::default(),
-                )
+                async move {
+                    let outcome = self
+                        .encode_chain(
+                            image,
+                            format,
+                            mipmap_count,
+                            output,
+                            cancel.clone(),
+                            RequestExtras::default(),
+                        )
+                        .await?;
+                    Ok(self.without_a_slot(outcome, &cancel))
+                }
                 .instrument(span),
             )
         }
@@ -2809,8 +2960,8 @@ mod inner {
     /// The loop itself: serves requests until something ends it, and says
     /// why. The decisions are [`next_take`], [`next_begin`], [`admit`],
     /// [`HangRule::waited_out`], [`Misses::judge`] and [`LoopEnd::ending`],
-    /// and whether a demand tile is coming is the upload slots'
-    /// (`UploadSlots::demand_coming`); [`Serving`] acts on them.
+    /// and what the upload slots say (`UploadSlots::lanes`: a demand tile
+    /// coming, a queued prefetch request void); [`Serving`] acts on them.
     fn serve<P: PipelinedProcessor>(
         processor: &mut P,
         queues: &mut WorkerQueues,
@@ -2820,7 +2971,7 @@ mod inner {
         clock: &dyn Clock,
         load: &GpuUnitLoad,
     ) -> LoopEnd {
-        let demand_coming = processor.upload_slots().map(|slots| slots.demand_coming());
+        let slot_lanes = processor.upload_slots().map(|slots| slots.lanes());
         Serving {
             processor,
             queues,
@@ -2828,7 +2979,7 @@ mod inner {
             health,
             rule,
             clock,
-            demand_coming,
+            slot_lanes,
             misses: Misses::default(),
             begun: std::collections::VecDeque::new(),
             last_finished: None,
@@ -2837,6 +2988,18 @@ mod inner {
             backlogged: false,
         }
         .run()
+    }
+
+    /// A request the worker took and admitted, its upload slot secured: to
+    /// be begun.
+    struct Admitted {
+        /// The request, its slot and its reservation taken out.
+        request: GpuEncodeRequest,
+        slot: Option<SlotClaim>,
+        reservation: Option<Reservation>,
+        /// When the worker took it.
+        taken: Instant,
+        queue_wait: Duration,
     }
 
     /// A tile the worker began and has not finished (#425).
@@ -2868,10 +3031,11 @@ mod inner {
         health: &'a SharedGpuHealth,
         rule: HangRule,
         clock: &'a dyn Clock,
-        /// Whether a demand tile is coming, as the processor's upload
-        /// slots publish it (#486); `None` for a processor without slots,
+        /// What the processor's upload slots publish for the worker (#486):
+        /// whether a demand tile is coming, and whether a queued prefetch
+        /// request's claim is void. `None` for a processor without slots,
         /// whose worker holds no prefetch request back.
-        demand_coming: Option<watch::Receiver<bool>>,
+        slot_lanes: Option<watch::Receiver<LaneState>>,
         misses: Misses,
         begun: std::collections::VecDeque<Begun<P::InFlight>>,
         /// When the worker last finished a tile: the next tile is judged
@@ -2890,14 +3054,16 @@ mod inner {
     }
 
     impl<P: PipelinedProcessor> Serving<'_, P> {
-        /// Whether a demand tile is coming now (#486): while it is, no
-        /// prefetch request is taken. Marks the answer as seen, so the idle
-        /// wait that follows wakes on the next change, and a change between
-        /// this look and that wait is not lost.
-        fn demand_coming(&mut self) -> bool {
-            self.demand_coming
+        /// What the upload slots say now (#486): while a demand tile is
+        /// coming no prefetch tile is begun, and a void prefetch request is
+        /// taken at once. Marks the answer as seen, so the idle wait that
+        /// follows wakes on the next change, and a change between this
+        /// look and that wait is not lost.
+        fn look(&mut self) -> LaneState {
+            self.slot_lanes
                 .as_mut()
-                .is_some_and(|coming| *coming.borrow_and_update())
+                .map(|lanes| *lanes.borrow_and_update())
+                .unwrap_or_default()
         }
 
         fn run(mut self) -> LoopEnd {
@@ -2913,8 +3079,11 @@ mod inner {
                         hand_back_all(self.queues, reason);
                         return LoopEnd::DeviceLost;
                     }
-                    let demand_coming = self.demand_coming();
-                    let (lane, request) = match self.queues.take(demand_coming) {
+                    let look = self.look();
+                    if self.take_void(look) {
+                        continue;
+                    }
+                    let (lane, request) = match self.queues.take(look.demand_coming) {
                         Taken::Request(lane, request) => (lane, request),
                         Taken::Empty => {
                             // An idle worker has no backlog, a prefetch
@@ -2929,13 +3098,21 @@ mod inner {
                                 self.queues,
                                 self.shutdown,
                                 self.health,
-                                &mut self.demand_coming,
-                                demand_coming,
+                                &mut self.slot_lanes,
+                                look,
                             ) {
+                                // The void request, which was still on its
+                                // way to the channel at the look.
+                                Woken::Request(GpuLane::Prefetch, request)
+                                    if look.prefetch_void =>
+                                {
+                                    self.send_back(request);
+                                    continue;
+                                }
                                 Woken::Request(lane, request) => (lane, request),
                                 // A shutdown, a failure, a lane closed or
-                                // a demand tile coming or no longer coming:
-                                // the checks above and `take` see which.
+                                // a change in what the slots say: the
+                                // checks above and `take` see which.
                                 Woken::Signal => continue,
                             }
                         }
@@ -2963,13 +3140,16 @@ mod inner {
                 while !self.shutdown.is_cancelled() {
                     self.lanes.clear();
                     self.lanes.extend(self.begun.iter().map(|b| b.lane));
-                    let demand_coming = self.demand_coming();
+                    let look = self.look();
+                    if self.take_void(look) {
+                        continue;
+                    }
                     let Some(lane) = next_begin(
                         P::DEPTH,
                         &self.lanes,
                         state(&self.queues.demand),
                         state(&self.queues.prefetch),
-                        demand_coming,
+                        look.demand_coming,
                     ) else {
                         break;
                     };
@@ -2988,9 +3168,62 @@ mod inner {
             }
         }
 
-        /// Admits a request the worker took ([`admit`]) and, if it starts,
-        /// begins it. `Err` ends the loop: the processor panicked.
-        fn start(&mut self, lane: GpuLane, mut request: GpuEncodeRequest) -> Result<(), LoopEnd> {
+        /// Admits a request the worker took ([`admitted`](Self::admitted))
+        /// and, if it starts, begins it. `Err` ends the loop: the processor
+        /// panicked.
+        fn start(&mut self, lane: GpuLane, request: GpuEncodeRequest) -> Result<(), LoopEnd> {
+            match self.admitted(lane, request) {
+                Some(tile) => self.begin(lane, tile),
+                None => Ok(()),
+            }
+        }
+
+        /// Takes the queued prefetch request whose claim is void (#486),
+        /// when `look` says there is one and it has arrived: its slot went
+        /// to a demand tile, or its caller left. Whether one was taken.
+        ///
+        /// The request is never begun, so it is taken whatever the worker
+        /// holds back and however many tiles are in flight: a tile that
+        /// yielded goes back to its caller to claim again, and a request
+        /// its caller left is dropped with its image and its place.
+        fn take_void(&mut self, look: LaneState) -> bool {
+            if !look.prefetch_void {
+                return false;
+            }
+            // The one reader, and no prefetch claim is granted while a void
+            // one is queued: the request at the front is the void one.
+            let Ok(request) = self.queues.prefetch.try_recv() else {
+                return false;
+            };
+            self.send_back(request);
+            true
+        }
+
+        /// Answers a prefetch request taken as void, without beginning it.
+        fn send_back(&mut self, request: GpuEncodeRequest) {
+            let Some(live) = self.admitted(GpuLane::Prefetch, request) else {
+                return;
+            };
+            // Never: the slots say void only while the one claim queued on
+            // the prefetch lane is void. Were it not, the tile may not be
+            // begun here (a demand tile may be coming, another prefetch
+            // tile in flight): its image is the CPU's rather than lost.
+            debug_assert!(false, "a prefetch request taken as void holds its slot");
+            let Admitted {
+                request,
+                slot,
+                reservation,
+                ..
+            } = live;
+            drop(reservation);
+            drop(slot);
+            hand_back(request, "taken as a void request while it held its slot");
+        }
+
+        /// Admits a request the worker took ([`admit`]) and secures its
+        /// upload slot. `None`: the request is answered, or dropped, and
+        /// not begun.
+        fn admitted(&mut self, lane: GpuLane, mut request: GpuEncodeRequest) -> Option<Admitted> {
             // The tile counts as waiting until it is in flight (#475).
             let reservation = request.reservation.take();
             let slot = request.slot.take();
@@ -3018,7 +3251,7 @@ mod inner {
                         "GPU worker skipped a tile whose job was cancelled"
                     );
                     let _ = request.response.send(GpuEncodeReply::Cancelled);
-                    return Ok(());
+                    return None;
                 }
                 Admission::CallerLeft => {
                     drop(reservation);
@@ -3027,7 +3260,7 @@ mod inner {
                         lane = lane.name(),
                         "GPU worker skipped a tile whose caller left"
                     );
-                    return Ok(());
+                    return None;
                 }
                 // The valve exists for the FUSE timeout: a prefetch request
                 // has no deadline and waits for the GPU (#421). Not a miss:
@@ -3047,10 +3280,48 @@ mod inner {
                             self.rule.deadline.as_millis()
                         ),
                     );
-                    return Ok(());
+                    return None;
                 }
             }
 
+            // The slot is the worker's from here: no demand caller can take
+            // it any more (#486). One that already did leaves the tile
+            // without a slot: not begun, and sent back with its image and
+            // its place among the unit's waiting tiles, to claim again.
+            let slot = match slot.map(SlotClaim::secure).transpose() {
+                Ok(slot) => slot,
+                Err(Yielded) => {
+                    tracing::debug!(
+                        lane = lane.name(),
+                        "GPU worker sent back a tile whose upload slot went to a demand tile"
+                    );
+                    let _ = request.response.send(GpuEncodeReply::Yielded(YieldedTile {
+                        image: request.image,
+                        reservation,
+                    }));
+                    return None;
+                }
+            };
+
+            Some(Admitted {
+                request,
+                slot,
+                reservation,
+                taken,
+                queue_wait,
+            })
+        }
+
+        /// Begins an admitted tile. `Err` ends the loop: the processor
+        /// panicked.
+        fn begin(&mut self, lane: GpuLane, tile: Admitted) -> Result<(), LoopEnd> {
+            let Admitted {
+                request,
+                slot,
+                reservation,
+                taken,
+                queue_wait,
+            } = tile;
             let GpuEncodeRequest {
                 image,
                 format,
@@ -3344,12 +3615,14 @@ mod inner {
     }
 
     /// What woke an idle worker ([`wait_for_work`]).
+    // Returned and matched at once, as `Taken` is.
+    #[allow(clippy::large_enum_variant)]
     pub(super) enum Woken {
         /// A request, the first to reach either empty channel; on a tie,
         /// demand's.
         Request(GpuLane, GpuEncodeRequest),
         /// The shutdown, the GPU's failure, a lane's last sender gone, or a
-        /// demand tile coming or no longer coming.
+        /// change in what the upload slots say.
         Signal,
     }
 
@@ -3364,28 +3637,44 @@ mod inner {
         queues: &mut WorkerQueues,
         shutdown: &CancellationToken,
         health: &SharedGpuHealth,
-        coming: &mut Option<watch::Receiver<bool>>,
-        demand_coming: bool,
+        slot_lanes: &mut Option<watch::Receiver<LaneState>>,
+        look: LaneState,
     ) -> Woken {
-        pollster::block_on(next_wake(queues, shutdown, health, coming, demand_coming))
+        pollster::block_on(next_wake(queues, shutdown, health, slot_lanes, look))
+    }
+
+    /// Whether the idle worker reads the prefetch channel while it waits,
+    /// given what the slots said at its `look` (#486). The one place this
+    /// is decided, and it agrees with [`next_take`]:
+    ///
+    /// - not while a demand tile is coming: a prefetch request that
+    ///   arrives is held, and stays queued;
+    /// - unless the demand channel is closed, through which nothing can
+    ///   come: then nothing is held;
+    /// - and always for a void request, which is on its way to the channel
+    ///   and is taken to be answered, not begun.
+    pub(super) fn reads_prefetch(look: LaneState, demand_open: bool) -> bool {
+        look.prefetch_void || !(look.demand_coming && demand_open)
     }
 
     /// What the idle worker waits for: a request it may take, the shutdown
-    /// token cancelled, the GPU failed, a lane closed, or a change in
-    /// whether a demand tile is coming (#486). Awaited only when
-    /// [`next_take`] found nothing to take, so the first request to arrive
-    /// is the one it would take; demand wins a tie (`biased`).
+    /// token cancelled, the GPU failed, a lane closed, or a change in what
+    /// the upload slots say (#486). Awaited only when [`next_take`] found
+    /// nothing to take, so the first request to arrive is the one it would
+    /// take; demand wins a tie (`biased`).
     ///
-    /// `demand_coming` is the answer the worker just read from `coming`
-    /// (`Serving::demand_coming`, which marked it seen). While it is
-    /// `true` the prefetch channel is not read: a prefetch request there,
-    /// or one that arrives meanwhile, is held and stays queued. The worker
-    /// is then woken by the demand request, or by the change when the
-    /// demand tile stops coming without one (its claim dropped, its caller
-    /// gone, the slots closed), and the loop looks again. A change that
-    /// came after the worker's read and before this wait is seen here at
-    /// once: the receiver remembers what was read, so no wake-up is lost.
-    /// While it is `false` a change wakes the worker too, so a prefetch
+    /// `look` is what the worker just read from `slot_lanes`
+    /// (`Serving::look`, which marked it seen). While a demand tile is
+    /// coming the prefetch channel is not read ([`reads_prefetch`]): a
+    /// prefetch request there, or one that arrives meanwhile, is held and
+    /// stays queued. The worker is then woken by the demand request, or by
+    /// the change when the demand tile stops coming without one (its claim
+    /// dropped, its caller gone, the slots closed) or when the held
+    /// request's claim becomes void (its slot taken by a demand caller, its
+    /// own caller gone), and the loop looks again. A change that came after
+    /// the worker's read and before this wait is seen here at once: the
+    /// receiver remembers what was read, so no wake-up is lost. With no
+    /// demand tile coming a change wakes the worker too, so a prefetch
     /// request is not taken on an answer that is already stale.
     ///
     /// Returns at once when both channels are closed: the last senders
@@ -3397,8 +3686,8 @@ mod inner {
         queues: &mut WorkerQueues,
         shutdown: &CancellationToken,
         health: &SharedGpuHealth,
-        coming: &mut Option<watch::Receiver<bool>>,
-        demand_coming: bool,
+        slot_lanes: &mut Option<watch::Receiver<LaneState>>,
+        look: LaneState,
     ) -> Woken {
         let demand_open = state(&queues.demand) != QueueState::Closed;
         let prefetch_open = state(&queues.prefetch) != QueueState::Closed;
@@ -3406,14 +3695,15 @@ mod inner {
             // `take` sees both closed and the loop ends.
             return Woken::Signal;
         }
+        let read_prefetch = prefetch_open && reads_prefetch(look, demand_open);
         let WorkerQueues { demand, prefetch } = queues;
         let woken = |lane, request: Option<GpuEncodeRequest>| {
             request.map_or(Woken::Signal, |request| Woken::Request(lane, request))
         };
         // Whether the slots are still there to change their answer.
         let change = async {
-            match coming.as_mut() {
-                Some(coming) => coming.changed().await.is_ok(),
+            match slot_lanes.as_mut() {
+                Some(lanes) => lanes.changed().await.is_ok(),
                 None => std::future::pending().await,
             }
         };
@@ -3424,15 +3714,15 @@ mod inner {
             _ = health.failed() => Some(Woken::Signal),
             alive = change => alive.then_some(Woken::Signal),
             request = demand.recv(), if demand_open => Some(woken(GpuLane::Demand, request)),
-            request = prefetch.recv(), if prefetch_open && !demand_coming => {
+            request = prefetch.recv(), if read_prefetch => {
                 Some(woken(GpuLane::Prefetch, request))
             }
         };
         woke.unwrap_or_else(|| {
-            // No demand tile comes through slots that are gone, and a
-            // receiver that only errs must not be waited on again: it would
-            // wake the worker in a loop.
-            *coming = None;
+            // Nothing comes through slots that are gone, and a receiver
+            // that only errs must not be waited on again: it would wake
+            // the worker in a loop.
+            *slot_lanes = None;
             Woken::Signal
         })
     }
@@ -3715,11 +4005,14 @@ mod inner {
     /// when it became the oldest tile in flight (`judged_from`): a tile is
     /// never charged for the one ahead of it.
     ///
-    /// With upload slots (#486), no prefetch request is taken while a
-    /// demand tile is coming (its caller waits for a slot or holds one not
-    /// yet begun): the request stays queued, and the worker is woken by the
-    /// demand request or by the demand tile no longer coming
-    /// (`next_wake`).
+    /// With upload slots (#486), no prefetch tile is begun while a demand
+    /// tile is coming (its caller waits for a slot or holds one not yet
+    /// begun): the request stays queued, and the worker is woken by the
+    /// demand request or by a change in what the slots say (`next_wake`).
+    /// A prefetch request whose claim is void (its slot went to a demand
+    /// tile, or its caller left) is taken as soon as the worker is between
+    /// tiles and answered [`GpuEncodeReply::Yielded`], or dropped: it is
+    /// never begun.
     ///
     /// On the demand channel only (#421), a tile past its deadline that
     /// does not fail the GPU hands back the demand requests queued behind
@@ -4067,6 +4360,7 @@ mod tests {
     use crate::dds::gpu_health::{device_lost, GpuHealth, SharedGpuHealth};
     use crate::dds::gpu_stats::GpuEncodeStats;
     use crate::dds::gpu_upload::test_slots::{Level0, SlottedProcessor, Step};
+    use crate::dds::gpu_upload::LaneState;
     use crate::dds::layout;
     use crate::dds::{
         DdsEncoder, DdsError, DdsFormat, IspcCompressor, MipmapStream, SoftwareCompressor,
@@ -4210,6 +4504,7 @@ mod tests {
                     with_slot(slot),
                 )
                 .await
+                .map(answered)
                 .unwrap();
             assert!(matches!(outcome, ChainOutcome::Compressed(_)), "{lane:?}");
         }
@@ -4758,6 +5053,16 @@ mod tests {
                 panic!("expected a processed tile, it was handed back: {reason}")
             }
             GpuEncodeReply::Cancelled => panic!("expected a processed tile, it was cancelled"),
+            GpuEncodeReply::Yielded(_) => panic!("expected a processed tile, it yielded"),
+        }
+    }
+
+    /// The worker's answer to a tile sent with a slot; panics on a tile
+    /// that yielded its slot.
+    fn answered(outcome: TileOutcome) -> ChainOutcome {
+        match outcome {
+            TileOutcome::Answered(outcome) => outcome,
+            TileOutcome::Yielded(_) => panic!("expected an answer, the tile yielded its slot"),
         }
     }
 
@@ -6281,11 +6586,11 @@ mod tests {
 
         let (demand_tx, prefetch_tx, mut queues) = lanes();
         let _ = one(&prefetch_tx, &clock, 8);
-        let woken = wait_for_work(&mut queues, &shutdown, &health, &mut None, false);
+        let woken = wait_for_work(&mut queues, &shutdown, &health, &mut None, NOTHING);
         assert_eq!(woken_lane(woken), Some((GpuLane::Prefetch, 8)));
         let _ = one(&prefetch_tx, &clock, 8);
         let _ = one(&demand_tx, &clock, 4);
-        let woken = wait_for_work(&mut queues, &shutdown, &health, &mut None, false);
+        let woken = wait_for_work(&mut queues, &shutdown, &health, &mut None, NOTHING);
         assert_eq!(
             woken_lane(woken),
             Some((GpuLane::Demand, 4)),
@@ -6295,27 +6600,32 @@ mod tests {
         let (_demand_tx, _prefetch_tx, mut queues) = lanes();
         let failed = SharedGpuHealth::new();
         failed.fail("device lost");
-        let woken = wait_for_work(&mut queues, &shutdown, &failed, &mut None, false);
+        let woken = wait_for_work(&mut queues, &shutdown, &failed, &mut None, NOTHING);
         assert!(woken_lane(woken).is_none());
         let stopped = CancellationToken::new();
         stopped.cancel();
-        let woken = wait_for_work(&mut queues, &stopped, &health, &mut None, false);
+        let woken = wait_for_work(&mut queues, &stopped, &health, &mut None, NOTHING);
         assert!(woken_lane(woken).is_none());
     }
 
-    /// Two published slots, and what the worker reads of them: whether a
-    /// demand tile is coming.
-    fn slots_and_coming() -> (
-        Arc<crate::dds::gpu_upload::UploadSlots>,
-        Option<tokio::sync::watch::Receiver<bool>>,
-    ) {
+    /// What the slots say with no demand tile coming and no void request.
+    const NOTHING: LaneState = LaneState {
+        demand_coming: false,
+        prefetch_void: false,
+    };
+
+    /// What the worker reads of its upload slots.
+    type SlotLanes = Option<tokio::sync::watch::Receiver<LaneState>>;
+
+    /// Two published slots, and what the worker reads of them.
+    fn slots_and_coming() -> (Arc<crate::dds::gpu_upload::UploadSlots>, SlotLanes) {
         use crate::dds::gpu_upload::test_slots::VecTarget;
         let slots = crate::dds::gpu_upload::UploadSlots::new(2);
         for index in 0..2 {
             slots.publish(index, Arc::new(VecTarget::default()));
         }
-        let coming = Some(slots.demand_coming());
-        (slots, coming)
+        let lanes = Some(slots.lanes());
+        (slots, lanes)
     }
 
     /// A slot of `slots` claimed at once for `lane`.
@@ -6328,10 +6638,10 @@ mod tests {
             .expect("the slots are open")
     }
 
-    /// The worker's look at whether a demand tile is coming, as
-    /// `Serving::demand_coming` takes it: read, and marked seen.
-    fn look(coming: &mut Option<tokio::sync::watch::Receiver<bool>>) -> bool {
-        *coming.as_mut().expect("slots").borrow_and_update()
+    /// The worker's look at what its slots say, as `Serving::look` takes
+    /// it: read, and marked seen.
+    fn look(lanes: &mut SlotLanes) -> LaneState {
+        *lanes.as_mut().expect("slots").borrow_and_update()
     }
 
     /// While a demand tile is coming the idle worker does not take the
@@ -6350,14 +6660,15 @@ mod tests {
         let claim = slot_now(&slots, GpuLane::Demand);
         let (_demand_tx, prefetch_tx, mut queues) = lanes();
         let _held = one(&prefetch_tx, &clock, 8);
-        assert!(look(&mut coming));
+        let seen = look(&mut coming);
+        assert!(seen.demand_coming);
         {
             let mut wake = Box::pin(next_wake(
                 &mut queues,
                 &shutdown,
                 &health,
                 &mut coming,
-                true,
+                seen,
             ));
             assert!(
                 (&mut wake).now_or_never().is_none(),
@@ -6370,7 +6681,7 @@ mod tests {
             );
         }
         assert_eq!(queues.prefetch.len(), 1, "still queued");
-        assert!(!look(&mut coming));
+        assert_eq!(look(&mut coming), NOTHING);
     }
 
     /// The lost wake-up: the demand tile stops coming after the worker
@@ -6385,9 +6696,10 @@ mod tests {
         let claim = slot_now(&slots, GpuLane::Demand);
         let (_demand_tx, prefetch_tx, mut queues) = lanes();
         let _held = one(&prefetch_tx, &clock, 8);
-        assert!(look(&mut coming));
+        let seen = look(&mut coming);
+        assert!(seen.demand_coming);
         drop(claim);
-        let woken = next_wake(&mut queues, &shutdown, &health, &mut coming, true).now_or_never();
+        let woken = next_wake(&mut queues, &shutdown, &health, &mut coming, seen).now_or_never();
         assert!(matches!(woken, Some(Woken::Signal)), "seen at once");
         assert_eq!(queues.prefetch.len(), 1);
     }
@@ -6404,13 +6716,14 @@ mod tests {
         let _claim = slot_now(&slots, GpuLane::Demand);
         let (demand_tx, prefetch_tx, mut queues) = lanes();
         let _held = one(&prefetch_tx, &clock, 8);
-        assert!(look(&mut coming));
+        let seen = look(&mut coming);
+        assert!(seen.demand_coming);
         let mut wake = Box::pin(next_wake(
             &mut queues,
             &shutdown,
             &health,
             &mut coming,
-            true,
+            seen,
         ));
         assert!((&mut wake).now_or_never().is_none());
         let _demand = one(&demand_tx, &clock, 4);
@@ -6433,13 +6746,13 @@ mod tests {
         let (shutdown, health) = (CancellationToken::new(), SharedGpuHealth::new());
         let (slots, mut coming) = slots_and_coming();
         let (_demand_tx, _prefetch_tx, mut queues) = lanes();
-        assert!(!look(&mut coming));
+        assert_eq!(look(&mut coming), NOTHING);
         let mut wake = Box::pin(next_wake(
             &mut queues,
             &shutdown,
             &health,
             &mut coming,
-            false,
+            NOTHING,
         ));
         assert!((&mut wake).now_or_never().is_none());
         let _claim = slot_now(&slots, GpuLane::Demand);
@@ -6456,11 +6769,95 @@ mod tests {
         let (slots, mut coming) = slots_and_coming();
         let (_demand_tx, _prefetch_tx, mut queues) = lanes();
         drop(slots);
-        let woken = next_wake(&mut queues, &shutdown, &health, &mut coming, false).now_or_never();
+        let woken = next_wake(&mut queues, &shutdown, &health, &mut coming, NOTHING).now_or_never();
         assert!(matches!(woken, Some(Woken::Signal)));
         assert!(coming.is_none(), "forgotten");
-        let woken = next_wake(&mut queues, &shutdown, &health, &mut coming, false).now_or_never();
+        let woken = next_wake(&mut queues, &shutdown, &health, &mut coming, NOTHING).now_or_never();
         assert!(woken.is_none(), "nothing wakes it now");
+    }
+
+    /// Whether the waiting worker reads the prefetch channel agrees with
+    /// the lane rule: held while a demand tile is coming, not once the
+    /// demand channel is closed, and always for a void request. Catches: a
+    /// prefetch request left unread behind a demand claim whose channel is
+    /// gone, which `next_take` would take.
+    #[test]
+    fn the_wait_reads_the_prefetch_channel_as_the_lane_rule_takes_from_it() {
+        use super::inner::reads_prefetch;
+        use QueueState::{Closed, Empty, Ready};
+        for coming in [false, true] {
+            for (demand, open) in [(Empty, true), (Closed, false)] {
+                let look = LaneState {
+                    demand_coming: coming,
+                    prefetch_void: false,
+                };
+                let takes = next_take(demand, Ready, coming) == NextTake::Take(GpuLane::Prefetch);
+                assert_eq!(
+                    reads_prefetch(look, open),
+                    takes,
+                    "coming {coming}, demand {demand:?}"
+                );
+            }
+        }
+        let void = LaneState {
+            demand_coming: true,
+            prefetch_void: true,
+        };
+        assert!(reads_prefetch(void, true), "a void request is taken");
+    }
+
+    /// With the demand channel closed nothing can come through it, so a
+    /// demand claim still alive holds no prefetch request back in the wait
+    /// either.
+    #[test]
+    fn a_closed_demand_channel_holds_no_prefetch_request_in_the_wait() {
+        use super::inner::{next_wake, Woken};
+        use futures::FutureExt;
+        let clock = FakeClock::new();
+        let (shutdown, health) = (CancellationToken::new(), SharedGpuHealth::new());
+        let (slots, mut coming) = slots_and_coming();
+        let _claim = slot_now(&slots, GpuLane::Demand);
+        let (demand_tx, prefetch_tx, mut queues) = lanes();
+        drop(demand_tx);
+        let _queued = one(&prefetch_tx, &clock, 8);
+        let seen = look(&mut coming);
+        assert!(seen.demand_coming);
+        match next_wake(&mut queues, &shutdown, &health, &mut coming, seen).now_or_never() {
+            Some(Woken::Request(lane, request)) => {
+                assert_eq!((lane, request.image.width()), (GpuLane::Prefetch, 8));
+            }
+            _ => panic!("expected the prefetch request"),
+        }
+    }
+
+    /// A void request still on its way to the channel is read when it
+    /// arrives, even while a demand tile is coming: it is taken to be
+    /// answered, not begun.
+    #[test]
+    fn a_void_request_is_read_while_a_demand_tile_is_coming() {
+        use super::inner::{next_wake, Woken};
+        use futures::FutureExt;
+        let clock = FakeClock::new();
+        let (shutdown, health) = (CancellationToken::new(), SharedGpuHealth::new());
+        let (_demand_tx, prefetch_tx, mut queues) = lanes();
+        let seen = LaneState {
+            demand_coming: true,
+            prefetch_void: true,
+        };
+        let mut no_slots = None;
+        let mut wake = Box::pin(next_wake(
+            &mut queues,
+            &shutdown,
+            &health,
+            &mut no_slots,
+            seen,
+        ));
+        assert!((&mut wake).now_or_never().is_none());
+        let _void = one(&prefetch_tx, &clock, 8);
+        assert!(matches!(
+            wake.now_or_never(),
+            Some(Woken::Request(GpuLane::Prefetch, _))
+        ));
     }
 
     /// Given both lanes closed, an idle worker does not wait: every sender
@@ -6481,7 +6878,7 @@ mod tests {
                 &CancellationToken::new(),
                 &SharedGpuHealth::new(),
                 &mut None,
-                false,
+                NOTHING,
             );
             let _ = done_tx.send(matches!(woken, Woken::Signal));
         });
@@ -6936,6 +7333,7 @@ mod tests {
                     back.push(reason);
                 }
                 GpuEncodeReply::Cancelled => panic!("nothing was cancelled"),
+                GpuEncodeReply::Yielded(_) => panic!("nothing was yielded"),
             }
         }
         assert_eq!(
@@ -7308,13 +7706,25 @@ mod tests {
     }
 
     /// One `width` x 4 tile submitted on `channel` with `slot`, level 0
-    /// written into it; the future does nothing until it is polled.
+    /// written into it; the future does nothing until it is polled. For a
+    /// tile that is not to yield its slot ([`answered`]).
     fn submit_slotted(
         channel: &GpuEncoderChannel,
         width: u32,
         slot: crate::dds::gpu_upload::SlotClaim,
         cancel: CancellationToken,
     ) -> futures::future::BoxFuture<'_, Result<ChainOutcome, DdsError>> {
+        let tile = submit_lending(channel, width, slot, cancel);
+        Box::pin(async move { tile.await.map(answered) })
+    }
+
+    /// [`submit_slotted`] for a tile that may yield its slot.
+    fn submit_lending(
+        channel: &GpuEncoderChannel,
+        width: u32,
+        slot: crate::dds::gpu_upload::SlotClaim,
+        cancel: CancellationToken,
+    ) -> futures::future::BoxFuture<'_, Result<TileOutcome, DdsError>> {
         let image = RgbaImage::new(width, 4);
         slot.write(&image).expect("the slot is written");
         Box::pin(channel.submit_tile(
@@ -7369,7 +7779,11 @@ mod tests {
             other => panic!("expected the image back, got {other:?}"),
         }
         assert_eq!(warnings(&events).len(), 1, "{events:?}");
-        assert_eq!(slots.states(), vec!["demand", "free"], "its slot is free");
+        assert_eq!(
+            slots.states(),
+            vec!["demand sent", "free"],
+            "its slot is free"
+        );
         assert!(!channel.health().is_failed());
         let sample = channel.stats().take_sample().expect("the tile");
         assert_eq!(
@@ -10222,6 +10636,7 @@ mod tests {
                 with_slot(slot),
             )
             .await
+            .map(answered)
             .unwrap();
         assert!(
             matches!(outcome, ChainOutcome::Compressed(_)),
@@ -10266,6 +10681,7 @@ mod tests {
                 with_slot(slot),
             )
             .await
+            .map(answered)
             .unwrap();
         assert!(
             matches!(outcome, ChainOutcome::Returned { .. }),
@@ -10464,7 +10880,7 @@ mod tests {
     }
 
     // =========================================================================
-    // Prefetch written one tile ahead, held for demand (#486)
+    // Prefetch written one tile ahead, on loan to demand (#486)
     // =========================================================================
 
     /// A GPU unit on the real loop around a [`SlottedProcessor`] whose
@@ -10589,7 +11005,7 @@ mod tests {
         let tile4 = sent(prefetch, GpuLane::Prefetch, 4).await;
         assert_eq!(next_start(&mut finishing).await, 4, "tile 4 in flight");
         let tile8 = sent(prefetch, GpuLane::Prefetch, 8).await;
-        assert_eq!(rig.slots.states(), vec!["prefetch begun", "prefetch"]);
+        assert_eq!(rig.slots.states(), vec!["prefetch begun", "prefetch sent"]);
         let cancel = CancellationToken::new();
         let mut third = Box::pin(prefetch.claim_slot(GpuLane::Prefetch, &cancel));
         assert!(
@@ -10632,15 +11048,62 @@ mod tests {
         rig.ends().await;
     }
 
-    /// The demand bound with both slots held by prefetch (#421): the demand
-    /// caller gets the slot of the prefetch tile in flight when it
-    /// finishes, the worker holds the written prefetch tile while the
-    /// demand tile is coming, and begins the demand tile first. It waited
-    /// behind one prefetch tile. Catches: the written prefetch tile begun
-    /// while the demand caller writes its slot (two prefetch tiles ahead of
-    /// a demand tile).
+    /// [`sent_with`] for a prefetch tile that may yield its slot: the
+    /// future answers with the tile when it does.
+    fn lent(
+        channel: &GpuEncoderChannel,
+        width: u32,
+        slot: crate::dds::gpu_upload::SlotClaim,
+        cancel: CancellationToken,
+    ) -> futures::future::BoxFuture<'_, Result<TileOutcome, DdsError>> {
+        let mut tile = submit_lending(channel, width, slot, cancel);
+        assert!(
+            futures::FutureExt::now_or_never(&mut tile).is_none(),
+            "tile {width} is sent and waits for its reply"
+        );
+        tile
+    }
+
+    /// The tile a lent request came back as, yielded.
+    async fn yielded_within_the_guard(
+        name: &str,
+        tile: futures::future::BoxFuture<'_, Result<TileOutcome, DdsError>>,
+    ) -> YieldedTile {
+        let outcome = tokio::time::timeout(GUARD, tile)
+            .await
+            .unwrap_or_else(|_| panic!("{name}: no answer within the guard"));
+        match outcome {
+            Ok(TileOutcome::Yielded(tile)) => tile,
+            other => panic!("{name}: expected the tile yielded, got {other:?}"),
+        }
+    }
+
+    /// A slot for a demand tile, on the first poll.
+    fn demand_slot_at_once(channel: &GpuEncoderChannel) -> crate::dds::gpu_upload::SlotClaim {
+        let token = CancellationToken::new();
+        let outcome = futures::FutureExt::now_or_never(channel.claim_slot(GpuLane::Demand, &token));
+        match outcome {
+            Some(SlotOutcome::Claimed(slot)) => slot,
+            other => panic!("expected a slot at once, got {other:?}"),
+        }
+    }
+
+    /// How many of `steps` begin the tile of `width`.
+    fn begins(steps: &[Step], width: u32) -> usize {
+        steps.iter().filter(|s| **s == Step::Begin(width)).count()
+    }
+
+    /// The loan, with the prefetch tile written and sent (#486): one
+    /// prefetch tile in flight, one written ahead and queued. A demand
+    /// caller gets the queued tile's slot on its first poll, writes while
+    /// the first is still in flight, and is begun before the yielded tile.
+    /// The yielded tile comes back to its caller once, is counted as
+    /// `yielded` (no fallback, no failure), claims again and is encoded on
+    /// the GPU, once. Catches: the demand caller waiting for the tile in
+    /// flight before it can write; the yielded tile begun all the same, or
+    /// begun twice, or sent to the CPU.
     #[tokio::test]
-    async fn a_demand_tile_behind_two_prefetch_slots_is_begun_before_the_written_one() {
+    async fn a_demand_tile_takes_the_slot_of_the_prefetch_tile_written_ahead() {
         use Step::{Begin, Finish};
         let clock = FakeClock::new();
         let (rig, open, mut finishing) = GatedUnit::start(&clock).await;
@@ -10651,30 +11114,28 @@ mod tests {
 
         let tile4 = sent(prefetch, GpuLane::Prefetch, 4).await;
         assert_eq!(next_start(&mut finishing).await, 4, "tile 4 in flight");
-        let tile8 = sent(prefetch, GpuLane::Prefetch, 8).await;
-        let cancel = CancellationToken::new();
-        let mut waiting = Box::pin(demand.claim_slot(GpuLane::Demand, &cancel));
-        assert!(
-            futures::poll!(&mut waiting).is_pending(),
-            "both slots are held by prefetch"
+        let ahead = claimed(prefetch, GpuLane::Prefetch).await;
+        let tile8 = lent(prefetch, 8, ahead, CancellationToken::new());
+        assert_eq!(rig.slots.states(), vec!["prefetch begun", "prefetch sent"]);
+
+        let slot = demand_slot_at_once(demand);
+        assert_eq!(slot.index(), 1, "the slot of the tile written ahead");
+        let tile12 = sent_with(demand, 12, slot, CancellationToken::new());
+        assert_eq!(
+            rig.steps(),
+            [Begin(4)],
+            "written and sent while tile 4 is in flight"
         );
 
-        let idles = rig.idles();
         open.send(()).unwrap();
-        let slot = match tokio::time::timeout(GUARD, waiting).await.expect("served") {
-            SlotOutcome::Claimed(slot) => slot,
-            other => panic!("expected a slot, got {other:?}"),
-        };
-        assert_eq!(slot.index(), 0, "the slot of the tile that was in flight");
-        // The worker has nothing in flight and a prefetch request queued,
-        // and waits: the demand tile is coming.
-        waits_for("the worker holds the prefetch tile", || rig.idles() > idles).await;
-        assert_eq!(rig.steps(), [Begin(4), Finish(4)], "tile 8 is held");
+        assert_eq!(next_start(&mut finishing).await, 12, "tile 12 in flight");
+        assert_eq!(rig.steps(), [Begin(4), Finish(4), Begin(12)]);
+        let yielded = yielded_within_the_guard("tile 8", tile8).await;
+        assert_eq!(yielded.image.width(), 8);
+        assert_eq!(prefetch.queued(), 0, "its request left the channel");
 
-        let tile12 = sent_with(demand, 12, slot, CancellationToken::new());
-        assert_eq!(next_start(&mut finishing).await, 12);
-        // The demand tile begun, none is coming: tile 8 goes behind it.
-        assert_eq!(rig.steps(), [Begin(4), Finish(4), Begin(12), Begin(8)]);
+        // It claims again: tile 4's slot, now that no demand tile is coming.
+        let tile8 = sent(prefetch, GpuLane::Prefetch, 8).await;
         drop(open);
         for (name, tile) in [("tile 4", tile4), ("tile 12", tile12), ("tile 8", tile8)] {
             encoded_within_the_guard(name, tile).await;
@@ -10685,18 +11146,344 @@ mod tests {
                 Begin(4),
                 Finish(4),
                 Begin(12),
-                Begin(8),
                 Finish(12),
+                Begin(8),
                 Finish(8)
             ]
         );
+        let sample = prefetch.stats().take_sample().expect("the tiles");
+        assert_eq!(
+            (
+                sample.tiles(),
+                sample.yielded,
+                sample.fallback,
+                sample.failed
+            ),
+            (2, 1, 0, 0)
+        );
+        assert_eq!(rig.slots.states(), vec!["free", "free"]);
         rig.shutdown.cancel();
         rig.ends().await;
     }
 
+    /// The loan, with the prefetch tile still being written: its slot
+    /// cannot change hands under the write, so the demand caller waits for
+    /// the write only. At its send the prefetch tile gives the slot up,
+    /// sends nothing and is answered as yielded; the demand caller writes
+    /// while the first prefetch tile is still in flight. Catches: the tile
+    /// sent all the same, and the demand caller left waiting for the tile
+    /// in flight.
+    #[tokio::test]
+    async fn a_prefetch_tile_being_written_gives_its_slot_up_at_the_send() {
+        use Step::{Begin, Finish};
+        let clock = FakeClock::new();
+        let (rig, open, mut finishing) = GatedUnit::start(&clock).await;
+        let (demand, prefetch) = (
+            rig.unit.channel(GpuLane::Demand),
+            rig.unit.channel(GpuLane::Prefetch),
+        );
+
+        let tile4 = sent(prefetch, GpuLane::Prefetch, 4).await;
+        assert_eq!(next_start(&mut finishing).await, 4, "tile 4 in flight");
+        let writing = claimed(prefetch, GpuLane::Prefetch).await;
+        let cancel = CancellationToken::new();
+        let mut waiting = Box::pin(demand.claim_slot(GpuLane::Demand, &cancel));
+        assert!(
+            futures::poll!(&mut waiting).is_pending(),
+            "the slot is under a write"
+        );
+
+        // The write ends, and the tile is not sent.
+        let outcome = futures::FutureExt::now_or_never(submit_lending(
+            prefetch,
+            8,
+            writing,
+            CancellationToken::new(),
+        ))
+        .expect("answered on the first poll");
+        assert!(
+            matches!(&outcome, Ok(TileOutcome::Yielded(tile)) if tile.image.width() == 8),
+            "{outcome:?}"
+        );
+        assert_eq!(prefetch.queued(), 0, "nothing was sent");
+        let slot = match tokio::time::timeout(GUARD, waiting).await.expect("served") {
+            SlotOutcome::Claimed(slot) => slot,
+            other => panic!("expected a slot, got {other:?}"),
+        };
+        assert_eq!(slot.index(), 1);
+        let tile12 = sent_with(demand, 12, slot, CancellationToken::new());
+        assert_eq!(rig.steps(), [Begin(4)], "while tile 4 is in flight");
+
+        open.send(()).unwrap();
+        assert_eq!(next_start(&mut finishing).await, 12);
+        let tile8 = sent(prefetch, GpuLane::Prefetch, 8).await;
+        drop(open);
+        for (name, tile) in [("tile 4", tile4), ("tile 12", tile12), ("tile 8", tile8)] {
+            encoded_within_the_guard(name, tile).await;
+        }
+        assert_eq!(
+            rig.steps(),
+            [
+                Begin(4),
+                Finish(4),
+                Begin(12),
+                Finish(12),
+                Begin(8),
+                Finish(8)
+            ]
+        );
+        let sample = prefetch.stats().take_sample().expect("the tiles");
+        assert_eq!((sample.tiles(), sample.yielded, sample.fallback), (2, 1, 0));
+        rig.shutdown.cancel();
+        rig.ends().await;
+    }
+
+    /// A run of five demand tiles with a prefetch tile written ahead: the
+    /// first takes its slot, and from then on demand has both slots, each
+    /// tile written while the one before is on the GPU. The prefetch tile
+    /// yields once: while demand tiles keep coming it claims no slot, so it
+    /// is not written again to be taken again. Catches: demand left with
+    /// one slot for the whole run (each write waiting for the tile before
+    /// to finish), and a prefetch tile written and yielded tile after tile.
+    #[tokio::test]
+    async fn a_run_of_demand_tiles_has_both_slots_and_the_prefetch_tile_yields_once() {
+        use Step::Begin;
+        const DEMAND: [u32; 5] = [12, 16, 20, 24, 28];
+        let clock = FakeClock::new();
+        let (rig, open, mut finishing) = GatedUnit::start(&clock).await;
+        let (demand, prefetch) = (
+            rig.unit.channel(GpuLane::Demand),
+            rig.unit.channel(GpuLane::Prefetch),
+        );
+        let token = CancellationToken::new();
+
+        let tile4 = sent(prefetch, GpuLane::Prefetch, 4).await;
+        assert_eq!(next_start(&mut finishing).await, 4, "tile 4 in flight");
+        let ahead = claimed(prefetch, GpuLane::Prefetch).await;
+        let tile8 = lent(prefetch, 8, ahead, CancellationToken::new());
+
+        let first = demand_slot_at_once(demand);
+        let mut used = vec![first.index()];
+        let mut tiles = vec![sent_with(
+            demand,
+            DEMAND[0],
+            first,
+            CancellationToken::new(),
+        )];
+        let mut next = Box::pin(demand.claim_slot(GpuLane::Demand, &token));
+        assert!(futures::poll!(&mut next).is_pending());
+        // The yielded tile's caller claims again, and waits for demand.
+        let mut again = Box::pin(prefetch.claim_slot(GpuLane::Prefetch, &token));
+        assert!(futures::poll!(&mut again).is_pending());
+
+        open.send(()).unwrap(); // tile 4 finishes
+        for k in 1..DEMAND.len() {
+            // The tile before is in flight, and this one gets the slot of
+            // the tile that finished before that.
+            assert_eq!(next_start(&mut finishing).await, DEMAND[k - 1]);
+            let slot = match tokio::time::timeout(GUARD, next).await.expect("served") {
+                SlotOutcome::Claimed(slot) => slot,
+                other => panic!("expected a slot, got {other:?}"),
+            };
+            used.push(slot.index());
+            tiles.push(sent_with(demand, DEMAND[k], slot, CancellationToken::new()));
+            assert_eq!(
+                rig.steps().last(),
+                Some(&Begin(DEMAND[k - 1])),
+                "tile {} is written while tile {} is on the GPU",
+                DEMAND[k],
+                DEMAND[k - 1]
+            );
+            assert!(
+                futures::poll!(&mut again).is_pending(),
+                "prefetch claims nothing while demand tiles come"
+            );
+            next = Box::pin(demand.claim_slot(GpuLane::Demand, &token));
+            if k + 1 < DEMAND.len() {
+                assert!(futures::poll!(&mut next).is_pending());
+            }
+            open.send(()).unwrap(); // the tile before finishes
+        }
+        drop(next);
+        assert_eq!(used, [1, 0, 1, 0, 1], "both slots, in turn");
+        let yielded = yielded_within_the_guard("tile 8", tile8).await;
+        assert_eq!(yielded.image.width(), 8);
+
+        // Demand is quiet: the prefetch tile claims, is written and sent.
+        let slot = match tokio::time::timeout(GUARD, again).await.expect("served") {
+            SlotOutcome::Claimed(slot) => slot,
+            other => panic!("expected a slot, got {other:?}"),
+        };
+        let tile8 = sent_with(prefetch, 8, slot, CancellationToken::new());
+        drop(open);
+        encoded_within_the_guard("tile 4", tile4).await;
+        for (tile, width) in tiles.into_iter().zip(DEMAND) {
+            encoded_within_the_guard(&format!("tile {width}"), tile).await;
+        }
+        encoded_within_the_guard("tile 8", tile8).await;
+        let steps = rig.steps();
+        assert_eq!(begins(&steps, 8), 1, "{steps:?}");
+        assert_eq!(steps.last(), Some(&Step::Finish(8)), "after the run");
+        let sample = prefetch.stats().take_sample().expect("the tiles");
+        assert_eq!(
+            (sample.tiles(), sample.yielded, sample.fallback),
+            (2, 1, 0),
+            "yielded once, not once a demand tile"
+        );
+        let sample = demand.stats().take_sample().expect("the tiles");
+        assert_eq!((sample.tiles(), sample.fallback, sample.yielded), (5, 0, 0));
+        rig.shutdown.cancel();
+        rig.ends().await;
+    }
+
+    /// A unit with tile 4 (prefetch) in flight, tile 8 written ahead and
+    /// queued, and a demand claim, not sent, that took tile 8's slot: tile
+    /// 8's request is void and still queued, the worker being in tile 4's
+    /// finish. Returns the demand claim and the futures of tiles 4 and 8.
+    async fn with_a_void_request_queued<'a>(
+        rig: &'a GatedUnit,
+        finishing: &mut Finishing,
+        cancel: CancellationToken,
+    ) -> (
+        crate::dds::gpu_upload::SlotClaim,
+        futures::future::BoxFuture<'a, Result<ChainOutcome, DdsError>>,
+        futures::future::BoxFuture<'a, Result<TileOutcome, DdsError>>,
+    ) {
+        let prefetch = rig.unit.channel(GpuLane::Prefetch);
+        let tile4 = sent(prefetch, GpuLane::Prefetch, 4).await;
+        assert_eq!(next_start(finishing).await, 4, "tile 4 in flight");
+        let ahead = claimed(prefetch, GpuLane::Prefetch).await;
+        let tile8 = lent(prefetch, 8, ahead, cancel);
+        let demand = demand_slot_at_once(rig.unit.channel(GpuLane::Demand));
+        assert_eq!(rig.slots.states(), vec!["prefetch begun", "demand"]);
+        assert_eq!(prefetch.queued(), 1, "the void request");
+        (demand, tile4, tile8)
+    }
+
+    /// A yielded tile waits to claim again as any caller waits for a slot:
+    /// its job's cancel ends the wait, and nothing is left behind.
+    #[tokio::test]
+    async fn a_yielded_tile_whose_job_is_cancelled_while_it_waits_again_leaves() {
+        let clock = FakeClock::new();
+        let (rig, open, mut finishing) = GatedUnit::start(&clock).await;
+        let prefetch = rig.unit.channel(GpuLane::Prefetch);
+        let (demand, tile4, tile8) =
+            with_a_void_request_queued(&rig, &mut finishing, CancellationToken::new()).await;
+        drop(open);
+        encoded_within_the_guard("tile 4", tile4).await;
+        yielded_within_the_guard("tile 8", tile8).await;
+
+        let cancel = CancellationToken::new();
+        let mut again = Box::pin(prefetch.claim_slot(GpuLane::Prefetch, &cancel));
+        assert!(
+            futures::poll!(&mut again).is_pending(),
+            "a slot is free, but a demand tile is coming"
+        );
+        cancel.cancel();
+        let outcome = tokio::time::timeout(GUARD, again).await.expect("answered");
+        assert!(matches!(outcome, SlotOutcome::Cancelled), "{outcome:?}");
+        drop(demand);
+        assert_eq!(rig.slots.states(), vec!["free", "free"]);
+        assert_eq!(prefetch.queued(), 0);
+        assert_eq!(begins(&rig.steps(), 8), 0);
+        // The slots are whole: a prefetch tile claims and is encoded.
+        encoded_within_the_guard("tile 16", sent(prefetch, GpuLane::Prefetch, 16).await).await;
+        rig.shutdown.cancel();
+        rig.ends().await;
+    }
+
+    /// A GPU that fails while a yielded tile waits to claim again refuses
+    /// the claim with its failure, as it refuses any: the tile is then the
+    /// CPU's.
+    #[tokio::test]
+    async fn a_gpu_that_fails_refuses_the_yielded_tile_waiting_to_claim_again() {
+        let clock = FakeClock::new();
+        let (rig, open, mut finishing) = GatedUnit::start(&clock).await;
+        let prefetch = rig.unit.channel(GpuLane::Prefetch);
+        let (demand, tile4, tile8) =
+            with_a_void_request_queued(&rig, &mut finishing, CancellationToken::new()).await;
+        drop(open);
+        encoded_within_the_guard("tile 4", tile4).await;
+        yielded_within_the_guard("tile 8", tile8).await;
+
+        let cancel = CancellationToken::new();
+        let mut again = Box::pin(prefetch.claim_slot(GpuLane::Prefetch, &cancel));
+        assert!(futures::poll!(&mut again).is_pending());
+        rig.health.fail("test: the device was lost");
+        let outcome = tokio::time::timeout(GUARD, again).await.expect("answered");
+        assert!(
+            matches!(&outcome, SlotOutcome::Refused(r) if r == "test: the device was lost"),
+            "{outcome:?}"
+        );
+        let slots = Arc::clone(&rig.slots);
+        rig.ends().await;
+        drop(demand);
+        assert_eq!(slots.states(), vec!["gone", "gone"]);
+    }
+
+    /// A shutdown with a void request still queued (the worker is in a
+    /// tile's finish) fails it once with the queue, and leaves no slot
+    /// behind: the void claim frees nothing, least of all the demand
+    /// caller's slot.
+    #[tokio::test]
+    async fn a_shutdown_fails_a_void_request_once_and_leaks_no_slot() {
+        let clock = FakeClock::new();
+        let (rig, open, mut finishing) = GatedUnit::start(&clock).await;
+        let (demand, tile4, tile8) =
+            with_a_void_request_queued(&rig, &mut finishing, CancellationToken::new()).await;
+
+        rig.shutdown.cancel();
+        drop(open);
+        encoded_within_the_guard("tile 4, begun before the shutdown", tile4).await;
+        let outcome = tokio::time::timeout(GUARD, tile8).await.expect("answered");
+        let error = outcome.expect_err("failed with the shutdown").to_string();
+        assert!(error.contains("GPU worker shut down"), "{error}");
+        assert_eq!(begins(&rig.steps(), 8), 0);
+        demand
+            .write(&RgbaImage::new(4, 4))
+            .expect("the demand caller's slot is its own");
+        let slots = Arc::clone(&rig.slots);
+        rig.ends().await;
+        assert_eq!(slots.states(), vec!["gone", "demand"]);
+        drop(demand);
+        assert_eq!(slots.states(), vec!["gone", "gone"]);
+    }
+
+    /// A GPU failed from outside with a void request still queued hands it
+    /// back with its image when the queue is drained, once, as any queued
+    /// request (#420, #464).
+    #[tokio::test]
+    async fn a_failed_gpu_hands_back_a_void_request_with_the_queue() {
+        let clock = FakeClock::new();
+        let (rig, open, mut finishing) = GatedUnit::start(&clock).await;
+        let (demand, tile4, tile8) =
+            with_a_void_request_queued(&rig, &mut finishing, CancellationToken::new()).await;
+
+        rig.health.fail("test: the device was lost");
+        drop(open);
+        encoded_within_the_guard("tile 4, finished", tile4).await;
+        let outcome = tokio::time::timeout(GUARD, tile8).await.expect("answered");
+        match outcome {
+            Ok(TileOutcome::Answered(ChainOutcome::Returned { image, reason })) => {
+                assert_eq!(
+                    (image.width(), reason.as_str()),
+                    (8, "test: the device was lost")
+                );
+            }
+            other => panic!("expected the image back, got {other:?}"),
+        }
+        let slots = Arc::clone(&rig.slots);
+        rig.ends().await;
+        drop(demand);
+        assert_eq!(slots.states(), vec!["gone", "gone"]);
+    }
+
     /// A unit with a demand slot claimed and not sent, and prefetch tile 8
-    /// written and queued behind it: the worker holds tile 8. Returns the
-    /// demand claim and tile 8's future.
+    /// written and queued: the worker holds tile 8. The prefetch slot was
+    /// claimed first (no prefetch claim is granted while a demand tile is
+    /// coming), and the demand caller found the other slot free, so it
+    /// took nothing from tile 8. Returns the demand claim and tile 8's
+    /// future.
     ///
     /// The idle worker is woken by the demand claim and looks again before
     /// tile 8 is sent, so tile 8 reaches a worker that already knows a
@@ -10709,16 +11496,16 @@ mod tests {
         crate::dds::gpu_upload::SlotClaim,
         futures::future::BoxFuture<'a, Result<ChainOutcome, DdsError>>,
     ) {
+        let prefetch = rig.unit.channel(GpuLane::Prefetch);
+        let slot = claimed(prefetch, GpuLane::Prefetch).await;
         let idles = rig.idles();
         let demand = claimed(rig.unit.channel(GpuLane::Demand), GpuLane::Demand).await;
         waits_for("the worker sees the demand tile coming", || {
             rig.idles() > idles
         })
         .await;
-        let prefetch = rig.unit.channel(GpuLane::Prefetch);
-        let slot = claimed(prefetch, GpuLane::Prefetch).await;
         let tile8 = sent_with(prefetch, 8, slot, cancel);
-        assert_eq!(rig.slots.states(), vec!["demand", "prefetch"]);
+        assert_eq!(rig.slots.states(), vec!["prefetch sent", "demand"]);
         (demand, tile8)
     }
 
@@ -10741,6 +11528,46 @@ mod tests {
         drop(open);
         encoded_within_the_guard("tile 8", tile8).await;
         assert_eq!(rig.steps(), [Begin(8), Finish(8)]);
+        rig.shutdown.cancel();
+        rig.ends().await;
+    }
+
+    /// A demand caller that stops waiting for a slot (its job cancelled)
+    /// leaves nothing behind for prefetch: the prefetch tile being written
+    /// is sealed and sent, not given up for a caller that is gone, and the
+    /// worker begins it in its turn, holding it for nobody. (Under the
+    /// loan a waiting demand caller and a queued prefetch tile never
+    /// coexist: the caller takes the tile's slot instead of waiting.)
+    /// Catches: a caller that left still counted as waiting.
+    #[tokio::test]
+    async fn a_demand_caller_that_stops_waiting_holds_no_prefetch_tile_back() {
+        use Step::{Begin, Finish};
+        let clock = FakeClock::new();
+        let (rig, open, mut finishing) = GatedUnit::start(&clock).await;
+        let (demand, prefetch) = (
+            rig.unit.channel(GpuLane::Demand),
+            rig.unit.channel(GpuLane::Prefetch),
+        );
+
+        let tile4 = sent(demand, GpuLane::Demand, 4).await;
+        assert_eq!(next_start(&mut finishing).await, 4, "tile 4 in flight");
+        let writing = claimed(prefetch, GpuLane::Prefetch).await;
+        let cancel = CancellationToken::new();
+        let mut waiting = Box::pin(demand.claim_slot(GpuLane::Demand, &cancel));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        cancel.cancel();
+        let outcome = tokio::time::timeout(GUARD, waiting)
+            .await
+            .expect("answered");
+        assert!(matches!(outcome, SlotOutcome::Cancelled), "{outcome:?}");
+
+        let tile8 = sent_with(prefetch, 8, writing, CancellationToken::new());
+        open.send(()).unwrap();
+        assert_eq!(next_start(&mut finishing).await, 8, "begun in its turn");
+        drop(open);
+        encoded_within_the_guard("tile 4", tile4).await;
+        encoded_within_the_guard("tile 8", tile8).await;
+        assert_eq!(rig.steps(), [Begin(4), Finish(4), Begin(8), Finish(8)]);
         rig.shutdown.cancel();
         rig.ends().await;
     }
@@ -10787,15 +11614,21 @@ mod tests {
         rig.ends().await;
     }
 
-    /// A held prefetch tile whose job is cancelled: its caller leaves at
-    /// once, and when the hold ends the worker skips the request and frees
-    /// its slot, encoding nothing.
+    /// A held prefetch tile whose job is cancelled is skipped at once, not
+    /// when the hold ends: its caller leaves, its slot is free that
+    /// instant, and the worker, woken by the slots, takes the request out
+    /// of the channel and drops it with its image and its place, while it
+    /// goes on holding prefetch back for the demand tile. Catches: the
+    /// request, its slot and its reservation kept in the channel until the
+    /// demand tiles pause.
     #[tokio::test]
-    async fn a_held_prefetch_tile_whose_job_is_cancelled_is_skipped_when_the_hold_ends() {
+    async fn a_held_prefetch_tile_whose_job_is_cancelled_is_skipped_at_once() {
         let clock = FakeClock::new();
         let (rig, _open, _finishing) = GatedUnit::start(&clock).await;
+        let prefetch = rig.unit.channel(GpuLane::Prefetch);
         let cancel = CancellationToken::new();
         let (demand, tile8) = holding(&rig, cancel.clone()).await;
+        assert_eq!(prefetch.queued(), 1, "held in its channel");
 
         cancel.cancel();
         let outcome = tokio::time::timeout(GUARD, tile8).await.expect("answered");
@@ -10805,15 +11638,16 @@ mod tests {
         );
         assert_eq!(
             rig.slots.states(),
-            vec!["demand", "prefetch"],
-            "the request is still queued, held"
+            vec!["free", "demand"],
+            "its slot is free as its caller leaves, during the hold"
         );
-        drop(demand);
-        waits_for("the skipped tile's slot is free", || {
-            rig.slots.states() == ["free", "free"]
+        waits_for("the worker took the request out of the channel", || {
+            prefetch.queued() == 0
         })
         .await;
         assert!(rig.steps().is_empty(), "never begun");
+        assert_eq!(rig.slots.states(), vec!["free", "demand"], "still held");
+        drop(demand);
         rig.shutdown.cancel();
         rig.ends().await;
     }

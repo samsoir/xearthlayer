@@ -26,7 +26,7 @@ use crate::dds::compressor::{
     compress_level_into, default_compressor, ChainOutcome, ImageCompressor, MipmapCompressor,
 };
 use crate::dds::compute::{GpuTicket, Scheduler};
-use crate::dds::gpu_channel::{GpuLane, RequestExtras};
+use crate::dds::gpu_channel::{GpuLane, RequestExtras, TileOutcome, YieldedTile};
 use crate::dds::gpu_upload::SlotClaim;
 use crate::dds::layout;
 use crate::dds::mipmap::MipmapStream;
@@ -48,6 +48,39 @@ pub enum AwaitedEncode {
     /// before the CPU took over an image it handed back: nothing was
     /// encoded, as nothing is paid for yet.
     Cancelled,
+}
+
+/// What [`DdsEncoder::encode_on_gpu`] came to (#475, #486).
+pub enum GpuEncode {
+    /// Answered, as [`DdsEncoder::encode_awaiting`] answers.
+    Done(AwaitedEncode),
+    /// The tile gave its upload slot to a demand tile before the GPU began
+    /// it (#486), a prefetch tile written ahead only. Nothing was encoded
+    /// and nothing failed: with the same ticket, claim a slot again, write
+    /// level 0 again and send again.
+    Yielded {
+        /// The image, as it was sent.
+        image: RgbaImage,
+        /// The tile's ticket, its place on the GPU kept.
+        ticket: GpuTicket,
+    },
+}
+
+impl std::fmt::Debug for GpuEncode {
+    /// A yielded image by its size: its pixels would fill the screen.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Done(awaited) => f.debug_tuple("Done").field(awaited).finish(),
+            Self::Yielded { image, ticket } => f
+                .debug_struct("Yielded")
+                .field(
+                    "image",
+                    &format_args!("{}x{}", image.width(), image.height()),
+                )
+                .field("ticket", ticket)
+                .finish(),
+        }
+    }
 }
 
 impl std::fmt::Debug for AwaitedEncode {
@@ -333,14 +366,16 @@ impl DdsEncoder {
     /// Sends `image` to the GPU `ticket` names (#475), with its place there
     /// and, when its caller wrote level 0 into it, its upload `slot`
     /// (#486), and awaits it: the file, the image back for the CPU, or
-    /// `Cancelled`, as [`encode_awaiting`](Self::encode_awaiting) answers.
+    /// `Cancelled`, as [`encode_awaiting`](Self::encode_awaiting) answers;
+    /// or the image and the ticket back, for a prefetch tile whose slot
+    /// went to a demand tile ([`GpuEncode::Yielded`]).
     pub async fn encode_on_gpu(
         &self,
         mut ticket: GpuTicket,
         image: RgbaImage,
         slot: Option<SlotClaim>,
         cancel: &CancellationToken,
-    ) -> Result<AwaitedEncode, DdsError> {
+    ) -> Result<GpuEncode, DdsError> {
         let (width, height) = image.dimensions();
         let count = self.levels_for(width, height)?;
         let output = self.file_buffer(width, height, count);
@@ -349,27 +384,34 @@ impl DdsEncoder {
             slot,
         };
         let channel = ticket.channel();
-        match channel
+        let outcome = match channel
             .submit_tile(image, self.format, count, output, cancel.clone(), extras)
             .await?
         {
-            ChainOutcome::Compressed(file) => Ok(AwaitedEncode::Encoded(self.backend_file(
+            TileOutcome::Answered(outcome) => outcome,
+            TileOutcome::Yielded(YieldedTile { image, reservation }) => {
+                ticket.keep_reservation(reservation);
+                return Ok(GpuEncode::Yielded { image, ticket });
+            }
+        };
+        Ok(GpuEncode::Done(match outcome {
+            ChainOutcome::Compressed(file) => AwaitedEncode::Encoded(self.backend_file(
                 channel.name(),
                 width,
                 height,
                 count,
                 file,
-            )?)),
+            )?),
             ChainOutcome::Returned { image, reason } => {
                 debug!(gpu = ticket.gpu(), reason = %reason, "GPU unit handed the tile back");
-                Ok(if cancel.is_cancelled() {
+                if cancel.is_cancelled() {
                     AwaitedEncode::Cancelled
                 } else {
                     AwaitedEncode::Cpu(image)
-                })
+                }
             }
-            ChainOutcome::Cancelled => Ok(AwaitedEncode::Cancelled),
-        }
+            ChainOutcome::Cancelled => AwaitedEncode::Cancelled,
+        }))
     }
 
     /// The level count of a `width` x `height` encode, after the checks

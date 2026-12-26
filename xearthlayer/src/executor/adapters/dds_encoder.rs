@@ -14,7 +14,7 @@
 
 use crate::dds::compute::{Decision, GpuTicket, Outcome, RoutingRecord, Scheduler, Unit};
 use crate::dds::gpu_channel::SlotOutcome;
-use crate::dds::{assemble_canvas, AwaitedEncode, ChunkRowOutcome, DdsEncoder};
+use crate::dds::{assemble_canvas, AwaitedEncode, ChunkRowOutcome, DdsEncoder, GpuEncode};
 use crate::executor::{
     encode_canvas, BlockingExecutor, EncodedTile, ExecutorError, TextureEncodeError,
     TextureEncoderAsync, TileBuild,
@@ -177,6 +177,15 @@ fn skipped() -> TextureEncodeError {
 /// answers `NoSlots` only for a channel with no slots, and `Claimed` is the
 /// only other way to reach the send. A `Refused` or `Cancelled` claim, or a
 /// failed write, never reaches the send.
+///
+/// A prefetch tile written ahead lends its slot to demand (#486): when a
+/// demand tile takes it before the GPU begins the tile, the send answers
+/// `Yielded` and the tile starts again from the claim, which waits until no
+/// demand tile is coming. The tile keeps its ticket and its image, is not
+/// encoded on the CPU, and records nothing until it is encoded. Its job's
+/// cancel and the executor's shutdown end the wait as they end any claim,
+/// and a GPU that fails meanwhile refuses the claim, which sends the tile
+/// to the CPU.
 async fn encode_on_its_gpu<X: BlockingExecutor>(
     encoder: &Arc<DdsEncoder>,
     ticket: GpuTicket,
@@ -216,49 +225,23 @@ async fn encode_on_its_gpu<X: BlockingExecutor>(
         .await;
     }
     let started = Instant::now();
-    let slot = match ticket.claim_slot(cancel).await {
-        SlotOutcome::Claimed(slot) => Some(slot),
-        SlotOutcome::NoSlots => None,
-        SlotOutcome::Cancelled => return Ok(Err(skipped())),
-        SlotOutcome::Refused(reason) if ticket.channel().is_shut_down() => {
-            return Ok(Err(TextureEncodeError::new(format!(
-                "GPU worker shut down: {reason}"
-            ))));
-        }
-        // A slot refused by a failed GPU, or a demand tile that waited past
-        // the deadline for one (nothing written): the CPU's.
-        SlotOutcome::Refused(_) | SlotOutcome::WaitedOut => {
-            drop(ticket);
-            if cancel.is_cancelled() {
-                return Ok(Err(skipped()));
+    let (mut ticket, mut image) = (ticket, image);
+    // Claim, write, send; again from the claim for a tile that yielded its
+    // slot to a demand tile.
+    loop {
+        let slot = match ticket.claim_slot(cancel).await {
+            SlotOutcome::Claimed(slot) => Some(slot),
+            SlotOutcome::NoSlots => None,
+            SlotOutcome::Cancelled => return Ok(Err(skipped())),
+            SlotOutcome::Refused(reason) if ticket.channel().is_shut_down() => {
+                return Ok(Err(TextureEncodeError::new(format!(
+                    "GPU worker shut down: {reason}"
+                ))));
             }
-            return on_the_cpu_instead(
-                encoder,
-                &scheduler,
-                image,
-                record_of(Outcome::CpuFallback),
-                decode,
-                blocking,
-            )
-            .await;
-        }
-    };
-    let (image, slot) = match slot {
-        None => (image, None),
-        Some(slot) => {
-            let (image, slot, written) = blocking
-                .execute_blocking(move || {
-                    let written = slot.write(&image);
-                    (image, slot, written)
-                })
-                .await?;
-            if let Err(e) = written {
-                warn!(error = %e, gpu, "Level 0 could not be written into the GPU's upload slot");
-                drop(slot);
+            // A slot refused by a failed GPU, or a demand tile that waited
+            // past the deadline for one (nothing written): the CPU's.
+            SlotOutcome::Refused(_) | SlotOutcome::WaitedOut => {
                 drop(ticket);
-                scheduler.gpus()[gpu]
-                    .health()
-                    .fail(format!("an upload slot could not be written: {e}"));
                 if cancel.is_cancelled() {
                     return Ok(Err(skipped()));
                 }
@@ -272,31 +255,77 @@ async fn encode_on_its_gpu<X: BlockingExecutor>(
                 )
                 .await;
             }
-            (image, Some(slot))
-        }
-    };
-    match encoder.encode_on_gpu(ticket, image, slot, cancel).await {
-        Ok(AwaitedEncode::Encoded(dds)) => {
-            scheduler.record(record_of(Outcome::Gpu));
-            Ok(Ok(EncodedTile {
-                dds,
-                decode,
-                encode: started.elapsed(),
-            }))
-        }
-        Ok(AwaitedEncode::Cpu(image)) => {
-            on_the_cpu_instead(
-                encoder,
-                &scheduler,
-                image,
-                record_of(Outcome::CpuFallback),
-                decode,
-                blocking,
-            )
+        };
+        let (written_image, slot) = match slot {
+            None => (image, None),
+            Some(slot) => {
+                let (image, slot, written) = blocking
+                    .execute_blocking(move || {
+                        let written = slot.write(&image);
+                        (image, slot, written)
+                    })
+                    .await?;
+                if let Err(e) = written {
+                    warn!(error = %e, gpu, "Level 0 could not be written into the GPU's upload slot");
+                    drop(slot);
+                    drop(ticket);
+                    scheduler.gpus()[gpu]
+                        .health()
+                        .fail(format!("an upload slot could not be written: {e}"));
+                    if cancel.is_cancelled() {
+                        return Ok(Err(skipped()));
+                    }
+                    return on_the_cpu_instead(
+                        encoder,
+                        &scheduler,
+                        image,
+                        record_of(Outcome::CpuFallback),
+                        decode,
+                        blocking,
+                    )
+                    .await;
+                }
+                (image, Some(slot))
+            }
+        };
+        let awaited = match encoder
+            .encode_on_gpu(ticket, written_image, slot, cancel)
             .await
-        }
-        Ok(AwaitedEncode::Cancelled) => Ok(Err(skipped())),
-        Err(e) => Ok(Err(e.into())),
+        {
+            // Its slot went to a demand tile: nothing was encoded and
+            // nothing failed. It claims again, behind demand.
+            Ok(GpuEncode::Yielded {
+                image: again,
+                ticket: its,
+            }) => {
+                (ticket, image) = (its, again);
+                continue;
+            }
+            Ok(GpuEncode::Done(awaited)) => awaited,
+            Err(e) => return Ok(Err(e.into())),
+        };
+        return match awaited {
+            AwaitedEncode::Encoded(dds) => {
+                scheduler.record(record_of(Outcome::Gpu));
+                Ok(Ok(EncodedTile {
+                    dds,
+                    decode,
+                    encode: started.elapsed(),
+                }))
+            }
+            AwaitedEncode::Cpu(image) => {
+                on_the_cpu_instead(
+                    encoder,
+                    &scheduler,
+                    image,
+                    record_of(Outcome::CpuFallback),
+                    decode,
+                    blocking,
+                )
+                .await
+            }
+            AwaitedEncode::Cancelled => Ok(Err(skipped())),
+        };
     }
 }
 
@@ -711,8 +740,24 @@ mod tests {
         gpu: Duration,
         cpu: Duration,
     ) -> (Arc<Scheduler>, GpuWorkerHandle, Arc<Mutex<Vec<Level0>>>) {
+        scheduled_on(processor, mode, gpu, cpu, None).await
+    }
+
+    /// [`scheduled_with`] on `clock`, the worker's and its channels', when
+    /// one is given.
+    async fn scheduled_on(
+        processor: SlottedProcessor,
+        mode: RouteMode,
+        gpu: Duration,
+        cpu: Duration,
+        clock: Option<crate::dds::gpu_channel::SharedClock>,
+    ) -> (Arc<Scheduler>, GpuWorkerHandle, Arc<Mutex<Vec<Level0>>>) {
         let seen = processor.seen();
         let spec = UnitSpec::new(0, test_adapter());
+        let spec = match clock {
+            Some(clock) => spec.with_clock(clock),
+            None => spec,
+        };
         let (unit, worker) = start_gpu_unit(
             processor,
             spec,
@@ -1053,5 +1098,345 @@ mod tests {
             encoder.scheduled().map(|(_, lane)| lane),
             Some(GpuLane::Demand)
         );
+    }
+
+    // ------------------------------------------------------------------
+    // A prefetch tile that lends its slot to demand (#486)
+    // ------------------------------------------------------------------
+
+    use crate::dds::gpu_channel::{
+        Clock, PipelinedProcessor, SharedClock, SlotOutcome, TILE_DEADLINE,
+    };
+    use crate::dds::gpu_upload::{SlotClaim, UploadSlots};
+
+    /// What an encode through the port came to.
+    type Encoded = Result<Result<EncodedTile, TextureEncodeError>, ExecutorError>;
+
+    /// One GPU unit, as [`scheduled_with`], whose finishes are gated: a
+    /// tile whose finish `finishing` reports is in flight until a message
+    /// on `open` lets it through (dropped, every finish passes).
+    struct Gated {
+        scheduler: Arc<Scheduler>,
+        worker: GpuWorkerHandle,
+        slots: Arc<UploadSlots>,
+        seen: Arc<Mutex<Vec<Level0>>>,
+        open: std::sync::mpsc::Sender<()>,
+        finishing: tokio::sync::mpsc::UnboundedReceiver<u32>,
+    }
+
+    impl Gated {
+        async fn start() -> Self {
+            let (processor, open, finishing) = SlottedProcessor::new().gate_finishes();
+            let slots = processor.upload_slots().expect("slotted");
+            let (scheduler, worker, seen) =
+                scheduled_with(processor, RouteMode::Auto, FAST, SLOW).await;
+            Self {
+                scheduler,
+                worker,
+                slots,
+                seen,
+                open,
+                finishing,
+            }
+        }
+
+        /// A tile of `lane` on its way through the port, on a task of its
+        /// own.
+        fn tile(
+            &self,
+            lane: GpuLane,
+            seed: u32,
+            cancel: &CancellationToken,
+        ) -> tokio::task::JoinHandle<Encoded> {
+            let encoder = on(&self.scheduler, lane);
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                encoder
+                    .encode_tile(tile_build(seed, Vec::new()), &cancel, &TokioExecutor::new())
+                    .await
+            })
+        }
+
+        /// The next tile to reach its finish: it is in flight.
+        async fn in_flight(&mut self) {
+            tokio::time::timeout(Duration::from_secs(10), self.finishing.recv())
+                .await
+                .expect("a tile in flight within the guard")
+                .expect("the worker is alive");
+        }
+
+        /// A demand caller's slot, on the first poll.
+        fn demand_slot(&self) -> SlotClaim {
+            let channel = self.scheduler.gpus()[0].channel(GpuLane::Demand);
+            let token = CancellationToken::new();
+            match futures::FutureExt::now_or_never(channel.claim_slot(GpuLane::Demand, &token)) {
+                Some(SlotOutcome::Claimed(slot)) => slot,
+                other => panic!("expected a slot at once, got {other:?}"),
+            }
+        }
+
+        fn records(&self, lane: GpuLane, outcome: Outcome) -> u64 {
+            self.scheduler.records(Unit::Gpu(0), lane, outcome)
+        }
+
+        /// Prefetch tile 480 in flight, prefetch tile 481 written ahead and
+        /// queued, and a demand caller that took 481's slot and has not
+        /// sent: 481's request is void. Then tile 480 finishes, 481 is
+        /// answered as yielded and waits to claim again, behind the demand
+        /// tile that is coming. Returns the demand claim and the two tiles.
+        async fn with_a_yielded_tile_waiting(
+            &mut self,
+            cancel: &CancellationToken,
+        ) -> (
+            SlotClaim,
+            tokio::task::JoinHandle<Encoded>,
+            tokio::task::JoinHandle<Encoded>,
+        ) {
+            let first = self.tile(GpuLane::Prefetch, 480, &CancellationToken::new());
+            self.in_flight().await;
+            let ahead = self.tile(GpuLane::Prefetch, 481, cancel);
+            until("the second tile is written ahead and sent", || {
+                self.slots.states() == ["prefetch begun", "prefetch sent"]
+            })
+            .await;
+            let demand = self.demand_slot();
+            assert_eq!(demand.index(), 1, "the slot of the tile written ahead");
+            self.open.send(()).unwrap();
+            until("the yielded tile waits to claim again", || {
+                self.slots.waiters(GpuLane::Prefetch) == 1
+            })
+            .await;
+            assert_eq!(self.seen.lock().unwrap().len(), 1, "tile 481 was not begun");
+            (demand, first, ahead)
+        }
+
+        async fn stop(mut self) {
+            drop(self.scheduler);
+            let _ = self.worker.stop(Duration::from_secs(5)).await;
+        }
+    }
+
+    /// Waits until `done` holds; a failure guard on a state, never a
+    /// measure of time.
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let give_up = std::time::Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(
+                std::time::Instant::now() < give_up,
+                "{what}: not within the guard"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    async fn joined(tile: tokio::task::JoinHandle<Encoded>) -> Encoded {
+        tokio::time::timeout(Duration::from_secs(10), tile)
+            .await
+            .expect("the tile is answered within the guard")
+            .expect("the encode task did not panic")
+    }
+
+    /// The re-claim loop: a prefetch tile whose slot went to a demand tile
+    /// claims again once no demand tile is coming, is written again, sent
+    /// again and encoded on the GPU, once. It is not encoded on the CPU,
+    /// is recorded once, as a GPU tile, counts as `yielded` and returns its
+    /// place. Catches: a yielded tile sent to the CPU, lost, encoded
+    /// twice, or its reservation kept or dropped early.
+    #[tokio::test]
+    async fn a_yielded_prefetch_tile_claims_again_and_is_encoded_on_the_gpu_once() {
+        let mut gated = Gated::start().await;
+        let (demand, first, ahead) = gated
+            .with_a_yielded_tile_waiting(&CancellationToken::new())
+            .await;
+        let load = Arc::clone(&gated.scheduler.gpus()[0].load);
+        assert_eq!(
+            load.waiting(GpuLane::Prefetch),
+            1,
+            "the yielded tile keeps its place on the GPU"
+        );
+        assert_eq!(gated.records(GpuLane::Prefetch, Outcome::Gpu), 1);
+
+        drop(demand); // the demand tile never comes
+        gated.in_flight().await;
+        gated.open.send(()).unwrap();
+        for tile in [first, ahead] {
+            let tile = joined(tile).await.unwrap().unwrap();
+            assert!(tile.dds == fake_gpu_file(), "the GPU's file");
+        }
+        assert_eq!(
+            *gated.seen.lock().unwrap(),
+            vec![Level0::Caller { matches: true }; 2],
+            "each tile begun once, from its own slot"
+        );
+        assert_eq!(gated.records(GpuLane::Prefetch, Outcome::Gpu), 2);
+        assert_eq!(gated.records(GpuLane::Prefetch, Outcome::CpuFallback), 0);
+        assert_eq!(load.waiting(GpuLane::Prefetch), 0);
+        let sample = gated.scheduler.gpus()[0]
+            .channel(GpuLane::Prefetch)
+            .stats()
+            .take_sample()
+            .expect("the tiles");
+        assert_eq!(
+            (
+                sample.tiles(),
+                sample.yielded,
+                sample.fallback,
+                sample.failed
+            ),
+            (2, 1, 0, 0)
+        );
+        assert_eq!(gated.slots.states(), vec!["free", "free"]);
+        gated.stop().await;
+    }
+
+    /// A yielded tile whose job is cancelled while it waits to claim again
+    /// is skipped: nothing encoded, nothing recorded, its place returned,
+    /// no slot kept.
+    #[tokio::test]
+    async fn a_yielded_tile_cancelled_while_it_waits_again_is_skipped() {
+        let mut gated = Gated::start().await;
+        let cancel = CancellationToken::new();
+        let (demand, first, ahead) = gated.with_a_yielded_tile_waiting(&cancel).await;
+
+        cancel.cancel();
+        let err = joined(ahead).await.unwrap().unwrap_err();
+        assert!(err.message.contains("cancelled"), "{}", err.message);
+        drop(demand);
+        joined(first).await.unwrap().unwrap();
+        assert_eq!(gated.records(GpuLane::Prefetch, Outcome::Gpu), 1);
+        assert_eq!(gated.records(GpuLane::Prefetch, Outcome::CpuFallback), 0);
+        assert_eq!(
+            gated.scheduler.gpus()[0].load.waiting(GpuLane::Prefetch),
+            0,
+            "its place went back"
+        );
+        assert_eq!(gated.slots.states(), vec!["free", "free"]);
+        assert_eq!(gated.seen.lock().unwrap().len(), 1);
+        gated.stop().await;
+    }
+
+    /// A GPU that fails while a yielded tile waits to claim again refuses
+    /// the claim, and the tile is the ISPC encode, recorded as a fallback,
+    /// as for any refused claim.
+    #[tokio::test]
+    async fn a_yielded_tile_is_the_ispc_encode_when_its_gpu_fails_meanwhile() {
+        let mut gated = Gated::start().await;
+        let (demand, first, ahead) = gated
+            .with_a_yielded_tile_waiting(&CancellationToken::new())
+            .await;
+
+        gated.scheduler.gpus()[0]
+            .health()
+            .fail("test: the device was lost");
+        let tile = joined(ahead).await.unwrap().unwrap();
+        assert_same_bytes(
+            &tile.dds,
+            &whole_image(&DdsEncoder::new(DdsFormat::BC1), 481),
+        );
+        assert_eq!(gated.records(GpuLane::Prefetch, Outcome::CpuFallback), 1);
+        assert_eq!(gated.seen.lock().unwrap().len(), 1, "never begun");
+        joined(first).await.unwrap().unwrap();
+        drop(demand);
+        gated.stop().await;
+    }
+
+    /// The worker shut down while a yielded tile waits to claim again: the
+    /// tile fails with the shutdown, as any tile waiting for a slot.
+    #[tokio::test]
+    async fn a_yielded_tile_fails_with_the_shutdown_when_the_worker_stops_meanwhile() {
+        let mut gated = Gated::start().await;
+        let (demand, first, ahead) = gated
+            .with_a_yielded_tile_waiting(&CancellationToken::new())
+            .await;
+
+        let _ = gated.worker.stop(Duration::from_secs(5)).await;
+        let err = joined(ahead).await.unwrap().unwrap_err();
+        assert!(
+            err.message.contains("GPU worker shut down"),
+            "{}",
+            err.message
+        );
+        assert_eq!(gated.records(GpuLane::Prefetch, Outcome::CpuFallback), 0);
+        joined(first).await.unwrap().unwrap();
+        drop(demand);
+        assert_eq!(gated.slots.states(), vec!["gone", "gone"]);
+    }
+
+    /// A clock the test moves.
+    struct MovedClock(Mutex<std::time::Instant>);
+
+    impl Clock for MovedClock {
+        fn now(&self) -> std::time::Instant {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    /// The queue-age valve at the slot grant, through the port: a demand
+    /// tile that waited past the deadline for a slot writes nothing, is
+    /// the ISPC encode, recorded once as a fallback, and returns its place.
+    /// Catches: the tile failed or lost, written into the slot all the
+    /// same, or its reservation kept.
+    #[tokio::test]
+    async fn a_demand_tile_that_waited_too_long_for_a_slot_is_the_ispc_encode() {
+        let clock = Arc::new(MovedClock(Mutex::new(std::time::Instant::now())));
+        let processor = SlottedProcessor::new();
+        let slots = processor.upload_slots().expect("slotted");
+        let shared: SharedClock = clock.clone();
+        let (scheduler, mut worker, seen) =
+            scheduled_on(processor, RouteMode::Auto, FAST, SLOW, Some(shared)).await;
+        let channel = scheduler.gpus()[0].channel(GpuLane::Demand);
+        let token = CancellationToken::new();
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            match futures::FutureExt::now_or_never(channel.claim_slot(GpuLane::Demand, &token)) {
+                Some(SlotOutcome::Claimed(slot)) => held.push(slot),
+                other => panic!("expected a slot at once, got {other:?}"),
+            }
+        }
+
+        let encoder = on(&scheduler, GpuLane::Demand);
+        let tile = tokio::spawn(async move {
+            encoder
+                .encode_tile(
+                    tile_build(482, Vec::new()),
+                    &CancellationToken::new(),
+                    &TokioExecutor::new(),
+                )
+                .await
+        });
+        until("the tile waits for a slot", || {
+            slots.waiters(GpuLane::Demand) == 1
+        })
+        .await;
+        *clock.0.lock().unwrap() += TILE_DEADLINE + Duration::from_millis(1);
+        held.pop(); // a slot is free: the tile's turn comes, too late
+
+        let tile = joined(tile).await.unwrap().unwrap();
+        assert_same_bytes(
+            &tile.dds,
+            &whole_image(&DdsEncoder::new(DdsFormat::BC1), 482),
+        );
+        assert!(seen.lock().unwrap().is_empty(), "nothing reached the GPU");
+        assert_eq!(
+            scheduler.records(Unit::Gpu(0), GpuLane::Demand, Outcome::CpuFallback),
+            1
+        );
+        assert_eq!(
+            scheduler.records(Unit::Gpu(0), GpuLane::Demand, Outcome::Gpu),
+            0
+        );
+        assert_eq!(
+            scheduler.gpus()[0].load.waiting(GpuLane::Demand),
+            0,
+            "its place went back"
+        );
+        assert_eq!(
+            slots.states(),
+            vec!["demand", "free"],
+            "the slot it was refused is free, unwritten"
+        );
+        drop(held);
+        drop(scheduler);
+        let _ = worker.stop(Duration::from_secs(5)).await;
     }
 }
