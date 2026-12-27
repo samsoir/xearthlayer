@@ -41,6 +41,9 @@ pub struct ChunkFailure {
     pub attempts: u32,
     /// Last error message
     pub last_error: String,
+    /// The provider has no imagery here (HTTP 404, #301): the chunk can
+    /// never be downloaded, as over open water (#523).
+    pub no_imagery: bool,
 }
 
 impl ChunkResults {
@@ -64,6 +67,18 @@ impl ChunkResults {
             col,
             attempts,
             last_error,
+            no_imagery: false,
+        });
+    }
+
+    /// Adds a chunk the provider has no imagery for (HTTP 404, #301, #523).
+    pub fn add_no_imagery(&mut self, row: u8, col: u8, attempts: u32, last_error: String) {
+        self.failures.push(ChunkFailure {
+            row,
+            col,
+            attempts,
+            last_error,
+            no_imagery: true,
         });
     }
 
@@ -89,6 +104,16 @@ impl ChunkResults {
     #[inline]
     pub fn is_complete(&self) -> bool {
         self.successes.len() == 256 && self.failures.is_empty()
+    }
+
+    /// Whether every chunk the provider has imagery for was downloaded:
+    /// each of the 256 either downloaded or answered "no imagery here"
+    /// (HTTP 404, #301). A tile missing only such chunks (water, mostly) is
+    /// as whole as it will ever be, so it does not count as served
+    /// incomplete (#523). It is still not [`is_complete`](Self::is_complete),
+    /// which alone decides caching (#180).
+    pub fn has_all_available_imagery(&self) -> bool {
+        self.total_count() == 256 && self.failures.iter().all(|f| f.no_imagery)
     }
 
     /// Returns the success rate as a percentage (0.0 - 100.0).
@@ -188,5 +213,79 @@ mod tests {
 
         assert!(results.is_complete());
         assert_eq!(results.success_rate(), 100.0);
+    }
+
+    /// 256 chunks: every one downloaded except those given, which failed
+    /// with no imagery (`true`) or for a reason that may clear (`false`).
+    fn tile_with<const N: usize>(failed: [((u8, u8), bool); N]) -> ChunkResults {
+        let mut results = ChunkResults::new();
+        for row in 0..16u8 {
+            for col in 0..16u8 {
+                match failed.iter().find(|(at, _)| *at == (row, col)) {
+                    Some((_, true)) => results.add_no_imagery(row, col, 1, "HTTP 404".into()),
+                    Some((_, false)) => results.add_failure(row, col, 3, "timeout".into()),
+                    None => results.add_success(row, col, vec![0].into()),
+                }
+            }
+        }
+        results
+    }
+
+    #[test]
+    fn a_no_imagery_failure_is_recorded_as_one() {
+        let mut results = ChunkResults::new();
+        results.add_no_imagery(5, 10, 1, "HTTP 404".to_string());
+        results.add_failure(6, 11, 3, "timeout".to_string());
+
+        assert_eq!(results.failure_count(), 2);
+        assert!(results.failures[0].no_imagery);
+        assert!(!results.failures[1].no_imagery);
+    }
+
+    /// #523: a chunk the provider has no imagery for (HTTP 404) can never be
+    /// downloaded, so a tile missing only such chunks has all the imagery
+    /// there is. It is still not complete: the cache rule is unchanged.
+    #[test]
+    fn a_tile_missing_only_no_imagery_chunks_has_all_available_imagery() {
+        let results = tile_with([((0, 0), true), ((15, 15), true)]);
+
+        assert!(results.has_all_available_imagery());
+        assert!(!results.is_complete(), "never cached (#180)");
+    }
+
+    #[test]
+    fn a_tile_over_open_water_has_all_available_imagery() {
+        let mut results = ChunkResults::new();
+        for row in 0..16u8 {
+            for col in 0..16u8 {
+                results.add_no_imagery(row, col, 1, "HTTP 404".into());
+            }
+        }
+
+        assert!(results.has_all_available_imagery());
+    }
+
+    #[test]
+    fn one_failure_that_may_clear_leaves_imagery_missing() {
+        let results = tile_with([((0, 0), true), ((7, 3), false)]);
+
+        assert!(!results.has_all_available_imagery());
+    }
+
+    #[test]
+    fn a_complete_tile_has_all_available_imagery() {
+        assert!(tile_with([]).has_all_available_imagery());
+    }
+
+    /// A chunk with no result at all (its download task panicked, or the
+    /// job was cancelled) is imagery missing, not imagery absent.
+    #[test]
+    fn a_chunk_without_a_result_leaves_imagery_missing() {
+        let mut results = ChunkResults::new();
+        for index in 0..255u32 {
+            results.add_success((index / 16) as u8, (index % 16) as u8, vec![0].into());
+        }
+
+        assert!(!results.has_all_available_imagery());
     }
 }

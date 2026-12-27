@@ -268,6 +268,8 @@ struct ChunkError {
     col: u8,
     attempts: u32,
     error: String,
+    /// The last attempt's answer was "no imagery here" (HTTP 404, #523).
+    no_imagery: bool,
 }
 
 /// Downloads all 256 chunks for a tile with controlled concurrency.
@@ -364,14 +366,21 @@ where
                     chunk_row = chunk_err.row,
                     chunk_col = chunk_err.col,
                     error = %chunk_err.error,
+                    no_imagery = chunk_err.no_imagery,
                     "Chunk download failed"
                 );
-                results.add_failure(
-                    chunk_err.row,
-                    chunk_err.col,
-                    chunk_err.attempts,
-                    chunk_err.error,
-                );
+                let ChunkError {
+                    row,
+                    col,
+                    attempts,
+                    error,
+                    no_imagery,
+                } = chunk_err;
+                if no_imagery {
+                    results.add_no_imagery(row, col, attempts, error);
+                } else {
+                    results.add_failure(row, col, attempts, error);
+                }
             }
             Err(join_err) => {
                 warn!(error = %join_err, "Download task panicked");
@@ -453,6 +462,7 @@ where
     // Try downloading with retries
     let download_start = Instant::now();
     let mut last_error = String::new();
+    let mut no_imagery = false;
     let max_retries = policy.max_retries;
     for attempt in 1..=max_retries {
         debug!(
@@ -516,6 +526,7 @@ where
                     "Chunk download error"
                 );
                 last_error = e.message.clone();
+                no_imagery = e.no_imagery;
                 if !e.is_retryable {
                     break;
                 }
@@ -535,6 +546,7 @@ where
                     "Chunk download timeout"
                 );
                 last_error = "timeout".to_string();
+                no_imagery = false;
                 // Emit retry metric if we'll retry
                 if attempt < max_retries {
                     metrics.download_retried();
@@ -558,6 +570,7 @@ where
         col: chunk_col,
         attempts: max_retries,
         error: last_error,
+        no_imagery,
     })
 }
 
@@ -983,6 +996,105 @@ mod tests {
             error.error
         );
         assert!(puts_within(&mut puts).await.is_empty());
+    }
+
+    // ------------------------------------------------------------------
+    // A chunk with no imagery is told apart from one that may clear (#523)
+    // ------------------------------------------------------------------
+
+    /// Answers every download with the same error, counting the calls.
+    struct FailingProvider {
+        error: crate::executor::ChunkDownloadError,
+        calls: AtomicUsize,
+    }
+    impl FailingProvider {
+        fn new(error: crate::executor::ChunkDownloadError) -> Arc<Self> {
+            Arc::new(Self {
+                error,
+                calls: AtomicUsize::new(0),
+            })
+        }
+    }
+    impl ChunkProvider for FailingProvider {
+        fn download_chunk(
+            &self,
+            _row: u32,
+            _col: u32,
+            _zoom: u8,
+        ) -> impl Future<Output = Result<Bytes, crate::executor::ChunkDownloadError>> + Send
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let error = self.error.clone();
+            async move { Err(error) }
+        }
+        fn name(&self) -> &str {
+            "failing"
+        }
+    }
+
+    async fn download_failing(provider: &Arc<FailingProvider>) -> ChunkError {
+        let (cache, _puts) = RecordingDiskCache::new();
+        download_chunk_with_cache(
+            TILE,
+            3,
+            4,
+            Arc::clone(provider),
+            Arc::new(cache),
+            &policy(3, None, 1),
+            None,
+        )
+        .await
+        .err()
+        .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_chunk_with_no_imagery_fails_at_once_as_no_imagery() {
+        let provider =
+            FailingProvider::new(crate::executor::ChunkDownloadError::no_imagery("HTTP 404"));
+
+        let error = download_failing(&provider).await;
+
+        assert!(error.no_imagery);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1, "never retried");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_chunk_failing_for_a_reason_that_may_clear_is_not_no_imagery() {
+        for error in [
+            crate::executor::ChunkDownloadError::retryable("HTTP 503"),
+            crate::executor::ChunkDownloadError::permanent("invalid response"),
+        ] {
+            let provider = FailingProvider::new(error);
+
+            assert!(!download_failing(&provider).await.no_imagery);
+        }
+    }
+
+    /// The tile's results say which failures had no imagery, so a tile over
+    /// open water has all the imagery there is.
+    #[tokio::test(start_paused = true)]
+    async fn a_tile_of_no_imagery_chunks_has_all_available_imagery() {
+        let provider =
+            FailingProvider::new(crate::executor::ChunkDownloadError::no_imagery("HTTP 404"));
+        let config = DownloadConfig {
+            max_retries: 3,
+            ..DownloadConfig::default()
+        };
+
+        let results = download_all_chunks(
+            TILE,
+            provider,
+            Arc::new(EmptyDiskCache),
+            &config,
+            None,
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+
+        assert_eq!(results.failure_count(), 256);
+        assert!(results.has_all_available_imagery());
     }
 
     #[tokio::test]

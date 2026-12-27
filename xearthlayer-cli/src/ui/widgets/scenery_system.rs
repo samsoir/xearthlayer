@@ -265,9 +265,14 @@ impl Widget for ScenerySystemWidget<'_> {
                 )
             };
 
-        // Calculate error rates
-        let request_error_rate = if self.snapshot.fuse_tiles_served > 0 {
-            (self.snapshot.chunks_failed as f64 / self.snapshot.fuse_tiles_served as f64) * 100.0
+        // Calculate error rates. A tile request's error is X-Plane getting
+        // no usable tile: an incomplete tile, or the placeholder for a
+        // failed job or at the timeout. Chunks the provider has no imagery
+        // for (404, water) never make a tile incomplete, and chunk failures
+        // have their own rate in the Input/Output pane (#523).
+        let tile_requests = self.snapshot.fuse_tile_requests();
+        let request_error_rate = if tile_requests > 0 {
+            (self.snapshot.fuse_tiles_unusable() as f64 / tile_requests as f64) * 100.0
         } else {
             0.0
         };
@@ -509,6 +514,62 @@ mod tests {
             out.lines().nth(4).unwrap().contains("Error Rate"),
             "got:\n{out}"
         );
+    }
+
+    /// The TILE REQUESTS column's error rate, as rendered.
+    fn tile_request_error_rate(snapshot: &TelemetrySnapshot) -> String {
+        let out = render(ScenerySystemWidget::new(snapshot), 6);
+        // The TILE REQUESTS column is the first third of the 120 columns.
+        out.lines()
+            .map(|line| line.chars().take(40).collect::<String>())
+            .find_map(|column| {
+                column
+                    .split("Error Rate:")
+                    .nth(1)
+                    .map(|rate| rate.trim().to_string())
+            })
+            .expect("TILE REQUESTS has an error rate")
+    }
+
+    #[test]
+    fn the_tile_error_rate_is_zero_without_requests() {
+        assert_eq!(
+            tile_request_error_rate(&TelemetrySnapshot::default()),
+            "0.0%"
+        );
+    }
+
+    /// #523: the share of X-Plane's tile requests that got no usable tile:
+    /// incomplete tiles, the placeholder for failed jobs and timeouts.
+    #[test]
+    fn the_tile_error_rate_is_unusable_answers_over_requests() {
+        let snapshot = TelemetrySnapshot {
+            fuse_tiles_served: 190,
+            fuse_tiles_incomplete: 4,
+            fuse_tiles_failed: 3,
+            fuse_session_timeouts: 10,
+            ..Default::default()
+        };
+
+        // (4 + 3 + 10) / (190 + 10)
+        assert_eq!(tile_request_error_rate(&snapshot), "8.5%");
+    }
+
+    /// The GO2 scene load at KSFO from #523: about 2,970 tile requests, 20
+    /// incomplete, and 1,480 chunks failed with 404 over water out of about
+    /// 762,000. The old rate divided the failed chunks by tiles served and
+    /// read over 70%.
+    #[test]
+    fn the_go2_scene_load_reads_its_incomplete_share_not_its_chunk_failures() {
+        let snapshot = TelemetrySnapshot {
+            fuse_tiles_served: 2_970,
+            fuse_tiles_incomplete: 20,
+            chunks_failed: 1_480,
+            chunks_downloaded: 762_000,
+            ..Default::default()
+        };
+
+        assert_eq!(tile_request_error_rate(&snapshot), "0.7%");
     }
 
     #[test]

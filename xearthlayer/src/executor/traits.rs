@@ -92,6 +92,11 @@ pub struct ChunkDownloadError {
     pub message: String,
     /// Whether this error is retryable (transient) or permanent.
     pub is_retryable: bool,
+    /// The provider has no imagery at this position and never will: it
+    /// answered HTTP 404, which every shipped provider sends only for "no
+    /// tile here" (#301). Always permanent. A tile missing only such chunks
+    /// (water, mostly) is as whole as it can ever be (#523).
+    pub no_imagery: bool,
 }
 
 impl ChunkDownloadError {
@@ -100,6 +105,7 @@ impl ChunkDownloadError {
         Self {
             message: message.into(),
             is_retryable: true,
+            no_imagery: false,
         }
     }
 
@@ -108,6 +114,17 @@ impl ChunkDownloadError {
         Self {
             message: message.into(),
             is_retryable: false,
+            no_imagery: false,
+        }
+    }
+
+    /// Creates the permanent error of a position the provider has no
+    /// imagery for (HTTP 404, #301, #523).
+    pub fn no_imagery(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            is_retryable: false,
+            no_imagery: true,
         }
     }
 }

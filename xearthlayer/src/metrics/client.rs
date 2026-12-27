@@ -21,7 +21,7 @@
 //! client.chunk_disk_cache_hit(30_000);
 //! ```
 
-use super::event::MetricEvent;
+use super::event::{FuseTileAnswer, MetricEvent};
 use crate::cache::DiskTier;
 use tokio::sync::mpsc;
 
@@ -300,10 +300,11 @@ impl MetricsClient {
         self.send(MetricEvent::JobSubmitted { is_fuse });
     }
 
-    /// Records a FUSE tile being served (from any cache tier or job).
+    /// Records a FUSE tile request answered (from any cache tier or job),
+    /// with what X-Plane got (#523).
     #[inline]
-    pub fn fuse_tile_served(&self) {
-        self.send(MetricEvent::FuseTileServed);
+    pub fn fuse_tile_served(&self, answer: FuseTileAnswer) {
+        self.send(MetricEvent::FuseTileServed { answer });
     }
 
     /// Records the executor starting a job.
