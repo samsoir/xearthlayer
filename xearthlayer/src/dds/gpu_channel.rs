@@ -44,6 +44,24 @@
 //! begun behind the one that failed the GPU or panicked is handed back with
 //! its image (#425).
 //!
+//! All of that needs the worker to come back from the processor. A GPU
+//! stuck in a driver call never does (#529): the stuck rule
+//! (`dds::compute::STUCK_AFTER`, `ScheduledGpu::fail_if_stuck`) is applied
+//! from outside the worker, by every decision, the dashboard's tick and
+//! the unit's watch thread ([`WATCH_THREAD`], every [`WATCH_EVERY`]), and
+//! fails the GPU as stuck once its oldest tile in flight has run 6 s. Every
+//! caller still waiting for that worker then leaves: one whose request is
+//! in the channel or in flight ends [`TileEnd::Rebuild`] (its image is the
+//! worker's), one waiting for an upload slot is refused and keeps its
+//! image ([`TileEnd::Cpu`]), a prefetch tile waiting its turn to be
+//! assembled takes the chunk-row build. A worker that comes back after
+//! that answers nobody, ends `LoopEnd::Stuck` (or `LoopEnd::Missed { hung:
+//! true }`, when the late tile is the third miss in a row) and leaves the
+//! device undropped, as it does whenever the GPU is stuck. Demand tiles do
+//! not wait for the 6 s: one the worker has not begun leaves for the CPU
+//! once its own wait is past the deadline behind a tile in flight past it
+//! ([`HangRule::behind_a_late_tile`]), which fails nothing.
+//!
 //! # One operation for a tile (#475, #486)
 //!
 //! A tile routed to a GPU goes through [`GpuEncoderChannel::send_tile`]
@@ -183,7 +201,7 @@ mod inner {
     use tokio_util::sync::CancellationToken;
 
     use crate::dds::calibration::{kernel_name, median, KernelRun, StartTrial, TrialReport};
-    use crate::dds::compute::{GpuUnitLoad, Outcome, Reservation};
+    use crate::dds::compute::{GpuUnitLoad, Outcome, Reservation, ScheduledGpu, STUCK_AFTER};
     use crate::dds::gpu_bc1::{Bc1Encoder, Bc1Kernel};
     use crate::dds::gpu_health::SharedGpuHealth;
     use crate::dds::gpu_mips::{
@@ -438,6 +456,21 @@ mod inner {
     /// (#420).
     pub const MISSES_BEFORE_FAILED: u32 = 3;
 
+    // The stuck rule's threshold is the time three misses in a row take
+    // (`dds::compute::STUCK_AFTER`, #529): a GPU stuck in one call is
+    // failed when one making progress, late on every tile, would be.
+    const _: () =
+        assert!(STUCK_AFTER.as_nanos() == TILE_DEADLINE.as_nanos() * MISSES_BEFORE_FAILED as u128);
+
+    /// The watch thread's name (#529): one per GPU unit.
+    pub const WATCH_THREAD: &str = "xel-gpu-watch";
+
+    /// How often a GPU unit's watch thread applies the stuck rule (#529),
+    /// tiles or not: a GPU stuck in a driver call is found at most this
+    /// long after its tile ran past `STUCK_AFTER`, so its callers are on
+    /// the CPU by 6.25 s.
+    pub const WATCH_EVERY: Duration = Duration::from_millis(250);
+
     /// When the worker gives up on a GPU that stops making progress or
     /// fails every tile: a tile that takes [`deadline`](Self::deadline) or
     /// longer is a miss, and so is one that fails in time (a destroyed
@@ -466,6 +499,24 @@ mod inner {
         /// deadline (#421). The one place this threshold is decided.
         pub fn waited_out(&self, queue_wait: Duration) -> bool {
             queue_wait > self.deadline
+        }
+
+        /// The caller's side of the queue-age valve (#529): whether a demand
+        /// tile its GPU has not begun, queued or waiting for an upload slot,
+        /// that has waited `waited` from its first ask leaves for the CPU,
+        /// its GPU's oldest tile in flight having run `oldest_ran` (`None`:
+        /// nothing in flight): when it has waited out the deadline
+        /// ([`waited_out`](Self::waited_out)) behind a tile that is late
+        /// ([`is_late`](Self::is_late)). The worker's own valve
+        /// ([`waited_out`](Self::waited_out)) is applied only when it takes
+        /// the request, which a GPU stuck in one call never does, and a
+        /// GPU stuck in one call is failed only at `STUCK_AFTER`: this
+        /// sends the tiles X-Plane waits for to the CPU at the deadline. It
+        /// fails nothing, and only a tile behind a late one leaves: a tile
+        /// that merely queued behind tiles in time is the worker's to judge.
+        /// The one place this is decided.
+        pub fn behind_a_late_tile(&self, waited: Duration, oldest_ran: Option<Duration>) -> bool {
+            self.waited_out(waited) && oldest_ran.is_some_and(|ran| self.is_late(ran))
         }
 
         /// Whether a tile that took `took`, from the instant it is judged
@@ -1136,6 +1187,11 @@ mod inner {
         /// The lane the channel serves: what [`send_tile`](Self::send_tile)
         /// claims its slots for.
         lane: GpuLane,
+        /// The unit's load and its worker's rule, for the caller's side of
+        /// the queue-age valve (#529, [`HangRule::behind_a_late_tile`]):
+        /// `None` for a channel no unit watches, whose callers wait for the
+        /// worker's valve alone.
+        watched: Option<(Arc<GpuUnitLoad>, HangRule)>,
     }
 
     /// A caller whose request is in the channel, waiting for its reply. It
@@ -1190,6 +1246,16 @@ mod inner {
         /// The slot was given up at its seal: a demand caller waits for it
         /// (#486). Nothing was sent.
         Recalled(YieldedTile),
+        /// The GPU was found stuck (#529) while the caller waited: it left,
+        /// and its image is the stuck worker's. `started`: the worker had
+        /// begun the tile.
+        Stuck {
+            started: bool,
+        },
+        /// A demand caller left a request the worker had not begun, behind
+        /// a late tile (#529, [`HangRule::behind_a_late_tile`]): its image
+        /// is in the channel, which the worker drops when it comes to it.
+        BehindALateTile(String),
         Replied(GpuEncodeReply),
     }
 
@@ -1260,7 +1326,9 @@ mod inner {
         /// (`ChunkRowSource::keep_for_rebuild`): ISPC's bytes, as for
         /// [`Cpu`](Self::Cpu). Never for a job already cancelled. Counted
         /// `fallback`; the GPU's health is judged as before, the failure
-        /// being one of [`HangRule`]'s misses.
+        /// being one of [`HangRule`]'s misses. Also the end of a tile whose
+        /// caller left a GPU found stuck (#529) with its request in the
+        /// channel or in flight.
         Rebuild {
             /// The GPU's error.
             why: String,
@@ -1404,6 +1472,53 @@ mod inner {
                 clock: Arc::new(SystemClock),
                 slots: None,
                 lane: GpuLane::Demand,
+                watched: None,
+            }
+        }
+
+        /// The same handle on its unit's `load`, which the unit's watch
+        /// thread wakes every [`WATCH_EVERY`] while tiles are in flight,
+        /// and its worker's `rule`: a demand caller then leaves a GPU whose
+        /// oldest tile is late once its own wait is past the deadline
+        /// (#529).
+        pub fn watched_by(mut self, load: Arc<GpuUnitLoad>, rule: HangRule) -> Self {
+            self.watched = Some((load, rule));
+            self
+        }
+
+        /// Resolves, with the reason, once this channel's demand tile, which
+        /// first asked at `asked_at`, should leave its GPU for the CPU
+        /// ([`HangRule::behind_a_late_tile`], #529). Never for prefetch, or
+        /// on a channel no unit watches. Looked at when called and again at
+        /// each of the watch thread's wake-ups.
+        async fn behind_a_late_tile(&self, asked_at: Instant) -> String {
+            let Some((load, rule)) = self
+                .watched
+                .as_ref()
+                .filter(|_| self.lane == GpuLane::Demand)
+            else {
+                return std::future::pending().await;
+            };
+            loop {
+                let woken = load.watched();
+                tokio::pin!(woken);
+                // Registered before the look, so a wake-up after it is
+                // not lost.
+                woken.as_mut().enable();
+                let now = self.clock.now();
+                let waited = now.saturating_duration_since(asked_at);
+                let oldest_ran = load
+                    .oldest_in_flight_since()
+                    .map(|since| now.saturating_duration_since(since));
+                if rule.behind_a_late_tile(waited, oldest_ran) {
+                    return format!(
+                        "waited {} ms behind a GPU tile in flight for {} ms, past the {} ms deadline",
+                        waited.as_millis(),
+                        oldest_ran.unwrap_or_default().as_millis(),
+                        rule.deadline.as_millis()
+                    );
+                }
+                woken.await;
             }
         }
 
@@ -1457,6 +1572,15 @@ mod inner {
                         ))
                     }
                 },
+                // A GPU failed while the caller waits: its worker closes
+                // the slots as it ends, but a stuck worker never does
+                // (#529), so the caller does not wait for that.
+                _ = self.health.failed() => SlotOutcome::Refused(
+                    self.health.failure().unwrap_or_default().to_string()
+                ),
+                // A demand tile behind a late one (#529): the queue-age
+                // valve on the caller's side, before anything is written.
+                reason = self.behind_a_late_tile(asked_at) => SlotOutcome::WaitedOut(reason),
             }
         }
 
@@ -1605,6 +1729,16 @@ mod inner {
         /// - **the counters**: a tile, `fallback`, `cancelled`, `yielded` or
         ///   `failed`, as it ends ([`moved_at_the_send`] counts the one
         ///   end that comes before it, `rerouted`).
+        ///
+        /// A GPU found stuck (#529) never answers: a caller waiting for a
+        /// slot is refused (its image comes back, [`TileEnd::Cpu`]), and one
+        /// whose request is queued or in flight leaves it, started or not,
+        /// and ends [`TileEnd::Rebuild`], by the same cancel rule. A caller
+        /// waiting for a slot also stops at any other failure of the GPU,
+        /// rather than wait for its worker to close the slots. A demand
+        /// tile the worker has not begun leaves the same ways, failing
+        /// nothing, once its wait is past the deadline behind a late tile
+        /// ([`HangRule::behind_a_late_tile`]).
         ///
         /// A slot whose level 0 cannot be written fails the GPU's health: a
         /// set whose mapped buffer is broken would go back to free with the
@@ -1857,17 +1991,39 @@ mod inner {
                     slot: sent_slot.as_ref(),
                     waiting: true,
                 };
-                let reply = tokio::select! {
-                    biased;
-                    reply = &mut resp_rx => reply,
-                    // Left only if the worker has not started the tile:
-                    // a tile already being encoded is paid for (#385), and
-                    // its reply is waited for.
-                    _ = cancel.cancelled() => if queued.leave() {
-                        return Sent::Left;
-                    } else {
-                        (&mut resp_rx).await
-                    },
+                // Set once a leave found the worker had started the tile:
+                // its reply is waited for from then on, unless the GPU is
+                // found stuck.
+                let mut started = false;
+                let reply = loop {
+                    tokio::select! {
+                        biased;
+                        reply = &mut resp_rx => break reply,
+                        // Left only if the worker has not started the tile:
+                        // a tile already being encoded is paid for (#385),
+                        // and its reply is waited for.
+                        _ = cancel.cancelled(), if !started => {
+                            if queued.leave() {
+                                return Sent::Left;
+                            }
+                            started = true;
+                        }
+                        // The worker that would answer is stuck (#529): the
+                        // caller leaves, started or not, and nobody waits
+                        // for the late answer.
+                        _ = self.health.stuck() => {
+                            let left = queued.leave();
+                            return Sent::Stuck { started: started || !left };
+                        }
+                        // A demand tile behind a late one (#529): it leaves
+                        // if the worker has not started it.
+                        reason = self.behind_a_late_tile(sent_at), if !started => {
+                            if queued.leave() {
+                                return Sent::BehindALateTile(reason);
+                            }
+                            started = true;
+                        }
+                    }
                 };
                 queued.waiting = false;
                 reply.map_or(Sent::Dropped, Sent::Replied)
@@ -1914,6 +2070,9 @@ mod inner {
                         tokio::select! {
                             biased;
                             _ = cancel.cancelled() => Sent::Left,
+                            // The request, image and all, goes with the
+                            // send: the tile is built again (#529).
+                            _ = self.health.stuck() => Sent::Stuck { started: false },
                             sent = sender.send(r) => match sent {
                                 Err(mpsc::error::SendError(r)) => Sent::Refused(r.image),
                                 Ok(()) => await_reply.await,
@@ -1950,6 +2109,30 @@ mod inner {
                     return Err(DdsError::CompressionFailed(
                         "GPU worker dropped response channel".to_string(),
                     ));
+                }
+                // Not begun and its job cancelled meanwhile: nothing was paid
+                // for.
+                Sent::Stuck { started: false } if cancel.is_cancelled() => {
+                    return answered(self.cancelled());
+                }
+                Sent::Stuck { .. } => {
+                    let reason = self.health.failure().unwrap_or("GPU stuck").to_string();
+                    tracing::debug!(
+                        width,
+                        height,
+                        reason = %reason,
+                        "GPU encode: the GPU is stuck; the tile is built again on the CPU"
+                    );
+                    return answered(self.lost(reason, &cancel));
+                }
+                Sent::BehindALateTile(reason) => {
+                    tracing::debug!(
+                        width,
+                        height,
+                        reason = %reason,
+                        "GPU encode: a demand tile behind a late one is built on the CPU"
+                    );
+                    return answered(self.lost(reason, &cancel));
                 }
                 Sent::Left | Sent::Replied(GpuEncodeReply::Cancelled) => {
                     tracing::debug!(
@@ -3126,6 +3309,9 @@ mod inner {
             /// Whether any of the misses ran late.
             hung: bool,
         },
+        /// The GPU was found stuck (#529): a tile ran past `STUCK_AFTER`,
+        /// and its callers left without it. Ended once the call returns.
+        Stuck,
         /// The start trial or the upload slots failed, ran late or panicked
         /// (#475, #486): the GPU is failed and never took a tile.
         TrialFailed {
@@ -3138,9 +3324,10 @@ mod inner {
 
     impl LoopEnd {
         /// What becomes of the processor after this end: it is left
-        /// undropped after a panic, misses with a late tile among them or
-        /// a start trial that panicked or ran late (the GPU may never
-        /// finish its work), and dropped after every other end: a
+        /// undropped after a panic, misses with a late tile among them, a
+        /// GPU found stuck (#529) or a start trial that panicked or ran
+        /// late (the GPU may never finish its work), and dropped after
+        /// every other end: a
         /// shutdown, a closed channel, a device lost (wgpu's wait for the
         /// queue returns at once on a lost device), tiles that all failed
         /// in time and a start trial that failed in time.
@@ -3148,6 +3335,7 @@ mod inner {
             match self {
                 Self::Panicked
                 | Self::Missed { hung: true }
+                | Self::Stuck
                 | Self::TrialFailed { abandon: true } => Ending::Abandon,
                 Self::ShutDown
                 | Self::Closed
@@ -3461,12 +3649,27 @@ mod inner {
         // (#486): with the GPU's failure, or the shutdown.
         drop(closing);
         tracing::info!(?end, "GPU pipeline worker shutting down");
-        match end.ending() {
+        match ending_of(end, &health) {
             Ending::Release => drop(processor),
             Ending::Abandon => {
                 tracing::debug!("GPU worker leaves the failed GPU's device undropped");
                 std::mem::forget(processor);
             }
+        }
+    }
+
+    /// What becomes of the processor once the loop has ended with `end`: as
+    /// [`LoopEnd::ending`] says, except that a GPU found stuck (#529) is
+    /// always left undropped, whatever ended the loop. The stuck rule runs
+    /// outside the worker, so the loop can have ended for another reason
+    /// (the GPU's failure seen as a lost device, a shutdown) in the moment
+    /// the GPU was found stuck, and dropping a hung device can wait for
+    /// good.
+    pub(super) fn ending_of(end: LoopEnd, health: &SharedGpuHealth) -> Ending {
+        if health.is_stuck() {
+            Ending::Abandon
+        } else {
+            end.ending()
         }
     }
 
@@ -3634,6 +3837,15 @@ mod inner {
         fn run(mut self) -> LoopEnd {
             loop {
                 if self.begun.is_empty() {
+                    // Found stuck (#529): its callers have left, and the
+                    // device may never finish its work, whatever else
+                    // ended the loop meanwhile.
+                    if self.health.is_stuck() {
+                        // The reason may not be visible yet: stuck is
+                        // marked before the health fails.
+                        hand_back_all(self.queues, self.health.failure().unwrap_or("GPU stuck"));
+                        return LoopEnd::Stuck;
+                    }
                     if self.shutdown.is_cancelled() {
                         tracing::info!("GPU pipeline worker: shutdown signal received");
                         fail_queue_at_shutdown(self.queues);
@@ -3945,6 +4157,9 @@ mod inner {
             // that runs from when it becomes the oldest tile
             // (`finish_oldest`).
             let begin_deadline = taken + self.rule.deadline;
+            // In flight from here, its begin included: a begin that never
+            // returns is a stuck GPU too (#529).
+            self.load.set_in_flight(self.begun.len() + 1, taken);
             // The chain is written into the caller's file, after its
             // header, in place (#423).
             let payload_len = output.len().checked_sub(layout::HEADER_LEN);
@@ -4502,12 +4717,24 @@ mod inner {
         thread: Option<std::thread::JoinHandle<()>>,
         ended: Arc<Ended>,
         shutdown: CancellationToken,
+        /// The unit's watch thread (#529), for a unit's worker: never
+        /// joined, it ends with the worker or once the GPU is stuck.
+        watch: Option<std::thread::JoinHandle<()>>,
     }
 
     impl GpuWorkerHandle {
         /// Whether the worker's thread has ended.
         pub fn is_finished(&self) -> bool {
             self.ended.token.is_cancelled()
+        }
+
+        /// Tests only: whether the unit's watch thread has ended (#529),
+        /// `true` for a worker without one.
+        #[cfg(test)]
+        pub(crate) fn watch_ended(&self) -> bool {
+            self.watch
+                .as_ref()
+                .is_none_or(std::thread::JoinHandle::is_finished)
         }
 
         /// Waits up to `within` for the worker to end, and joins its thread:
@@ -4677,6 +4904,7 @@ mod inner {
             thread: Some(thread),
             ended,
             shutdown: token,
+            watch: None,
         })
     }
 
@@ -4728,6 +4956,50 @@ mod inner {
             UnitWorker::detached(),
         )
         .expect("the OS starts the GPU worker's thread")
+    }
+
+    /// Starts a GPU unit's watch thread (#529), [`WATCH_THREAD`]: it applies
+    /// the stuck rule (`ScheduledGpu::fail_if_stuck`) every [`WATCH_EVERY`],
+    /// so a GPU stuck in a driver call is failed, and its waiting callers
+    /// leave, whether or not a tile comes to trigger a decision; and while
+    /// tiles are in flight it wakes the unit's waiting callers, so a demand
+    /// tile behind a late one leaves at the deadline
+    /// ([`HangRule::behind_a_late_tile`]). It ends once the GPU is stuck or
+    /// the worker's thread has ended. A thread the OS refuses is logged:
+    /// decisions and the dashboard still apply the stuck rule, and callers
+    /// wait for the worker's valve.
+    fn watch_unit(gpu: ScheduledGpu, ended: Arc<Ended>) -> Option<std::thread::JoinHandle<()>> {
+        let watch = move || loop {
+            if gpu.fail_if_stuck() {
+                return;
+            }
+            // While tiles are in flight, the callers waiting for the unit
+            // look again whether they wait behind a late tile (#529).
+            if gpu.load.oldest_in_flight_since().is_some() {
+                gpu.load.wake_watchers();
+            }
+            let Ok(flag) = ended.flag.lock() else { return };
+            match ended
+                .changed
+                .wait_timeout_while(flag, WATCH_EVERY, |ended| !*ended)
+            {
+                Ok((flag, _)) if !*flag => {}
+                _ => return,
+            }
+        };
+        match std::thread::Builder::new()
+            .name(WATCH_THREAD.to_string())
+            .spawn(watch)
+        {
+            Ok(thread) => Some(thread),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "GPU watch thread not started: a stuck GPU is found by decisions only"
+                );
+                None
+            }
+        }
     }
 
     /// A GPU unit (#475): its adapter, its worker's two channels and its
@@ -4807,7 +5079,11 @@ mod inner {
         shutdown: CancellationToken,
         health: SharedGpuHealth,
     ) -> std::io::Result<(GpuUnit, GpuWorkerHandle)> {
-        let load = Arc::new(GpuUnitLoad::new());
+        // The stuck rule reads the worker's clock (#529).
+        let load = Arc::new(GpuUnitLoad::with_clock({
+            let clock = Arc::clone(&spec.clock);
+            move || clock.now()
+        }));
         let slots = processor.upload_slots();
         let capacity = slots
             .as_ref()
@@ -4820,12 +5096,17 @@ mod inner {
             channel
                 .with_clock(Arc::clone(&spec.clock))
                 .with_upload_slots(slots.clone())
+                .watched_by(Arc::clone(&load), spec.rule)
         };
         let channels = GpuEncoderChannels {
             demand: on(channels.demand),
             prefetch: on(channels.prefetch),
         };
-        let worker = try_spawn_unit_worker(
+        let watched = ScheduledGpu {
+            health: health.clone(),
+            load: Arc::clone(&load),
+        };
+        let mut worker = try_spawn_unit_worker(
             processor,
             queues,
             shutdown,
@@ -4838,6 +5119,7 @@ mod inner {
                 trial: spec.trial,
             },
         )?;
+        worker.watch = watch_unit(watched, Arc::clone(&worker.ended));
         Ok((
             GpuUnit {
                 adapter: spec.adapter,
@@ -5145,6 +5427,28 @@ mod tests {
         }
     }
 
+    /// A demand caller leaves for the CPU (#529) only when it has waited
+    /// out the deadline and the oldest tile in flight is late: either alone
+    /// keeps it waiting, and so does an idle GPU. Catches: a caller that
+    /// leaves a GPU working in time, or one that stays behind a late tile.
+    #[test]
+    fn a_caller_leaves_only_when_it_waited_out_the_deadline_behind_a_late_tile() {
+        let ms = Duration::from_millis;
+        for (waited, oldest_ran, leaves) in [
+            (ms(2001), Some(ms(2000)), true),
+            (ms(5000), Some(ms(5000)), true),
+            (ms(2000), Some(ms(5000)), false),
+            (ms(5000), Some(ms(1999)), false),
+            (ms(5000), None, false),
+        ] {
+            assert_eq!(
+                RULE.behind_a_late_tile(waited, oldest_ran),
+                leaves,
+                "waited {waited:?}, oldest ran {oldest_ran:?}"
+            );
+        }
+    }
+
     /// A tile is late at the deadline or past it.
     #[test]
     fn a_tile_is_late_at_the_deadline_or_past_it() {
@@ -5322,10 +5626,35 @@ mod tests {
             (LoopEnd::Missed { hung: false }, Ending::Release),
             (LoopEnd::Missed { hung: true }, Ending::Abandon),
             (LoopEnd::Panicked, Ending::Abandon),
+            (LoopEnd::Stuck, Ending::Abandon),
             (LoopEnd::TrialFailed { abandon: true }, Ending::Abandon),
             (LoopEnd::TrialFailed { abandon: false }, Ending::Release),
         ] {
             assert_eq!(end.ending(), ending, "{end:?}");
+        }
+    }
+
+    /// A GPU found stuck (#529) keeps its device undropped whatever ended
+    /// the loop: the worker can have seen the stuck GPU's failure as a lost
+    /// device, or a shutdown, a moment before it was marked stuck. The
+    /// stuck mark comes before the failure, so whoever sees one sees both.
+    /// Catches: a stuck GPU's device dropped after a `DeviceLost` or
+    /// `ShutDown` end, or the mark set after the failure.
+    #[test]
+    fn a_stuck_gpus_device_is_left_undropped_however_the_loop_ended() {
+        use super::inner::ending_of;
+        let healthy = SharedGpuHealth::new();
+        let stuck = SharedGpuHealth::new();
+        assert!(stuck.fail_stuck("GPU stuck: test"));
+        for end in [
+            LoopEnd::ShutDown,
+            LoopEnd::Closed,
+            LoopEnd::DeviceLost,
+            LoopEnd::Missed { hung: false },
+            LoopEnd::TrialFailed { abandon: false },
+        ] {
+            assert_eq!(ending_of(end, &healthy), Ending::Release, "{end:?}");
+            assert_eq!(ending_of(end, &stuck), Ending::Abandon, "{end:?}");
         }
     }
 

@@ -54,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Textures
 
 - **A tile the GPU fails is encoded on the CPU, not served magenta** ([#531](https://github.com/samsoir/xearthlayer/issues/531)): with `gpu` or `auto`, a tile the GPU took and then failed (a failed submission or readback, an error from the driver) reached X-Plane as the magenta placeholder, because its image had gone to the GPU with it. XEarthLayer now keeps each GPU tile's downloaded imagery until the tile is done, about 1.6 MB a tile, and builds a failed tile again on the CPU, with the same bytes `ispc` makes. It counts as a fallback in the `GPU encode sample` line, and three failures in a row still take the GPU out of use for the session.
+- **A GPU stuck in its driver no longer holds tiles until they turn magenta** ([#529](https://github.com/samsoir/xearthlayer/issues/529)): with `gpu` or `auto`, a GPU whose driver never returned from a tile stayed in use, and every tile waiting for it, X-Plane's included, waited until X-Plane gave up on it. XEarthLayer now watches each GPU's oldest tile. A tile X-Plane is waiting for that has waited 2 seconds behind a late one is encoded on the CPU instead, and once one tile has run 6 seconds the GPU is taken out of use for the session, with the reason on its Processors line, and every tile still waiting for it is encoded on the CPU. A GPU that stalls once for 6 seconds is now taken out of use even if it would have recovered.
 
 #### Prewarm
 

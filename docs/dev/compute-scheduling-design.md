@@ -218,7 +218,13 @@ decided before it (`GpuUnitLoad::waiting_before`) plus the tiles in flight:
 each tile decided after it counted this one when it was decided, so the
 first tiles of a burst are not judged against the whole burst. It reads the
 waiting count before the in-flight count, so a tile the worker takes between
-the two reads is counted twice rather than missed. It keeps a tile sent to
+the two reads is counted twice rather than missed. Since #529 the worker
+publishes a tile in flight before the processor's `begin` (so a begin that
+never returns is timed by the stuck rule) and drops its reservation after
+it: for the length of a begin the tile is counted both waiting and in
+flight, one tile too many ahead for any decision or check made meanwhile.
+That errs the way the check already does, against the GPU, by one tile, for
+the begin's length (a copy and a submission). It keeps a tile sent to
 sample a stale `L` or `H` while that still holds. A tile the check moves to
 the CPU is recorded as `(Gpu(n), lane, CpuSooner)` and counted as `rerouted`
 on that GPU's sample line, by the channel (`moved_at_the_send`). A tile sent
@@ -512,6 +518,33 @@ has lost its canvas to the processor: its channel ends it
 kept before assembling the canvas (#531), the chunk-row build's bytes. It
 is recorded `CpuFallback` against that GPU, as a tile handed back is, and
 its compress time is a sample of `C`.
+
+A GPU stuck in a driver call never returns a tile for the worker's rules to
+judge (#529). The stuck rule lives here, beside the load it reads, and names
+no channel, request, slot, worker or adapter type: the unit's load records
+when its oldest tile in flight became the oldest, on the worker's clock
+(`GpuUnitLoad::with_clock`, `oldest_in_flight_since`), `is_stuck` says
+whether that tile has run `STUCK_AFTER` (6 s, three times the 2 s tile
+deadline, inside the default 10 s generation timeout), and
+`ScheduledGpu::fail_if_stuck` fails the GPU as stuck
+(`SharedGpuHealth::fail_stuck`). Every decision and check at the send
+applies it before reading the GPU's health (`Scheduler::views`), so a stuck
+GPU is never chosen again, and so do the dashboard's snapshot and each
+unit's watch thread (`gpu_channel::WATCH_EVERY`), so it is found with no
+tile arriving. The callers waiting for it leave through the channel's
+stuck latch (see the GPU encoding design, "A GPU stuck in a driver
+call").
+
+The rule is stricter than the worker's three misses in a row, which a tile
+in time resets: one tile in flight past 6 s fails the GPU for the session,
+even one that would have finished, because from outside the worker a call
+that will return cannot be told from one that never will. A GPU wrongly
+failed costs the session's GPU encoding, every tile still encoded on the
+CPU; a stuck GPU kept costs magenta tiles. The demand tiles behind a late
+tile do not wait for the 6 s: each leaves for the CPU once its own wait is
+past the 2 s deadline behind a tile in flight past it
+(`HangRule::behind_a_late_tile`, the queue-age valve on the caller's side),
+which fails nothing.
 
 A planned GPU that cannot be started (its device or its worker) stops a `gpu`
 run, after the GPUs already started are stopped and their workers joined;
