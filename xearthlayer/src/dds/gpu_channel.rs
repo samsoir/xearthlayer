@@ -2304,6 +2304,22 @@ mod inner {
     /// it begins the tile. It holds the buffer handle, so the mapped range
     /// it writes is valid for as long as the buffer stays mapped, which is
     /// until the worker takes the slot over.
+    ///
+    /// With one exception, which is wgpu's: a poll or a submit that finds
+    /// the device lost or destroyed, and idle, frees every buffer of the
+    /// device, mapped or not, whatever views are out (wgpu-core 30,
+    /// `Device::maintain`). No caller is writing a slot when that happens:
+    ///
+    /// - once the unit serves, only the worker's thread calls its device,
+    ///   and a device is lost only inside such a call, where the
+    ///   device-lost callback fails the GPU before the call returns;
+    ///   XEarthLayer never destroys a device;
+    /// - after that the worker calls the device again only to finish a
+    ///   tile already in flight when another tile's begin lost it, and
+    ///   both slots are then the worker's.
+    ///
+    /// So nothing else may poll or submit on a unit's device, and nothing
+    /// may destroy it, while a caller can hold a slot.
     struct WgpuUploadTarget {
         buffer: wgpu::Buffer,
         row_bytes: u32,

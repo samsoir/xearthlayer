@@ -40,15 +40,16 @@ mod scheduled_encode;
 mod gpu_stress {
     use super::gpu_adapter::SuiteGpu;
     use super::gpu_unit::start_unit;
-    use super::scheduled_encode::{encode_scheduled, OnThisThread};
+    use super::scheduled_encode::{encode_scheduled, encode_scheduled_on, OnThisThread};
+    use futures::future::BoxFuture;
     use image::RgbaImage;
-    use std::sync::Arc;
+    use std::sync::{Arc, PoisonError, RwLock};
     use std::time::{Duration, Instant};
     use xearthlayer::dds::compute::{Decision, Outcome};
     use xearthlayer::dds::gpu_channel::{
-        GpuLane, TileEnd, TileForGpu, MISSES_BEFORE_FAILED, TILE_DEADLINE,
+        BlockingWork, GpuLane, TileEnd, TileForGpu, MISSES_BEFORE_FAILED, TILE_DEADLINE,
     };
-    use xearthlayer::dds::gpu_health::SharedGpuHealth;
+    use xearthlayer::dds::gpu_health::{device_lost, SharedGpuHealth};
     use xearthlayer::dds::gpu_stats::GpuSample;
     use xearthlayer::dds::units::ComputeUnits;
     use xearthlayer::dds::{layout, Bc1Kernel, DdsEncoder, DdsError, DdsFormat, IspcCompressor};
@@ -512,12 +513,63 @@ mod gpu_stress {
         );
     }
 
+    /// The calling thread as a GPU channel's port for its caller's CPU work,
+    /// as [`OnThisThread`], each write of level 0 under the gate's read
+    /// lock: whoever holds its write lock knows that no caller is writing
+    /// an upload slot, and that none starts.
+    struct WritesGated(Arc<RwLock<()>>);
+
+    impl BlockingWork for WritesGated {
+        type Error = std::convert::Infallible;
+
+        fn run<R>(
+            &self,
+            work: impl FnOnce() -> R + Send + 'static,
+        ) -> BoxFuture<'static, Result<R, Self::Error>>
+        where
+            R: Send + 'static,
+        {
+            let _writing = self.0.read().unwrap_or_else(PoisonError::into_inner);
+            Box::pin(std::future::ready(Ok(work())))
+        }
+    }
+
+    /// How long the device-loss test waits for the worker to free the
+    /// destroyed device's buffers, or to end, before it polls the device
+    /// itself: past [`TILE_DEADLINE`], by when the worker has polled for
+    /// every tile it submitted before the destroy, or given it up.
+    const RELEASE_WAIT: Duration = TILE_DEADLINE.saturating_add(Duration::from_secs(1));
+
     /// Device loss in the middle of a burst (#420): the device is destroyed
     /// with `Device::destroy` once two tiles have come back. Reports how
     /// every tile of the burst ended (GPU, fallback, failed), the health,
     /// and how the tiles after the burst are encoded, and asserts the run
     /// ends in CPU encodes byte for byte the ISPC encode rather than failed
     /// tiles.
+    ///
+    /// The destroy is not what a session sees of a lost device, in one
+    /// respect this test has to allow for. wgpu frees every buffer of a
+    /// destroyed or lost device, mapped or not, in the first poll that finds
+    /// the device idle (wgpu-core 30, `Device::maintain`), under a caller
+    /// still copying its level 0 into an upload slot: a fault in that
+    /// caller, seen two runs in six on an RTX 5090 and never on a slower
+    /// integrated GPU. In a session a device is lost only inside one of the
+    /// worker's own calls, which fails the GPU before it returns, and the
+    /// worker then polls again only with both slots in its own hands
+    /// (`WgpuUploadTarget`); a destroy from another thread says nothing to
+    /// the worker, which goes on polling. So the callers here write under a
+    /// gate ([`WritesGated`]) that the destroy holds until no poll can free
+    /// a buffer under a writer any more:
+    ///
+    /// - the worker's poll for a tile in flight has freed them (the
+    ///   device-lost callback, reason `Destroyed`, follows it), and a
+    ///   caller that writes after that is refused; or
+    /// - the worker has ended, failed by what the destroyed device did to
+    ///   its tiles: it was the device's only poller, so the buffers stay
+    ///   mapped, and a caller that writes after that finds its request
+    ///   handed back; or
+    /// - neither within [`RELEASE_WAIT`], when the worker has no tile left
+    ///   to read back, and a poll of this test's own frees them.
     ///
     /// `Destroyed` is the one device-lost reason that does not fail the
     /// health (it follows only an explicit `destroy`, which XEarthLayer never
@@ -567,7 +619,16 @@ mod gpu_stress {
         };
         let (device, queue) = gpu.open(&health).expect("the GPU opens");
         let killer = device.clone();
-        let (units, mut worker) = start_unit(
+        // The device-lost callback `create_gpu_device` registered, and a
+        // signal: wgpu calls it for the destroy once the poll that found
+        // the device idle has freed its buffers.
+        let (freed_tx, freed_rx) = std::sync::mpsc::channel::<()>();
+        let lost = health.clone();
+        killer.set_device_lost_callback(move |reason, message| {
+            device_lost(&lost, reason, &message);
+            let _ = freed_tx.send(());
+        });
+        let (units, worker) = start_unit(
             &gpu,
             device,
             queue,
@@ -576,6 +637,9 @@ mod gpu_stress {
             Some(Bc1Kernel::default()),
         )
         .expect("the GPU unit starts");
+        // Shared with the thread that destroys the device, which asks
+        // whether the worker has ended.
+        let worker = Arc::new(std::sync::Mutex::new(worker));
         let channel = units.gpus()[0].channel(GpuLane::Demand);
         let encoder = Arc::new(
             DdsEncoder::new(DdsFormat::BC1)
@@ -584,7 +648,8 @@ mod gpu_stress {
                 .with_mipmap_count(levels),
         );
         // One tile through the encoder, from a blocking thread, which
-        // writes its level 0.
+        // writes its level 0: for the tiles after the destroy, when no poll
+        // frees a buffer any more.
         let encode = |encoder: &Arc<DdsEncoder>, image: RgbaImage| {
             let encoder = Arc::clone(encoder);
             tokio::task::spawn_blocking(move || {
@@ -602,6 +667,7 @@ mod gpu_stress {
             units.gpus()[0].adapter
         );
 
+        let gate = Arc::new(RwLock::new(()));
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let start = Instant::now();
         let handles: Vec<_> = (0..burst_size)
@@ -609,24 +675,68 @@ mod gpu_stress {
                 let enc = Arc::clone(&encoder);
                 let img = (*source).clone();
                 let done = done_tx.clone();
+                let writes = WritesGated(Arc::clone(&gate));
                 tokio::task::spawn_blocking(move || {
-                    let r = pollster::block_on(encode_scheduled(&enc, img));
+                    let r = pollster::block_on(encode_scheduled_on(&enc, img, &writes));
                     let _ = done.send(());
                     r
                 })
             })
             .collect();
-        let destroyed_at = tokio::task::spawn_blocking(move || {
+        let asked = Arc::clone(&worker);
+        let (destroyed_at, freed) = tokio::task::spawn_blocking(move || {
             for _ in 0..2 {
                 let _ = done_rx.recv();
             }
+            // No caller is writing an upload slot from here until no poll
+            // can free the destroyed device's buffers under one.
+            let _no_writer = gate.write().unwrap_or_else(PoisonError::into_inner);
             killer.destroy();
-            Instant::now()
+            let destroyed_at = Instant::now();
+            let worker_ended = || {
+                asked
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_finished()
+            };
+            let freed = loop {
+                if freed_rx.recv_timeout(Duration::from_millis(10)).is_ok() {
+                    break "its buffers were freed by the worker's poll";
+                }
+                if worker_ended() {
+                    break "the worker ended before a poll freed its buffers";
+                }
+                if destroyed_at.elapsed() < RELEASE_WAIT {
+                    continue;
+                }
+                // The worker has no tile left to read back: this poll
+                // frees the buffers, unless the worker ended meanwhile and
+                // took the device's queue with it.
+                killer
+                    .poll(wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: Some(Duration::from_secs(30)),
+                    })
+                    .expect("the destroyed device goes idle");
+                if freed_rx.try_recv().is_ok() {
+                    break "its buffers were freed by this test's poll";
+                }
+                assert!(
+                    worker_ended(),
+                    "a poll of the destroyed, idle device freed no buffer, and its worker runs"
+                );
+                break "the worker ended before a poll freed its buffers";
+            };
+            (destroyed_at, freed)
         })
         .await
         .unwrap();
+        let mut worker = Arc::try_unwrap(worker)
+            .unwrap_or_else(|_| panic!("the destroying thread has ended"))
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
         eprintln!(
-            "  destroyed the device at {:.1} ms",
+            "  destroyed the device at {:.1} ms; {freed}",
             (destroyed_at - start).as_secs_f64() * 1000.0
         );
 

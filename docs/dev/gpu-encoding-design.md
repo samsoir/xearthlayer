@@ -344,6 +344,31 @@ written fails the GPU and the tile goes to the CPU. The slots close whenever
 the worker ends, and a failed GPU publishes no slot again. The rules are in
 [Compute Scheduling](compute-scheduling-design.md#level-0-copied-by-the-caller-486).
 
+**A caller's write and a lost device.** A caller writes through a mapped
+view of a wgpu buffer, and wgpu frees every buffer of a device that is lost
+or destroyed, mapped or not, in the first poll or submit that finds the
+device idle (wgpu-core 30, `Device::maintain`, `release_gpu_resources`): a
+view handed out before that is left dangling, and a copy through it faults.
+No caller is writing when that can happen, by three facts the code keeps:
+
+- Once a unit serves, only its worker's thread calls its device. A device is
+  lost only inside such a call (a driver error), and the device-lost
+  callback fails the GPU before the call returns.
+- After that the worker calls the device again only to finish a tile already
+  in flight when another tile's begin lost it. Two tiles are then begun, so
+  both slots are the worker's.
+- XEarthLayer never calls `Device::destroy`, which marks a device lost
+  without telling anyone until that poll.
+
+So nothing but the worker may poll or submit on a unit's device, and nothing
+may destroy one, while a caller can hold a slot. The hardware suite's
+device-loss test does destroy its device from another thread, to see what a
+dead device does to a burst; it keeps its callers from writing from the
+destroy until the buffers are freed or the worker has ended
+(`device_destroyed_mid_burst_ends_in_fallback_encodes`). Without that it
+faulted two runs in six on an RTX 5090, in a caller's copy of level 0, and
+never on a slower integrated GPU.
+
 ### Shared Resource Factory
 
 `create_gpu_device(adapter, health)` creates a `wgpu::Device` and `wgpu::Queue` on an adapter the caller already holds and registers the device's lost callback and error handler; the service calls it on each planned GPU's `GpuInventory::handle`, so it never enumerates (#475), and the hardware test suites start a GPU unit the same way, choosing their adapter by the inventory's rules (`tests/support/gpu_adapter.rs`, `tests/support/gpu_unit.rs`). The worker builds its mip pipeline (`MipPipeline`) and its BC1 kernel (`Bc1Encoder`: `block_compression`'s `GpuBlockCompressor` or `Bc1Pipeline`, by `Bc1Kernel`) from them. The setup wizard and `xearthlayer diagnostics` read the adapters the `gpu-detect` preflight check enumerated.

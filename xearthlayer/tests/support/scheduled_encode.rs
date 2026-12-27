@@ -9,8 +9,8 @@
 //! CPU compressor. For the tests under `tests/` that start from an image
 //! rather than from a tile's chunks.
 //!
-//! Every includer uses both items, so the file needs no `dead_code`
-//! allowance.
+//! Every includer uses every item, directly or through
+//! [`encode_scheduled`], so the file needs no `dead_code` allowance.
 
 use futures::future::BoxFuture;
 use image::RgbaImage;
@@ -51,6 +51,27 @@ impl BlockingWork for OnThisThread {
 ///
 /// `encoder` has no scheduler.
 pub async fn encode_scheduled(encoder: &DdsEncoder, image: RgbaImage) -> Result<Vec<u8>, DdsError> {
+    encode_scheduled_on(encoder, image, &OnThisThread).await
+}
+
+/// [`encode_scheduled`], its caller's CPU work (the write of level 0) run
+/// by `blocking`: for a test that must know when its callers write.
+///
+/// # Errors
+///
+/// As [`encode_scheduled`].
+///
+/// # Panics
+///
+/// `encoder` has no scheduler.
+pub async fn encode_scheduled_on<B>(
+    encoder: &DdsEncoder,
+    image: RgbaImage,
+    blocking: &B,
+) -> Result<Vec<u8>, DdsError>
+where
+    B: BlockingWork<Error = std::convert::Infallible>,
+{
     let (units, lane) = encoder
         .scheduled()
         .expect("the encoder routes its tiles through a scheduler");
@@ -78,7 +99,7 @@ pub async fn encode_scheduled(encoder: &DdsEncoder, image: RgbaImage) -> Result<
             in_depth,
             image,
             &cancel,
-            &OnThisThread,
+            blocking,
         )
         .await;
     let end = match sent {
