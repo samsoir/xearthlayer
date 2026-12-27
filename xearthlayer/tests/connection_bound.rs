@@ -7,7 +7,8 @@
 //! few requests, so the client keeps opening new ones. Two lanes of workers drive
 //! the client built as the service builds it, each lane as many at once as its
 //! HTTP permits allow, and the client's sockets are counted from
-//! `/proc/net/tcp`, the view a router has of them.
+//! `/proc/net/tcp`, the view a router has of them. A peak counts only the
+//! sockets two consecutive reads agree on (`sockets::agreed`, #514).
 //!
 //! The probe's one connection is the only socket outside these bounds; the 5% slack covers it.
 //!
@@ -48,10 +49,14 @@ const RUN_FOR: Duration = Duration::from_secs(6);
 /// download (its timeout shortened so the test ends soon after `RUN_FOR`).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// `/proc/net/tcp` is read a page at a time, not as one snapshot: while a
-/// thousand lines are read, a socket closed early in the read and its
-/// replacement opened late in it can both be counted. Measured overshoot is at
-/// most about 1% of the limit; without the fix the client went to 4 times it.
+/// Slack on each bound, for the probe's one connection. `/proc/net/tcp` is
+/// read a page at a time, not as one snapshot, so one read can count a
+/// socket closed early in it and its replacement opened late in it: on the
+/// Linux CI runner single reads counted 270 and 283 SYN-SENT sockets against
+/// the bound of 268 (256 connects plus 5%) while the connect permits held
+/// (#514). The peaks are therefore agreed counts (`sockets::Agreement`), no
+/// higher than the sockets open at one instant, and the slack stays as it
+/// was: without the connect limit the client went to 4 times the limit.
 const SNAPSHOT_SLACK_PERCENT: usize = 5;
 
 async fn serve(mut stream: TcpStream) {
@@ -113,10 +118,11 @@ async fn sockets_stay_bounded_when_connections_open_slowly() {
     let sampler = {
         let stop = Arc::clone(&stop);
         std::thread::spawn(move || {
+            let mut agreement = sockets::Agreement::default();
             let mut peak = sockets::Sockets::default();
             let mut peak_syn_sent = 0;
             while !stop.load(Ordering::Relaxed) {
-                let now = sockets::to_port(port);
+                let now = agreement.next(sockets::to_port(port));
                 if now.total() > peak.total() {
                     peak = now;
                 }

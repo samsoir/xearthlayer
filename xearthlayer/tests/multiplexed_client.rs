@@ -58,9 +58,10 @@ async fn load(
     let sampler = {
         let stop = Arc::clone(&stop);
         std::thread::spawn(move || {
+            let mut agreement = sockets::Agreement::default();
             let mut peak = sockets::Sockets::default();
             while !stop.load(Ordering::Relaxed) {
-                let now = sockets::to_port(port);
+                let now = agreement.next(sockets::to_port(port));
                 if now.total() > peak.total() {
                     peak = now;
                 }
