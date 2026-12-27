@@ -17,9 +17,7 @@ use crate::executor::{
     BlockingExecutor, ChunkProvider, DdsDiskCache, DiskCache, DownloadConfig, MemoryCache,
     TextureEncoderAsync,
 };
-use crate::executor::{
-    ErrorPolicy, Job, JobId, JobResult, JobStatus, Priority, Task, TILE_GENERATION_GROUP,
-};
+use crate::executor::{ErrorPolicy, Job, JobId, Priority, Task, TILE_GENERATION_GROUP};
 use crate::tasks::{BuildAndCacheDdsTask, CachedTileProbeTask, DownloadChunksTask};
 use std::sync::Arc;
 
@@ -244,15 +242,6 @@ where
             ),
         ]);
         tasks
-    }
-
-    fn on_complete(&self, result: &JobResult) -> JobStatus {
-        // Simple success/fail based on task results
-        if result.failed_tasks.is_empty() && result.failed_children.is_empty() {
-            JobStatus::Succeeded
-        } else {
-            JobStatus::Failed
-        }
     }
 }
 

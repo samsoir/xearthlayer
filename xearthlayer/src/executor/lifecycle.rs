@@ -283,11 +283,7 @@ impl JobExecutor {
                 }
                 TaskResult::Failed(_) => {
                     job.failed_tasks.push(task_name);
-                    if let Some(status) = job.check_error_policy() {
-                        job.update_status(status);
-                        job.cancellation.cancel();
-                    }
-                    false
+                    job.apply_error_policy()
                 }
                 TaskResult::Retry(error) => {
                     job.failed_tasks.push(task_name.clone());
@@ -298,7 +294,7 @@ impl JobExecutor {
                         delay: Duration::from_millis(100),
                     });
                     debug!(error = %error, "Task marked for retry (treating as failure)");
-                    false
+                    job.apply_error_policy()
                 }
                 TaskResult::Cancelled => {
                     job.cancelled_tasks.push(task_name);
@@ -417,30 +413,30 @@ impl JobExecutor {
             .collect()
     }
 
-    /// Completes a single job.
+    /// Completes a single job: decides its final status, tells its
+    /// completion hook, then publishes the status to its handle (#533).
+    ///
+    /// The status is the one an early end already set (a kill, or an error
+    /// policy that ended the job), else the error policy's decision now. The
+    /// hook runs before the handle sees the status, so a caller woken by
+    /// `JobHandle::wait` finds its work done, and with the job out of
+    /// `active_jobs`, so no lock is held while it runs.
     async fn complete_job(&mut self, job_id: JobId) {
-        let (final_status, result, parent_id) = {
-            let mut jobs = self.active_jobs.lock().await;
-            let Some(job) = jobs.get_mut(&job_id) else {
-                return;
-            };
-
-            let status = if job.status.is_terminal() {
-                job.status
-            } else {
-                job.compute_final_status()
-            };
-
-            let result = job.build_result();
-
-            {
-                let mut holder = job.result_holder.lock().await;
-                *holder = Some(result.clone());
-            }
-
-            job.update_status(status);
-            (status, result, job.parent_job_id.clone())
+        let Some(mut job) = self.active_jobs.lock().await.remove(&job_id) else {
+            return;
         };
+
+        let final_status = if job.status.is_terminal() {
+            job.status
+        } else {
+            job.compute_final_status()
+        };
+        let result = job.build_result();
+        job.tell_completion(&result, final_status);
+
+        *job.result_holder.lock().await = Some(result.clone());
+        job.update_status(final_status);
+        let parent_id = job.parent_job_id.clone();
 
         self.log_job_completion(&job_id, final_status, &result);
 
@@ -459,10 +455,9 @@ impl JobExecutor {
                 .await;
         }
 
-        let mut jobs = self.active_jobs.lock().await;
-        if jobs.remove(&job_id).is_some() {
-            self.report_job_finished();
-        }
+        self.report_job_finished();
+        // Dropping the job releases its concurrency group permit.
+        drop(job);
     }
 
     /// Every job that enters `active_jobs` reports its start here and its
@@ -592,6 +587,10 @@ impl JobExecutor {
 
         if !active.pending_tasks.is_empty() {
             let first_task = active.pending_tasks.remove(0);
+            // Counted until dispatched, or a job whose only task waits for
+            // a pool permit has no pending work and is completed, as
+            // succeeded, before its task runs (#533).
+            active.queued_tasks += 1;
             let task_name = first_task.name().to_string();
             let priority = active.priority;
             let queued = QueuedTask::new(first_task, job_id.clone(), priority);
@@ -680,6 +679,7 @@ impl JobExecutor {
             for task in active.pending_tasks.drain(..) {
                 let queued = QueuedTask::new(task, child_id.clone(), priority);
                 queue.push(queued);
+                active.queued_tasks += 1;
             }
         }
 
@@ -691,13 +691,18 @@ impl JobExecutor {
     ///
     /// Marks the shutdown on `shutting_down` before cancelling any job, so a
     /// task that finds its job cancelled can tell this cancel from a kill or
-    /// an error policy (`TaskContext::is_shutting_down`, #385).
+    /// an error policy (`TaskContext::is_shutting_down`, #385). Each running
+    /// job is told it was cancelled through its completion hook; a job still
+    /// waiting for admission never started and is dropped untold.
     pub(crate) async fn shutdown(&mut self) {
         self.shutting_down.cancel();
 
         let mut jobs = self.active_jobs.lock().await;
         for (job_id, job) in jobs.iter_mut() {
             job.cancellation.cancel();
+            // Every admitted job is told its end (#533): the jobs running
+            // now end here, cancelled, and never reach complete_job.
+            job.tell_completion(&job.build_result(), JobStatus::Cancelled);
             job.update_status(JobStatus::Cancelled);
 
             self.telemetry.emit(TelemetryEvent::JobCompleted {

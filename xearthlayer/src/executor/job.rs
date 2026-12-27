@@ -112,7 +112,9 @@ impl From<&str> for JobId {
 /// 2. Executor waits for dependencies (if any)
 /// 3. Executor calls `create_tasks()` to get the task list
 /// 4. Tasks are executed according to their resource requirements
-/// 5. When all tasks complete, `on_complete()` determines final status
+/// 5. When its work is done, or it ends early, the error policy decides its
+///    final status
+/// 6. `on_complete()` is told that status, before the job's handle reports it
 ///
 /// # Child Jobs
 ///
@@ -184,31 +186,34 @@ pub trait Job: Send + Sync + 'static {
     /// use different resource pools.
     fn create_tasks(&self) -> Vec<Box<dyn Task>>;
 
-    /// Called when all tasks and child jobs complete.
+    /// The job's completion hook: told the job's final status once the
+    /// executor has decided it (#533).
     ///
-    /// This method allows the job to inspect results and determine the final
-    /// status. The default implementation returns `Succeeded` if there are no
-    /// failures, `Failed` otherwise.
+    /// Called exactly once for every job that reaches a final status, under
+    /// every error policy: `Succeeded` or `Failed` as the policy decides
+    /// when its work is done or the policy ends it early, `Cancelled` when
+    /// it is killed (before admission too, #407) or running when the
+    /// executor shuts down. A job still waiting for admission at shutdown
+    /// never started and is not called. It is called before the job's
+    /// handle reports the status, so a caller woken by
+    /// [`JobHandle::wait`](super::JobHandle::wait) finds the hook's work
+    /// done. The status is the error policy's alone: the hook only hears it.
+    ///
+    /// The hook runs on the executor's loop, so it must be cheap (a log
+    /// line, a metric); a panic in it is caught and logged. The default
+    /// does nothing.
     ///
     /// # Arguments
     ///
-    /// * `result` - The execution results including task outcomes and child job statuses
-    fn on_complete(&self, result: &JobResult) -> JobStatus {
-        let no_failed_tasks = result.failed_tasks.is_empty();
-        let no_failed_children = result.failed_children.is_empty();
-
-        if no_failed_tasks && no_failed_children {
-            JobStatus::Succeeded
-        } else {
-            JobStatus::Failed
-        }
-    }
+    /// * `result` - The job's task and child outcomes
+    /// * `status` - The job's final status
+    fn on_complete(&self, _result: &JobResult, _status: JobStatus) {}
 }
 
 /// Results of job execution.
 ///
-/// This struct contains the outcomes of all tasks and child jobs, allowing
-/// the job's `on_complete` method to determine the final status.
+/// This struct contains the outcomes of all tasks and child jobs, handed to
+/// the job's completion hook with its final status.
 #[derive(Debug, Default, Clone)]
 pub struct JobResult {
     /// Names of tasks that completed successfully.

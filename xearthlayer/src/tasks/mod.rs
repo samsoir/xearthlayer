@@ -42,7 +42,7 @@ mod tile_chunks;
 // Primary task types
 pub use build_and_cache_dds::{BuildAndCacheDdsTask, DEMAND_BUILD_HELPERS};
 pub use cache_gc_batch::{
-    get_deleted_count_from_output, get_freed_bytes_from_output, CacheGcBatchTask,
+    get_deleted_count_from_output, get_freed_bytes_from_output, CacheGcBatchTask, GcTally,
     OUTPUT_KEY_DELETED_COUNT, OUTPUT_KEY_FREED_BYTES,
 };
 pub use cached_tile_probe::{

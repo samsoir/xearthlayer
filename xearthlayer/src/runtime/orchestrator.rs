@@ -543,8 +543,8 @@ mod tests {
     }
     use crate::coord::TileCoord;
     use crate::executor::{
-        Job, JobId, JobResult, JobStatus, NullDdsDiskCache, Priority, ResourcePoolConfig,
-        ResourceType, Task, TaskContext, TaskOutput, TaskResult,
+        Job, JobId, NullDdsDiskCache, Priority, ResourcePoolConfig, ResourceType, Task,
+        TaskContext, TaskOutput, TaskResult,
     };
     use crate::runtime::{JobRequest, LaneOutcome, PrefetchLane};
     use bytes::Bytes;
@@ -603,14 +603,6 @@ mod tests {
 
         fn create_tasks(&self) -> Vec<Box<dyn Task>> {
             vec![Box::new(MockTask { delay: self.delay })]
-        }
-
-        fn on_complete(&self, result: &JobResult) -> JobStatus {
-            if result.failed_tasks.is_empty() {
-                JobStatus::Succeeded
-            } else {
-                JobStatus::Failed
-            }
         }
     }
 

@@ -189,6 +189,39 @@ impl ActiveJob {
         }
     }
 
+    /// Tells the job its final status through its completion hook (#533).
+    ///
+    /// Called once per job, by whichever path ends it (`complete_job` or the
+    /// executor's shutdown), before the status is published to its handle.
+    /// A panic in the hook is caught and logged: the hook runs on the
+    /// executor's loop, and one job's hook must not end the lane.
+    pub fn tell_completion(&self, result: &JobResult, status: JobStatus) {
+        let hook = std::panic::AssertUnwindSafe(|| self.job.on_complete(result, status));
+        if let Err(payload) = std::panic::catch_unwind(hook) {
+            tracing::error!(
+                job_id = %self.job.id(),
+                job_name = %self.job.name(),
+                status = %status,
+                panic = %crate::panic::panic_message(payload.as_ref()),
+                "Job completion hook panicked"
+            );
+        }
+    }
+
+    /// Applies the error policy after a task failed: ends the job when the
+    /// policy says so (its status set, its token cancelled), and returns
+    /// whether the job's next task is to be enqueued, which is while the job
+    /// has not ended. So `ContinueOnError` and `PartialSuccess` attempt every
+    /// task as they promise; a failure used to stop the sequence and leave
+    /// the job running for good, its completion hook never called (#533).
+    pub fn apply_error_policy(&mut self) -> bool {
+        if let Some(status) = self.check_error_policy() {
+            self.update_status(status);
+            self.cancellation.cancel();
+        }
+        !self.status.is_terminal()
+    }
+
     /// Checks if the error policy requires early termination.
     ///
     /// Returns `Some(JobStatus::Failed)` if the job should fail early,
@@ -216,7 +249,6 @@ impl ActiveJob {
                     None
                 }
             }
-            ErrorPolicy::Custom => None, // Defer to on_complete
         }
     }
 
@@ -224,7 +256,6 @@ impl ActiveJob {
     pub fn compute_final_status(&self) -> JobStatus {
         let result = self.build_result();
         match self.job.error_policy() {
-            ErrorPolicy::Custom => self.job.on_complete(&result),
             ErrorPolicy::PartialSuccess { threshold } => {
                 let total = result.succeeded_tasks.len() + result.failed_tasks.len();
                 if total == 0 {

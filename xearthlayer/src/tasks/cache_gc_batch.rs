@@ -22,6 +22,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::cache::key_to_full_path;
@@ -34,6 +35,38 @@ pub const OUTPUT_KEY_DELETED_COUNT: &str = "deleted_count";
 
 /// Output key for the bytes freed.
 pub const OUTPUT_KEY_FREED_BYTES: &str = "freed_bytes";
+
+/// What the batches of one GC job have deleted: the files removed from disk
+/// and their bytes, as each batch removes them.
+///
+/// Shared by a [`CacheGcJob`](crate::jobs::CacheGcJob) and its batch tasks,
+/// so the job's completion hook reports the bytes its batches really freed
+/// (#533). Task outputs cannot carry it: every batch has the same task name,
+/// so each one's output replaces the one before, and the cache's size cannot
+/// either, because tiles written while the GC runs grow it.
+#[derive(Debug, Default)]
+pub struct GcTally {
+    files: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl GcTally {
+    /// Records one file removed from disk, `bytes` long.
+    pub fn record(&self, bytes: u64) {
+        self.files.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Files removed so far.
+    pub fn files(&self) -> u64 {
+        self.files.load(Ordering::Relaxed)
+    }
+
+    /// Bytes freed so far: the lengths of the files removed.
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+}
 
 /// Task that deletes a batch of cache files.
 ///
@@ -58,6 +91,9 @@ pub struct CacheGcBatchTask {
 
     /// Reports the tier's size once the batch has changed the index.
     size_reporter: Option<Arc<dyn TierSizeReporter>>,
+
+    /// The job's tally, told of every file this batch removes.
+    tally: Option<Arc<GcTally>>,
 }
 
 impl CacheGcBatchTask {
@@ -74,6 +110,7 @@ impl CacheGcBatchTask {
             lru_index,
             cache_path,
             size_reporter: None,
+            tally: None,
         }
     }
 
@@ -81,6 +118,12 @@ impl CacheGcBatchTask {
     /// index without waiting for the next write).
     pub fn with_size_reporter(mut self, reporter: Arc<dyn TierSizeReporter>) -> Self {
         self.size_reporter = Some(reporter);
+        self
+    }
+
+    /// Records every file the batch removes in the job's `tally`.
+    pub fn with_tally(mut self, tally: Arc<GcTally>) -> Self {
+        self.tally = Some(tally);
         self
     }
 
@@ -137,6 +180,9 @@ impl Task for CacheGcBatchTask {
                         self.lru_index.remove(key);
                         deleted_count += 1;
                         freed_bytes += file_size;
+                        if let Some(tally) = &self.tally {
+                            tally.record(file_size);
+                        }
 
                         tracing::trace!(
                             key = %key,
@@ -341,6 +387,34 @@ mod tests {
         } else {
             panic!("Expected SuccessWithOutput");
         }
+    }
+
+    /// Two batches of one job share a tally (#533): it holds both batches'
+    /// files, by their length on disk, not the size the index recorded, and
+    /// an indexed file already gone counts nothing.
+    #[tokio::test]
+    async fn gc_batches_add_the_files_they_remove_to_the_jobs_tally() {
+        let (temp_dir, index) = create_test_setup();
+        write_cache_file(&temp_dir, "tile:15:100:200", 1000);
+        write_cache_file(&temp_dir, "tile:15:100:201", 2500);
+        index.record("tile:15:100:200", 1000);
+        index.record("tile:15:100:201", 9999);
+        index.record("tile:15:100:202", 4000); // indexed, not on disk
+
+        let tally = Arc::new(GcTally::default());
+        let batches = [
+            vec!["tile:15:100:200".to_string()],
+            vec!["tile:15:100:201".to_string(), "tile:15:100:202".to_string()],
+        ];
+        for keys in batches {
+            let task = CacheGcBatchTask::new(keys, index.clone(), temp_dir.path().to_path_buf())
+                .with_tally(Arc::clone(&tally));
+            let mut ctx = TaskContext::new(JobId::new("test-gc"), CancellationToken::new());
+            assert!(task.execute(&mut ctx).await.is_success());
+        }
+
+        assert_eq!(tally.files(), 2);
+        assert_eq!(tally.bytes(), 3500);
     }
 
     // ─────────────────────────────────────────────────────────────────────────

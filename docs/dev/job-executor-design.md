@@ -271,14 +271,10 @@ pub trait Job: Send + Sync + 'static {
     /// Called when the job is ready to execute.
     fn create_tasks(&self) -> Vec<Box<dyn Task>>;
 
-    /// Called when all tasks and child jobs complete.
-    /// Allows job to inspect results and determine final status.
-    fn on_complete(&self, result: &JobResult) -> JobStatus {
-        match result.failed_tasks.is_empty() && result.failed_children.is_empty() {
-            true => JobStatus::Succeeded,
-            false => JobStatus::Failed,
-        }
-    }
+    /// The completion hook: told the final status once the executor has
+    /// decided it, exactly once, under every error policy. Must be cheap: it
+    /// runs on the executor's loop. See "Job lifecycle".
+    fn on_complete(&self, _result: &JobResult, _status: JobStatus) {}
 }
 
 /// Unique job identifier.
@@ -452,11 +448,19 @@ pub enum ErrorPolicy {
         /// Minimum success ratio (0.0 - 1.0).
         threshold: f64,
     },
-
-    /// Custom completion logic (defer to `Job::on_complete`).
-    Custom,
 }
 ```
+
+The policy alone decides a job's status. A `Custom` variant that let the job
+decide through `on_complete` had no user and was removed in #533, when
+`on_complete` became a hook that hears the status and cannot change it.
+
+`ContinueOnError` and `PartialSuccess` attempt every task: after a failure the
+executor enqueues the job's next task unless the policy ended the job
+(`ActiveJob::apply_error_policy`). Before #533 any failure stopped the sequence,
+so a job of these policies whose failing task was not its last never reached a
+final status. A `Retry` result counts as a failure and goes through the same
+check.
 
 #### Retry Policy
 
@@ -781,6 +785,47 @@ whatever the executor is doing, and a job killed before admission never runs
 (#407). The `Kill` signal it also sends sets the job's status to `Cancelled`
 when the executor next runs `process_signals`, which the cancelled tasks'
 completions bring about.
+
+### Job lifecycle
+
+A job reaches a final status, and is told it through its completion hook
+(`Job::on_complete(&self, &JobResult, JobStatus)`), on exactly one of these
+paths (#533):
+
+| Path | Status | Hook |
+|------|--------|------|
+| Its work is done: no task pending, queued or in flight, no child running (`complete_job`) | the error policy's decision | runs |
+| An error policy ends it early (`FailFast` on a failure, `PartialSuccess` below its threshold once no task is pending), once no task of it is in flight | `Failed` | runs |
+| Killed through its handle while running (the FUSE timeout) | `Cancelled` | runs |
+| Killed before admission (#407): admitted, its task discarded at dispatch | `Cancelled` | runs |
+| A child job, on either of the paths above | its own | runs |
+| Running when the executor shuts down (`shutdown`) | `Cancelled` | runs |
+| Still waiting for admission, or still in the submission channel, at shutdown | none (`Pending`) | does not run: it never started |
+| A task of it panics | none until shutdown, then `Cancelled` | runs at shutdown |
+
+The hook runs once the status is decided and before it is published to the
+job's handle, so a caller woken by `JobHandle::wait` finds the hook's work
+done. `complete_job` takes the job out of `active_jobs` first, so no lock is
+held while the hook runs; `shutdown` calls it for each job it cancels. The
+hook runs on the executor's loop and must be cheap (a log line, a metric); a
+panic in it is caught and logged (`ActiveJob::tell_completion`), and the job
+keeps its status.
+
+Before #533 the executor called `on_complete` only under the `Custom` policy,
+which no job used, so `CacheGcJob`'s hook, which logs `GC completed` and
+reports the bytes freed to `gc_evicted_mb`, never ran. The GC's figure is now
+the job's `GcTally`, to which each batch adds the files it removes by their
+length on disk; the cache's size before less its size after under-reported,
+because tiles written while the GC runs grow it.
+
+Two counts keep a job from completing before its work has run. A job's tasks
+waiting in the task queue count in `queued_tasks` until dispatched, the first
+task of a job and every task of a child job included: before #533 the first
+was not counted, so a job whose only task waited for a pool permit had no
+pending work and was completed, as succeeded, before the task ran. A task that
+panics is the remaining gap: its spawned future never sends its completion, so
+`tasks_in_flight` never falls and the job, and its concurrency group permit,
+are held until shutdown.
 
 ### Telemetry
 

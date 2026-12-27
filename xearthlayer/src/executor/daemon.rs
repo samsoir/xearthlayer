@@ -1064,7 +1064,7 @@ where
 mod tests {
     use super::*;
     use crate::coord::TileCoord;
-    use crate::executor::{ErrorPolicy, Job, JobId, JobResult, Priority, Task, TaskContext};
+    use crate::executor::{ErrorPolicy, Job, JobId, Priority, Task, TaskContext};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
@@ -1223,14 +1223,6 @@ mod tests {
                 tile: self.tile,
                 delay: self.delay,
             })]
-        }
-
-        fn on_complete(&self, result: &JobResult) -> JobStatus {
-            if result.failed_tasks.is_empty() {
-                JobStatus::Succeeded
-            } else {
-                JobStatus::Failed
-            }
         }
     }
 
@@ -1576,10 +1568,6 @@ mod tests {
                 disk: Arc::clone(&self.disk),
                 tile: self.tile,
             })]
-        }
-
-        fn on_complete(&self, _result: &JobResult) -> JobStatus {
-            JobStatus::Succeeded
         }
     }
 
