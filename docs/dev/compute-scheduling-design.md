@@ -506,6 +506,13 @@ encoded on the CPU; later tiles are routed among the units still healthy.
 Because routing happens before assembly, a tile routed to the CPU after a
 failure takes the chunk-row build, not a 4096 x 4096 image.
 
+A tile the GPU took and failed, whether or not the failure fails the GPU,
+has lost its canvas to the processor: its channel ends it
+`TileEnd::Rebuild`, and the encode port builds it again from the chunks it
+kept before assembling the canvas (#531), the chunk-row build's bytes. It
+is recorded `CpuFallback` against that GPU, as a tile handed back is, and
+its compress time is a sample of `C`.
+
 A planned GPU that cannot be started (its device or its worker) stops a `gpu`
 run, after the GPUs already started are stopped and their workers joined;
 under `auto` it is left out with a warning.

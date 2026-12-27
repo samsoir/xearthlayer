@@ -37,9 +37,12 @@
 //! back too ([`HangRule::waited_out`]); that is not a miss and never fails
 //! the GPU. So no demand caller waits much longer than the deadline plus one
 //! tile: the tile that was in progress when its wait passed the deadline, or
-//! its own. Prefetch callers have no deadline (see below). A tile whose
-//! processor call panicked is lost and fails; a tile begun behind the one
-//! that failed the GPU or panicked is handed back with its image (#425).
+//! its own. Prefetch callers have no deadline (see below). A tile the GPU
+//! took and failed, in time or late, a panic in its processor call
+//! included, has lost its image: it ends [`TileEnd::Rebuild`], and its
+//! caller builds it again on the CPU from the chunks it kept (#531). A tile
+//! begun behind the one that failed the GPU or panicked is handed back with
+//! its image (#425).
 //!
 //! # One operation for a tile (#475, #486)
 //!
@@ -1244,6 +1247,24 @@ mod inner {
         /// the CPU took over a tile the GPU did not take: nothing was
         /// encoded, as nothing is paid for yet.
         Cancelled,
+        /// The GPU took the tile and lost it with its image (#531), and its
+        /// job was cancelled by then: it is not built again, as a
+        /// [`Cancelled`](Self::Cancelled) tile is not encoded. Counted
+        /// `cancelled`. `why` is how the GPU lost it.
+        CancelledAfterStart { why: String },
+        /// The CPU's, with no image to encode (#531): the GPU took the tile
+        /// and failed it, in time or late (an error from its submission,
+        /// its readback or validation, or a panic in the worker), so its
+        /// image went with it. The caller builds the tile again on the CPU
+        /// from its chunks, which it kept for this
+        /// (`ChunkRowSource::keep_for_rebuild`): ISPC's bytes, as for
+        /// [`Cpu`](Self::Cpu). Never for a job already cancelled. Counted
+        /// `fallback`; the GPU's health is judged as before, the failure
+        /// being one of [`HangRule`]'s misses.
+        Rebuild {
+            /// The GPU's error.
+            why: String,
+        },
     }
 
     /// Why a tile sent to a GPU is the CPU's after all.
@@ -1272,12 +1293,13 @@ mod inner {
         /// | Encoded on the GPU | `Gpu` | a tile |
         /// | The CPU's, moved at the send | `CpuSooner` | `rerouted` |
         /// | The CPU's, handed back | `CpuFallback` | `fallback` |
+        /// | Failed on the GPU, built again from its chunks | `CpuFallback` | `fallback` |
         /// | GPU failed before the tile was assembled | `CpuFallback` | `fallback` |
         /// | Cancelled, or failed | none | `cancelled`, `failed` |
         ///
         /// A record is made once the tile is encoded, so a handed-back tile
         /// whose CPU encode fails is a `fallback` with no record. The tile
-        /// of the fourth row has no `TileEnd`: it ended in the wait for its
+        /// of the fifth row has no `TileEnd`: it ended in the wait for its
         /// turn to be assembled
         /// ([`wait_to_assemble`](GpuEncoderChannel::wait_to_assemble), a
         /// prefetch tile's, #532), which counted it, and its caller makes
@@ -1292,8 +1314,9 @@ mod inner {
                 Self::Cpu {
                     why: CpuWhy::HandedBack(_),
                     ..
-                } => Some(Outcome::CpuFallback),
-                Self::Cancelled => None,
+                }
+                | Self::Rebuild { .. } => Some(Outcome::CpuFallback),
+                Self::Cancelled | Self::CancelledAfterStart { .. } => None,
             }
         }
     }
@@ -1312,6 +1335,11 @@ mod inner {
                     .field("why", why)
                     .finish(),
                 Self::Cancelled => f.write_str("Cancelled"),
+                Self::CancelledAfterStart { why } => f
+                    .debug_struct("CancelledAfterStart")
+                    .field("why", why)
+                    .finish(),
+                Self::Rebuild { why } => f.debug_struct("Rebuild").field("why", why).finish(),
             }
         }
     }
@@ -1570,8 +1598,10 @@ mod inner {
         ///   ([`TileEnd::Cancelled`], counted `cancelled`) wherever it is:
         ///   waiting for a slot, waiting to claim again, or queued; a tile
         ///   the GPU does not take is the CPU's ([`CpuWhy::HandedBack`],
-        ///   counted `fallback`) unless its job is cancelled by then. The
-        ///   caller checks nothing more: a [`TileEnd::Cpu`] is encoded;
+        ///   counted `fallback`) unless its job is cancelled by then, and so
+        ///   is a tile the GPU took and failed ([`TileEnd::Rebuild`], #531).
+        ///   The caller checks nothing more: a [`TileEnd::Cpu`] is encoded,
+        ///   a [`TileEnd::Rebuild`] built again from its chunks;
         /// - **the counters**: a tile, `fallback`, `cancelled`, `yielded` or
         ///   `failed`, as it ends ([`moved_at_the_send`] counts the one
         ///   end that comes before it, `rerouted`).
@@ -1595,9 +1625,10 @@ mod inner {
         /// the image is lost with it; counted `failed`. The inner one is
         /// the tile's. An unsupported format is refused before any counter
         /// is touched: the tile does not enter the depth here, and a place
-        /// in it that the tile brought is given up. A worker shut down, a
-        /// reply never sent and the GPU's own failure on the tile are each
-        /// counted `failed`.
+        /// in it that the tile brought is given up. A worker shut down and a
+        /// reply never sent are each counted `failed`. The GPU's own failure
+        /// on the tile is no error: the tile is the CPU's to build again
+        /// ([`TileEnd::Rebuild`], #531), counted `fallback`.
         ///
         /// [`moved_at_the_send`]: Self::moved_at_the_send
         pub async fn send_tile<B: BlockingWork>(
@@ -1948,8 +1979,6 @@ mod inner {
             let encoded = result.is_ok();
             if encoded {
                 self.stats.record_encoded(t, total);
-            } else {
-                self.stats.record_failed();
             }
             let us = |d: Duration| d.as_micros() as u64;
             tracing::debug!(
@@ -1970,7 +1999,26 @@ mod inner {
                 total_us = us(total),
                 "GPU encode: tile stages"
             );
-            result.map(|file| TileOutcome::Answered(TileEnd::Encoded(file)))
+            match result {
+                Ok(file) => answered(TileEnd::Encoded(file)),
+                // Failed with the worker's shutdown (#464): the tile fails
+                // with it, as one waiting for a slot does.
+                Err(e) if self.is_shut_down() => {
+                    self.stats.record_failed();
+                    Err(e)
+                }
+                // The GPU failed the tile it took (#531): its image is
+                // gone, and the caller builds it again from its chunks.
+                Err(e) => {
+                    tracing::debug!(
+                        width,
+                        height,
+                        error = %e,
+                        "GPU encode: the GPU failed the tile; it is built again on the CPU"
+                    );
+                    answered(self.lost(e.to_string(), &cancel))
+                }
+            }
         }
 
         /// A tile that waited for its GPU (its turn to be assembled, or an
@@ -1994,9 +2042,10 @@ mod inner {
             TileEnd::Cancelled
         }
 
-        /// Whether a tile the GPU did not take is the CPU's, counted. The
-        /// cancel rule for such a tile, stated here and nowhere else: it is
-        /// the CPU's (`true`, a `fallback`), unless
+        /// Whether a tile the GPU did not take, or took and lost with its
+        /// image (#531), is the CPU's, counted. The cancel rule for such a
+        /// tile, stated here and nowhere else: it is the CPU's (`true`, a
+        /// `fallback`), unless
         /// its job is already cancelled, when nothing is encoded (`false`,
         /// `cancelled`), since a CPU encode is no more paid for than the
         /// GPU's was. A `true` is always followed by the tile's CPU encode:
@@ -2014,6 +2063,19 @@ mod inner {
             } else {
                 self.stats.record_fallback();
                 true
+            }
+        }
+
+        /// A tile the GPU took and lost with its image, for `reason` (#531),
+        /// ended and counted by the cancel rule
+        /// ([`is_the_cpus`](Self::is_the_cpus)): the CPU's to build again
+        /// from its chunks, a `fallback`, or, its job cancelled, not built
+        /// again ([`TileEnd::CancelledAfterStart`], `cancelled`).
+        fn lost(&self, reason: String, cancel: &CancellationToken) -> TileEnd {
+            if self.is_the_cpus(cancel) {
+                TileEnd::Rebuild { why: reason }
+            } else {
+                TileEnd::CancelledAfterStart { why: reason }
             }
         }
 
@@ -5654,8 +5716,22 @@ mod tests {
             TileEnd::Cpu { why, .. } => {
                 panic!("expected the GPU's chain, the image was handed back: {why:?}")
             }
-            TileEnd::Cancelled => panic!("expected the GPU's chain, it was cancelled"),
+            TileEnd::Cancelled | TileEnd::CancelledAfterStart { .. } => {
+                panic!("expected the GPU's chain, it was cancelled")
+            }
+            TileEnd::Rebuild { why } => {
+                panic!("expected the GPU's chain, the GPU failed the tile: {why}")
+            }
         })
+    }
+
+    /// Why the GPU failed a tile it took, which its caller builds again
+    /// from its chunks (#531); panics on any other end.
+    fn rebuilt(outcome: Result<TileEnd, DdsError>) -> String {
+        match outcome {
+            Ok(TileEnd::Rebuild { why }) => why,
+            other => panic!("expected the tile to be built again, got {other:?}"),
+        }
     }
 
     // =========================================================================
@@ -8598,8 +8674,8 @@ mod tests {
         assert!(rx.try_recv().is_err(), "no request may reach the worker");
     }
 
-    /// A panic in the worker reaches the caller as an error instead of
-    /// leaving it waiting forever.
+    /// A panic in the worker reaches the caller instead of leaving it
+    /// waiting forever: its tile is the CPU's to build again (#531).
     #[tokio::test]
     async fn test_gpu_worker_panic_does_not_hang_caller() {
         let (channel, _worker) = channel_with(FnProcessor(
@@ -8615,15 +8691,17 @@ mod tests {
         .await
         .expect("spawn_blocking should not panic");
 
-        let err = result.expect_err("should fail with worker panic error");
+        // The image went into the processor: the tile is built again from
+        // its chunks (#531).
+        let why = rebuilt(result);
         assert!(
-            err.to_string()
-                .contains("GPU worker panicked: simulated kernel panic"),
-            "error should carry the panic, got: {err}"
+            why.contains("GPU worker panicked: simulated kernel panic"),
+            "the end should carry the panic, got: {why}"
         );
     }
 
-    /// A processor's error (a buffer mapping failure, say) reaches the caller.
+    /// A processor's error (a buffer mapping failure, say) reaches the
+    /// caller, whose tile is the CPU's to build again (#531).
     #[tokio::test]
     async fn test_gpu_worker_mapping_error_propagates() {
         let (channel, _worker) =
@@ -8640,10 +8718,10 @@ mod tests {
         .await
         .expect("spawn_blocking should not panic");
 
-        let err = result.expect_err("should fail with mapping error");
+        let why = rebuilt(result);
         assert!(
-            err.to_string().contains("mapping failed"),
-            "error should mention mapping failure, got: {err}"
+            why.contains("mapping failed"),
+            "the end should mention the mapping failure, got: {why}"
         );
     }
 
@@ -8653,7 +8731,9 @@ mod tests {
 
     /// One image through `channel` with its full chain, and through ISPC
     /// when the GPU hands it back, as the encoder does with a tile its GPU
-    /// did not take: the DDS file.
+    /// did not take: the DDS file. A tile the GPU took and failed is built
+    /// again from its chunks by the encode port (#531); this helper holds
+    /// none and reports it as an error that names the rebuild.
     fn encode_through(channel: &GpuEncoderChannel, image: RgbaImage) -> Result<Vec<u8>, DdsError> {
         let (width, height) = image.dimensions();
         let levels = layout::full_chain_levels(width, height) as usize;
@@ -8661,7 +8741,12 @@ mod tests {
         match compress_chain(channel, image, DdsFormat::BC1, levels, file)? {
             TileEnd::Encoded(file) => Ok(file),
             TileEnd::Cpu { image, .. } => Ok(ispc_encode(image)),
-            TileEnd::Cancelled => panic!("nothing cancels these tiles"),
+            TileEnd::Cancelled | TileEnd::CancelledAfterStart { .. } => {
+                panic!("nothing cancels these tiles")
+            }
+            TileEnd::Rebuild { why } => Err(DdsError::CompressionFailed(format!(
+                "to be built again from its chunks: {why}"
+            ))),
         }
     }
 
@@ -8684,8 +8769,9 @@ mod tests {
         }
     }
 
-    /// A panic fails the tile in progress; the queued tiles and every later
-    /// one are encoded by the fallback, byte for byte what ISPC makes; the
+    /// A panic loses the tile in progress, which its caller builds again
+    /// from its chunks (#531); the queued tiles and every later one are
+    /// encoded by the fallback, byte for byte what ISPC makes; the
     /// health is Failed with the panic's message. (Its one WARN is counted
     /// in `tests/gpu_fallback_warning.rs`, a process of its own.)
     #[test]
@@ -8728,13 +8814,15 @@ mod tests {
         for (size, result) in results {
             match result {
                 Err(e) => {
-                    assert!(e.to_string().contains("GPU worker panicked"), "{e}");
+                    let e = e.to_string();
+                    assert!(e.contains("to be built again"), "{e}");
+                    assert!(e.contains("GPU worker panicked"), "{e}");
                     failed += 1;
                 }
                 Ok(dds) => assert!(dds == ispc_encode(varied(size, size)), "{size}: bytes"),
             }
         }
-        assert_eq!(failed, 1, "only the tile in progress fails");
+        assert_eq!(failed, 1, "only the tile in progress is lost");
 
         let later = encode_through(&channel, varied(64, 64)).unwrap();
         assert!(later == ispc_encode(varied(64, 64)), "a later tile: bytes");
@@ -8752,8 +8840,8 @@ mod tests {
         let s = channel.stats().take_sample().expect("a busy sample");
         assert_eq!(
             (s.tiles(), s.failed, s.fallback),
-            (0, 1, 3),
-            "the fallback encodes are not GPU tiles"
+            (0, 0, 4),
+            "the fallback encodes, the lost tile's among them (#531), are not GPU tiles"
         );
     }
 
@@ -8785,8 +8873,8 @@ mod tests {
     }
 
     /// Every answered tile lands in the channel's stats: an encoded one with
-    /// the processor's stages and the caller's round trip, a failed one as a
-    /// failure only.
+    /// the processor's stages and the caller's round trip, one the GPU
+    /// failed as a fallback only: its caller builds it again (#531).
     #[tokio::test]
     async fn the_channel_records_each_answered_tile_in_its_stats() {
         let clock = FakeClock::new();
@@ -8810,10 +8898,16 @@ mod tests {
         let channel = Arc::new(channel);
 
         encode_one(&channel).await.expect("first tile encodes");
-        encode_one(&channel).await.expect_err("second tile fails");
+        let ch = Arc::clone(&channel);
+        let second = tokio::task::spawn_blocking(move || {
+            compress_chain(&ch, RgbaImage::new(4, 4), DdsFormat::BC1, 1, file(4, 4, 1))
+        })
+        .await
+        .unwrap();
+        assert!(rebuilt(second).contains("simulated"));
 
         let s = channel.stats().take_sample().expect("a busy sample");
-        assert_eq!((s.tiles(), s.failed, s.fallback), (1, 1, 0));
+        assert_eq!((s.tiles(), s.failed, s.fallback), (1, 0, 1));
         let max = |s: Option<crate::metrics::LatencySummary>| s.unwrap().max_us;
         assert_eq!(max(s.gpu_mips), 1_000);
         assert_eq!(max(s.upload), 2_000);

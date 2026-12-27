@@ -348,7 +348,11 @@ freed a chunk row at a time (not measured here). Each helper adds its
 5.33 MiB and a finished row while lent.
 
 On the GPU route the canvas is still built, as the GPU's input: 64 MiB
-from its assembly until the tile ends (kept for a hand-back). At most four
+from its assembly until the tile ends (kept for a hand-back). Its chunks'
+JPEG bytes are kept with it, not freed a chunk row at a time
+(`ChunkRowSource::keep_for_rebuild`), so a tile the GPU fails is built
+again by the chunk-row build (#531): about 1.6 MiB a tile, measured on a
+real Apple Maps chunk cache. At most four
 prefetch canvases per GPU wait for the worker (see
 [Compute Scheduling](compute-scheduling-design.md#level-0-copied-by-the-caller-486)).
 

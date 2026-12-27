@@ -109,6 +109,11 @@ where
     match end {
         TileEnd::Encoded(file) => Ok(file),
         TileEnd::Cpu { image, .. } => encoder.encode(image),
-        TileEnd::Cancelled => Err(cancelled()),
+        TileEnd::Cancelled | TileEnd::CancelledAfterStart { .. } => Err(cancelled()),
+        // The encode port builds such a tile again from its chunks (#531);
+        // these suites hold no chunks, and the GPU's failure is theirs.
+        TileEnd::Rebuild { why } => Err(DdsError::CompressionFailed(format!(
+            "the GPU failed the tile: {why}"
+        ))),
     }
 }

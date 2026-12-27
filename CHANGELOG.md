@@ -51,6 +51,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **One stalled download no longer turns a tile magenta** ([#491](https://github.com/samsoir/xearthlayer/issues/491)): for the tiles X-Plane is waiting for, an image still downloading a third of the way to the tile's deadline now gets a second request, and the first answer is used. On a degraded line, retries that started after X-Plane already had the placeholder gave @mmaechtel 94 magenta tiles in an hour. The first request is never cut short, a healthy line answers before a second request goes out, and prefetch is unchanged. Thanks to @mmaechtel for the log that showed it.
 - **A tile X-Plane has given up on stops downloading at once** ([#407](https://github.com/samsoir/xearthlayer/issues/407)): its cancel waited for the executor's next event, so at a quiet moment a timed-out tile kept downloading until it finished.
 
+#### Textures
+
+- **A tile the GPU fails is encoded on the CPU, not served magenta** ([#531](https://github.com/samsoir/xearthlayer/issues/531)): with `gpu` or `auto`, a tile the GPU took and then failed (a failed submission or readback, an error from the driver) reached X-Plane as the magenta placeholder, because its image had gone to the GPU with it. XEarthLayer now keeps each GPU tile's downloaded imagery until the tile is done, about 1.6 MB a tile, and builds a failed tile again on the CPU, with the same bytes `ispc` makes. It counts as a fallback in the `GPU encode sample` line, and three failures in a row still take the GPU out of use for the session.
+
 #### Prewarm
 
 - **Prewarm covers everything X-Plane loads at startup** ([#508](https://github.com/samsoir/xearthlayer/issues/508)): `run --airport` now prepares X-Plane's scenery window centred on the airport, plus half a degree on every side, instead of a fixed 3 by 4 grid that missed a column at KSFO, where about 520 tiles were downloaded while the simulator waited. At KSFO that is 5 by 6 one-degree areas; ocean costs nothing.

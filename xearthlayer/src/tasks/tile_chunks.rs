@@ -5,12 +5,19 @@
 //! so a tile's JPEG bytes are freed a chunk row at a time. A chunk that
 //! failed to download is magenta; one that arrived but is not a usable image
 //! is magenta and listed in [`TileChunks::rejected`] (#388).
+//!
+//! A tile assembled for a GPU keeps its bodies instead
+//! ([`ChunkRowSource::keep_for_rebuild`], #531): its canvas goes to the
+//! GPU, and a tile the GPU fails is built again on the CPU from the same
+//! chunks. The bodies are then freed with the source, once the tile's build
+//! task is done with it.
 
 use super::chunk_image::{self, ChunkPixels, CHUNK_PIXEL_ROW_BYTES};
 use crate::coord::CHUNKS_PER_TILE_SIDE;
 use crate::dds::{ChunkRowSource, CHUNK_ROW_LEN, TILE_PIXELS};
 use crate::executor::ChunkResults;
 use bytes::Bytes;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use tracing::warn;
 
@@ -37,6 +44,8 @@ pub(crate) struct TileChunks {
     rows: Vec<Mutex<Option<Vec<Option<Bytes>>>>>,
     /// Each chunk row's rejected columns, in column order.
     rejected: Vec<Mutex<Vec<u8>>>,
+    /// Whether a fill keeps the row's bodies, for a second build (#531).
+    keep: AtomicBool,
 }
 
 impl TileChunks {
@@ -53,6 +62,7 @@ impl TileChunks {
         Self {
             rows: rows.into_iter().map(|row| Mutex::new(Some(row))).collect(),
             rejected: (0..SIDE).map(|_| Mutex::new(Vec::new())).collect(),
+            keep: AtomicBool::new(false),
         }
     }
 
@@ -75,11 +85,17 @@ impl ChunkRowSource for TileChunks {
     fn fill(&self, chunk_row: u32, pixels: &mut [u8]) {
         assert_eq!(pixels.len(), CHUNK_ROW_LEN, "one chunk row's pixels");
         let row = chunk_row as usize;
-        let bodies = self.rows[row]
-            .lock()
-            .expect("chunk row lock")
-            .take()
-            .expect("each chunk row is filled once");
+        let bodies = {
+            let mut bodies = self.rows[row].lock().expect("chunk row lock");
+            if self.keep.load(Ordering::Acquire) {
+                // Kept for a second build: a clone of each body is a
+                // reference count.
+                bodies.clone()
+            } else {
+                bodies.take()
+            }
+        }
+        .expect("each chunk row is filled once, unless its chunks are kept");
         let stride = TILE_PIXELS as usize * 4;
         let mut decoded = ChunkPixels::new();
         let mut rejected = Vec::new();
@@ -115,6 +131,13 @@ impl ChunkRowSource for TileChunks {
             }
         }
         *self.rejected[row].lock().expect("rejects lock") = rejected;
+    }
+
+    /// Fills keep each chunk row's bodies from here on (#531), so a tile
+    /// assembled for a GPU can be built again on the CPU; they are freed
+    /// with the source.
+    fn keep_for_rebuild(&self) {
+        self.keep.store(true, Ordering::Release);
     }
 }
 
@@ -205,6 +228,33 @@ mod tests {
             );
             assert_eq!(tile.rejected(), want_rejected, "{helpers} helpers");
         }
+    }
+
+    /// Kept for a rebuild (#531), a tile's chunks fill every chunk row a
+    /// second time with the same bytes, the reference's, and list the same
+    /// rejects once. Catches: the bodies taken by the first fill anyway (the
+    /// second would panic), rejects listed twice.
+    #[test]
+    fn kept_chunks_fill_a_second_build_with_the_same_bytes() {
+        let (want, want_rejected) = reference_canvas(&corpus_chunks());
+        let tile = TileChunks::new(corpus_chunks());
+        tile.keep_for_rebuild();
+        for build in ["first", "second"] {
+            let canvas = assemble_canvas(&tile);
+            assert!(canvas.as_raw() == want.as_raw(), "{build} build differs");
+            assert_eq!(tile.rejected(), want_rejected, "{build} build");
+        }
+    }
+
+    /// Not kept, a chunk row's bodies go with its fill: a second fill is a
+    /// broken invariant, never a silent magenta row.
+    #[test]
+    #[should_panic(expected = "each chunk row is filled once")]
+    fn chunks_not_kept_fill_each_chunk_row_once() {
+        let tile = TileChunks::new(corpus_chunks());
+        let mut pixels = vec![0; CHUNK_ROW_LEN];
+        tile.fill(0, &mut pixels);
+        tile.fill(0, &mut pixels);
     }
 
     fn assert_fills_as_the_reference_does(chunks: ChunkResults) {

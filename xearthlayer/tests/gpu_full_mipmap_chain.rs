@@ -111,7 +111,10 @@ fn gpu_bytes(end: TileEnd) -> Vec<u8> {
     match end {
         TileEnd::Encoded(mut file) => file.split_off(layout::HEADER_LEN),
         TileEnd::Cpu { why, .. } => panic!("the tile was left to the CPU: {why:?}"),
-        TileEnd::Cancelled => panic!("nothing cancels these tiles"),
+        TileEnd::Cancelled | TileEnd::CancelledAfterStart { .. } => {
+            panic!("nothing cancels these tiles")
+        }
+        TileEnd::Rebuild { why } => panic!("the GPU failed the tile: {why}"),
     }
 }
 
@@ -533,16 +536,21 @@ async fn every_tile_carries_its_kernel_time_on_a_device_with_timestamps() {
 
     // A tile of the same size that fails: its file is one block longer
     // than its chain, which the worker refuses before any GPU work. The
-    // worker drops the resources of the tile's slot after it, makes them
-    // again and publishes the slot again, and the next tile goes through.
+    // tile is the CPU's to build again from its chunks (#531), a fallback.
+    // The worker drops the resources of the tile's slot after it, makes
+    // them again and publishes the slot again, and the next tile goes
+    // through.
     let mut long = file(1024, 1024, full(1024));
     long.extend_from_slice(&[0; 8]);
     assert!(
-        encode_on(channel, 1024, full(1024), long).await.is_err(),
-        "a file longer than its chain fails the tile"
+        matches!(
+            encode_on(channel, 1024, full(1024), long).await,
+            Ok(TileEnd::Rebuild { .. })
+        ),
+        "a file longer than its chain fails the tile on the GPU"
     );
     let sample = channel.stats().take_sample().expect("the failure");
-    assert_eq!((sample.tiles(), sample.failed), (0, 1));
+    assert_eq!((sample.tiles(), sample.failed, sample.fallback), (0, 0, 1));
 
     gpu_bytes(
         encode_on(channel, 1024, full(1024), file(1024, 1024, full(1024)))

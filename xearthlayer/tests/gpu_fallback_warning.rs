@@ -156,7 +156,10 @@ async fn a_gpu_failure_logs_one_warning_however_many_tiles_fall_back() {
             .expect("a later tile is encoded on the CPU");
     }
 
-    assert_eq!(failed, 1, "only the tile in progress fails");
+    // The tile in progress went into the panicking processor: the encode
+    // port would build it again from its chunks (#531), which this suite's
+    // helper, holding none, reports as an error.
+    assert_eq!(failed, 1, "only the tile in progress is lost");
     let warnings = warnings.0.lock().unwrap().clone();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert_eq!(
@@ -166,11 +169,11 @@ async fn a_gpu_failure_logs_one_warning_however_many_tiles_fall_back() {
     assert!(warnings[0]
         .get("message")
         .is_some_and(|m| m.contains("encoding on CPU (ISPC)")));
-    // The GPU encoded nothing and lost one tile. Its channel counts as
-    // `fallback` the tiles it handed back, the burst's other five, each
-    // once; the three later tiles never reached it: once the GPU has failed
-    // the scheduler sends it no tile.
+    // The GPU encoded nothing. Its channel counts as `fallback` the tile it
+    // lost, which is built again on the CPU (#531), and the tiles it handed
+    // back, the burst's other five, each once; the three later tiles never
+    // reached it: once the GPU has failed the scheduler sends it no tile.
     let sample = channel.stats().take_sample().expect("a busy sample");
-    assert_eq!((sample.tiles(), sample.failed), (0, 1));
-    assert_eq!(sample.fallback, 5, "the five tiles behind the panic");
+    assert_eq!((sample.tiles(), sample.failed), (0, 0));
+    assert_eq!(sample.fallback, 6, "the lost tile and the five behind it");
 }

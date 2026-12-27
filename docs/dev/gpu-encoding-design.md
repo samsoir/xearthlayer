@@ -376,8 +376,9 @@ never on a slower integrated GPU.
 ### Hardening
 
 - `map_async` errors propagated via `std::sync::mpsc` (not silently ignored)
-- Worker panic recovery via `catch_unwind`: the tile in progress fails, the
-  GPU turns Failed, and every queued image is handed back (see below)
+- Worker panic recovery via `catch_unwind`: the tile in progress is lost to
+  the GPU and built again on the CPU from its chunks (#531), the GPU turns
+  Failed, and every queued image is handed back (see below)
 - `device.set_device_lost_callback()` registered for device loss. wgpu never
   reports device loss to `on_uncaptured_error` (it returns early for
   `DeviceLost`), so that handler only logs validation and out-of-memory errors
@@ -418,6 +419,42 @@ slots close), prefetch tiles waiting their turn to be assembled take the CPU
 route, and images already queued are **handed back** to their callers
 (`TileEnd::Cpu`, `CpuWhy::HandedBack`) and encoded on ISPC, not failed: a GPU
 failure costs at most the tile in progress, and tiles keep arriving.
+
+**A tile the GPU fails is built again from its chunks (#531).** A tile the
+GPU took and failed (an error from its submission, its readback or
+validation, in time or late, or a panic in the worker) has lost its image:
+the worker moved it into the processor's `finish`. Its channel ends it
+`TileEnd::Rebuild { why }`, counted `fallback` (no longer `failed`) and
+recorded `CpuFallback` against that GPU, and the encode port builds it again
+on the CPU with the chunk-row build, so the file is byte for byte ISPC's and
+X-Plane never gets the magenta placeholder for it. The GPU's health is judged
+as before: the failure is one of `HangRule`'s misses, and the third in a row
+still fails the GPU. The cancel rule is the one every tile the CPU takes over
+follows: a job already cancelled is not built again (#385). Its tile ends
+`TileEnd::CancelledAfterStart`, counted `cancelled`, and the port reports it
+as not built again because its job was cancelled after the GPU took it,
+never as skipped before it started. The executor's shutdown stops the build
+between chunk rows. Only
+a tile failed with the worker's shutdown (#464) and a reply the worker
+dropped unanswered still fail.
+
+What makes it cheap: before the canvas is assembled the encode port holds the
+tile's chunks (`TileBuild::source`). It keeps a clone of that `Arc` and asks
+the source to keep its bodies (`ChunkRowSource::keep_for_rebuild`;
+`TileChunks` otherwise frees each chunk row's JPEG bytes as the row is
+decoded), so the rebuild needs no second canvas and no download. The cost is
+memory: a GPU tile's JPEG bytes are held from its assembly to its end
+instead of being freed during the assembly. Measured on a real chunk cache
+(20,000 Apple Maps chunks, mean 6.6 KB) that is about 1.6 MiB a tile; Bing
+and GO2 chunks are of the same order. The tiles that hold them are the ones
+that also hold a 64 MiB canvas: per GPU at most `PREFETCH_ASSEMBLY_AHEAD` (4)
+prefetch tiles plus the one in flight, and the demand tiles on their way,
+each under a demand CPU permit. So the chunks add about 2.5% to what those
+tiles already hold, about 8 MiB per GPU for prefetch. A CPU tile is
+unchanged: its chunks are still freed a chunk row at a time. The rebuild has
+no helpers (the permits lent to the assembly went back once the canvas was
+made): one thread, about 140 ms for a 4096 tile in release, well within the
+FUSE timeout.
 
 **The queue-age safety valve.** A demand tile that has waited longer than
 the deadline for the GPU (from its first ask for an upload slot) is handed

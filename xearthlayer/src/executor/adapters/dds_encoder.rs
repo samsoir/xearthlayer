@@ -58,7 +58,7 @@ impl TextureEncoderAsync for DdsEncoder {
                         lane,
                         outcome,
                     };
-                    build_on_the_cpu(self, scheduler, tile, record, blocking).await
+                    build_on_the_cpu(self, scheduler, tile, Some(record), blocking).await
                 }
                 Decision::Gpu(ticket) => {
                     encode_on_its_gpu(self, units, ticket, tile, cancel, blocking).await
@@ -141,19 +141,21 @@ async fn build_by_chunk_row<X: BlockingExecutor>(
 }
 
 /// A scheduled encoder's tile built on the CPU by chunk row (#475): its
-/// compress time is a sample of `C`, and `record` is made once it is
-/// encoded.
+/// compress time is a sample of `C`, and `record`, when there is one, is
+/// made once it is encoded.
 async fn build_on_the_cpu<X: BlockingExecutor>(
     encoder: &Arc<DdsEncoder>,
     scheduler: &Scheduler,
     tile: TileBuild,
-    record: RoutingRecord,
+    record: Option<RoutingRecord>,
     blocking: &X,
 ) -> Result<Result<EncodedTile, TextureEncodeError>, ExecutorError> {
     let built = build_by_chunk_row(encoder, tile, blocking).await?;
     if let Ok(encoded) = &built {
         scheduler.record_cpu_compress(encoded.encode);
-        scheduler.record(record);
+        if let Some(record) = record {
+            scheduler.record(record);
+        }
     }
     Ok(built)
 }
@@ -167,6 +169,14 @@ fn stopped() -> TextureEncodeError {
 /// The error of an encode skipped for a job cancelled before it started.
 fn skipped() -> TextureEncodeError {
     TextureEncodeError::new("encode skipped: the job was cancelled before it started")
+}
+
+/// The error of a tile the GPU took and lost (#531) whose job was
+/// cancelled by then: it is not built again.
+fn not_rebuilt(why: &str) -> TextureEncodeError {
+    TextureEncodeError::new(format!(
+        "encode not built again: the job was cancelled after the GPU took the tile ({why})"
+    ))
 }
 
 /// A tile routed to a GPU (#475, #486).
@@ -200,8 +210,14 @@ fn skipped() -> TextureEncodeError {
 /// - encoded on the GPU: the file;
 /// - the CPU's (moved at the send, or handed back): encoded here at once,
 ///   ISPC's bytes, with nothing more to check;
+/// - failed on the GPU, its image gone with it (#531): built again on the
+///   CPU from its chunks by the chunk-row build, ISPC's bytes; the chunks
+///   were kept for this before the canvas was assembled
+///   (`ChunkRowSource::keep_for_rebuild`), so they are held until the
+///   tile ends, and the build has no helpers: their permits went back
+///   once the canvas was assembled;
 /// - cancelled before anything was paid for: an encode skipped;
-/// - failed (a GPU worker shut down, an encode error): the error.
+/// - failed (a GPU worker shut down): the error.
 ///
 /// One record per tile that is encoded, on whichever unit, its outcome
 /// that of the tile's end ([`TileEnd::outcome`]). A tile whose job is cancelled, or that
@@ -234,7 +250,7 @@ async fn encode_on_its_gpu<X: BlockingExecutor>(
                 lane,
                 outcome: Outcome::CpuFallback,
             };
-            return build_on_the_cpu(encoder, &scheduler, tile, record, blocking).await;
+            return build_on_the_cpu(encoder, &scheduler, tile, Some(record), blocking).await;
         }
         Err(e) => return Ok(Err(e.into())),
     };
@@ -243,6 +259,14 @@ async fn encode_on_its_gpu<X: BlockingExecutor>(
         helpers,
         stop,
     } = tile;
+    // The canvas goes to the GPU with the tile; the chunks stay here, so a
+    // tile the GPU fails can be built again on the CPU (#531).
+    source.keep_for_rebuild();
+    let rebuild = TileBuild {
+        source: Arc::clone(&source),
+        helpers: Vec::new(),
+        stop: stop.clone(),
+    };
     let assembly = CanvasAssembly::new(source, stop);
     let helpers = helpers
         .into_iter()
@@ -293,7 +317,22 @@ async fn encode_on_its_gpu<X: BlockingExecutor>(
         TileEnd::Cpu { image, .. } => {
             on_the_cpu_instead(encoder, &scheduler, image, record, decode, blocking).await
         }
+        TileEnd::Rebuild { why } => {
+            tracing::debug!(
+                gpu,
+                lane = lane.name(),
+                why = %why,
+                "The GPU failed a tile: it is built again on the CPU from its chunks"
+            );
+            let built = build_on_the_cpu(encoder, &scheduler, rebuild, record, blocking).await?;
+            // Both assemblies' decode time: the canvas's and the build's.
+            Ok(built.map(|tile| EncodedTile {
+                decode: decode + tile.decode,
+                ..tile
+            }))
+        }
         TileEnd::Cancelled => Ok(Err(skipped())),
+        TileEnd::CancelledAfterStart { why } => Ok(Err(not_rebuilt(&why))),
     }
 }
 
@@ -1078,6 +1117,152 @@ mod tests {
             units.gpus()[0].load.waiting(GpuLane::Demand),
             0,
             "its own place went back"
+        );
+        drop(units);
+        let _ = worker.stop(Duration::from_secs(5)).await;
+    }
+
+    /// A tile the GPU takes and fails in time (#531) is built again on the
+    /// CPU from its chunks: ISPC's bytes, the chunks filled once for the
+    /// canvas and once for the build (a source that fills each row once
+    /// would panic had the port not kept them), recorded and counted as a
+    /// fallback of that GPU, never as a failure. Each failure is still a
+    /// miss of #420's rule: the third in a row fails the GPU. Catches: the
+    /// error passed on (X-Plane's magenta), the chunks not kept, a lost or
+    /// doubled record, the miss no longer counted.
+    #[tokio::test]
+    async fn a_tile_the_gpu_fails_in_time_is_built_again_from_its_chunks() {
+        use crate::dds::chunk_row::test_sources::FillOnce;
+        let (units, mut worker, seen) = scheduled_with(
+            SlottedProcessor::new().failing_finishes(),
+            RouteMode::Auto,
+            FAST,
+            SLOW,
+        )
+        .await;
+        let reference = DdsEncoder::new(DdsFormat::BC1);
+        for (tile_number, seed) in [480, 481, 482].into_iter().enumerate() {
+            let source = Arc::new(FillOnce::new(seed));
+            let tile = TileBuild {
+                source: source.clone(),
+                helpers: Vec::new(),
+                stop: CancellationToken::new(),
+            };
+            let tile = encode_tile_of(&on(&units, GpuLane::Demand), tile).await;
+            assert_same_bytes(&tile.dds, &whole_image(&reference, seed));
+            assert_eq!(
+                source.inner.fill_counts(),
+                vec![2; 16],
+                "tile {tile_number}: assembled for the GPU, then built again"
+            );
+            let failed = units.gpus()[0].health().is_failed();
+            assert_eq!(failed, tile_number == 2, "tile {tile_number}: a miss");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 3, "the GPU took every tile");
+        let records = |outcome| {
+            units
+                .scheduler()
+                .records(Unit::Gpu(0), GpuLane::Demand, outcome)
+        };
+        assert_eq!(
+            (records(Outcome::CpuFallback), records(Outcome::Gpu)),
+            (3, 0)
+        );
+        let sample = units.gpus()[0]
+            .channel(GpuLane::Demand)
+            .stats()
+            .take_sample()
+            .expect("three tiles");
+        assert_eq!((sample.fallback, sample.failed, sample.tiles()), (3, 0, 0));
+        let reason = units.gpus()[0].health().failure().map(str::to_string);
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|r| r.contains("3 tiles in a row failed")),
+            "{reason:?}"
+        );
+        assert_eq!(units.gpus()[0].load.waiting(GpuLane::Demand), 0);
+        drop(units);
+        let _ = worker.stop(Duration::from_secs(5)).await;
+    }
+
+    /// A tile the GPU fails after its job was cancelled is not built again
+    /// (#385: nothing is paid for), and the executor's shutdown stops the
+    /// build of one that is: an encode error either way, no record.
+    #[tokio::test]
+    async fn a_failed_gpu_tile_is_not_built_again_when_cancelled_or_shut_down() {
+        use crate::dds::chunk_row::test_sources::FillOnce;
+        let cancel = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let on_finish = {
+            let (cancel, stop) = (cancel.clone(), stop.clone());
+            let calls = AtomicUsize::new(0);
+            move || match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => cancel.cancel(),
+                _ => stop.cancel(),
+            }
+        };
+        let (units, mut worker, _) = scheduled_with(
+            SlottedProcessor::new()
+                .failing_finishes()
+                .on_finish(on_finish),
+            RouteMode::Auto,
+            FAST,
+            SLOW,
+        )
+        .await;
+        let encoder = on(&units, GpuLane::Demand);
+        let cancelled_source = Arc::new(FillOnce::new(483));
+        let err = encoder
+            .encode_tile(
+                TileBuild {
+                    source: cancelled_source.clone(),
+                    helpers: Vec::new(),
+                    stop: CancellationToken::new(),
+                },
+                &cancel,
+                &TokioExecutor::new(),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+        // The tile was started: not "skipped before it started" (#531).
+        assert!(
+            err.message.contains("not built again")
+                && err
+                    .message
+                    .contains("cancelled after the GPU took the tile")
+                && err.message.contains("readback failed"),
+            "{}",
+            err.message
+        );
+        assert_eq!(cancelled_source.inner.fill_counts(), vec![1; 16]);
+
+        let stopped_source = Arc::new(FillOnce::new(484));
+        let err = encoder
+            .encode_tile(
+                TileBuild {
+                    source: stopped_source.clone(),
+                    helpers: Vec::new(),
+                    stop: stop.clone(),
+                },
+                &CancellationToken::new(),
+                &TokioExecutor::new(),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(err.message.contains("shutting down"), "{}", err.message);
+        assert_eq!(
+            stopped_source.inner.fill_counts(),
+            vec![1; 16],
+            "the build stopped before its first chunk row"
+        );
+        assert_eq!(
+            units
+                .scheduler()
+                .records(Unit::Gpu(0), GpuLane::Demand, Outcome::CpuFallback),
+            0
         );
         drop(units);
         let _ = worker.stop(Duration::from_secs(5)).await;
