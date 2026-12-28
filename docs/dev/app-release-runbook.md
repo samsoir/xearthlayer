@@ -185,6 +185,25 @@ git push -u origin release/X.Y.Z
 gh pr create --base main --title "Release vX.Y.Z" --body "Release vX.Y.Z"
 ```
 
+### Rehearse the Release
+
+Before tagging (Step 4), rehearse the pipeline from the release branch, against an existing stable tag (e.g. v0.5.1; with a pre-release tag the stable-only jobs are skipped, so the rehearsal is partial):
+
+```bash
+gh workflow run release.yml --ref <branch> -f tag=v0.5.1 -f dry_run=true
+```
+
+Every job runs except Publish Release. The jobs check out the dispatched ref, so a
+rehearsal builds that ref's code under the named tag's label: it rehearses the
+pipeline, not the tag's code: the deb and the other artifacts carry the dispatched branch's Cargo version, not the tag's. Check:
+
+- every job but Publish Release is green;
+- the runner names in the logs are the house runners (or GitHub's, if
+  `HOMELAB_RUNNERS` is off);
+- on the macOS artifacts, `codesign -dv` shows the Developer ID identity;
+- on the `.pkg`, `spctl -a -t install` accepts it and `xcrun stapler validate`
+  passes.
+
 ### Step 4: Wait for CI, Then Create Tag
 
 **IMPORTANT**: Create the tag BEFORE merging the PR to avoid version.json push conflicts.
@@ -195,29 +214,13 @@ git tag vX.Y.Z
 git push origin vX.Y.Z
 ```
 
-### Rehearse the Release
-
-Before tagging, rehearse the pipeline from the release branch:
-
-```bash
-gh workflow run release.yml --ref <branch> -f tag=v0.5.1 -f dry_run=true
-```
-
-Every job runs except Publish Release. The jobs check out the dispatched ref, so a
-rehearsal builds that ref's code under the named tag's label: it rehearses the
-pipeline, not the tag's code. Check:
-
-- every job but Publish Release is green;
-- the runner names in the logs are the house runners (or GitHub's, if
-  `HOMELAB_RUNNERS` is off);
-- on the macOS artifacts, `codesign -dv` shows the Developer ID identity;
-- on the `.pkg`, `spctl -a -t install` accepts it and `xcrun stapler validate`
-  passes.
-
 ### If the Homelab Is Down
 
-Turn the repository variable `HOMELAB_RUNNERS` off, then start a fresh run on
-GitHub's runners: `gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z`. Do not
+Cancel the stuck run first (`gh run cancel <run-id>`, then `gh run view <run-id>`
+shows it cancelled): its jobs stay queued for the house labels and would run
+`publish` when the homelab returns. Then turn the variable off
+(`gh variable set HOMELAB_RUNNERS --body off`; `--body on` to return) and start a
+fresh run on GitHub's runners: `gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z`. Do not
 rely on rerunning a run that was queued for the house runners: `runs-on` is
 evaluated when a run starts, so only a new run picks the hosted runners.
 

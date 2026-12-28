@@ -112,8 +112,8 @@ met.
 
 ## Where Jobs Run
 
-Every workflow runs on the house runners while the repository variable
-`HOMELAB_RUNNERS` is `on`, and on GitHub's hosted runners otherwise. The house
+Every workflow but the probe runs on the house runners while the repository
+variable `HOMELAB_RUNNERS` is `on` (a pull request from a fork never does), and on GitHub's hosted runners otherwise. The house
 runners carry the labels `self-hosted`, `homelab` and `linux` with `x64`, or
 `macos` with `arm64`:
 
@@ -133,11 +133,15 @@ runs-on: ${{ vars.HOMELAB_RUNNERS == 'on' && fromJSON('["self-hosted","homelab",
 |----------|------------|
 | `release.yml` | The shape above, on every job. No fork clause: only a tag push or a manual dispatch starts it |
 | `close-issues-on-develop-merge.yml`, `website-sync.yml` | The shape above |
+| `homelab-probe.yml` | Always the house runners, dispatch only: the switch does not apply |
 | `ci.yml`, `release-test.yml` | The same, with a fork clause: the house runners only for pushes and for pull requests from this repository (`github.event_name == 'push' \|\| github.event.pull_request.head.repo.full_name == github.repository`). A pull request from a fork always runs on GitHub's runners |
 
 The variable is evaluated when a run starts, so turning it off does not move a
-run already queued or running. **If the house runners are down, turn
-`HOMELAB_RUNNERS` off, then start a fresh run**: for a release,
+run already queued or running. **If the house runners are down, cancel the stuck
+run** (`gh run cancel <run-id>`, then `gh run view <run-id>` shows it cancelled:
+its jobs stay queued for the house labels and would run `publish` when the
+homelab returns), **turn the variable off** (`gh variable set HOMELAB_RUNNERS
+--body off`; `--body on` to return), **then start a fresh run**: for a release,
 `gh workflow run release.yml --ref <tag> -f tag=<tag>`. Do not rely on a rerun
 of the stuck run.
 
