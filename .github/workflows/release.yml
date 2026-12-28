@@ -345,7 +345,17 @@ jobs:
 
       - name: Remove signing keychain
         if: always() && env.SIGNING_KEYCHAIN != ''
-        run: security delete-keychain "$SIGNING_KEYCHAIN" || true
+        run: |
+          # The keychain step put it on the user search list. delete-keychain
+          # edits the list this process uses, which on a house Mac is the
+          # system domain's, so the job takes it off the user list itself.
+          kept=()
+          while IFS= read -r k; do
+            k=$(printf '%s' "$k" | sed -e 's/^[[:space:]]*"//' -e 's/"$//')
+            [ "$k" = "$SIGNING_KEYCHAIN" ] || kept+=("$k")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s ${kept[@]+"${kept[@]}"} || true
+          security delete-keychain "$SIGNING_KEYCHAIN" || true
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
