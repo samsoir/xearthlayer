@@ -11,6 +11,10 @@
 //! GPU, and a tile the GPU fails is built again on the CPU from the same
 //! chunks. The bodies are then freed with the source, once the tile's build
 //! task is done with it.
+//!
+//! [`TileChunks::is_whole`] is the one statement of a whole tile: what the
+//! memory and DDS disk tiers keep and what X-Plane is told is whole (#180,
+//! #388, #523, #541).
 
 use super::chunk_image::{self, ChunkPixels, CHUNK_PIXEL_ROW_BYTES};
 use crate::coord::CHUNKS_PER_TILE_SIDE;
@@ -42,14 +46,20 @@ pub(crate) struct TileChunks {
     /// Each chunk row's bodies by column, taken by the fill that decodes
     /// them.
     rows: Vec<Mutex<Option<Vec<Option<Bytes>>>>>,
-    /// Each chunk row's rejected columns, in column order.
-    rejected: Vec<Mutex<Vec<u8>>>,
+    /// Each chunk row's rejected columns, in column order, recorded when
+    /// the row's fill ends: `None` until then. Each fill replaces its row's,
+    /// so a second build from kept chunks (#531) lists them once.
+    rejected: Vec<Mutex<Option<Vec<u8>>>>,
+    /// Every chunk the provider has imagery for was downloaded
+    /// ([`ChunkResults::has_all_available_imagery`], #523).
+    all_available_imagery: bool,
     /// Whether a fill keeps the row's bodies, for a second build (#531).
     keep: AtomicBool,
 }
 
 impl TileChunks {
     pub(crate) fn new(chunks: ChunkResults) -> Self {
+        let all_available_imagery = chunks.has_all_available_imagery();
         let mut rows = vec![vec![None; SIDE]; SIDE];
         for success in chunks.successes {
             let (row, col) = (success.row as usize, success.col as usize);
@@ -61,9 +71,30 @@ impl TileChunks {
         }
         Self {
             rows: rows.into_iter().map(|row| Mutex::new(Some(row))).collect(),
-            rejected: (0..SIDE).map(|_| Mutex::new(Vec::new())).collect(),
+            rejected: (0..SIDE).map(|_| Mutex::new(None)).collect(),
+            all_available_imagery,
             keep: AtomicBool::new(false),
         }
+    }
+
+    /// Whether the built tile is whole: every chunk the provider has
+    /// imagery for was downloaded (a chunk it answered 404 for, #301, can
+    /// never be, and counts as there, #523) and decoded to a 256x256 image
+    /// (no reject, #388), every chunk row filled. Where the provider has no
+    /// imagery the tile is magenta, as it will always be.
+    ///
+    /// The one statement of which built tiles the memory and DDS disk
+    /// tiers keep (#180, #541) and which X-Plane is told are whole (#523).
+    /// A tile not fully built is not known to be whole: a row not filled
+    /// lists no reject yet.
+    pub(crate) fn is_whole(&self) -> bool {
+        self.all_available_imagery
+            && self.rejected.iter().all(|cols| {
+                cols.lock()
+                    .expect("rejects lock")
+                    .as_ref()
+                    .is_some_and(Vec::is_empty)
+            })
     }
 
     /// Chunks `(row, col)` that arrived but are not usable images, row-major:
@@ -74,7 +105,11 @@ impl TileChunks {
             .iter()
             .enumerate()
             .flat_map(|(row, cols)| {
-                let cols = cols.lock().expect("rejects lock").clone();
+                let cols = cols
+                    .lock()
+                    .expect("rejects lock")
+                    .clone()
+                    .unwrap_or_default();
                 cols.into_iter().map(move |col| (row as u8, col))
             })
             .collect()
@@ -130,7 +165,7 @@ impl ChunkRowSource for TileChunks {
                 }
             }
         }
-        *self.rejected[row].lock().expect("rejects lock") = rejected;
+        *self.rejected[row].lock().expect("rejects lock") = Some(rejected);
     }
 
     /// Fills keep each chunk row's bodies from here on (#531), so a tile
@@ -319,6 +354,87 @@ mod tests {
         for (row, slot) in tile.rows.iter().enumerate() {
             assert_eq!(slot.lock().unwrap().is_none(), row == 3, "chunk row {row}");
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Whole tiles: what the caches keep and X-Plane is told (#523, #541)
+    // ------------------------------------------------------------------
+
+    /// 256 chunks: usable JPEGs except those given, which failed with no
+    /// imagery (`Some(true)`, HTTP 404), for a reason that may clear
+    /// (`Some(false)`), or arrived as an error page (`None`).
+    fn tile_of<const N: usize>(odd: [((u8, u8), Option<bool>); N]) -> TileChunks {
+        let mut chunks = ChunkResults::new();
+        for row in 0..16u8 {
+            for col in 0..16u8 {
+                match odd.iter().find(|(at, _)| *at == (row, col)) {
+                    Some((_, Some(true))) => chunks.add_no_imagery(row, col, 1, "HTTP 404".into()),
+                    Some((_, Some(false))) => chunks.add_failure(row, col, 3, "timeout".into()),
+                    Some((_, None)) => chunks.add_success(row, col, error_page()),
+                    None => chunks.add_success(row, col, jpeg()),
+                }
+            }
+        }
+        TileChunks::new(chunks)
+    }
+
+    /// Whether `tile` is whole once every chunk row is filled.
+    fn whole_once_built(tile: TileChunks) -> bool {
+        assemble_canvas(&tile);
+        tile.is_whole()
+    }
+
+    #[test]
+    fn a_complete_tile_is_whole() {
+        assert!(whole_once_built(tile_of([])));
+    }
+
+    /// A 404 is a chunk the provider has no imagery for (#301): the tile
+    /// has all the imagery there is (#523), so it is whole (#541).
+    #[test]
+    fn a_tile_missing_only_no_imagery_chunks_is_whole() {
+        assert!(whole_once_built(tile_of([
+            ((0, 0), Some(true)),
+            ((15, 15), Some(true)),
+        ])));
+    }
+
+    #[test]
+    fn a_chunk_that_may_clear_leaves_the_tile_not_whole() {
+        assert!(!whole_once_built(tile_of([
+            ((0, 0), Some(true)),
+            ((7, 3), Some(false)),
+        ])));
+    }
+
+    /// A rejected chunk is known only once its row is filled (#388).
+    #[test]
+    fn a_rejected_chunk_leaves_the_tile_not_whole() {
+        assert!(!whole_once_built(tile_of([
+            ((0, 0), Some(true)),
+            ((4, 11), None),
+        ])));
+    }
+
+    /// Before its last chunk row is filled, a tile is not known to be
+    /// whole: a row not filled lists no reject yet.
+    #[test]
+    fn a_tile_not_fully_built_is_not_whole() {
+        let tile = tile_of([((4, 11), None)]);
+        assert!(!tile.is_whole(), "nothing filled");
+        let mut pixels = vec![0; CHUNK_ROW_LEN];
+        for chunk_row in 0..15 {
+            tile.fill(chunk_row, &mut pixels);
+        }
+        assert!(!tile.is_whole(), "one row left");
+
+        let tile = tile_of([]);
+        for chunk_row in 0..15 {
+            tile.fill(chunk_row, &mut pixels);
+        }
+        assert!(!tile.is_whole(), "one row left of a complete tile");
+        tile.fill(15, &mut pixels);
+        assert!(tile.is_whole());
     }
 
     /// Two bodies for one position: the first is used, as

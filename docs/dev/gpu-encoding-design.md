@@ -202,7 +202,7 @@ one). Each request carries its
 job's cancellation token. Worker and caller race for a request through a claim
 (`RequestClaim`, decided by `admit`): a tile not yet started when its job is
 cancelled is skipped by the worker and its caller returns `Cancelled` at once;
-a started tile is finished and cached, as #385 keeps complete tiles (never under
+a started tile is finished and cached, as #385 keeps whole tiles (never under
 executor shutdown). An image handed back to the CPU is encoded with ISPC as
 blocking work under the task's CPU permit; one handed back to a cancelled job is
 not encoded and counts as cancelled. A caller that leaves a queued prefetch

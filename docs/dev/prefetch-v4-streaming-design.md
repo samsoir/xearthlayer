@@ -170,8 +170,8 @@ V4's rules:
   and its tiles are tried again when it next ranks.
 - **A tile incomplete only through 404s is dropped for the session.** Asking again
   gets the same answer. It doesn't count against its area, which can be done
-  without it. Whether such a tile should be cached, with its missing chunks
-  filled, is a question for the cache rules (#180, #388), not for V4.
+  without it. Since #541 the cache rules keep such a tile (magenta where the
+  provider has no imagery), so its next ask is a cache hit.
 - **The line's health sets the depth.** The signal is the slow tail of chunk
   latency (a high percentile over a recent window) against chunks downloaded per
   second, from the download orchestrator. It is not a failure rate:
