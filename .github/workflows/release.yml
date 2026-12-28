@@ -269,6 +269,10 @@ jobs:
           # Recorded before the keychain exists, so the cleanup step runs even
           # if creating it or an import fails.
           echo "SIGNING_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+          # The signing scripts name this keychain (MACOS_KEYCHAIN): the house
+          # Macs' job processes run in the system security session, which
+          # ignores the user search list set below.
+          echo "MACOS_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
           KEYCHAIN_PASSWORD="$(openssl rand -hex 32)"
           echo "::add-mask::$KEYCHAIN_PASSWORD"
           printf '%s' "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/developer_id.p12"
@@ -286,7 +290,8 @@ jobs:
           fi
           # Let codesign and productbuild use the keys without a UI prompt (there is no UI).
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
-          # Prepend to the search list so find-identity and codesign see it.
+          # Prepend to the search list: hosted runners build the certificate
+          # chain through it (harmless on the house Macs, which ignore it).
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
           security find-identity -v -p codesigning "$KEYCHAIN"
           security find-identity -v -p basic "$KEYCHAIN"

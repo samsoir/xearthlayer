@@ -257,7 +257,9 @@ release does, drop the pin.
 
 **macOS binaries are signed and notarized** on every channel. `package-macos` imports
 the Developer ID identity into a per-job keychain, runs
-`scripts/macos/sign-and-notarize.sh` on both binaries, and deletes the keychain, all
+`scripts/macos/sign-and-notarize.sh` on both binaries, and deletes the keychain (the
+scripts name that keychain through `MACOS_KEYCHAIN`, because the house Macs' job
+processes ignore the user keychain search list), all
 gated on the signing secrets being present so a fork still gets an unsigned tarball.
 With the Developer ID Installer identity also present it then runs
 `scripts/macos/build-pkg.sh` once per product to build, sign, notarize and staple an

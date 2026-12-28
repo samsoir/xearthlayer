@@ -331,8 +331,11 @@ not readable from a step's `if:`, so the job computes the flags once):
 
 1. **Import Developer ID certificate**: decodes the `.p12` into a keychain
    created for the job under `$RUNNER_TEMP`, grants `codesign` access to the key
-   without a UI prompt (`set-key-partition-list`), and prepends the keychain to
-   the search list. When the Installer secret is set it imports a second
+   without a UI prompt (`set-key-partition-list`), prepends the keychain to
+   the search list and records it as `MACOS_KEYCHAIN`, which both scripts name
+   to `find-identity`, `codesign` and `productbuild`: a house Mac's job
+   processes run in the system security session, which ignores the user search
+   list. When the Installer secret is set it imports a second
    identity, the Developer ID Installer `.p12`, into the same keychain, open to
    `productbuild` and `productsign`. The runner's login keychain is never touched.
 2. **Sign and notarize**: writes the `.p8` to a temporary file and runs the
@@ -366,11 +369,17 @@ MACOS_NOTARY_PROFILE=xearthlayer make pkg-macos
 
 `make pkg-macos` packages the binaries `make sign-macos` just signed, so run it
 second. It finds the single valid Developer ID Installer identity in the
-keychain; set `MACOS_INSTALLER_IDENTITY` to a name when there is more than one.
+keychain search list, or in the keychain `MACOS_KEYCHAIN` names; set `MACOS_INSTALLER_IDENTITY` to a name when there is more than one.
 `MACOS_SKIP_NOTARIZE=1` signs the packages without submitting them.
 
+`MACOS_KEYCHAIN` (optional, both scripts) is the path of the keychain that holds
+the identity. Set, it is passed to `security find-identity` and as `--keychain`
+to `codesign` and `productbuild`; unset, the search list is used, which is what
+a login keychain on a developer's Mac needs. A path that is not a file stops the
+script before anything is built.
+
 The script finds the single valid Developer ID Application identity in the
-keychain; set `MACOS_SIGN_IDENTITY` to a name or SHA-1 hash when there is more
+keychain search list (or in `MACOS_KEYCHAIN`); set `MACOS_SIGN_IDENTITY` to a name or SHA-1 hash when there is more
 than one. `MACOS_SKIP_NOTARIZE=1` signs without submitting, for a quick check
 that the identity works.
 

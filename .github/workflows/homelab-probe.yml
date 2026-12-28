@@ -211,38 +211,20 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
           # shellcheck disable=SC2046  # the listed paths are split on purpose
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
-          # The release scripts find identities through this search list.
+          # Hosted runners build the certificate chain through this list; the house
+          # Macs ignore it, so the steps below name the keychain, as the release does.
           LISTED=$(security list-keychains -d user)
           if ! printf '%s\n' "$LISTED" | grep -qF "$KEYCHAIN"; then
             echo "::error::$KEYCHAIN is not in the user search list after list-keychains -s; the list is:"
             printf '%s\n' "$LISTED"
             exit 1
           fi
-      # Diagnostics for the house Macs' job accounts (temporary, removed with
-      # the fix): what a new process sees of the search list and identities.
-      - name: What a new process sees of the keychain search list
-        run: |
-          set +e
-          echo "== launchd manager: $(launchctl managername)"
-          echo "== cfprefsd for this account:"; pgrep -lfu "$(id -u)" cfprefsd
-          echo "== user search list (1):"; security list-keychains -d user
-          sleep 2
-          echo "== user search list (2, 2 s later):"; security list-keychains -d user
-          echo "== search list, no domain:"; security list-keychains
-          echo "== system search list:"; security list-keychains -d system
-          echo "== preferences file:"; ls -l "$HOME"/Library/Preferences/com.apple.security* 2>&1
-          plutil -p "$HOME/Library/Preferences/com.apple.security.plist" 2>&1 | head -20
-          echo "== find-identity -p codesigning (search list):"; security find-identity -p codesigning
-          echo "== find-identity -p codesigning on the keychain:"; security find-identity -p codesigning "$KEYCHAIN"
-          echo "== find-identity -v -p basic (search list):"; security find-identity -v -p basic
-          echo "== keychain info:"; security show-keychain-info "$KEYCHAIN"
-          exit 0
       - name: Sign and verify a binary with the code signing identity
         run: |
-          HASH=$(security find-identity -p codesigning | awk '/XEL Probe Code Signing/ {print $2; exit}')
+          HASH=$(security find-identity -p codesigning "$KEYCHAIN" | awk '/XEL Probe Code Signing/ {print $2; exit}')
           test -n "$HASH"
           cp /usr/bin/true "$PROBE_DIR/probe-bin"
-          codesign --force --options runtime --timestamp=none -s "$HASH" "$PROBE_DIR/probe-bin"
+          codesign --force --options runtime --timestamp=none --keychain "$KEYCHAIN" -s "$HASH" "$PROBE_DIR/probe-bin"
           codesign -dv "$PROBE_DIR/probe-bin" 2>&1 | grep 'Authority=XEL Probe Code Signing'
       # Spec F11. A self-signed installer identity may be refused by
       # productbuild at run time; this step is the proof, the R4 run decides.
@@ -251,10 +233,10 @@ jobs:
           mkdir -p "$PROBE_DIR/root/usr/local/bin"
           cp "$PROBE_DIR/probe-bin" "$PROBE_DIR/root/usr/local/bin/"
           pkgbuild --root "$PROBE_DIR/root" --identifier net.defreyssi.xel.probe --version 0 "$PROBE_DIR/probe.pkg"
-          # Found through the search list, as build-pkg.sh does; productbuild
-          # takes the identity's name, not a SHA-1.
-          security find-identity -p basic | grep -q 'XEL Probe Installer'
-          productbuild --sign "XEL Probe Installer" --package "$PROBE_DIR/probe.pkg" "$PROBE_DIR/probe-signed.pkg"
+          # Found in the named keychain, as release.yml and build-pkg.sh do;
+          # productbuild takes the identity's name, not a SHA-1.
+          security find-identity -p basic "$KEYCHAIN" | grep -q 'XEL Probe Installer'
+          productbuild --keychain "$KEYCHAIN" --sign "XEL Probe Installer" --package "$PROBE_DIR/probe.pkg" "$PROBE_DIR/probe-signed.pkg"
           pkgutil --check-signature "$PROBE_DIR/probe-signed.pkg" | grep 'XEL Probe Installer'
       - name: Remove the keychain and every throwaway file
         if: always()
