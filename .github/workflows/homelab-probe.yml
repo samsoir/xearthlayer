@@ -205,12 +205,14 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
           # shellcheck disable=SC2046  # the listed paths are split on purpose
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          # The release scripts find identities through this search list.
+          security list-keychains -d user | grep -q "$KEYCHAIN"
       - name: Sign and verify a binary with the code signing identity
         run: |
-          HASH=$(security find-identity -p codesigning "$KEYCHAIN" | awk '/XEL Probe Code Signing/ {print $2; exit}')
+          HASH=$(security find-identity -p codesigning | awk '/XEL Probe Code Signing/ {print $2; exit}')
           test -n "$HASH"
           cp /usr/bin/true "$PROBE_DIR/probe-bin"
-          codesign --force --options runtime --timestamp=none --keychain "$KEYCHAIN" -s "$HASH" "$PROBE_DIR/probe-bin"
+          codesign --force --options runtime --timestamp=none -s "$HASH" "$PROBE_DIR/probe-bin"
           codesign -dv "$PROBE_DIR/probe-bin" 2>&1 | grep 'Authority=XEL Probe Code Signing'
       # Spec F11. A self-signed installer identity may be refused by
       # productbuild at run time; this step is the proof, the R4 run decides.
@@ -219,9 +221,10 @@ jobs:
           mkdir -p "$PROBE_DIR/root/usr/local/bin"
           cp "$PROBE_DIR/probe-bin" "$PROBE_DIR/root/usr/local/bin/"
           pkgbuild --root "$PROBE_DIR/root" --identifier net.defreyssi.xel.probe --version 0 "$PROBE_DIR/probe.pkg"
-          IHASH=$(security find-identity -p basic "$KEYCHAIN" | awk '/XEL Probe Installer/ {print $2; exit}')
-          test -n "$IHASH"
-          productbuild --sign "$IHASH" --keychain "$KEYCHAIN" --package "$PROBE_DIR/probe.pkg" "$PROBE_DIR/probe-signed.pkg"
+          # Found through the search list, as build-pkg.sh does; productbuild
+          # takes the identity's name, not a SHA-1.
+          security find-identity -p basic | grep -q 'XEL Probe Installer'
+          productbuild --sign "XEL Probe Installer" --package "$PROBE_DIR/probe.pkg" "$PROBE_DIR/probe-signed.pkg"
           pkgutil --check-signature "$PROBE_DIR/probe-signed.pkg" | grep 'XEL Probe Installer'
       - name: Remove the keychain and every throwaway file
         if: always()
