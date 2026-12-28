@@ -7,7 +7,7 @@ use bytes::Bytes;
 
 use super::context::{SharedTaskOutputs, SpawnedChildJob};
 use super::handle::{JobStatus, Signal};
-use super::job::{Job, JobId, JobResult};
+use super::job::{Job, JobId, JobResult, OUTPUT_KEY_MISSING_IMAGERY};
 use super::policy::{ErrorPolicy, Priority};
 use super::submitter::SubmittedJob;
 use super::task::{Task, TaskResult};
@@ -167,14 +167,20 @@ impl ActiveJob {
     pub fn build_result(&self) -> JobResult {
         // Extract DDS data from task outputs if available
         // This is used by BuildAndCacheDdsTask to return data directly
-        let output_data = {
+        let (output_data, output_missing_imagery) = {
             let outputs = self.task_outputs.read().unwrap();
-            outputs
-                .get("BuildAndCacheDds")
+            let build = outputs.get("BuildAndCacheDds");
+            (
                 // `.cloned()` on a Bytes is a refcount bump; on the Vec
                 // this used to be it copied the whole 10.66 MiB tile (#237).
-                .and_then(|output| output.get::<Bytes>("dds_data"))
-                .cloned()
+                build
+                    .and_then(|output| output.get::<Bytes>("dds_data"))
+                    .cloned(),
+                build
+                    .and_then(|output| output.get::<bool>(OUTPUT_KEY_MISSING_IMAGERY))
+                    .copied()
+                    .unwrap_or(false),
+            )
         };
 
         JobResult {
@@ -186,6 +192,7 @@ impl ActiveJob {
             cancelled_children: Vec::new(), // Not tracked separately
             duration: self.started_at.elapsed(),
             output_data,
+            output_missing_imagery,
         }
     }
 
@@ -408,5 +415,34 @@ mod tests {
         let result = active.build_result();
         assert_eq!(result.succeeded_tasks, vec!["task1"]);
         assert_eq!(result.failed_tasks, vec!["task2"]);
+    }
+
+    /// The tile build's output says whether its tile lacks imagery the
+    /// provider has (#523); the result carries it beside the tile.
+    #[test]
+    fn the_result_says_whether_the_tile_lacks_imagery() {
+        for missing in [false, true] {
+            let active = ActiveJob::new(create_test_submitted_job());
+            let mut output = super::super::task::TaskOutput::new();
+            output.set("dds_data", Bytes::from_static(b"DDS "));
+            output.set(OUTPUT_KEY_MISSING_IMAGERY, missing);
+            active
+                .task_outputs
+                .write()
+                .unwrap()
+                .insert("BuildAndCacheDds".to_string(), output);
+
+            let result = active.build_result();
+
+            assert!(result.output_data.is_some());
+            assert_eq!(result.output_missing_imagery, missing);
+        }
+    }
+
+    #[test]
+    fn a_result_without_a_tile_lacks_no_imagery() {
+        let active = ActiveJob::new(create_test_submitted_job());
+
+        assert!(!active.build_result().output_missing_imagery);
     }
 }

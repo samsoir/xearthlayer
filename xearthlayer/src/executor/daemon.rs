@@ -61,8 +61,8 @@ use crate::executor::{
     JobSubmitter as ExecutorSubmitter, SubmitError, TelemetrySink, TracingTelemetrySink,
 };
 use crate::jobs::DdsJobFactory;
-use crate::metrics::MetricsClient;
-use crate::runtime::{DdsResponse, JobRequest};
+use crate::metrics::{FuseTileAnswer, MetricsClient};
+use crate::runtime::{DdsResponse, JobRequest, RequestOrigin};
 use bytes::Bytes;
 use dashmap::DashMap;
 use std::sync::Arc;
@@ -314,6 +314,33 @@ impl DaemonCoalescer {
     fn cancel(&self, tile: TileCoord) {
         if let Some((_, _tx)) = self.in_flight.remove(&tile) {
             debug!(tile = ?tile, "Cancelled in-flight job");
+        }
+    }
+}
+
+// =============================================================================
+// What X-Plane gets (#523)
+// =============================================================================
+
+/// What X-Plane gets for a request a job answered: no data is the
+/// placeholder, which FUSE serves in its place; a tile lacking imagery the
+/// provider has is incomplete; any other tile is whole.
+fn job_answer(data: &Bytes, missing_imagery: bool) -> FuseTileAnswer {
+    if data.is_empty() {
+        FuseTileAnswer::Placeholder
+    } else if missing_imagery {
+        FuseTileAnswer::Incomplete
+    } else {
+        FuseTileAnswer::Whole
+    }
+}
+
+/// Reports an X-Plane request answered with nothing before any job ran
+/// (shed or refused at submission): FUSE serves the placeholder.
+fn report_placeholder(metrics: &Option<MetricsClient>, origin: RequestOrigin) {
+    if origin.is_fuse() {
+        if let Some(client) = metrics {
+            client.fuse_tile_served(FuseTileAnswer::Placeholder);
         }
     }
 }
@@ -694,11 +721,11 @@ where
                 "DDS request completed"
             );
 
-            // Track cache hit
+            // Track cache hit. Only a complete tile is ever cached (#180).
             if let Some(client) = metrics_client {
                 client.memory_cache_hit(origin.is_fuse());
                 if origin.is_fuse() {
-                    client.fuse_tile_served();
+                    client.fuse_tile_served(FuseTileAnswer::Whole);
                 }
             }
 
@@ -760,7 +787,7 @@ where
             if let Some(client) = metrics_client {
                 client.dds_disk_cache_hit(data.len() as u64, origin.is_fuse());
                 if origin.is_fuse() {
-                    client.fuse_tile_served();
+                    client.fuse_tile_served(FuseTileAnswer::Whole);
                 }
             }
 
@@ -889,10 +916,8 @@ where
                             let success = status == JobStatus::Succeeded;
                             if let Some(ref client) = metrics_for_completion {
                                 client.job_completed(success, duration.as_micros() as u64, origin.is_fuse());
-                                if origin.is_fuse() {
-                                    client.fuse_tile_served();
-                                }
                             }
+                            let missing_imagery = job_result.output_missing_imagery;
 
                             // Get DDS data directly from job result (avoids cache race conditions)
                             let (data, served_from_cache) = if success {
@@ -970,6 +995,14 @@ where
                                 (Bytes::new(), false)
                             };
 
+                            // What X-Plane gets (#523): no data becomes the
+                            // placeholder in FUSE.
+                            if origin.is_fuse() {
+                                if let Some(ref client) = metrics_for_completion {
+                                    client.fuse_tile_served(job_answer(&data, missing_imagery));
+                                }
+                            }
+
                             // Broadcast result to coalesced waiters
                             let coalesced_result = CoalescedDdsResult::new(
                                 data.clone(),
@@ -1034,6 +1067,7 @@ where
                     reason = %err,
                     "Job shed at the executor boundary under back pressure"
                 );
+                report_placeholder(metrics_client, origin);
 
                 // Remove from coalescer
                 coalescer.cancel(tile);
@@ -1044,6 +1078,7 @@ where
             }
             Err(err) => {
                 warn!(tile = ?tile, reason = %err, "Failed to submit job - executor may be shutdown");
+                report_placeholder(metrics_client, origin);
 
                 // Remove from coalescer
                 coalescer.cancel(tile);
@@ -1126,6 +1161,8 @@ mod tests {
     struct MockJobFactory {
         jobs_created: AtomicUsize,
         fail: bool,
+        /// Each job's tile lacks imagery the provider has (#523).
+        missing_imagery: bool,
         /// The deadline each job was created with, in order.
         deadlines: std::sync::Mutex<Vec<Option<tokio::time::Instant>>>,
     }
@@ -1135,15 +1172,22 @@ mod tests {
             Self {
                 jobs_created: AtomicUsize::new(0),
                 fail: false,
+                missing_imagery: false,
                 deadlines: Default::default(),
             }
         }
 
         fn failing() -> Self {
             Self {
-                jobs_created: AtomicUsize::new(0),
                 fail: true,
-                deadlines: Default::default(),
+                ..Self::new()
+            }
+        }
+
+        fn missing_imagery() -> Self {
+            Self {
+                missing_imagery: true,
+                ..Self::new()
             }
         }
 
@@ -1159,6 +1203,7 @@ mod tests {
         tile: TileCoord,
         delay: Duration,
         fail: bool,
+        missing_imagery: bool,
     }
 
     impl MockJob {
@@ -1169,6 +1214,7 @@ mod tests {
                 tile,
                 delay,
                 fail: false,
+                missing_imagery: false,
             }
         }
     }
@@ -1222,6 +1268,7 @@ mod tests {
             vec![Box::new(MockDdsTask {
                 tile: self.tile,
                 delay: self.delay,
+                missing_imagery: self.missing_imagery,
             })]
         }
     }
@@ -1230,6 +1277,7 @@ mod tests {
     struct MockDdsTask {
         tile: TileCoord,
         delay: Duration,
+        missing_imagery: bool,
     }
 
     impl Task for MockDdsTask {
@@ -1250,6 +1298,7 @@ mod tests {
         > {
             let delay = self.delay;
             let tile = self.tile;
+            let missing_imagery = self.missing_imagery;
             Box::pin(async move {
                 // Simulate work
                 tokio::time::sleep(delay).await;
@@ -1261,6 +1310,7 @@ mod tests {
                     format!("DDS-{}-{}-{}", tile.row, tile.col, tile.zoom).into_bytes(),
                 );
                 output.set("dds_data", data);
+                output.set(crate::executor::OUTPUT_KEY_MISSING_IMAGERY, missing_imagery);
                 crate::executor::TaskResult::SuccessWithOutput(output)
             })
         }
@@ -1278,6 +1328,7 @@ mod tests {
             // Use 50ms delay to simulate real job timing
             let mut job = MockJob::new(tile, priority, Duration::from_millis(50));
             job.fail = self.fail;
+            job.missing_imagery = self.missing_imagery;
             Box::new(job)
         }
     }
@@ -1695,6 +1746,113 @@ mod tests {
             MetricsClient::new(metrics_tx),
         );
         (daemon, tx, metrics_rx)
+    }
+
+    /// The answers the daemon reported to X-Plane's requests so far (#523).
+    fn served_answers(
+        metrics_rx: &mut mpsc::UnboundedReceiver<crate::metrics::MetricEvent>,
+    ) -> Vec<crate::metrics::FuseTileAnswer> {
+        let mut answers = Vec::new();
+        while let Ok(event) = metrics_rx.try_recv() {
+            if let crate::metrics::MetricEvent::FuseTileServed { answer } = event {
+                answers.push(answer);
+            }
+        }
+        answers
+    }
+
+    /// Sends one request through a daemon over `factory` and returns the
+    /// answers it reported.
+    async fn answers_to(
+        factory: MockJobFactory,
+        request: (JobRequest, tokio::sync::oneshot::Receiver<DdsResponse>),
+    ) -> Vec<crate::metrics::FuseTileAnswer> {
+        let (daemon, tx, mut metrics_rx) = metrics_daemon(factory);
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(daemon.run(shutdown.clone()));
+        let (request, rx) = request;
+        tx.send(request).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let answers = served_answers(&mut metrics_rx);
+        shutdown.cancel();
+        let _ = run.await;
+        answers
+    }
+
+    #[tokio::test]
+    async fn a_whole_generated_tile_is_served_whole() {
+        use crate::metrics::FuseTileAnswer;
+        let request = JobRequest::fuse(test_tile(), CancellationToken::new());
+        assert_eq!(
+            answers_to(MockJobFactory::new(), request).await,
+            vec![FuseTileAnswer::Whole]
+        );
+    }
+
+    /// #523: a tile lacking imagery the provider has is served, and counted
+    /// as incomplete.
+    #[tokio::test]
+    async fn a_tile_lacking_imagery_is_served_incomplete() {
+        use crate::metrics::FuseTileAnswer;
+        let request = JobRequest::fuse(test_tile(), CancellationToken::new());
+        assert_eq!(
+            answers_to(MockJobFactory::missing_imagery(), request).await,
+            vec![FuseTileAnswer::Incomplete]
+        );
+    }
+
+    /// A failed job is answered with nothing, which FUSE turns into the
+    /// placeholder.
+    #[tokio::test]
+    async fn a_failed_job_is_served_as_the_placeholder() {
+        use crate::metrics::FuseTileAnswer;
+        let request = JobRequest::fuse(test_tile(), CancellationToken::new());
+        assert_eq!(
+            answers_to(MockJobFactory::failing(), request).await,
+            vec![FuseTileAnswer::Placeholder]
+        );
+    }
+
+    /// Only X-Plane's requests are counted: prefetch, prewarm and manual
+    /// requests are not tile requests from the sim.
+    #[tokio::test]
+    async fn a_request_not_from_x_plane_is_never_counted_as_served() {
+        for factory in [MockJobFactory::new(), MockJobFactory::missing_imagery()] {
+            let request = JobRequest::prewarm(test_tile());
+            assert!(answers_to(factory, request).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_memory_cache_hit_is_served_whole() {
+        use crate::metrics::FuseTileAnswer;
+        let (metrics_tx, mut metrics_rx) = mpsc::unbounded_channel();
+        let cache = Arc::new(MockMemoryCache::new());
+        cache.insert(test_tile().row, test_tile().col, test_tile().zoom, vec![1]);
+        let (daemon, tx) = ExecutorDaemon::with_metrics_client(
+            ExecutorDaemonConfig::default(),
+            Arc::new(MockJobFactory::missing_imagery()),
+            cache,
+            Arc::new(super::super::NullDdsDiskCache),
+            Arc::new(crate::executor::NullTelemetrySink),
+            MetricsClient::new(metrics_tx),
+        );
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(daemon.run(shutdown.clone()));
+        let (request, rx) = JobRequest::fuse(test_tile(), CancellationToken::new());
+        tx.send(request).await.unwrap();
+        assert!(rx.await.unwrap().cache_hit);
+
+        assert_eq!(
+            served_answers(&mut metrics_rx),
+            vec![FuseTileAnswer::Whole],
+            "only complete tiles are cached"
+        );
+        shutdown.cancel();
+        let _ = run.await;
     }
 
     /// `jobs_active` counts jobs the executor is running (#368): a job

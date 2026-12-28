@@ -37,10 +37,11 @@ fn map_provider_error(err: ProviderError) -> ChunkDownloadError {
         ProviderError::HttpError(msg) | ProviderError::Connect(msg) => {
             ChunkDownloadError::retryable(msg)
         }
-        // No imagery at this position: retrying cannot succeed. The message
-        // is the error's own text, whose URL shows no credential.
+        // No imagery at this position: retrying cannot succeed, and a tile
+        // missing it is as whole as it will ever be (#523). The message is
+        // the error's own text, whose URL shows no credential.
         e @ ProviderError::HttpStatus { status: 404, .. } => {
-            ChunkDownloadError::permanent(e.to_string())
+            ChunkDownloadError::no_imagery(e.to_string())
         }
         // Any other status (5xx, 429, token expiry) may clear on retry
         e @ ProviderError::HttpStatus { .. } => ChunkDownloadError::retryable(e.to_string()),
@@ -196,6 +197,10 @@ mod tests {
 
         let err = adapter.download_chunk(100, 200, 25).await.unwrap_err();
         assert!(!err.is_retryable);
+        assert!(
+            !err.no_imagery,
+            "permanent, but not the provider saying it has no imagery here"
+        );
     }
 
     #[tokio::test]
@@ -271,6 +276,7 @@ mod tests {
             !err.is_retryable,
             "a 404 means the provider has no imagery here; retrying cannot succeed: {err}"
         );
+        assert!(err.no_imagery, "a 404 is no imagery here (#523): {err}");
     }
 
     #[tokio::test]
@@ -281,6 +287,7 @@ mod tests {
         let err = adapter.download_chunk(100, 200, 16).await.unwrap_err();
 
         assert!(err.is_retryable, "a 503 is transient: {err}");
+        assert!(!err.no_imagery, "{err}");
     }
 
     #[tokio::test]
@@ -314,6 +321,7 @@ mod tests {
                 url: url.to_string(),
             });
             assert_eq!(err.is_retryable, retryable, "{status}");
+            assert_eq!(err.no_imagery, status == 404, "{status}");
             assert!(err
                 .message
                 .starts_with(&format!("HTTP {status} from https://")));

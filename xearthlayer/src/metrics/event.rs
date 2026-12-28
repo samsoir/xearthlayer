@@ -16,6 +16,21 @@
 
 use crate::cache::DiskTier;
 
+/// What X-Plane got for a demand tile request the executor answered (#523).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FuseTileAnswer {
+    /// A tile with every chunk the provider has imagery for. A chunk it
+    /// answered 404 for (no imagery here, water mostly) can never be
+    /// served, so a tile missing only such chunks is whole.
+    Whole,
+    /// A tile with magenta squares where the provider has imagery: a chunk
+    /// failed for a reason that may clear, or did not decode.
+    Incomplete,
+    /// No tile: the job failed or was shed, and X-Plane got the magenta
+    /// placeholder.
+    Placeholder,
+}
+
 /// Events emitted by pipeline components to the metrics daemon.
 ///
 /// Each event represents an atomic occurrence that updates metrics state.
@@ -225,11 +240,17 @@ pub enum MetricEvent {
     // =========================================================================
     // FUSE Request Events
     // =========================================================================
-    /// A FUSE tile was served (from any source: memory, DDS disk, or job).
+    /// A FUSE tile request was answered by the demand lane's executor
+    /// daemon (from any source: memory, DDS disk, or job), with what X-Plane
+    /// got (#523).
     ///
     /// This counts total FUSE tile responses, not just job submissions.
-    /// Used by the TUI to show actual tile request throughput.
-    FuseTileServed,
+    /// Used by the TUI to show actual tile request throughput. A request
+    /// abandoned at the FUSE timeout is not served: it is a `JobTimedOut`.
+    FuseTileServed {
+        /// What the request was answered with.
+        answer: FuseTileAnswer,
+    },
 
     /// A FUSE `read()` call was answered.
     ///
@@ -409,7 +430,7 @@ impl MetricEvent {
             Self::EncodeCompleted { .. } => "encode_completed",
             Self::EncodeFailed => "encode_failed",
             Self::AssemblyCompleted { .. } => "assembly_completed",
-            Self::FuseTileServed => "fuse_tile_served",
+            Self::FuseTileServed { .. } => "fuse_tile_served",
             Self::FuseRead { .. } => "fuse_read",
             Self::FuseHandlesUpdate { .. } => "fuse_handles_update",
             Self::FuseHandleBudgetExhausted => "fuse_handle_budget_exhausted",

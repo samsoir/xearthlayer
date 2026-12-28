@@ -140,6 +140,8 @@ impl MetricsReporter for TuiReporter {
 
             // FUSE metrics
             fuse_tiles_served: state.fuse_tiles_served,
+            fuse_tiles_incomplete: state.fuse_tiles_incomplete,
+            fuse_tiles_failed: state.fuse_tiles_failed,
             fuse_requests_active: state.fuse_requests_active as usize,
             fuse_requests_waiting: state.fuse_requests_waiting as usize,
 

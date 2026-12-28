@@ -13,7 +13,7 @@
 //! state through a shared `RwLock` handle that the daemon updates after
 //! processing events. This ensures reporters never block event processing.
 
-use super::event::MetricEvent;
+use super::event::{FuseTileAnswer, MetricEvent};
 use super::latency::LatencyWindow;
 use super::memory_probe::{MemoryProbe, ProcessMemoryProbe};
 use super::recent::{DemandCounts, RecentDemandRing};
@@ -349,8 +349,13 @@ impl MetricsDaemon {
             }
 
             // FUSE events
-            MetricEvent::FuseTileServed => {
+            MetricEvent::FuseTileServed { answer } => {
                 self.state.fuse_tiles_served += 1;
+                match answer {
+                    FuseTileAnswer::Whole => {}
+                    FuseTileAnswer::Incomplete => self.state.fuse_tiles_incomplete += 1,
+                    FuseTileAnswer::Placeholder => self.state.fuse_tiles_failed += 1,
+                }
             }
             MetricEvent::FuseRead {
                 returned,
@@ -629,6 +634,13 @@ impl MetricsDaemon {
             // Per sample, not cumulative: requests abandoned at the FUSE
             // timeout. Their wait is inside the latency figures above.
             fuse_timeouts = timeouts,
+            // #523: what X-Plane's answered tile requests got, cumulative
+            // like `fuse_generations`. Incomplete tiles lack imagery the
+            // provider has (404 chunks over water do not count); failed
+            // ones got the placeholder without a timeout.
+            fuse_tiles_served = state.fuse_tiles_served,
+            fuse_tiles_incomplete = state.fuse_tiles_incomplete,
+            fuse_tiles_failed = state.fuse_tiles_failed,
             demand_in_flight = state.demand_in_flight,
             // Seconds the prefetch lane stood aside for demand this sample.
             prefetch_paused_secs = paused.as_secs_f64(),
@@ -1773,6 +1785,49 @@ mod tests {
             Some(100),
             "the closed sample stays in the TUI's recent window"
         );
+    }
+
+    /// #523: every answer counts as served; an incomplete tile and a
+    /// placeholder are counted apart, so the dashboard can tell how many of
+    /// X-Plane's requests got no usable tile.
+    #[test]
+    fn fuse_answers_are_counted_by_what_x_plane_got() {
+        use super::super::event::FuseTileAnswer;
+        let (mut daemon, _tx) = create_daemon();
+        for answer in [
+            FuseTileAnswer::Whole,
+            FuseTileAnswer::Whole,
+            FuseTileAnswer::Incomplete,
+            FuseTileAnswer::Placeholder,
+        ] {
+            daemon.process_event(MetricEvent::FuseTileServed { answer });
+        }
+
+        assert_eq!(daemon.state.fuse_tiles_served, 4);
+        assert_eq!(daemon.state.fuse_tiles_incomplete, 1);
+        assert_eq!(daemon.state.fuse_tiles_failed, 1);
+    }
+
+    /// The flight log carries the counts, cumulative like `fuse_generations`.
+    #[test]
+    fn the_prefetch_sample_carries_the_fuse_answers() {
+        use super::super::event::FuseTileAnswer;
+        let (mut daemon, _tx) = create_daemon();
+        for answer in [
+            FuseTileAnswer::Whole,
+            FuseTileAnswer::Incomplete,
+            FuseTileAnswer::Incomplete,
+            FuseTileAnswer::Placeholder,
+        ] {
+            daemon.process_event(MetricEvent::FuseTileServed { answer });
+        }
+
+        for _ in 0..2 {
+            let events = capture_events(|| daemon.log_prefetch_sample());
+            assert_eq!(sample_field(&events, "fuse_tiles_served"), Some("4"));
+            assert_eq!(sample_field(&events, "fuse_tiles_incomplete"), Some("2"));
+            assert_eq!(sample_field(&events, "fuse_tiles_failed"), Some("1"));
+        }
     }
 
     #[test]

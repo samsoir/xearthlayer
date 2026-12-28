@@ -243,7 +243,18 @@ pub struct JobResult {
     /// relying on cache reads, avoiding race conditions with eventual
     /// consistency caches like moka.
     pub output_data: Option<Bytes>,
+
+    /// The tile in `output_data` lacks imagery the provider has: a chunk
+    /// failed for a reason that may clear, or did not decode (#523). Such a
+    /// tile is served with magenta squares and never cached. A tile missing
+    /// only chunks the provider has no imagery for (HTTP 404) is not
+    /// counted here: it is as whole as it will ever be.
+    pub output_missing_imagery: bool,
 }
+
+/// The tile build's output key that says whether its tile lacks imagery the
+/// provider has (`bool`), read into [`JobResult::output_missing_imagery`].
+pub const OUTPUT_KEY_MISSING_IMAGERY: &str = "missing_imagery";
 
 impl JobResult {
     /// Creates a new empty job result.

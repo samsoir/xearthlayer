@@ -14,7 +14,9 @@
 //!
 //! # Output
 //!
-//! Returns the DDS data via `TaskOutput` key "dds_data" (`Vec<u8>`).
+//! Returns the DDS data via `TaskOutput` key "dds_data" (`Vec<u8>`), and
+//! under [`OUTPUT_KEY_MISSING_IMAGERY`] whether the tile lacks imagery the
+//! provider has (#523).
 //! Cache write is fire-and-forget (spawned async task).
 
 use super::download_chunks::OUTPUT_KEY_CHUNKS;
@@ -24,6 +26,7 @@ use crate::dds::ChunkRowSource;
 use crate::executor::{
     BlockingExecutor, ChunkResults, DdsDiskCache, DiskCache, MemoryCache, ResourceType, Task,
     TaskContext, TaskError, TaskOutput, TaskResult, TextureEncoderAsync, TileBuild,
+    OUTPUT_KEY_MISSING_IMAGERY,
 };
 use crate::metrics::{EncodeGuard, MetricsClient, OptionalMetrics};
 use bytes::Bytes;
@@ -301,6 +304,11 @@ where
                 // (#180); the tile is complete only if every one also
                 // decodes (#388), which the build tells.
                 let all_downloaded = chunks.is_complete();
+                // Every chunk the provider has imagery for downloaded: a
+                // chunk it answered 404 for can never be served, so it does
+                // not make the tile incomplete for the tile error rate
+                // (#523). Caching still follows `all_downloaded`.
+                let all_available = chunks.has_all_available_imagery();
                 let source = Arc::new(TileChunks::new(chunks));
 
                 // Idle CPU permits for helper threads (#450): never waited
@@ -344,6 +352,7 @@ where
                 let rejected = source.rejected();
                 let rejected_count = rejected.len();
                 let tile_complete = all_downloaded && rejected_count == 0;
+                let missing_imagery = !all_available || rejected_count > 0;
                 self.spawn_chunk_discards(rejected);
 
                 let dds_data = match result {
@@ -436,6 +445,7 @@ where
                 // Return DDS data directly to avoid cache read race conditions
                 let mut output = TaskOutput::new();
                 output.set("dds_data", dds_data);
+                output.set(OUTPUT_KEY_MISSING_IMAGERY, missing_imagery);
                 TaskResult::SuccessWithOutput(output)
             }
             .instrument(span),
@@ -972,6 +982,68 @@ mod tests {
         assert!(chunks.is_complete());
 
         assert_served_but_not_cached(chunks).await;
+    }
+
+    // ------------------------------------------------------------------
+    // Imagery missing from a served tile (#523)
+    // ------------------------------------------------------------------
+
+    /// Builds `chunks` and returns whether the tile's output says it lacks
+    /// imagery the provider has.
+    async fn missing_imagery_after_build(chunks: ChunkResults) -> bool {
+        let (task, _mem_rx, _disk_rx, mut ctx) = make_task_with_chunks(chunks);
+        match task.execute(&mut ctx).await {
+            TaskResult::SuccessWithOutput(out) => *out
+                .get::<bool>(crate::executor::OUTPUT_KEY_MISSING_IMAGERY)
+                .expect("the build says whether imagery is missing"),
+            other => panic!("expected SuccessWithOutput, got {other:?}"),
+        }
+    }
+
+    /// 256 chunks: usable JPEGs except those given, which failed with no
+    /// imagery (`true`) or for a reason that may clear (`false`).
+    fn chunks_failing<const N: usize>(failed: [((u8, u8), bool); N]) -> ChunkResults {
+        let mut chunks = ChunkResults::new();
+        for row in 0..16u8 {
+            for col in 0..16u8 {
+                match failed.iter().find(|(at, _)| *at == (row, col)) {
+                    Some((_, true)) => chunks.add_no_imagery(row, col, 1, "HTTP 404".into()),
+                    Some((_, false)) => chunks.add_failure(row, col, 3, "timeout".into()),
+                    None => chunks.add_success(row, col, jpeg()),
+                }
+            }
+        }
+        chunks
+    }
+
+    #[tokio::test]
+    async fn a_complete_tile_lacks_no_imagery() {
+        assert!(!missing_imagery_after_build(complete_chunks()).await);
+    }
+
+    /// Sam's ruling on water (#523): a chunk the provider has no imagery
+    /// for can never be served, so its tile is not incomplete. It is still
+    /// not cached (#180).
+    #[tokio::test]
+    async fn a_tile_missing_only_no_imagery_chunks_lacks_no_imagery_and_is_not_cached() {
+        let chunks = chunks_failing([((0, 0), true), ((9, 2), true)]);
+
+        assert!(!missing_imagery_after_build(chunks.clone()).await);
+        assert_served_but_not_cached(chunks).await;
+    }
+
+    #[tokio::test]
+    async fn one_chunk_that_may_clear_leaves_imagery_missing() {
+        let chunks = chunks_failing([((0, 0), true), ((9, 2), false)]);
+
+        assert!(missing_imagery_after_build(chunks).await);
+    }
+
+    #[tokio::test]
+    async fn one_rejected_chunk_leaves_imagery_missing() {
+        let chunks = chunks_with([((4, 11), error_page())]);
+
+        assert!(missing_imagery_after_build(chunks).await);
     }
 
     /// The discards that reach the chunk cache within a short wait, sorted.

@@ -143,7 +143,7 @@ pub use policy::{
 };
 
 // Job types
-pub use job::{Job, JobId, JobResult};
+pub use job::{Job, JobId, JobResult, OUTPUT_KEY_MISSING_IMAGERY};
 
 // Task types
 pub use task::{Task, TaskError, TaskOutput, TaskResult, TaskResultKind};

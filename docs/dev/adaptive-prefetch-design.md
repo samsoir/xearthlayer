@@ -641,7 +641,8 @@ INFO Prefetch sample uptime_s=... regions_in_progress=... regions_prefetched=...
      promotions_rescue=... state_diverged=... regions_demoted=...
      regions_deferred=... fuse_generations=... fuse_latency_p50_ms=...
      fuse_latency_p95_ms=... fuse_latency_max_ms=... fuse_latency_count=...
-     fuse_timeouts=... demand_in_flight=... prefetch_paused_secs=...
+     fuse_timeouts=... fuse_tiles_served=... fuse_tiles_incomplete=...
+     fuse_tiles_failed=... demand_in_flight=... prefetch_paused_secs=...
      skipped_cached=... lane_load=... lane_running=... lane_queued=...
 ```
 
@@ -653,6 +654,16 @@ The lane fields (#296) are the no-harm instrument:
   those that timed out while still queued for the demand lane, before any job
   started. Their wait, measured from when FUSE made the request, is inside the
   latency figures.
+- `fuse_tiles_served`, `fuse_tiles_incomplete` and `fuse_tiles_failed` are
+  cumulative since process start (#523): X-Plane's tile requests the demand lane
+  answered (from a cache or a job, the placeholder for a failed or shed job
+  included, timeouts not), those answered with a tile lacking imagery the
+  provider has (a chunk failed for a reason that may clear, or did not decode),
+  and those answered with the placeholder without a timeout. A chunk the
+  provider answered 404 for (no imagery there, over water mostly) never makes a
+  tile incomplete. The Scenery System pane's TILE REQUESTS error rate is
+  `(fuse_tiles_incomplete + fuse_tiles_failed + timeouts)` over
+  `(fuse_tiles_served + timeouts)`, timeouts being the session's.
 - `demand_in_flight` is a gauge of demand jobs running now.
 - `prefetch_paused_secs` is how long the prefetch lane stood aside for demand
   during this sample.

@@ -239,8 +239,14 @@ pub struct AggregatedState {
     // =========================================================================
     // FUSE Metrics
     // =========================================================================
-    /// Total FUSE tiles served (from any source: memory, DDS disk, or job).
+    /// Total FUSE tiles served (from any source: memory, DDS disk, or job),
+    /// placeholders for failed jobs included, timeouts not.
     pub fuse_tiles_served: u64,
+    /// FUSE tiles served lacking imagery the provider has (#523).
+    pub fuse_tiles_incomplete: u64,
+    /// FUSE requests answered with the placeholder because the job failed
+    /// or was shed (#523). Timeouts are `fuse_session_timeouts`.
+    pub fuse_tiles_failed: u64,
     /// Currently active FUSE requests.
     pub fuse_requests_active: u64,
     /// FUSE requests waiting in queue.
@@ -407,6 +413,8 @@ impl AggregatedState {
             encode_time_us: 0,
             assembly_time_us: 0,
             fuse_tiles_served: 0,
+            fuse_tiles_incomplete: 0,
+            fuse_tiles_failed: 0,
             fuse_requests_active: 0,
             fuse_requests_waiting: 0,
             fuse_file_reads: 0,
