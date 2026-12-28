@@ -179,3 +179,37 @@ test_the_runtime_entitlements_hold_only_disable_library_validation() {
     assert_eq "$keys" "<key>com.apple.security.cs.disable-library-validation</key>"
     assert_contains "$(tr -d ' \t\n' <"$file")" "<key>com.apple.security.cs.disable-library-validation</key><true/>"
 }
+
+test_keychain_args_are_empty_without_a_keychain() {
+    . "$SCRIPTS_DIR/lib.sh"
+    set_keychain_args
+    assert_eq "${#KEYCHAIN_SIGN_ARGS[@]}" 0
+    assert_eq "${#KEYCHAIN_LOOKUP_ARGS[@]}" 0
+}
+
+test_keychain_args_name_the_keychain() {
+    . "$SCRIPTS_DIR/lib.sh"
+    local kc
+    kc=$(mktemp)
+    MACOS_KEYCHAIN="$kc" set_keychain_args || fail "a keychain file was refused"
+    MACOS_KEYCHAIN="$kc"
+    set_keychain_args
+    assert_eq "${KEYCHAIN_SIGN_ARGS[*]}" "--keychain $kc"
+    assert_eq "${KEYCHAIN_LOOKUP_ARGS[*]}" "$kc"
+    rm -f "$kc"
+}
+
+test_keychain_args_refuse_a_missing_file() {
+    . "$SCRIPTS_DIR/lib.sh"
+    MACOS_KEYCHAIN=/nonexistent/x.keychain-db
+    ! set_keychain_args 2>/dev/null || fail "a missing keychain was accepted"
+}
+
+test_select_identity_names_the_keychain_in_its_error() {
+    . "$SCRIPTS_DIR/lib.sh"
+    local err
+    err=$(MACOS_KEYCHAIN=/k/x.keychain-db select_identity "Developer ID Application" X </dev/null 2>&1) || true
+    assert_contains "$err" "/k/x.keychain-db"
+    err=$(select_identity "Developer ID Application" X </dev/null 2>&1) || true
+    assert_contains "$err" "keychain search list"
+}

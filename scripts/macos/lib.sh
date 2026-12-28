@@ -32,16 +32,39 @@ entitlements_for() {
     esac
 }
 
+# Sets the keychain arguments from MACOS_KEYCHAIN, the one statement of how a
+# keychain is named. Unset or empty: both arrays are empty and every tool uses
+# the keychain search list, as before. Set: KEYCHAIN_LOOKUP_ARGS is the path
+# for `security find-identity` and KEYCHAIN_SIGN_ARGS is `--keychain PATH` for
+# codesign and productbuild. The house Macs' job processes run in the system
+# security session, which ignores the user's search list, so the release
+# workflow names its keychain. A set path that is not a file is an error here,
+# before anything is built. Expand the arrays as ${A[@]+"${A[@]}"}: bash 3.2
+# (macOS) fails on an empty array under `set -u`.
+set_keychain_args() {
+    KEYCHAIN_LOOKUP_ARGS=()
+    KEYCHAIN_SIGN_ARGS=()
+    if [ -n "${MACOS_KEYCHAIN:-}" ]; then
+        if [ ! -f "$MACOS_KEYCHAIN" ]; then
+            echo "error: MACOS_KEYCHAIN is not a file: $MACOS_KEYCHAIN" >&2
+            return 1
+        fi
+        KEYCHAIN_LOOKUP_ARGS=("$MACOS_KEYCHAIN")
+        KEYCHAIN_SIGN_ARGS=(--keychain "$MACOS_KEYCHAIN")
+    fi
+}
+
 # Reads `security find-identity -v` output on stdin and prints
 # "<sha1><TAB><name>" for the one valid identity of the given kind
 # ("Developer ID Application" or "Developer ID Installer"). Zero or several
 # is an error, never a guess; the message names the variable that overrides.
 select_identity() {
-    local kind=$1 override=$2 matches count
+    local kind=$1 override=$2 matches count where="the keychain search list"
+    [ -z "${MACOS_KEYCHAIN:-}" ] || where="the keychain $MACOS_KEYCHAIN"
     matches=$(grep -F "\"$kind: " || true)
     count=$(printf '%s' "$matches" | grep -c . || true)
     if [ "$count" -eq 0 ]; then
-        echo "error: no valid '$kind' identity in the keychain search list" >&2
+        echo "error: no valid '$kind' identity in $where" >&2
         echo "       (security find-identity -v). See docs/dev/macos-signing-runbook.md." >&2
         return 1
     fi
