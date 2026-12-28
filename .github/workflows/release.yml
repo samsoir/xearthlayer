@@ -10,6 +10,11 @@ on:
         description: 'Release tag (e.g., v0.2.0)'
         required: true
         type: string
+      dry_run:
+        description: 'Rehearsal: run every job but Publish Release (name an existing tag, e.g. v0.5.1)'
+        required: false
+        type: boolean
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -22,7 +27,10 @@ jobs:
   # First: Run make verify to gate all builds
   verify:
     name: Verify
-    runs-on: ubuntu-latest
+    # The house runners while HOMELAB_RUNNERS is 'on', GitHub's otherwise. A
+    # release starts only from a tag push or workflow_dispatch, both of which
+    # the house runners accept, so there is no fork clause (ci.yml has one).
+    runs-on: ${{ vars.HOMELAB_RUNNERS == 'on' && fromJSON('["self-hosted","homelab","linux","x64"]') || 'ubuntu-latest' }}
     outputs:
       release_tag: ${{ steps.tag.outputs.RELEASE_TAG }}
       version: ${{ steps.tag.outputs.VERSION }}
@@ -69,7 +77,8 @@ jobs:
   # runner is pinned and why no dependency install is required.
   verify-macos:
     name: Verify (macOS)
-    runs-on: macos-15
+    # The house runners while HOMELAB_RUNNERS is 'on', GitHub's otherwise.
+    runs-on: ${{ vars.HOMELAB_RUNNERS == 'on' && fromJSON('["self-hosted","homelab","macos","arm64"]') || 'macos-15' }}
     steps:
       - uses: actions/checkout@v6
 
@@ -92,7 +101,10 @@ jobs:
   # Build the release binaries once for reuse across Linux tarballs and Debian packages
   build-binary:
     name: Build Release Binary
-    runs-on: ubuntu-latest
+    # The house runners while HOMELAB_RUNNERS is 'on', GitHub's otherwise. A
+    # release starts only from a tag push or workflow_dispatch, both of which
+    # the house runners accept, so there is no fork clause (ci.yml has one).
+    runs-on: ${{ vars.HOMELAB_RUNNERS == 'on' && fromJSON('["self-hosted","homelab","linux","x64"]') || 'ubuntu-latest' }}
     needs: [verify]
     # Built inside an ubuntu:22.04 container rather than on `ubuntu-latest`.
     # The runner image is not ours to pin: when GitHub moved `ubuntu-latest`
@@ -156,7 +168,10 @@ jobs:
   # Package Linux binary tarball (uses pre-built binary)
   package-linux:
     name: Package Linux Binary
-    runs-on: ubuntu-latest
+    # The house runners while HOMELAB_RUNNERS is 'on', GitHub's otherwise. A
+    # release starts only from a tag push or workflow_dispatch, both of which
+    # the house runners accept, so there is no fork clause (ci.yml has one).
+    runs-on: ${{ vars.HOMELAB_RUNNERS == 'on' && fromJSON('["self-hosted","homelab","linux","x64"]') || 'ubuntu-latest' }}
     needs: [verify, build-binary]
     steps:
       - uses: actions/checkout@v6
@@ -200,7 +215,8 @@ jobs:
   # constraint, and preview tags are exactly what macOS testers need.
   package-macos:
     name: Package macOS Binary
-    runs-on: macos-15
+    # The house runners while HOMELAB_RUNNERS is 'on', GitHub's otherwise.
+    runs-on: ${{ vars.HOMELAB_RUNNERS == 'on' && fromJSON('["self-hosted","homelab","macos","arm64"]') || 'macos-15' }}
     needs: [verify, verify-macos]
     env:
       # The secrets context cannot be read from a step's `if:`, so the decision
@@ -239,7 +255,8 @@ jobs:
       # signs every channel; pre-releases are notarized too, because a tester's
       # Mac applies the same Gatekeeper policy as anyone else's. The identity
       # lives in a throwaway keychain for the life of the job, never the
-      # runner's login keychain. See docs/dev/macos-signing-runbook.md.
+      # runner's login keychain; on a house Mac the job account and its home are
+      # purged after the job. See docs/dev/macos-signing-runbook.md.
       - name: Import Developer ID certificate
         if: env.MACOS_SIGNING == 'true'
         env:
@@ -249,6 +266,9 @@ jobs:
           INSTALLER_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_INSTALLER_P12_PASSWORD }}
         run: |
           KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          # Recorded before the keychain exists, so the cleanup step runs even
+          # if creating it or an import fails.
+          echo "SIGNING_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
           KEYCHAIN_PASSWORD="$(openssl rand -hex 32)"
           echo "::add-mask::$KEYCHAIN_PASSWORD"
           printf '%s' "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/developer_id.p12"
@@ -270,7 +290,6 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
           security find-identity -v -p codesigning "$KEYCHAIN"
           security find-identity -v -p basic "$KEYCHAIN"
-          echo "SIGNING_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
 
       - name: Sign and notarize
         if: env.MACOS_SIGNING == 'true'
@@ -321,7 +340,7 @@ jobs:
 
       - name: Remove signing keychain
         if: always() && env.SIGNING_KEYCHAIN != ''
-        run: security delete-keychain "$SIGNING_KEYCHAIN"
+        run: security delete-keychain "$SIGNING_KEYCHAIN" || true
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -335,7 +354,10 @@ jobs:
   # Stable releases only — previews ship the Linux tarball only.
   package-deb:
     name: Package Debian Package
-    runs-on: ubuntu-latest
+    # The house runners while HOMELAB_RUNNERS is 'on', GitHub's otherwise. A
+    # release starts only from a tag push or workflow_dispatch, both of which
+    # the house runners accept, so there is no fork clause (ci.yml has one).
+    runs-on: ${{ vars.HOMELAB_RUNNERS == 'on' && fromJSON('["self-hosted","homelab","linux","x64"]') || 'ubuntu-latest' }}
     needs: [verify, build-binary]
     if: ${{ needs.verify.outputs.prerelease != 'true' }}
     steps:
@@ -374,7 +396,10 @@ jobs:
   # Stable releases only — RPM `Version:` forbids the hyphen in pre-release versions.
   build-rpm:
     name: Build RPM Package
-    runs-on: ubuntu-latest
+    # The house runners while HOMELAB_RUNNERS is 'on', GitHub's otherwise. A
+    # release starts only from a tag push or workflow_dispatch, both of which
+    # the house runners accept, so there is no fork clause (ci.yml has one).
+    runs-on: ${{ vars.HOMELAB_RUNNERS == 'on' && fromJSON('["self-hosted","homelab","linux","x64"]') || 'ubuntu-latest' }}
     needs: [verify]
     if: ${{ needs.verify.outputs.prerelease != 'true' }}
     # The oldest Fedora the RPM supports, never `latest`: the binary needs the
@@ -433,9 +458,15 @@ jobs:
   # PKGBUILD by makepkg rather than hand-written (so the two cannot drift), and
   # the package is actually built with a stock `makepkg.conf` (LTO on), which is
   # the only thing that proves the shipped PKGBUILD links. See issue #222.
+  #
+  # The package is a release asset built by users with `makepkg`; it is never
+  # pushed to the AUR.
   prepare-aur:
     name: Prepare AUR Package
-    runs-on: ubuntu-latest
+    # The house runners while HOMELAB_RUNNERS is 'on', GitHub's otherwise. A
+    # release starts only from a tag push or workflow_dispatch, both of which
+    # the house runners accept, so there is no fork clause (ci.yml has one).
+    runs-on: ${{ vars.HOMELAB_RUNNERS == 'on' && fromJSON('["self-hosted","homelab","linux","x64"]') || 'ubuntu-latest' }}
     needs: [verify]
     if: ${{ needs.verify.outputs.prerelease != 'true' }}
     container:
@@ -519,7 +550,10 @@ jobs:
   # A skipped `needs` dependency would otherwise skip this job too.
   publish:
     name: Publish Release
-    runs-on: ubuntu-latest
+    # The house runners while HOMELAB_RUNNERS is 'on', GitHub's otherwise. A
+    # release starts only from a tag push or workflow_dispatch, both of which
+    # the house runners accept, so there is no fork clause (ci.yml has one).
+    runs-on: ${{ vars.HOMELAB_RUNNERS == 'on' && fromJSON('["self-hosted","homelab","linux","x64"]') || 'ubuntu-latest' }}
     needs: [verify, package-linux, package-macos, package-deb, build-rpm, prepare-aur]
     if: >-
       ${{ !cancelled()
@@ -528,7 +562,8 @@ jobs:
       && needs.package-macos.result == 'success'
       && needs.package-deb.result != 'failure'
       && needs.build-rpm.result != 'failure'
-      && needs.prepare-aur.result != 'failure' }}
+      && needs.prepare-aur.result != 'failure'
+      && inputs.dry_run != true }}
     permissions:
       contents: write
     steps:
@@ -725,75 +760,3 @@ jobs:
           echo "Homebrew tap updated: ${HOMEBREW_TAP_REPO} ${TOKENS[*]} -> ${VERSION}"
 
       # Website notification moved to website-sync.yml (triggers on release/* merge to main)
-
-      - name: Publish to AUR
-        if: ${{ needs.verify.outputs.prerelease != 'true' }}
-        env:
-          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-          VERSION: ${{ needs.verify.outputs.version }}
-        run: |
-          if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
-            echo "=============================================="
-            echo "AUR Package Ready for Manual Submission"
-            echo "=============================================="
-            echo ""
-            echo "AUR_SSH_PRIVATE_KEY secret not configured."
-            echo "The PKGBUILD and .SRCINFO files have been uploaded"
-            echo "as release artifacts (aur-package.zip)."
-            echo ""
-            echo "To publish to AUR manually:"
-            echo "  1. Download 'aur-package.zip' from the release"
-            echo "  2. Clone the AUR repo:"
-            echo "     git clone ssh://aur@aur.archlinux.org/xearthlayer.git"
-            echo "  3. Extract and copy PKGBUILD and .SRCINFO into the repo"
-            echo "  4. Commit and push:"
-            echo "     git add PKGBUILD .SRCINFO"
-            echo "     git commit -m 'Update to ${VERSION}'"
-            echo "     git push"
-            echo ""
-            echo "To enable automatic AUR publishing:"
-            echo "  1. Generate an SSH key: ssh-keygen -t ed25519 -f aur_key -N ''"
-            echo "  2. Add public key to your AUR account"
-            echo "  3. Add private key as AUR_SSH_PRIVATE_KEY secret in GitHub"
-            exit 0
-          fi
-
-          echo "Publishing to AUR..."
-
-          # Setup SSH for AUR
-          mkdir -p ~/.ssh
-          echo "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur_key
-          chmod 600 ~/.ssh/aur_key
-
-          # Configure SSH to use the key for AUR
-          cat >> ~/.ssh/config << EOF
-          Host aur.archlinux.org
-            IdentityFile ~/.ssh/aur_key
-            User aur
-            StrictHostKeyChecking accept-new
-          EOF
-
-          # Configure git
-          git config --global user.name "GitHub Actions"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-
-          # Clone the AUR repository
-          git clone ssh://aur@aur.archlinux.org/xearthlayer.git aur-repo
-
-          # Copy the generated files
-          cp artifacts/aur-package/PKGBUILD aur-repo/
-          cp artifacts/aur-package/.SRCINFO aur-repo/
-
-          # Commit and push
-          cd aur-repo
-          git add PKGBUILD .SRCINFO
-          git commit -m "Update to ${VERSION}"
-          git push
-
-          echo "=============================================="
-          echo "AUR Package Published Successfully!"
-          echo "=============================================="
-          echo "Package: https://aur.archlinux.org/packages/xearthlayer"
-
-          # Cleanup
-          rm -f ~/.ssh/aur_key

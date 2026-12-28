@@ -39,7 +39,7 @@ permissions:
 jobs:
   close-referenced-issues:
     name: Close Referenced Issues
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.HOMELAB_RUNNERS == 'on' && fromJSON('["self-hosted","homelab","linux","x64"]') || 'ubuntu-latest' }}
     steps:
       # Full history: the closing keywords are read from the messages of the
       # commits this push made reachable, which needs more than a shallow clone.
