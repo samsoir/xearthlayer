@@ -58,7 +58,7 @@ impl TextureEncoderAsync for DdsEncoder {
                         lane,
                         outcome,
                     };
-                    build_on_the_cpu(self, scheduler, tile, record, blocking).await
+                    build_on_the_cpu(self, scheduler, tile, Some(record), blocking).await
                 }
                 Decision::Gpu(ticket) => {
                     encode_on_its_gpu(self, units, ticket, tile, cancel, blocking).await
@@ -141,19 +141,21 @@ async fn build_by_chunk_row<X: BlockingExecutor>(
 }
 
 /// A scheduled encoder's tile built on the CPU by chunk row (#475): its
-/// compress time is a sample of `C`, and `record` is made once it is
-/// encoded.
+/// compress time is a sample of `C`, and `record`, when there is one, is
+/// made once it is encoded.
 async fn build_on_the_cpu<X: BlockingExecutor>(
     encoder: &Arc<DdsEncoder>,
     scheduler: &Scheduler,
     tile: TileBuild,
-    record: RoutingRecord,
+    record: Option<RoutingRecord>,
     blocking: &X,
 ) -> Result<Result<EncodedTile, TextureEncodeError>, ExecutorError> {
     let built = build_by_chunk_row(encoder, tile, blocking).await?;
     if let Ok(encoded) = &built {
         scheduler.record_cpu_compress(encoded.encode);
-        scheduler.record(record);
+        if let Some(record) = record {
+            scheduler.record(record);
+        }
     }
     Ok(built)
 }
@@ -167,6 +169,14 @@ fn stopped() -> TextureEncodeError {
 /// The error of an encode skipped for a job cancelled before it started.
 fn skipped() -> TextureEncodeError {
     TextureEncodeError::new("encode skipped: the job was cancelled before it started")
+}
+
+/// The error of a tile the GPU took and lost (#531) whose job was
+/// cancelled by then: it is not built again.
+fn not_rebuilt(why: &str) -> TextureEncodeError {
+    TextureEncodeError::new(format!(
+        "encode not built again: the job was cancelled after the GPU took the tile ({why})"
+    ))
 }
 
 /// A tile routed to a GPU (#475, #486).
@@ -200,8 +210,14 @@ fn skipped() -> TextureEncodeError {
 /// - encoded on the GPU: the file;
 /// - the CPU's (moved at the send, or handed back): encoded here at once,
 ///   ISPC's bytes, with nothing more to check;
+/// - failed on the GPU, its image gone with it (#531): built again on the
+///   CPU from its chunks by the chunk-row build, ISPC's bytes; the chunks
+///   were kept for this before the canvas was assembled
+///   (`ChunkRowSource::keep_for_rebuild`), so they are held until the
+///   tile ends, and the build has no helpers: their permits went back
+///   once the canvas was assembled;
 /// - cancelled before anything was paid for: an encode skipped;
-/// - failed (a GPU worker shut down, an encode error): the error.
+/// - failed (a GPU worker shut down): the error.
 ///
 /// One record per tile that is encoded, on whichever unit, its outcome
 /// that of the tile's end ([`TileEnd::outcome`]). A tile whose job is cancelled, or that
@@ -234,7 +250,7 @@ async fn encode_on_its_gpu<X: BlockingExecutor>(
                 lane,
                 outcome: Outcome::CpuFallback,
             };
-            return build_on_the_cpu(encoder, &scheduler, tile, record, blocking).await;
+            return build_on_the_cpu(encoder, &scheduler, tile, Some(record), blocking).await;
         }
         Err(e) => return Ok(Err(e.into())),
     };
@@ -243,6 +259,14 @@ async fn encode_on_its_gpu<X: BlockingExecutor>(
         helpers,
         stop,
     } = tile;
+    // The canvas goes to the GPU with the tile; the chunks stay here, so a
+    // tile the GPU fails can be built again on the CPU (#531).
+    source.keep_for_rebuild();
+    let rebuild = TileBuild {
+        source: Arc::clone(&source),
+        helpers: Vec::new(),
+        stop: stop.clone(),
+    };
     let assembly = CanvasAssembly::new(source, stop);
     let helpers = helpers
         .into_iter()
@@ -293,7 +317,22 @@ async fn encode_on_its_gpu<X: BlockingExecutor>(
         TileEnd::Cpu { image, .. } => {
             on_the_cpu_instead(encoder, &scheduler, image, record, decode, blocking).await
         }
+        TileEnd::Rebuild { why } => {
+            tracing::debug!(
+                gpu,
+                lane = lane.name(),
+                why = %why,
+                "The GPU failed a tile: it is built again on the CPU from its chunks"
+            );
+            let built = build_on_the_cpu(encoder, &scheduler, rebuild, record, blocking).await?;
+            // Both assemblies' decode time: the canvas's and the build's.
+            Ok(built.map(|tile| EncodedTile {
+                decode: decode + tile.decode,
+                ..tile
+            }))
+        }
         TileEnd::Cancelled => Ok(Err(skipped())),
+        TileEnd::CancelledAfterStart { why } => Ok(Err(not_rebuilt(&why))),
     }
 }
 
@@ -647,11 +686,13 @@ mod tests {
         clock: Option<crate::dds::gpu_channel::SharedClock>,
     ) -> (Arc<ComputeUnits>, GpuWorkerHandle, Arc<Mutex<Vec<Level0>>>) {
         let seen = processor.seen();
-        let spec = UnitSpec::new(test_adapter());
-        let spec = match clock {
-            Some(clock) => spec.with_clock(clock),
-            None => spec,
-        };
+        // Never the system clock: a tile held in flight by a gated rig on
+        // a loaded machine must not run past the GPU's deadline or its
+        // stuck threshold in real time (#529). Without a clock of its own
+        // the unit's stands still.
+        let clock =
+            clock.unwrap_or_else(|| Arc::new(MovedClock(Mutex::new(std::time::Instant::now()))));
+        let spec = UnitSpec::new(test_adapter()).with_clock(clock);
         let (unit, worker) = start_gpu_unit(
             processor,
             spec,
@@ -1083,6 +1124,152 @@ mod tests {
         let _ = worker.stop(Duration::from_secs(5)).await;
     }
 
+    /// A tile the GPU takes and fails in time (#531) is built again on the
+    /// CPU from its chunks: ISPC's bytes, the chunks filled once for the
+    /// canvas and once for the build (a source that fills each row once
+    /// would panic had the port not kept them), recorded and counted as a
+    /// fallback of that GPU, never as a failure. Each failure is still a
+    /// miss of #420's rule: the third in a row fails the GPU. Catches: the
+    /// error passed on (X-Plane's magenta), the chunks not kept, a lost or
+    /// doubled record, the miss no longer counted.
+    #[tokio::test]
+    async fn a_tile_the_gpu_fails_in_time_is_built_again_from_its_chunks() {
+        use crate::dds::chunk_row::test_sources::FillOnce;
+        let (units, mut worker, seen) = scheduled_with(
+            SlottedProcessor::new().failing_finishes(),
+            RouteMode::Auto,
+            FAST,
+            SLOW,
+        )
+        .await;
+        let reference = DdsEncoder::new(DdsFormat::BC1);
+        for (tile_number, seed) in [480, 481, 482].into_iter().enumerate() {
+            let source = Arc::new(FillOnce::new(seed));
+            let tile = TileBuild {
+                source: source.clone(),
+                helpers: Vec::new(),
+                stop: CancellationToken::new(),
+            };
+            let tile = encode_tile_of(&on(&units, GpuLane::Demand), tile).await;
+            assert_same_bytes(&tile.dds, &whole_image(&reference, seed));
+            assert_eq!(
+                source.inner.fill_counts(),
+                vec![2; 16],
+                "tile {tile_number}: assembled for the GPU, then built again"
+            );
+            let failed = units.gpus()[0].health().is_failed();
+            assert_eq!(failed, tile_number == 2, "tile {tile_number}: a miss");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 3, "the GPU took every tile");
+        let records = |outcome| {
+            units
+                .scheduler()
+                .records(Unit::Gpu(0), GpuLane::Demand, outcome)
+        };
+        assert_eq!(
+            (records(Outcome::CpuFallback), records(Outcome::Gpu)),
+            (3, 0)
+        );
+        let sample = units.gpus()[0]
+            .channel(GpuLane::Demand)
+            .stats()
+            .take_sample()
+            .expect("three tiles");
+        assert_eq!((sample.fallback, sample.failed, sample.tiles()), (3, 0, 0));
+        let reason = units.gpus()[0].health().failure().map(str::to_string);
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|r| r.contains("3 tiles in a row failed")),
+            "{reason:?}"
+        );
+        assert_eq!(units.gpus()[0].load.waiting(GpuLane::Demand), 0);
+        drop(units);
+        let _ = worker.stop(Duration::from_secs(5)).await;
+    }
+
+    /// A tile the GPU fails after its job was cancelled is not built again
+    /// (#385: nothing is paid for), and the executor's shutdown stops the
+    /// build of one that is: an encode error either way, no record.
+    #[tokio::test]
+    async fn a_failed_gpu_tile_is_not_built_again_when_cancelled_or_shut_down() {
+        use crate::dds::chunk_row::test_sources::FillOnce;
+        let cancel = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let on_finish = {
+            let (cancel, stop) = (cancel.clone(), stop.clone());
+            let calls = AtomicUsize::new(0);
+            move || match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => cancel.cancel(),
+                _ => stop.cancel(),
+            }
+        };
+        let (units, mut worker, _) = scheduled_with(
+            SlottedProcessor::new()
+                .failing_finishes()
+                .on_finish(on_finish),
+            RouteMode::Auto,
+            FAST,
+            SLOW,
+        )
+        .await;
+        let encoder = on(&units, GpuLane::Demand);
+        let cancelled_source = Arc::new(FillOnce::new(483));
+        let err = encoder
+            .encode_tile(
+                TileBuild {
+                    source: cancelled_source.clone(),
+                    helpers: Vec::new(),
+                    stop: CancellationToken::new(),
+                },
+                &cancel,
+                &TokioExecutor::new(),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+        // The tile was started: not "skipped before it started" (#531).
+        assert!(
+            err.message.contains("not built again")
+                && err
+                    .message
+                    .contains("cancelled after the GPU took the tile")
+                && err.message.contains("readback failed"),
+            "{}",
+            err.message
+        );
+        assert_eq!(cancelled_source.inner.fill_counts(), vec![1; 16]);
+
+        let stopped_source = Arc::new(FillOnce::new(484));
+        let err = encoder
+            .encode_tile(
+                TileBuild {
+                    source: stopped_source.clone(),
+                    helpers: Vec::new(),
+                    stop: stop.clone(),
+                },
+                &CancellationToken::new(),
+                &TokioExecutor::new(),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(err.message.contains("shutting down"), "{}", err.message);
+        assert_eq!(
+            stopped_source.inner.fill_counts(),
+            vec![1; 16],
+            "the build stopped before its first chunk row"
+        );
+        assert_eq!(
+            units
+                .scheduler()
+                .records(Unit::Gpu(0), GpuLane::Demand, Outcome::CpuFallback),
+            0
+        );
+        drop(units);
+        let _ = worker.stop(Duration::from_secs(5)).await;
+    }
+
     /// After the GPU failed, a tile goes to the CPU before it is assembled,
     /// so it takes the chunk-row build with its helpers (two threads fill
     /// chunk rows), ISPC's bytes, recorded as a fallback. Catches: a failed
@@ -1161,7 +1348,7 @@ mod tests {
     // ------------------------------------------------------------------
 
     use crate::dds::gpu_channel::{
-        Clock, PipelinedProcessor, SharedClock, SlotOutcome, TILE_DEADLINE,
+        Clock, PipelinedProcessor, SharedClock, SlotOutcome, TILE_DEADLINE, WATCH_EVERY,
     };
     use crate::dds::gpu_upload::{SlotClaim, UploadSlots};
 
@@ -1579,6 +1766,394 @@ mod tests {
         drop(held);
         drop(units);
         let _ = worker.stop(Duration::from_secs(5)).await;
+    }
+
+    // ------------------------------------------------------------------
+    // A GPU stuck in a driver call (#529)
+    // ------------------------------------------------------------------
+
+    /// One GPU unit under `gpu` (every tile to the GPU, waiting for a
+    /// slot) whose finishes never return until `open` says so, on a clock
+    /// the test moves: a GPU stuck in a driver call.
+    async fn stuck_unit() -> (
+        Arc<ComputeUnits>,
+        GpuWorkerHandle,
+        Arc<UploadSlots>,
+        Arc<MovedClock>,
+        std::sync::mpsc::Sender<()>,
+        tokio::sync::mpsc::UnboundedReceiver<u32>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let clock = Arc::new(MovedClock(Mutex::new(std::time::Instant::now())));
+        let (processor, open, finishing) = SlottedProcessor::new().gate_finishes();
+        let slots = processor.upload_slots().expect("slotted");
+        let dropped = processor.dropped();
+        let shared: SharedClock = clock.clone();
+        let (units, worker, _) =
+            scheduled_on(processor, RouteMode::Forced, FAST, SLOW, Some(shared)).await;
+        (units, worker, slots, clock, open, finishing, dropped)
+    }
+
+    /// A GPU whose tile never comes back (#529): once that tile has run
+    /// `STUCK_AFTER` on the worker's clock, with no new tile to trigger a
+    /// decision, the GPU is failed as stuck, and every caller still waiting
+    /// for it leaves and is built on the CPU, byte for byte the whole-image
+    /// encode: the stuck tile's caller and the demand tile queued behind it
+    /// (built again from their chunks, their images being the worker's), a
+    /// demand tile and a prefetch tile waiting for an upload slot (their
+    /// images handed back). Each is counted once, as a fallback; nothing
+    /// more is routed to the GPU. When the driver call returns at last, the
+    /// worker's late answers reach nobody, nothing is counted twice, the
+    /// slots close, the depth is zero and the device is left undropped.
+    /// Catches: callers held until X-Plane's timeout, a caller answered
+    /// twice, a rule that waits for a new tile, or the device dropped.
+    #[tokio::test]
+    async fn every_tile_waiting_for_a_stuck_gpu_is_built_on_the_cpu() {
+        use crate::dds::compute::STUCK_AFTER;
+        let (units, mut worker, slots, clock, open, mut finishing, dropped) = stuck_unit().await;
+        let tile = |lane: GpuLane, seed: u32| {
+            let encoder = on(&units, lane);
+            tokio::spawn(async move {
+                encoder
+                    .encode_tile(
+                        tile_build(seed, Vec::new()),
+                        &CancellationToken::new(),
+                        &TokioExecutor::new(),
+                    )
+                    .await
+            })
+        };
+        let stuck = tile(GpuLane::Demand, 600);
+        tokio::time::timeout(Duration::from_secs(10), finishing.recv())
+            .await
+            .expect("the first tile reaches its finish")
+            .expect("the worker is alive");
+        let queued = tile(GpuLane::Demand, 601);
+        until("the second tile is written and sent", || {
+            slots.states() == ["demand begun", "demand sent"]
+        })
+        .await;
+        let waiting = tile(GpuLane::Demand, 602);
+        let prefetch = tile(GpuLane::Prefetch, 603);
+        until("a demand and a prefetch tile wait for a slot", || {
+            slots.waiters(GpuLane::Demand) == 1 && slots.waiters(GpuLane::Prefetch) == 1
+        })
+        .await;
+        let health = units.gpus()[0].health().clone();
+        assert!(!health.is_failed());
+
+        *clock.0.lock().unwrap() += STUCK_AFTER;
+        for (seed, tile) in [(600, stuck), (601, queued), (602, waiting), (603, prefetch)] {
+            let tile = joined(tile).await.unwrap().unwrap();
+            assert_same_bytes(
+                &tile.dds,
+                &whole_image(&DdsEncoder::new(DdsFormat::BC1), seed),
+            );
+        }
+        assert!(health.is_stuck());
+        let reason = health.failure().unwrap_or_default().to_string();
+        assert!(reason.contains("stuck"), "{reason}");
+        until("the watch thread ends once the GPU is stuck", || {
+            worker.watch_ended()
+        })
+        .await;
+        let records = |lane, outcome| units.scheduler().records(Unit::Gpu(0), lane, outcome);
+        assert_eq!(records(GpuLane::Demand, Outcome::CpuFallback), 3);
+        assert_eq!(records(GpuLane::Prefetch, Outcome::CpuFallback), 1);
+        assert!(matches!(
+            units.scheduler().decide(GpuLane::Demand),
+            Decision::Cpu(Outcome::CpuFallback)
+        ));
+
+        // The driver call returns at last.
+        drop(open);
+        worker
+            .wait(Duration::from_secs(10))
+            .await
+            .expect("the worker ends once its call returns")
+            .expect("the loop never panics");
+        assert!(
+            !dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "a stuck GPU's device is left undropped"
+        );
+        assert_eq!(slots.states(), vec!["gone", "gone"]);
+        for (lane, fallback) in [(GpuLane::Demand, 3), (GpuLane::Prefetch, 1)] {
+            let stats = units.gpus()[0].channel(lane).stats();
+            assert_eq!(stats.depth(), 0, "{lane:?}");
+            let sample = stats.take_sample().expect("a busy sample");
+            assert_eq!(
+                (
+                    sample.tiles(),
+                    sample.failed,
+                    sample.fallback,
+                    sample.cancelled
+                ),
+                (0, 0, fallback, 0),
+                "{lane:?}: each tile counted once"
+            );
+        }
+        assert_eq!(units.gpus()[0].load.waiting(GpuLane::Demand), 0);
+        assert_eq!(units.gpus()[0].load.waiting(GpuLane::Prefetch), 0);
+    }
+
+    /// A demand tile in flight that runs late holds the tiles behind it
+    /// (#529): once their own wait is past the deadline behind it, the
+    /// demand tile queued behind it and the one waiting for an upload slot
+    /// leave and are built on the CPU, byte for byte the whole-image encode,
+    /// counted once as fallbacks; a moment before the deadline they wait. The
+    /// GPU is not failed, the late tile is still the GPU's, and a prefetch
+    /// tile, which has no deadline, waits and is encoded on the GPU.
+    /// Catches: callers held until the stuck threshold, a caller that
+    /// leaves a GPU in time, a prefetch tile sent away, or the GPU failed.
+    #[tokio::test]
+    async fn demand_tiles_behind_a_late_gpu_tile_leave_for_the_cpu_at_the_deadline() {
+        let (units, mut worker, slots, clock, open, mut finishing, _) = stuck_unit().await;
+        let tile = |lane: GpuLane, seed: u32| {
+            let encoder = on(&units, lane);
+            tokio::spawn(async move {
+                encoder
+                    .encode_tile(
+                        tile_build(seed, Vec::new()),
+                        &CancellationToken::new(),
+                        &TokioExecutor::new(),
+                    )
+                    .await
+            })
+        };
+        let late = tile(GpuLane::Demand, 620);
+        tokio::time::timeout(Duration::from_secs(10), finishing.recv())
+            .await
+            .expect("the first tile reaches its finish")
+            .expect("the worker is alive");
+        let queued = tile(GpuLane::Demand, 621);
+        until("the second tile is written and sent", || {
+            slots.states() == ["demand begun", "demand sent"]
+        })
+        .await;
+        let waiting = tile(GpuLane::Demand, 622);
+        let prefetch = tile(GpuLane::Prefetch, 623);
+        until("a demand and a prefetch tile wait for a slot", || {
+            slots.waiters(GpuLane::Demand) == 1 && slots.waiters(GpuLane::Prefetch) == 1
+        })
+        .await;
+
+        *clock.0.lock().unwrap() += TILE_DEADLINE;
+        // Several of the watch thread's wake-ups: at the deadline, not
+        // past it, nobody leaves.
+        tokio::time::sleep(WATCH_EVERY * 3).await;
+        assert!(!queued.is_finished() && !waiting.is_finished());
+        *clock.0.lock().unwrap() += Duration::from_millis(1);
+        for (seed, tile) in [(621, queued), (622, waiting)] {
+            let tile = joined(tile).await.unwrap().unwrap();
+            assert_same_bytes(
+                &tile.dds,
+                &whole_image(&DdsEncoder::new(DdsFormat::BC1), seed),
+            );
+        }
+        let health = units.gpus()[0].health().clone();
+        assert!(!health.is_failed(), "a late tile fails nothing by itself");
+        assert!(!prefetch.is_finished(), "prefetch has no deadline");
+
+        // The late tile, then the prefetch tile, finish on the GPU.
+        open.send(()).unwrap();
+        let late = joined(late).await.unwrap().unwrap();
+        assert!(late.dds == fake_gpu_file(), "the late tile is the GPU's");
+        drop(open);
+        let prefetch = joined(prefetch).await.unwrap().unwrap();
+        assert!(
+            prefetch.dds == fake_gpu_file(),
+            "the prefetch tile is the GPU's"
+        );
+
+        let records = |lane, outcome| units.scheduler().records(Unit::Gpu(0), lane, outcome);
+        assert_eq!(
+            (
+                records(GpuLane::Demand, Outcome::CpuFallback),
+                records(GpuLane::Demand, Outcome::Gpu),
+                records(GpuLane::Prefetch, Outcome::Gpu),
+            ),
+            (2, 1, 1)
+        );
+        let sample = units.gpus()[0]
+            .channel(GpuLane::Demand)
+            .stats()
+            .take_sample()
+            .expect("a busy sample");
+        assert_eq!(
+            (
+                sample.tiles(),
+                sample.fallback,
+                sample.failed,
+                sample.cancelled
+            ),
+            (1, 2, 0, 0),
+            "each demand tile counted once"
+        );
+        assert!(!health.is_failed());
+        drop(units);
+        let _ = worker.stop(Duration::from_secs(5)).await;
+    }
+
+    /// A unit's watch thread ends with its worker (#529). Catches: a watch
+    /// thread left running for the session after its unit stopped.
+    #[tokio::test]
+    async fn a_units_watch_thread_ends_with_its_worker() {
+        let (units, mut worker, _slots, _clock, open, _finishing, _) = stuck_unit().await;
+        assert!(!worker.watch_ended(), "watching while the worker runs");
+        drop(open);
+        worker
+            .stop(Duration::from_secs(10))
+            .await
+            .expect("the worker ends")
+            .expect("the loop never panics");
+        until("the watch thread ends", || worker.watch_ended()).await;
+        drop(units);
+    }
+
+    /// A job cancelled once the GPU has started its tile waits for the
+    /// tile (#385), until the GPU is found stuck (#529): the caller leaves
+    /// then, and the tile, started and lost, is not built again; it is
+    /// reported as such, never as skipped before it started, and counted
+    /// cancelled. Catches: a caller held by a stuck GPU because its job was
+    /// cancelled, a cancelled tile rebuilt, or the wrong message.
+    #[tokio::test]
+    async fn a_started_tile_whose_job_is_cancelled_leaves_a_stuck_gpu_not_rebuilt() {
+        use crate::dds::compute::STUCK_AFTER;
+        let (units, mut worker, _slots, clock, open, mut finishing, _) = stuck_unit().await;
+        let encoder = on(&units, GpuLane::Demand);
+        let job = CancellationToken::new();
+        let cancel = job.clone();
+        let tile = tokio::spawn(async move {
+            encoder
+                .encode_tile(tile_build(630, Vec::new()), &cancel, &TokioExecutor::new())
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), finishing.recv())
+            .await
+            .expect("the tile reaches its finish")
+            .expect("the worker is alive");
+        job.cancel();
+        tokio::time::sleep(WATCH_EVERY * 2).await;
+        assert!(!tile.is_finished(), "a started tile is waited for");
+
+        *clock.0.lock().unwrap() += STUCK_AFTER;
+        let err = joined(tile).await.unwrap().unwrap_err();
+        assert!(
+            err.message.contains("not built again") && err.message.contains("stuck"),
+            "{}",
+            err.message
+        );
+        assert_eq!(
+            units
+                .scheduler()
+                .records(Unit::Gpu(0), GpuLane::Demand, Outcome::CpuFallback),
+            0
+        );
+        let sample = units.gpus()[0]
+            .channel(GpuLane::Demand)
+            .stats()
+            .take_sample()
+            .expect("a busy sample");
+        assert_eq!(
+            (sample.cancelled, sample.fallback, sample.failed),
+            (1, 0, 0)
+        );
+        drop(open);
+        let _ = worker.wait(Duration::from_secs(10)).await;
+    }
+
+    /// A caller waiting for an upload slot stops waiting when its GPU
+    /// fails, stuck or not (#529): it does not wait for the worker to close
+    /// the slots. Catches: a waiter held until the slots close.
+    #[tokio::test]
+    async fn a_slot_waiter_is_refused_when_its_gpu_fails() {
+        let (units, mut worker, slots, _clock, _open, _finishing, _) = stuck_unit().await;
+        let channel = units.gpus()[0].channel(GpuLane::Demand);
+        let token = CancellationToken::new();
+        let held: Vec<SlotClaim> = (0..2)
+            .map(
+                |_| match futures::FutureExt::now_or_never(channel.claim_slot(&token)) {
+                    Some(SlotOutcome::Claimed(slot)) => slot,
+                    other => panic!("expected a slot at once, got {other:?}"),
+                },
+            )
+            .collect();
+        let waiter = {
+            let units = Arc::clone(&units);
+            tokio::spawn(async move {
+                let token = CancellationToken::new();
+                units.gpus()[0]
+                    .channel(GpuLane::Demand)
+                    .claim_slot(&token)
+                    .await
+            })
+        };
+        until("the caller waits for a slot", || {
+            slots.waiters(GpuLane::Demand) == 1
+        })
+        .await;
+        let health = units.gpus()[0].health().clone();
+        health.fail("test: device lost");
+        match tokio::time::timeout(Duration::from_secs(10), waiter)
+            .await
+            .expect("answered within the guard")
+            .expect("the task did not panic")
+        {
+            SlotOutcome::Refused(reason) => assert_eq!(reason, "test: device lost"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(!health.is_stuck());
+        drop(held);
+        let _ = worker.stop(Duration::from_secs(5)).await;
+    }
+
+    /// A shutdown while the GPU is stuck (#529): the stop is bounded, the
+    /// tile's caller is built on the CPU once the GPU is found stuck, and
+    /// when the call returns the worker ends without dropping the device.
+    /// Catches: a stop that waits for the stuck call, or a shutdown that
+    /// drops a stuck GPU's device.
+    #[tokio::test]
+    async fn a_stuck_gpu_does_not_hold_up_the_shutdown() {
+        use crate::dds::compute::STUCK_AFTER;
+        let (units, mut worker, _slots, clock, open, mut finishing, dropped) = stuck_unit().await;
+        let encoder = on(&units, GpuLane::Demand);
+        let stuck = tokio::spawn(async move {
+            encoder
+                .encode_tile(
+                    tile_build(610, Vec::new()),
+                    &CancellationToken::new(),
+                    &TokioExecutor::new(),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), finishing.recv())
+            .await
+            .expect("the tile reaches its finish")
+            .expect("the worker is alive");
+        let asked = std::time::Instant::now();
+        assert!(
+            worker.stop(Duration::from_millis(200)).await.is_none(),
+            "the worker is stuck"
+        );
+        assert!(
+            asked.elapsed() < Duration::from_secs(5),
+            "the stop is bounded"
+        );
+
+        *clock.0.lock().unwrap() += STUCK_AFTER;
+        let tile = joined(stuck).await.unwrap().unwrap();
+        assert_same_bytes(
+            &tile.dds,
+            &whole_image(&DdsEncoder::new(DdsFormat::BC1), 610),
+        );
+
+        drop(open);
+        worker
+            .wait(Duration::from_secs(10))
+            .await
+            .expect("the worker ends once its call returns")
+            .expect("the loop never panics");
+        assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     // ------------------------------------------------------------------

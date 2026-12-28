@@ -83,7 +83,9 @@
 //! health in [`gpu_health`]), or when the tile waited past the worker's
 //! deadline. [`DdsEncoder`] then encodes the image with its
 //! [`ImageCompressor`] through the same in-place loop, so the file is byte
-//! for byte that compressor's.
+//! for byte that compressor's. A tile the GPU took and failed has no image
+//! left ([`gpu_channel::TileEnd::Rebuild`], #531): the encode port builds
+//! it again on the CPU from the chunks it kept, the same bytes.
 //!
 //! # Compatibility
 //!

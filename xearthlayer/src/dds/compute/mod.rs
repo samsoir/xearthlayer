@@ -59,7 +59,7 @@ pub use route::{
 };
 pub use scheduler::{Decision, GpuTicket, Scheduler};
 pub use snapshot::{ComputeSnapshot, CpuUnitSnapshot, GpuUnitSnapshot, GpuUnitState};
-pub use unit::{CpuUnitLoad, GpuUnitLoad, Reservation, ScheduledGpu};
+pub use unit::{is_stuck, CpuUnitLoad, GpuUnitLoad, Reservation, ScheduledGpu, STUCK_AFTER};
 
 /// For tests of the bound, outside this module.
 #[cfg(test)]

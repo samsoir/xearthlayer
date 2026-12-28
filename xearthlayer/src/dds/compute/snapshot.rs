@@ -25,6 +25,11 @@ impl ComputeSnapshot {
     /// `system::pane_names`), in the scheduler's order; a GPU without one is
     /// unnamed. The CPU's threads and permits are the service's to fill.
     pub fn of(scheduler: &Scheduler, names: &[String], now: Instant) -> Self {
+        // The dashboard's tick applies the stuck rule too (#529), so a
+        // stuck GPU reads failed at once, tiles or not.
+        for gpu in scheduler.gpus() {
+            gpu.fail_if_stuck();
+        }
         Self {
             cpu: CpuUnitSnapshot {
                 encoded: GpuLane::ALL.map(|lane| scheduler.encoded(Unit::Cpu, lane)),

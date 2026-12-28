@@ -344,9 +344,13 @@ mod gpu_stress {
                         answered += 1;
                         eprintln!("  Left to the CPU: {why:?}");
                     }
-                    Ok(Ok((Ok(TileEnd::Cancelled), _))) => {
+                    Ok(Ok((Ok(TileEnd::Cancelled | TileEnd::CancelledAfterStart { .. }), _))) => {
                         total_failures += 1;
                         eprintln!("  Cancelled, though nothing cancels these tiles");
+                    }
+                    Ok(Ok((Ok(TileEnd::Rebuild { why }), _))) => {
+                        total_failures += 1;
+                        eprintln!("  The GPU failed the tile: {why}");
                     }
                     Ok(Ok((Err(e), _))) => {
                         total_failures += 1;

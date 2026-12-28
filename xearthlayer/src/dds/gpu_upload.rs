@@ -1909,6 +1909,8 @@ pub(crate) mod test_slots {
         abandon_panics: bool,
         /// Publishes targets whose `write` fails.
         failing_writes: bool,
+        /// Every `finish` fails, its slot published again (#531).
+        failing_finishes: bool,
         /// Called at the start of each `finish`.
         on_finish: Option<Box<dyn Fn() + Send>>,
         /// For the first `begin`: told when it is entered, then held until
@@ -1949,6 +1951,7 @@ pub(crate) mod test_slots {
                 publishing: Publishing::Works,
                 abandon_panics: false,
                 failing_writes: false,
+                failing_finishes: false,
                 on_finish: None,
                 begin_gate: None,
                 on_drop: None,
@@ -1971,6 +1974,13 @@ pub(crate) mod test_slots {
         /// Publishes targets whose `write` returns an error.
         pub(crate) fn failing_writes(mut self) -> Self {
             self.failing_writes = true;
+            self
+        }
+
+        /// Every `finish` returns an error, in time, as a failed submission
+        /// or readback does (#531); its slot is published again first.
+        pub(crate) fn failing_finishes(mut self) -> Self {
+            self.failing_finishes = true;
             self
         }
 
@@ -2112,6 +2122,11 @@ pub(crate) mod test_slots {
             self.steps.lock().unwrap().push(Step::Finish(image.width()));
             if let Some(index) = tile {
                 self.republish(index);
+            }
+            if self.failing_finishes {
+                return Err(DdsError::CompressionFailed(
+                    "test: the GPU's readback failed".to_string(),
+                ));
             }
             Ok(())
         }

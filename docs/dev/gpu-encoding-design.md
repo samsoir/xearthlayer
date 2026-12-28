@@ -376,8 +376,9 @@ never on a slower integrated GPU.
 ### Hardening
 
 - `map_async` errors propagated via `std::sync::mpsc` (not silently ignored)
-- Worker panic recovery via `catch_unwind`: the tile in progress fails, the
-  GPU turns Failed, and every queued image is handed back (see below)
+- Worker panic recovery via `catch_unwind`: the tile in progress is lost to
+  the GPU and built again on the CPU from its chunks (#531), the GPU turns
+  Failed, and every queued image is handed back (see below)
 - `device.set_device_lost_callback()` registered for device loss. wgpu never
   reports device loss to `on_uncaptured_error` (it returns early for
   `DeviceLost`), so that handler only logs validation and out-of-memory errors
@@ -405,6 +406,8 @@ stays off for the session. It turns Failed on:
   Failed, and ISPC is then the better encoder there anyway.
 - **A worker gone without a shutdown:** a send the channel refuses while the
   worker's shutdown token is not cancelled.
+- **A tile stuck in flight (#529):** the GPU's oldest tile in flight has run
+  `STUCK_AFTER` (6 s), whether or not the worker ever comes back. See below.
 
 The first failure logs one WARN, `GPU encoder failed, encoding on CPU (ISPC)
 for the rest of the session`, with the reason. The dashboard's Processors pane
@@ -418,6 +421,42 @@ slots close), prefetch tiles waiting their turn to be assembled take the CPU
 route, and images already queued are **handed back** to their callers
 (`TileEnd::Cpu`, `CpuWhy::HandedBack`) and encoded on ISPC, not failed: a GPU
 failure costs at most the tile in progress, and tiles keep arriving.
+
+**A tile the GPU fails is built again from its chunks (#531).** A tile the
+GPU took and failed (an error from its submission, its readback or
+validation, in time or late, or a panic in the worker) has lost its image:
+the worker moved it into the processor's `finish`. Its channel ends it
+`TileEnd::Rebuild { why }`, counted `fallback` (no longer `failed`) and
+recorded `CpuFallback` against that GPU, and the encode port builds it again
+on the CPU with the chunk-row build, so the file is byte for byte ISPC's and
+X-Plane never gets the magenta placeholder for it. The GPU's health is judged
+as before: the failure is one of `HangRule`'s misses, and the third in a row
+still fails the GPU. The cancel rule is the one every tile the CPU takes over
+follows: a job already cancelled is not built again (#385). Its tile ends
+`TileEnd::CancelledAfterStart`, counted `cancelled`, and the port reports it
+as not built again because its job was cancelled after the GPU took it,
+never as skipped before it started. The executor's shutdown stops the build
+between chunk rows. Only
+a tile failed with the worker's shutdown (#464) and a reply the worker
+dropped unanswered still fail.
+
+What makes it cheap: before the canvas is assembled the encode port holds the
+tile's chunks (`TileBuild::source`). It keeps a clone of that `Arc` and asks
+the source to keep its bodies (`ChunkRowSource::keep_for_rebuild`;
+`TileChunks` otherwise frees each chunk row's JPEG bytes as the row is
+decoded), so the rebuild needs no second canvas and no download. The cost is
+memory: a GPU tile's JPEG bytes are held from its assembly to its end
+instead of being freed during the assembly. Measured on a real chunk cache
+(20,000 Apple Maps chunks, mean 6.6 KB) that is about 1.6 MiB a tile; Bing
+and GO2 chunks are of the same order. The tiles that hold them are the ones
+that also hold a 64 MiB canvas: per GPU at most `PREFETCH_ASSEMBLY_AHEAD` (4)
+prefetch tiles plus the one in flight, and the demand tiles on their way,
+each under a demand CPU permit. So the chunks add about 2.5% to what those
+tiles already hold, about 8 MiB per GPU for prefetch. A CPU tile is
+unchanged: its chunks are still freed a chunk row at a time. The rebuild has
+no helpers (the permits lent to the assembly went back once the canvas was
+made): one thread, about 140 ms for a 4096 tile in release, well within the
+FUSE timeout.
 
 **The queue-age safety valve.** A demand tile that has waited longer than
 the deadline for the GPU (from its first ask for an upload slot) is handed
@@ -436,12 +475,96 @@ caller waited forever with a blocking thread and a CPU permit. Every request
 is answered exactly once: processed, handed back, or, at shutdown, failed
 with `GPU worker shut down`.
 
+**A GPU stuck in a driver call (#529).** Every rule above is applied by the
+worker when the processor returns a tile. A driver call that never returns
+(a fence never signalled, a poll that never completes) leaves the worker
+inside it: the GPU stayed healthy, kept being chosen, and every caller
+waiting for it, the stuck tile's, the requests queued behind it and the
+callers waiting for an upload slot, waited until X-Plane gave up and showed
+magenta. So the stuck rule is applied from outside the worker:
+
+- The unit's load records when its oldest tile in flight became the oldest
+  (`GpuUnitLoad::oldest_in_flight_since`, published by the worker in
+  `set_in_flight`, from before the processor's `begin` so a begin that never
+  returns counts too), on the worker's clock. It runs from the tile's begin
+  or the finish of the tile ahead of it, as the deadline does.
+- The rule is one statement in `dds::compute` (`is_stuck`, applied by
+  `ScheduledGpu::fail_if_stuck`): stuck once that tile has run
+  `STUCK_AFTER`, 6 s, three times `TILE_DEADLINE` (asserted where both
+  live), 4 s inside the default 10 s generation timeout for the CPU build
+  that follows (asserted on the default only: `generation.timeout` is a
+  setting, and the FUSE deadline runs from the request, before the
+  download, so a tile that downloaded slowly has less).
+- It is stricter than `HangRule`, on purpose. Three misses in a row fail a
+  GPU there, and a tile in time resets the count, so one 6 s stall in a
+  GPU that then carried on used to cost one miss. Now one tile in flight
+  past 6 s fails the GPU for the session, whether it would have finished
+  or not: from outside the worker, a long call that will return cannot be
+  told from one that never will. The costs are lopsided: a GPU wrongly
+  failed costs the session's GPU encoding, with every tile still encoded
+  on the CPU; a stuck GPU kept costs magenta tiles and every tile routed to
+  it later. A working GPU takes tens of milliseconds a tile, so one tile
+  three deadlines long is far outside it. The threshold is for the owner
+  to revisit with field data.
+- It is applied by every decision and check at the send (`Scheduler`), by
+  the dashboard's snapshot, and by the unit's watch thread
+  (`xel-gpu-watch`, every `WATCH_EVERY`, 250 ms), so a GPU no tile reaches
+  any more is found too. The watch thread ends with the worker or once
+  the GPU is stuck.
+- The demand tiles behind a late tile do not wait for the 6 s. A demand
+  caller whose request the worker has not begun, queued in the channel or
+  waiting for an upload slot, leaves for the CPU once its own wait (from
+  its first ask) is past `TILE_DEADLINE` while its GPU's oldest tile in
+  flight has run `TILE_DEADLINE` or more (`HangRule::behind_a_late_tile`,
+  the queue-age valve on the caller's side, made of `waited_out` and
+  `is_late`). The watch thread wakes the unit's waiting callers every
+  `WATCH_EVERY` while tiles are in flight (`GpuUnitLoad::wake_watchers`),
+  and each looks again. A queued caller leaves as a cancel leaves
+  (`Queued::leave`; a request the worker has begun meanwhile is waited
+  for) and ends `TileEnd::Rebuild`; a caller waiting for a slot is
+  refused (`SlotOutcome::WaitedOut`) and keeps its image. Each is counted
+  `fallback`, as the worker's valve counts its hand-back, and the GPU is
+  not failed. Prefetch has no deadline and waits.
+- A stuck GPU is failed as #420's failures are (one WARN, the Processors
+  line red with `GPU stuck: a tile in flight for ... ms`, nothing routed to
+  it again), and its health's stuck latch (`SharedGpuHealth::fail_stuck`,
+  `stuck()`, awaitable without a runtime, as the hardware suites call the
+  channel under `pollster`) tells every caller still waiting to stop:
+  - a caller whose request is in the channel or in flight leaves it
+    (`Queued::leave`, so a request not yet begun is abandoned and a
+    prefetch slot freed as a cancel frees it) and ends `TileEnd::Rebuild`:
+    its image is the worker's, and it is built again from its chunks
+    (#531);
+  - a caller waiting for an upload slot is refused (it waits on any
+    failure of the GPU, since a stuck worker never closes the slots) and
+    keeps its image, `TileEnd::Cpu`;
+  - a prefetch tile waiting its turn to be assembled takes the chunk-row
+    build, as on any failure.
+  Each is counted once, `fallback`, by the cancel rule: a job cancelled
+  before the GPU began its tile ends `Cancelled`, one cancelled after ends
+  `CancelledAfterStart` (not built again, and reported so), both counted
+  `cancelled`.
+- The worker, if its call ever returns, answers callers that have gone
+  (the replies are dropped unread), hands back what is left in its queue,
+  closes the slots and ends `LoopEnd::Stuck`, before any shutdown check;
+  or, when the late tile is the third miss in a row, `finish_oldest` ends
+  the loop first with `LoopEnd::Missed { hung: true }`. Either way the
+  processor is leaked, as for a hang: `run_worker_loop` leaks it whenever
+  the GPU is stuck, whatever ended the loop (`ending_of`), and
+  `fail_stuck` marks the GPU stuck before it fails the health, so a worker
+  that saw the failure as a lost device a moment before still leaks it. Slots, reservations and the queue
+  depth come back to idle then; until then a stuck GPU holds its two upload
+  slots and the canvases of the requests in them (at most two, 128 MiB),
+  which is what a stuck driver call costs.
+- A shutdown with a stuck worker is bounded by `GPU_WORKER_STOP` (5 s), as
+  before: the handle leaves the thread to the process exit.
+
 **A hung GPU is leaked, not dropped.** wgpu-core's `Queue::drop` waits for the
 device to go idle with no timeout, and panics outside `catch_unwind` on an
 error other than device loss. So when the GPU fails by a hang or a panic, the
 worker leaks its processor (`std::mem::forget`) instead of dropping it, and
 XEarthLayer can still exit. A clean shutdown, a lost device and tiles that
-failed in time drop it normally.
+failed in time drop it normally; a GPU found stuck (#529) is leaked.
 
 ### Routing (#475)
 

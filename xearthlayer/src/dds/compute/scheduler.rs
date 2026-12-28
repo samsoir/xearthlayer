@@ -63,11 +63,14 @@ impl Scheduler {
         &self.cpu
     }
 
+    /// Each GPU as a decision sees it at `now`, the stuck rule applied
+    /// first (#529), on the GPU's own clock: a GPU found stuck is failed
+    /// before it is read.
     fn views(&self, now: Instant) -> Vec<GpuView> {
         self.gpus
             .iter()
             .map(|gpu| GpuView {
-                healthy: !gpu.health.is_failed(),
+                healthy: !gpu.fail_if_stuck() && !gpu.health.is_failed(),
                 ready: gpu.load.is_ready(),
                 latency: gpu.load.latency.get(),
                 latency_age: gpu.load.latency.age(now),
@@ -524,6 +527,45 @@ mod tests {
             Decision::Gpu(ticket) => assert_eq!(ticket.gpu(), 1),
             other => panic!("expected GPU 1, got {other:?}"),
         }
+    }
+
+    /// A decision applies the stuck rule (#529): a GPU whose one tile in
+    /// flight has run past `STUCK_AFTER` on its worker's clock is failed as
+    /// stuck by the next decision, which goes to the CPU, as a failed GPU's
+    /// does; under the threshold the GPU still takes the tile, even under
+    /// `gpu`, which sends every tile to a GPU while one is healthy.
+    /// Catches: a decision that does not apply the rule, or a stuck GPU
+    /// still chosen.
+    #[test]
+    fn a_decision_fails_a_stuck_gpu_and_goes_to_the_cpu() {
+        use crate::dds::compute::STUCK_AFTER;
+        let t0 = Instant::now();
+        let offset = Arc::new(AtomicU64::new(0));
+        let gpu = ScheduledGpu {
+            health: SharedGpuHealth::new(),
+            load: Arc::new(GpuUnitLoad::with_clock({
+                let offset = Arc::clone(&offset);
+                move || t0 + Duration::from_millis(offset.load(Ordering::SeqCst))
+            })),
+        };
+        gpu.load.mark_ready();
+        gpu.load.latency.record(ms(10));
+        let scheduler = Arc::new(Scheduler::new(RouteMode::Forced, vec![gpu]));
+        scheduler.gpus()[0].load.set_in_flight(1, t0);
+        offset.store(STUCK_AFTER.as_millis() as u64 - 1, Ordering::SeqCst);
+        assert!(matches!(
+            scheduler.decide(GpuLane::Demand),
+            Decision::Gpu(_)
+        ));
+
+        offset.store(STUCK_AFTER.as_millis() as u64, Ordering::SeqCst);
+        assert!(matches!(
+            scheduler.decide(GpuLane::Demand),
+            Decision::Cpu(Outcome::CpuFallback)
+        ));
+        let health = &scheduler.gpus()[0].health;
+        assert!(health.is_stuck());
+        assert!(health.failure().is_some_and(|r| r.contains("stuck")));
     }
 
     /// The check at the send reads the units as they are then, and counts

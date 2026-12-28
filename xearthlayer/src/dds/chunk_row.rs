@@ -61,6 +61,15 @@ pub trait ChunkRowSource: Send + Sync {
     /// [`CHUNK_ROW_LEN`] bytes, every byte written. Called once for each
     /// chunk row of a build, from any thread.
     fn fill(&self, chunk_row: u32, pixels: &mut [u8]);
+
+    /// From here on, keeps what the chunk rows are filled from, so that a
+    /// second build can fill every chunk row again with the same pixels
+    /// (#531): called before a tile is assembled for a GPU, whose canvas
+    /// goes with the tile to the GPU. A tile the GPU fails, or holds in a
+    /// stuck worker (#529), is then built again on the CPU from the same
+    /// chunks. Called before the first fill; a source that holds its pixels
+    /// anyway needs nothing, which is the default.
+    fn keep_for_rebuild(&self) {}
 }
 
 /// The tile as one 4096 x 4096 image, its chunk rows filled top to bottom
@@ -715,6 +724,38 @@ pub(crate) mod test_sources {
                     texel[3] = 255;
                 }
             }
+        }
+    }
+
+    /// Fills like `NoiseSource`, but as `TileChunks` does: each chunk row
+    /// once, a second fill panics, unless the source was asked to keep its
+    /// chunks before the first ([`ChunkRowSource::keep_for_rebuild`]).
+    pub(crate) struct FillOnce {
+        pub(crate) inner: NoiseSource,
+        kept: std::sync::atomic::AtomicBool,
+    }
+
+    impl FillOnce {
+        pub(crate) fn new(seed: u32) -> Self {
+            Self {
+                inner: NoiseSource::new(seed),
+                kept: Default::default(),
+            }
+        }
+    }
+
+    impl ChunkRowSource for FillOnce {
+        fn fill(&self, chunk_row: u32, pixels: &mut [u8]) {
+            let kept = self.kept.load(Ordering::SeqCst);
+            assert!(
+                kept || self.inner.fill_counts()[chunk_row as usize] == 0,
+                "chunk row {chunk_row} filled twice from chunks that were not kept"
+            );
+            self.inner.fill(chunk_row, pixels);
+        }
+
+        fn keep_for_rebuild(&self) {
+            self.kept.store(true, Ordering::SeqCst);
         }
     }
 
