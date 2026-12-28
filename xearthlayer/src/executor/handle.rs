@@ -128,7 +128,7 @@ impl std::fmt::Debug for JobHandle {
 /// This enum represents all possible states of a job during its lifecycle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum JobStatus {
-    /// Waiting for dependencies to complete.
+    /// Submitted and not yet started (waiting for admission).
     #[default]
     Pending,
 

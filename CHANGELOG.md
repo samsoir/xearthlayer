@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 - **Settings that did nothing or are now computed** ([#442](https://github.com/samsoir/xearthlayer/issues/442), [#508](https://github.com/samsoir/xearthlayer/issues/508)): `generation.threads` was never read (how many tiles are generated at once follows the CPU core count), and `prewarm.grid_rows` and `prewarm.grid_cols` give way to the computed prewarm area (below). `xearthlayer config upgrade` removes them, and a file that still sets them loads as before.
+- **`Job::dependencies`, which nothing read** ([#542](https://github.com/samsoir/xearthlayer/issues/542)): the job trait promised that the executor would wait for a job's dependencies and cancel it if one failed, but the executor never read the list and no job declared one. No job needs ordering between jobs (a tile's order is its tasks'), so the method is removed rather than built, and the executor design document no longer describes dependency scheduling. Nothing changes at run time.
 
 ### Fixed
 
