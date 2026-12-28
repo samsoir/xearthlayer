@@ -1,7 +1,7 @@
 //! Job trait and related types.
 //!
 //! A job is a named unit of work composed of tasks, with error handling policies
-//! and completion criteria. Jobs can depend on other jobs and can spawn child jobs.
+//! and completion criteria. Jobs can spawn child jobs.
 //!
 //! # Example
 //!
@@ -102,14 +102,14 @@ impl From<&str> for JobId {
 /// Jobs are the primary unit of work scheduling. Each job:
 /// - Has a unique identifier and human-readable name
 /// - Contains one or more tasks that are executed sequentially or in parallel
-/// - Can declare dependencies on other jobs
 /// - Has an error policy that determines how failures are handled
 /// - Has a priority that affects scheduling order
 ///
 /// # Lifecycle
 ///
 /// 1. Job is submitted to the executor via `JobExecutor::submit()`
-/// 2. Executor waits for dependencies (if any)
+/// 2. Executor admits it (a concurrency group permit, and on the prefetch
+///    lane the admission gate and rate; child jobs bypass admission)
 /// 3. Executor calls `create_tasks()` to get the task list
 /// 4. Tasks are executed according to their resource requirements
 /// 5. When its work is done, or it ends early, the error policy decides its
@@ -136,17 +136,6 @@ pub trait Job: Send + Sync + 'static {
     /// on any task failure.
     fn error_policy(&self) -> ErrorPolicy {
         ErrorPolicy::FailFast
-    }
-
-    /// Returns IDs of jobs that must complete before this job can start.
-    ///
-    /// The executor will wait for all dependencies to complete successfully
-    /// before starting this job. If any dependency fails, this job will be
-    /// cancelled.
-    ///
-    /// The default is no dependencies.
-    fn dependencies(&self) -> Vec<JobId> {
-        vec![]
     }
 
     /// Returns the priority for this job's tasks.
@@ -176,7 +165,7 @@ pub trait Job: Send + Sync + 'static {
 
     /// Creates the tasks for this job.
     ///
-    /// This is called when the job is ready to execute (dependencies satisfied).
+    /// This is called when the job is admitted and starts.
     /// Tasks are returned as trait objects and will be executed in order,
     /// respecting their resource requirements.
     ///

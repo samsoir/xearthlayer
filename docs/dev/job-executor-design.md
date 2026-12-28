@@ -80,7 +80,7 @@ This requires a generalized job execution framework.
 |---------|-------------|
 | **Job** | A named unit of work with tasks, error policy, and completion criteria |
 | **Task** | A single async operation that may spawn child jobs |
-| **JobExecutor** | Runs jobs respecting dependencies and concurrency limits |
+| **JobExecutor** | Runs jobs respecting admission, priorities and resource limits |
 | **JobHandle** | Reference to a submitted job for status/cancellation |
 | **TaskContext** | Execution context passed to tasks for spawning children and accessing resources |
 | **ResourcePool** | Semaphore-backed capacity limit for a resource type (network, disk, CPU) |
@@ -257,18 +257,13 @@ pub trait Job: Send + Sync + 'static {
         ErrorPolicy::FailFast
     }
 
-    /// IDs of jobs that must complete before this job can start.
-    fn dependencies(&self) -> Vec<JobId> {
-        vec![]
-    }
-
     /// Priority for this job's tasks. Default: PREFETCH (0).
     fn priority(&self) -> Priority {
         Priority::PREFETCH
     }
 
     /// Create the tasks for this job.
-    /// Called when the job is ready to execute.
+    /// Called when the job is admitted and starts.
     fn create_tasks(&self) -> Vec<Box<dyn Task>>;
 
     /// The completion hook: told the final status once the executor has
@@ -546,7 +541,7 @@ impl Default for Priority {
 ### JobExecutor
 
 ```rust
-/// Executes jobs respecting dependencies, resource pools, and policies.
+/// Executes jobs respecting admission, resource pools, and policies.
 pub struct JobExecutor {
     /// Channel for receiving new jobs (including child jobs).
     job_receiver: mpsc::Receiver<Box<dyn Job>>,
@@ -557,14 +552,12 @@ pub struct JobExecutor {
     /// Priority queue of ready tasks (ordered by priority, then FIFO).
     task_queue: PriorityQueue<QueuedTask>,
 
-    /// Jobs waiting for dependencies.
-    pending: HashMap<JobId, PendingJob>,
+    /// Jobs waiting for admission (a concurrency group permit, the
+    /// admission gate, the admission rate), highest priority first.
+    waiting_for_permit: BinaryHeap<WaitingJob>,
 
     /// Jobs currently executing.
     running: HashMap<JobId, RunningJob>,
-
-    /// Completed jobs (kept for dependency resolution).
-    completed: HashMap<JobId, JobResult>,
 
     /// Resource pools (network, disk, CPU).
     resource_pools: Arc<ResourcePools>,
@@ -660,12 +653,6 @@ impl JobExecutor {
             // ... handle result, notify job ...
         });
     }
-
-    fn dependencies_satisfied(&self, job: &PendingJob) -> bool {
-        job.dependencies
-            .iter()
-            .all(|dep| self.completed.contains_key(dep))
-    }
 }
 ```
 
@@ -716,7 +703,7 @@ impl JobHandle {
 /// Job execution status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobStatus {
-    /// Waiting for dependencies.
+    /// Submitted and not yet started (waiting for admission).
     Pending,
 
     /// Currently executing.
