@@ -978,7 +978,12 @@ then at most its requests in flight, its idle pool and its connects opening.
 `tests/connection_bound.rs` holds it to that against a loopback server that
 accepts slowly behind a short queue, so the kernel drops SYNs as a struggling
 router does: 3,300 to 3,400 sockets in SYN-SENT without the limit, the limit
-with it.
+with it. It counts sockets from `/proc/net/tcp`, which the kernel writes a page
+at a time, so one read can count a socket that closed early in it and its
+replacement that opened late in it (270 and 283 SYN-SENT on the CI runner at a
+limit of 256, #514); a peak counts only the sockets two consecutive reads both
+see in the same state (`tests/support/sockets.rs` `agreed`), which were all open
+at one instant.
 
 **Requests in flight, carried on few sockets (HTTP/2).** The imagery client
 (`provider/multiplexed/`) learns each host's protocol from its first answer.

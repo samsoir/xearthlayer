@@ -73,7 +73,7 @@ struct Figures {
 async fn settle() -> usize {
     let start = Instant::now();
     loop {
-        let n = sockets::own().total();
+        let n = sockets::own().count().total();
         if n == 0 || start.elapsed() >= Duration::from_secs(30) {
             return n;
         }
@@ -83,9 +83,10 @@ async fn settle() -> usize {
 
 fn start_sampler(stop: Arc<AtomicBool>) -> std::thread::JoinHandle<usize> {
     std::thread::spawn(move || {
+        let mut agreement = sockets::Agreement::default();
         let mut peak = 0;
         while !stop.load(Ordering::Relaxed) {
-            peak = peak.max(sockets::own().total());
+            peak = peak.max(agreement.next(sockets::own()).total());
             std::thread::sleep(Duration::from_millis(20));
         }
         peak
