@@ -35,6 +35,67 @@ jobs:
             *) echo "curl exit $rc: not blocked by the egress rules (0: reached; others: reached or failed for another reason)" >&2; exit 1 ;;
           esac
 
+  # A container job, as release.yml's build-binary, build-rpm and
+  # prepare-aur run: the job in a sibling container of the slot's engine,
+  # its workspace and the runner's externals at the same path on the host
+  # (actions/checkout runs on the runner's node inside the container).
+  container:
+    name: Probe (Linux, container job)
+    runs-on: [self-hosted, homelab, linux, x64]
+    container:
+      image: ubuntu:22.04
+    steps:
+      - name: The job runs in ubuntu:22.04, the glibc floor
+        run: |
+          . /etc/os-release
+          echo "$PRETTY_NAME"
+          test "$VERSION_ID" = 22.04
+          ldd --version | head -1
+      - uses: actions/checkout@v6
+      - name: The workspace is the checkout
+        run: test -f Cargo.toml
+      - name: A job container gets an empty file, never the engine
+        run: test -f /var/run/docker.sock && test ! -S /var/run/docker.sock
+      - name: From a sibling container, the LAN is refused and the internet reached on 443
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq curl ca-certificates >/dev/null
+          set +e
+          curl -sk -m 5 -o /dev/null https://10.0.10.11/
+          rc=$?
+          set -e
+          case "$rc" in
+            7 | 28) echo "LAN blocked ($rc)" ;;
+            *) echo "curl exit $rc: the LAN was not blocked" >&2; exit 1 ;;
+          esac
+          curl -fsS -m 20 -o /dev/null https://github.com/
+
+  # A Docker action, as ci.yml's Licenses runs.
+  docker-action:
+    name: Probe (Linux, Docker action)
+    runs-on: [self-hosted, homelab, linux, x64]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses
+
+  # The slot's own engine, and no other slot's containers in it.
+  engine:
+    name: Probe (Linux, the slot's engine)
+    runs-on: [self-hosted, homelab, linux, x64]
+    steps:
+      - name: The engine answers, holding this slot's containers only
+        run: |
+          docker version
+          slot="${RUNNER_NAME##*-slot-}"
+          names=$(docker ps -a --format '{{.Names}}')
+          echo "$names"
+          if printf '%s\n' "$names" | grep -E '^ghr-slot-[0-9]+$' | grep -vx "ghr-slot-${slot}"; then
+            echo "another slot's container is visible" >&2
+            exit 1
+          fi
+
   # After the cask runs: they go first, so both Mac slots are idle when they
   # are queued and the two overlap.
   macos:
@@ -85,3 +146,67 @@ jobs:
       - name: End time
         if: always()
         run: echo "RUNNER_NAME=$RUNNER_NAME end $(date -u +%FT%TZ)"
+
+  # Spec F7: the release's keychain and signing flow in a job account, with
+  # a throwaway self-signed identity made here (never the real one).
+  signing:
+    name: Probe (macOS, signing with a throwaway identity)
+    runs-on: [self-hosted, homelab, macos, arm64]
+    steps:
+      - name: The tools are there
+        run: |
+          xcrun --find notarytool
+          xcrun --find stapler
+          for t in codesign pkgbuild productbuild security; do command -v "$t"; done
+      - name: A throwaway identity in a throwaway keychain, as release.yml imports its own
+        run: |
+          cd "$RUNNER_TEMP"
+          cat > id.cnf <<'EOF'
+          [req]
+          distinguished_name = dn
+          x509_extensions = ext
+          prompt = no
+          [dn]
+          CN = XEL Probe Code Signing
+          [ext]
+          keyUsage = critical, digitalSignature
+          extendedKeyUsage = critical, codeSigning
+          basicConstraints = critical, CA:false
+          EOF
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -config id.cnf -keyout id.key -out id.crt
+          P12_PASSWORD=$(openssl rand -hex 16)
+          echo "::add-mask::$P12_PASSWORD"
+          openssl pkcs12 -export -inkey id.key -in id.crt -out id.p12 -passout "pass:$P12_PASSWORD"
+          rm -f id.key
+          KEYCHAIN="$RUNNER_TEMP/probe.keychain-db"
+          KEYCHAIN_PASSWORD=$(openssl rand -hex 32)
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import id.p12 -k "$KEYCHAIN" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm -f id.p12
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          # shellcheck disable=SC2046  # the listed paths are split on purpose
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          echo "KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+      - name: Sign and verify a binary with it
+        run: |
+          HASH=$(security find-identity -p codesigning "$KEYCHAIN" | awk '/XEL Probe Code Signing/ {print $2; exit}')
+          test -n "$HASH"
+          cp /usr/bin/true "$RUNNER_TEMP/probe-bin"
+          codesign --force --options runtime --timestamp=none --keychain "$KEYCHAIN" -s "$HASH" "$RUNNER_TEMP/probe-bin"
+          codesign -dv "$RUNNER_TEMP/probe-bin" 2>&1 | grep 'Authority=XEL Probe Code Signing'
+      - name: Build an unsigned package with pkgbuild
+        run: |
+          mkdir -p "$RUNNER_TEMP/root/usr/local/bin"
+          cp "$RUNNER_TEMP/probe-bin" "$RUNNER_TEMP/root/usr/local/bin/"
+          pkgbuild --root "$RUNNER_TEMP/root" --identifier net.defreyssi.xel.probe --version 0 "$RUNNER_TEMP/probe.pkg"
+      - name: Remove the keychain
+        if: always() && env.KEYCHAIN != ''
+        run: |
+          security delete-keychain "$KEYCHAIN"
+          if security list-keychains -d user | grep -q probe.keychain; then
+            echo "the keychain is still in the search list" >&2
+            exit 1
+          fi
