@@ -218,6 +218,25 @@ jobs:
             printf '%s\n' "$LISTED"
             exit 1
           fi
+      # Diagnostics for the house Macs' job accounts (temporary, removed with
+      # the fix): what a new process sees of the search list and identities.
+      - name: What a new process sees of the keychain search list
+        run: |
+          set +e
+          echo "== launchd manager: $(launchctl managername)"
+          echo "== cfprefsd for this account:"; pgrep -lfu "$(id -u)" cfprefsd
+          echo "== user search list (1):"; security list-keychains -d user
+          sleep 2
+          echo "== user search list (2, 2 s later):"; security list-keychains -d user
+          echo "== search list, no domain:"; security list-keychains
+          echo "== system search list:"; security list-keychains -d system
+          echo "== preferences file:"; ls -l "$HOME"/Library/Preferences/com.apple.security* 2>&1
+          plutil -p "$HOME/Library/Preferences/com.apple.security.plist" 2>&1 | head -20
+          echo "== find-identity -p codesigning (search list):"; security find-identity -p codesigning
+          echo "== find-identity -p codesigning on the keychain:"; security find-identity -p codesigning "$KEYCHAIN"
+          echo "== find-identity -v -p basic (search list):"; security find-identity -v -p basic
+          echo "== keychain info:"; security show-keychain-info "$KEYCHAIN"
+          exit 0
       - name: Sign and verify a binary with the code signing identity
         run: |
           HASH=$(security find-identity -p codesigning | awk '/XEL Probe Code Signing/ {print $2; exit}')
