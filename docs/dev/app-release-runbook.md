@@ -195,6 +195,32 @@ git tag vX.Y.Z
 git push origin vX.Y.Z
 ```
 
+### Rehearse the Release
+
+Before tagging, rehearse the pipeline from the release branch:
+
+```bash
+gh workflow run release.yml --ref <branch> -f tag=v0.5.1 -f dry_run=true
+```
+
+Every job runs except Publish Release. The jobs check out the dispatched ref, so a
+rehearsal builds that ref's code under the named tag's label: it rehearses the
+pipeline, not the tag's code. Check:
+
+- every job but Publish Release is green;
+- the runner names in the logs are the house runners (or GitHub's, if
+  `HOMELAB_RUNNERS` is off);
+- on the macOS artifacts, `codesign -dv` shows the Developer ID identity;
+- on the `.pkg`, `spctl -a -t install` accepts it and `xcrun stapler validate`
+  passes.
+
+### If the Homelab Is Down
+
+Turn the repository variable `HOMELAB_RUNNERS` off, then start a fresh run on
+GitHub's runners: `gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z`. Do not
+rely on rerunning a run that was queued for the house runners: `runs-on` is
+evaluated when a run starts, so only a new run picks the hosted runners.
+
 ### Step 5: Monitor Release Workflow
 
 ```bash
@@ -213,12 +239,15 @@ gh run watch --repo samsoir/xearthlayer
 # ✓ Publish Release (~30 sec; its last step pushes the Homebrew cask for the tag's channel)
 ```
 
-> **Prepare AUR Package is now a real build.** It runs in an `archlinux:base-devel`
+> **Prepare AUR Package is a real build, and the AUR is not pushed to.** It runs in an `archlinux:base-devel`
 > container and compiles the package with a stock `makepkg.conf`, which has LTO
 > enabled. That is deliberate: it is the only check that proves the shipped
 > PKGBUILD actually links, after `options=(!lto)` went missing and broke every
 > Arch-family build (issue #222). The step also derives `.SRCINFO` from the
 > PKGBUILD via `makepkg --printsrcinfo`, so the two cannot drift.
+>
+> Nothing pushes to the AUR: the package is the release asset `aur-package.zip`,
+> built locally with `makepkg`.
 >
 > The job is release-blocking — `publish` requires `prepare-aur != failure` — so a
 > transient pacman-mirror failure stops the release. Recover with

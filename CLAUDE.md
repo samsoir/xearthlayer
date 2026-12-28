@@ -643,7 +643,7 @@ CI will fail if pre-commit checks were not run.
 **Exception**: For documentation-only changes (`.md`, `.txt`, or other static files that don't affect compilation), `make pre-commit` is not required.
 
 **Platform CI**: PRs run `Verify` (Linux, `ubuntu-latest`) and `Verify (macOS)`
-(Apple Silicon, `macos-15`). Both are blocking. Do not convert the `verify` job to a
+(Apple Silicon, `macos-15`), on the house runners while `HOMELAB_RUNNERS` is `on` (`docs/dev/cicd.md` "Where Jobs Run"). Both are blocking. Do not convert the `verify` job to a
 matrix — `main`'s branch protection requires the exact status context `Verify`, and
 matrix jobs are renamed.
 

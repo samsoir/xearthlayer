@@ -110,6 +110,37 @@ that it appears in `/actions/workflows` and that a run was created. A trigger
 that silently never fires looks exactly like a trigger whose condition was not
 met.
 
+## Where Jobs Run
+
+Every workflow runs on the house runners while the repository variable
+`HOMELAB_RUNNERS` is `on`, and on GitHub's hosted runners otherwise. The house
+runners carry the labels `self-hosted`, `homelab` and `linux` with `x64`, or
+`macos` with `arm64`:
+
+- **Linux**: a throwaway container per job, with one account and one container
+  engine per slot, so `container:` jobs and Docker actions work. A job's own
+  containers get no engine of their own (the Docker socket path is an empty file).
+- **macOS**: a throwaway job account, purged after each job.
+
+Each job picks its runner with an expression of this shape (the Mac jobs use
+`macos` and `arm64` for the labels and `macos-15` for the fallback):
+
+```yaml
+runs-on: ${{ vars.HOMELAB_RUNNERS == 'on' && fromJSON('["self-hosted","homelab","linux","x64"]') || 'ubuntu-latest' }}
+```
+
+| Workflow | Expression |
+|----------|------------|
+| `release.yml` | The shape above, on every job. No fork clause: only a tag push or a manual dispatch starts it |
+| `close-issues-on-develop-merge.yml`, `website-sync.yml` | The shape above |
+| `ci.yml`, `release-test.yml` | The same, with a fork clause: the house runners only for pushes and for pull requests from this repository (`github.event_name == 'push' \|\| github.event.pull_request.head.repo.full_name == github.repository`). A pull request from a fork always runs on GitHub's runners |
+
+The variable is evaluated when a run starts, so turning it off does not move a
+run already queued or running. **If the house runners are down, turn
+`HOMELAB_RUNNERS` off, then start a fresh run**: for a release,
+`gh workflow run release.yml --ref <tag> -f tag=<tag>`. Do not rely on a rerun
+of the stuck run.
+
 ## The Release Job Graph
 
 `release.yml` is a DAG with two independent entry points: `verify` (Linux) and
@@ -119,7 +150,7 @@ any of them prevents the release from being created.
 
 ```
 ┌──────────┐                                    ┌────────────┐
-│  verify  │ (ubuntu; also emits release_tag/    │verify-macos│ (macos-15)
+│  verify  │ (Linux; also emits release_tag/     │verify-macos│ (macOS)
 │          │  version/prerelease)                │            │
 └────┬─────┘                                    └─────┬──────┘
      │                                                 │
@@ -127,7 +158,7 @@ any of them prevents the release from being created.
      │              │              │                   │
 ┌────▼───────┐┌──────▼─────┐┌──────▼───────┐     ┌──────▼───────┐
 │build-binary││ build-rpm  ││ prepare-aur  │     │package-macos │
-│  (ubuntu)  ││stable only ││ stable only  │     │ (macos-15)   │
+│  (Linux)   ││stable only ││ stable only  │     │ (macOS)      │
 └──┬──────┬──┘└──────┬─────┘└──────┬───────┘     └──────┬───────┘
    │      │          │             │                    │
 ┌──▼───┐┌─▼─────────┐│             │                    │
@@ -148,6 +179,9 @@ sits at the point where the Linux and macOS verification paths converge. Every o
 packaging job needs only `verify`, directly or transitively through `build-binary`.
 The diagram omits the direct `verify → package-macos` edge for readability; the `needs:`
 list above is the source of truth.
+
+`release.yml` also takes a `dry_run` input on manual dispatch: with it set,
+every job but `publish` runs (see the runbook's **Rehearse the Release**).
 
 `publish` uses `!cancelled()` plus explicit per-dependency result checks rather than
 relying on `needs:` alone:
@@ -193,8 +227,8 @@ that the macOS port has merged. See
 
 | Platform | Arch | CI runner | Notes |
 |----------|------|-----------|-------|
-| Linux | x86_64 | `ubuntu-latest` | Primary development platform |
-| macOS | arm64 (Apple Silicon) | `macos-15` | Intel is untested and not built |
+| Linux | x86_64 | `ubuntu-latest` (hosted fallback) | Primary development platform |
+| macOS | arm64 (Apple Silicon) | `macos-15` (hosted fallback) | Intel is untested and not built |
 
 macOS is Apple Silicon only. GitHub does offer native Intel runners
 (`macos-15-intel`), but no maintainer flight-tests XEarthLayer on an Intel Mac, and a
@@ -231,11 +265,13 @@ The certificate, the notary key, the secrets and their renewal are in
 
 | Channel | Tag | GitHub Release | Assets |
 |---------|-----|----------------|--------|
-| Stable | `vX.Y.Z` | Latest | Linux tarball, macOS tarball and installer package, `.deb`, `.rpm`, AUR, Homebrew `xearthlayer` cask |
+| Stable | `vX.Y.Z` | Latest | Linux tarball, macOS tarball and installer package, `.deb`, `.rpm`, `aur-package.zip` (built with `makepkg`), Homebrew `xearthlayer` cask |
 | Pre-release | `vX.Y.Z-dev.N`, `-alpha.N`, `-beta.N`, `-rc.N` | Pre-release, never "Latest" | Linux tarball, macOS tarball and installer package, Homebrew `xearthlayer@prerelease` cask |
 
 `verify` classifies the tag and emits a `prerelease` output; `package-deb`,
-`build-rpm` and `prepare-aur` are gated on it.
+`build-rpm` and `prepare-aur` are gated on it. The AUR is not pushed to: the
+package is the release asset `aur-package.zip`, which Arch users unpack and build
+with `makepkg`.
 
 Every channel carries `xearthlayer-publish` as well, as its own artifact (#284): a
 second tarball on Linux and macOS, a second `.deb` from `xearthlayer-publish/Cargo.toml`'s
@@ -375,7 +411,7 @@ render script refuses a stable version into the pre-release cask and vice versa,
 misclassified tag cannot cross channels. The step runs after the release is public: a
 failure marks the run red but un-publishes nothing, and the remedy is to run the
 script by hand against the published tarball and push the result. Without the token
-the step skips with a notice, as the AUR step does without its key.
+the step skips with a notice.
 
 The tap repository carries its own `Audit` workflow on every push: `brew style`,
 `brew audit --cask --online --strict`, and an install of each cask on a `macos-15`
@@ -422,7 +458,6 @@ build.
 | Secret | Used by | Notes |
 |--------|---------|-------|
 | `GITHUB_TOKEN` | `release.yml` | Automatic; creates the release and uploads assets |
-| `AUR_SSH_PRIVATE_KEY` | `release.yml` | Optional. Absent, the AUR files are attached to the release for manual submission |
 | `APPLE_DEVELOPER_ID_P12`, `APPLE_DEVELOPER_ID_P12_PASSWORD` | `release.yml` | Developer ID Application identity (base64 `.p12`) and its password. Absent, `package-macos` ships an unsigned tarball |
 | `APPLE_DEVELOPER_INSTALLER_P12`, `APPLE_DEVELOPER_INSTALLER_P12_PASSWORD` | `release.yml` | Developer ID Installer identity (base64 `.p12`) and its password. Absent, no installer packages are built (a `::notice::` says so) |
 | `APPLE_NOTARY_KEY_P8`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID` | `release.yml` | App Store Connect API key for `notarytool`. Required once the certificate is set. See [macos-signing-runbook.md](macos-signing-runbook.md) |

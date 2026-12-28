@@ -343,8 +343,15 @@ not readable from a step's `if:`, so the job computes the flags once):
    the Installer secret is absent, **Note missing installer identity** emits the
    notice instead.
 4. **Remove signing keychain**: `always()`, so a failed notarization does not
-   leave the identities on the runner (hosted runners are discarded anyway; the
-   step exists for self-hosted ones). It runs after the packages are built.
+   leave the identities on the runner (hosted runners are discarded anyway, and the
+   house Macs purge the job account; the step is the first line of defence on both). It runs after the packages are built.
+
+**Where the signing runs.** Under `HOMELAB_RUNNERS` (see
+[cicd.md](cicd.md) "Where Jobs Run") `package-macos` runs on the house Macs, in a
+throwaway job account: the keychain lives in `$RUNNER_TEMP`, the job deletes it,
+and the account's home is purged after the job. Otherwise it runs on GitHub's
+`macos-15`. The keychain path reaches `GITHUB_ENV` before the keychain is created,
+so the cleanup step always has it to delete.
 
 Notarization adds a few minutes to the job, typically two to five, and each
 package is notarized separately, a few minutes more per package.
