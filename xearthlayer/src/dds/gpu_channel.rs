@@ -5297,11 +5297,17 @@ mod tests {
     /// published, and its processor's slots on both channels.
     #[tokio::test]
     async fn a_started_unit_serves_its_channels_and_publishes_its_load() {
-        let processor = SlottedProcessor::new();
+        // Never the system clock: on a loaded machine a tile could wait past
+        // the deadline in real time and be handed back (#539). Each tile
+        // takes 1 ms on this one, so that it has a latency to publish.
+        let clock = FakeClock::new();
+        let advance = clock.clone();
+        let processor =
+            SlottedProcessor::new().on_finish(move || advance.advance(Duration::from_millis(1)));
         let seen = processor.seen();
         let adapter = test_adapter();
         let health = SharedGpuHealth::new();
-        let spec = UnitSpec::new(adapter.clone());
+        let spec = UnitSpec::new(adapter.clone()).with_clock(clock.shared());
         let (unit, worker) =
             start_gpu_unit(processor, spec, CancellationToken::new(), health.clone()).unwrap();
         assert_eq!(&unit.adapter, &adapter);
@@ -12849,9 +12855,12 @@ mod tests {
     /// and the operation is the send alone.
     #[tokio::test]
     async fn without_upload_slots_the_operation_sends_the_image_to_the_worker() {
+        // Never the system clock: on a loaded machine the tile could wait
+        // past the deadline in real time and be handed back (#539).
+        let clock = FakeClock::new();
         let (unit, mut worker) = start_gpu_unit(
             SoftwareProcessor,
-            UnitSpec::new(test_adapter()),
+            UnitSpec::new(test_adapter()).with_clock(clock.shared()),
             CancellationToken::new(),
             SharedGpuHealth::new(),
         )

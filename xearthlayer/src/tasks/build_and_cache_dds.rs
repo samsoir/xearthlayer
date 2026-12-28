@@ -1556,8 +1556,16 @@ mod tests {
         reply
     }
 
+    /// How long the GPU tests wait for an event before they fail: a guard
+    /// against a hang, never a measure. Before its tile reaches the GPU the
+    /// task decodes 256 JPEGs and puts a 4096 tile together on the test's
+    /// one thread, which took 1.4 to 2.9 s in a debug build on an idle
+    /// 32-thread machine and up to 8 s with every core busy, so a 5 s
+    /// guard failed under load with nothing wrong (#539).
+    const GPU_GUARD: Duration = Duration::from_secs(60);
+
     async fn next_start(starts: &mut UnboundedReceiver<u32>) -> u32 {
-        tokio::time::timeout(Duration::from_secs(5), starts.recv())
+        tokio::time::timeout(GPU_GUARD, starts.recv())
             .await
             .expect("a tile starts")
             .expect("the worker is alive")
@@ -1578,7 +1586,7 @@ mod tests {
     /// Whether the cache behind `rx` was written, once every sender is
     /// gone: the task's, and those of the writes it spawned.
     async fn written(rx: &mut UnboundedReceiver<(u32, u32, u8)>) -> bool {
-        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        tokio::time::timeout(GPU_GUARD, rx.recv())
             .await
             .expect("the writes end")
             .is_some()
@@ -1593,7 +1601,7 @@ mod tests {
     }
 
     async fn result_of(handle: tokio::task::JoinHandle<TaskResult>) -> TaskResult {
-        tokio::time::timeout(Duration::from_secs(5), handle)
+        tokio::time::timeout(GPU_GUARD, handle)
             .await
             .expect("the task returns")
             .unwrap()
