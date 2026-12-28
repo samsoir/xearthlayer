@@ -702,11 +702,11 @@ mod tests {
         .unwrap();
         unit.load.latency.seed(gpu);
         unit.load.period.seed(gpu);
-        let give_up = std::time::Instant::now() + Duration::from_secs(5);
+        let give_up = std::time::Instant::now() + GUARD;
         while !unit.load.is_ready() {
             assert!(
                 std::time::Instant::now() < give_up,
-                "the unit is ready within 5 s"
+                "the unit is ready within the guard"
             );
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
@@ -1402,7 +1402,7 @@ mod tests {
 
         /// The next tile to reach its finish: it is in flight.
         async fn in_flight(&mut self) {
-            tokio::time::timeout(Duration::from_secs(10), self.finishing.recv())
+            tokio::time::timeout(GUARD, self.finishing.recv())
                 .await
                 .expect("a tile in flight within the guard")
                 .expect("the worker is alive");
@@ -1459,10 +1459,17 @@ mod tests {
         }
     }
 
+    /// How long the GPU tests wait for an event before they fail: a guard
+    /// against a hang, never a measure. Their tiles are 4096 tiles put
+    /// together, written into a 64 MiB upload slot or built by chunk row in
+    /// a debug build, several at once, which on a loaded machine took long
+    /// enough for 10 s guards to run out with nothing wrong (#539).
+    const GUARD: Duration = Duration::from_secs(60);
+
     /// Waits until `done` holds; a failure guard on a state, never a
     /// measure of time.
     async fn until(what: &str, mut done: impl FnMut() -> bool) {
-        let give_up = std::time::Instant::now() + Duration::from_secs(10);
+        let give_up = std::time::Instant::now() + GUARD;
         while !done() {
             assert!(
                 std::time::Instant::now() < give_up,
@@ -1473,7 +1480,7 @@ mod tests {
     }
 
     async fn joined(tile: tokio::task::JoinHandle<Encoded>) -> Encoded {
-        tokio::time::timeout(Duration::from_secs(10), tile)
+        tokio::time::timeout(GUARD, tile)
             .await
             .expect("the tile is answered within the guard")
             .expect("the encode task did not panic")
@@ -1824,7 +1831,7 @@ mod tests {
             })
         };
         let stuck = tile(GpuLane::Demand, 600);
-        tokio::time::timeout(Duration::from_secs(10), finishing.recv())
+        tokio::time::timeout(GUARD, finishing.recv())
             .await
             .expect("the first tile reaches its finish")
             .expect("the worker is alive");
@@ -1868,7 +1875,7 @@ mod tests {
         // The driver call returns at last.
         drop(open);
         worker
-            .wait(Duration::from_secs(10))
+            .wait(GUARD)
             .await
             .expect("the worker ends once its call returns")
             .expect("the loop never panics");
@@ -1921,7 +1928,7 @@ mod tests {
             })
         };
         let late = tile(GpuLane::Demand, 620);
-        tokio::time::timeout(Duration::from_secs(10), finishing.recv())
+        tokio::time::timeout(GUARD, finishing.recv())
             .await
             .expect("the first tile reaches its finish")
             .expect("the worker is alive");
@@ -2002,7 +2009,7 @@ mod tests {
         assert!(!worker.watch_ended(), "watching while the worker runs");
         drop(open);
         worker
-            .stop(Duration::from_secs(10))
+            .stop(GUARD)
             .await
             .expect("the worker ends")
             .expect("the loop never panics");
@@ -2028,7 +2035,7 @@ mod tests {
                 .encode_tile(tile_build(630, Vec::new()), &cancel, &TokioExecutor::new())
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(10), finishing.recv())
+        tokio::time::timeout(GUARD, finishing.recv())
             .await
             .expect("the tile reaches its finish")
             .expect("the worker is alive");
@@ -2094,7 +2101,7 @@ mod tests {
         .await;
         let health = units.gpus()[0].health().clone();
         health.fail("test: device lost");
-        match tokio::time::timeout(Duration::from_secs(10), waiter)
+        match tokio::time::timeout(GUARD, waiter)
             .await
             .expect("answered within the guard")
             .expect("the task did not panic")
@@ -2126,7 +2133,7 @@ mod tests {
                 )
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(10), finishing.recv())
+        tokio::time::timeout(GUARD, finishing.recv())
             .await
             .expect("the tile reaches its finish")
             .expect("the worker is alive");
@@ -2149,7 +2156,7 @@ mod tests {
 
         drop(open);
         worker
-            .wait(Duration::from_secs(10))
+            .wait(GUARD)
             .await
             .expect("the worker ends once its call returns")
             .expect("the loop never panics");
