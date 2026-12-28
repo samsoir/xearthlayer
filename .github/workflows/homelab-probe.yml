@@ -164,6 +164,12 @@ jobs:
           for t in codesign pkgbuild productbuild productsign pkgutil security; do command -v "$t"; done
       - name: Throwaway identities in a throwaway keychain, as release.yml imports its own
         run: |
+          # A failing command names itself: under -e most of these fail silently.
+          trap 'echo "::error::line $LINENO failed (exit $?): $BASH_COMMAND"' ERR
+          echo "account: $(id -un) ($(id -u)), HOME=$HOME"
+          echo "user search list before:"; security list-keychains -d user || true
+          echo "default keychain: $(security default-keychain -d user 2>&1 || true)"
+          echo "login keychain: $(security login-keychain -d user 2>&1 || true)"
           PROBE_DIR=$(mktemp -d "$RUNNER_TEMP/xel-probe.XXXXXX")
           echo "PROBE_DIR=$PROBE_DIR" >> "$GITHUB_ENV"
           KEYCHAIN="$PROBE_DIR/probe.keychain-db"
@@ -206,7 +212,12 @@ jobs:
           # shellcheck disable=SC2046  # the listed paths are split on purpose
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
           # The release scripts find identities through this search list.
-          security list-keychains -d user | grep -q "$KEYCHAIN"
+          LISTED=$(security list-keychains -d user)
+          if ! printf '%s\n' "$LISTED" | grep -qF "$KEYCHAIN"; then
+            echo "::error::$KEYCHAIN is not in the user search list after list-keychains -s; the list is:"
+            printf '%s\n' "$LISTED"
+            exit 1
+          fi
       - name: Sign and verify a binary with the code signing identity
         run: |
           HASH=$(security find-identity -p codesigning | awk '/XEL Probe Code Signing/ {print $2; exit}')
