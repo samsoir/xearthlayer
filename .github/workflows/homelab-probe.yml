@@ -35,6 +35,68 @@ jobs:
             *) echo "curl exit $rc: not blocked by the egress rules (0: reached; others: reached or failed for another reason)" >&2; exit 1 ;;
           esac
 
+  # A container job, as release.yml's build-binary, build-rpm and
+  # prepare-aur run: the job in a sibling container of the slot's engine,
+  # its workspace and the runner's externals at the same path on the host
+  # (actions/checkout runs on the runner's node inside the container).
+  container:
+    name: Probe (Linux, container job)
+    runs-on: [self-hosted, homelab, linux, x64]
+    container:
+      image: ubuntu:22.04
+    steps:
+      - name: The job runs in ubuntu:22.04, the glibc floor
+        run: |
+          . /etc/os-release
+          echo "$PRETTY_NAME"
+          test "$VERSION_ID" = 22.04
+          ldd --version | head -1
+      - uses: actions/checkout@v6
+      - name: The workspace is the checkout
+        run: test -f Cargo.toml
+      - name: A job container gets an empty file, never the engine
+        run: test -f /var/run/docker.sock && test ! -S /var/run/docker.sock
+      - name: From a sibling container, the LAN is refused and the internet reached on 443
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq curl ca-certificates >/dev/null
+          set +e
+          curl -sk -m 5 -o /dev/null https://10.0.10.11/
+          rc=$?
+          set -e
+          case "$rc" in
+            7 | 28) echo "LAN blocked ($rc)" ;;
+            *) echo "curl exit $rc: the LAN was not blocked" >&2; exit 1 ;;
+          esac
+          curl -fsS -m 20 -o /dev/null https://github.com/
+
+  # A Docker action, as ci.yml's Licenses runs.
+  docker-action:
+    name: Probe (Linux, Docker action)
+    runs-on: [self-hosted, homelab, linux, x64]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses
+
+  # The slot's own engine, and no other slot's containers in it.
+  engine:
+    name: Probe (Linux, the slot's engine)
+    runs-on: [self-hosted, homelab, linux, x64]
+    steps:
+      - name: The engine answers, holding this slot's containers only
+        run: |
+          docker version
+          slot="${RUNNER_NAME##*-slot-}"
+          names=$(docker ps -a --format '{{.Names}}')
+          echo "$names"
+          printf '%s\n' "$names" | grep -qx "ghr-slot-${slot}" || { echo "this slot's own container is not listed" >&2; exit 1; }
+          if printf '%s\n' "$names" | grep -E '^ghr-slot-[0-9]+$' | grep -vx "ghr-slot-${slot}"; then
+            echo "another slot's container is visible" >&2
+            exit 1
+          fi
+
   # After the cask runs: they go first, so both Mac slots are idle when they
   # are queued and the two overlap.
   macos:
@@ -85,3 +147,136 @@ jobs:
       - name: End time
         if: always()
         run: echo "RUNNER_NAME=$RUNNER_NAME end $(date -u +%FT%TZ)"
+
+  # Spec F7 and F11: the release's keychain and signing flow in a job account,
+  # with throwaway self-signed identities made here (never the real ones). All
+  # files live in one directory and the last step removes it and the keychain.
+  # /usr/bin/openssl is macOS's LibreSSL: a Homebrew OpenSSL 3 first on PATH
+  # writes p12 files that `security import` rejects.
+  signing:
+    name: Probe (macOS, signing with a throwaway identity)
+    runs-on: [self-hosted, homelab, macos, arm64]
+    steps:
+      - name: The tools are there
+        run: |
+          xcrun --find notarytool
+          xcrun --find stapler
+          for t in codesign pkgbuild productbuild productsign pkgutil security; do command -v "$t"; done
+      - name: Throwaway identities in a throwaway keychain, as release.yml imports its own
+        run: |
+          # A failing command names itself: under -e most of these fail silently.
+          trap 'echo "::error::line $LINENO failed (exit $?): $BASH_COMMAND"' ERR
+          echo "account: $(id -un) ($(id -u)), HOME=$HOME"
+          echo "user search list before:"; security list-keychains -d user || true
+          echo "default keychain: $(security default-keychain -d user 2>&1 || true)"
+          echo "login keychain: $(security login-keychain -d user 2>&1 || true)"
+          PROBE_DIR=$(mktemp -d "$RUNNER_TEMP/xel-probe.XXXXXX")
+          echo "PROBE_DIR=$PROBE_DIR" >> "$GITHUB_ENV"
+          KEYCHAIN="$PROBE_DIR/probe.keychain-db"
+          echo "KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+          cd "$PROBE_DIR"
+          P12_PASSWORD=$(/usr/bin/openssl rand -hex 16)
+          echo "::add-mask::$P12_PASSWORD"
+          # name, config file and extended key usage of the two identities:
+          # code signing, and the Apple installer OID.
+          make_identity() {
+            name=$1 file=$2 eku=$3
+            cat > "$file.cnf" <<EOF
+          [req]
+          distinguished_name = dn
+          x509_extensions = ext
+          prompt = no
+          [dn]
+          CN = $name
+          [ext]
+          keyUsage = critical, digitalSignature
+          extendedKeyUsage = critical, $eku
+          basicConstraints = critical, CA:false
+          EOF
+            /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 1 -config "$file.cnf" -keyout "$file.key" -out "$file.crt"
+            /usr/bin/openssl pkcs12 -export -inkey "$file.key" -in "$file.crt" -out "$file.p12" -passout "pass:$P12_PASSWORD"
+            rm -f "$file.key"
+          }
+          make_identity "XEL Probe Code Signing" app codeSigning
+          make_identity "XEL Probe Installer" installer 1.2.840.113635.100.4.13
+          KEYCHAIN_PASSWORD=$(/usr/bin/openssl rand -hex 32)
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import app.p12 -k "$KEYCHAIN" -P "$P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          rm -f app.p12
+          security import installer.p12 -k "$KEYCHAIN" -P "$P12_PASSWORD" -T /usr/bin/productbuild -T /usr/bin/productsign
+          rm -f installer.p12
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          # shellcheck disable=SC2046  # the listed paths are split on purpose
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          # As release.yml does. Nothing below depends on this list: on the house
+          # Macs a job's processes ignore it, and the write itself does not always
+          # stick there, so the steps below name the keychain, as the release does.
+          echo "user search list after:"; security list-keychains -d user || true
+      - name: Sign and verify a binary with the code signing identity
+        run: |
+          HASH=$(security find-identity -p codesigning "$KEYCHAIN" | awk '/XEL Probe Code Signing/ {print $2; exit}')
+          test -n "$HASH"
+          cp /usr/bin/true "$PROBE_DIR/probe-bin"
+          codesign --force --options runtime --timestamp=none --keychain "$KEYCHAIN" -s "$HASH" "$PROBE_DIR/probe-bin"
+          # Authority lines need --verbose=2, as sign-and-notarize.sh reads them.
+          codesign --display --verbose=2 "$PROBE_DIR/probe-bin" 2>&1 | tee /dev/stderr | grep -q 'Authority=XEL Probe Code Signing'
+      # Spec F11. productbuild signs only with a trusted installer identity, and
+      # a job cannot make its self-signed one trusted (trust settings need a user
+      # to approve them). So the step passes either way it can show the named
+      # keychain was searched: a signed package, or the refusal naming that
+      # keychain. The R5 rehearsal signs with the real Developer ID Installer.
+      - name: Build a package with pkgbuild and sign it with productbuild
+        run: |
+          mkdir -p "$PROBE_DIR/root/usr/local/bin"
+          cp "$PROBE_DIR/probe-bin" "$PROBE_DIR/root/usr/local/bin/"
+          pkgbuild --root "$PROBE_DIR/root" --identifier net.defreyssi.xel.probe --version 0 "$PROBE_DIR/probe.pkg"
+          # Found in the named keychain, as release.yml and build-pkg.sh do;
+          # productbuild takes the identity's name, not a SHA-1.
+          security find-identity -p basic "$KEYCHAIN" | grep -q 'XEL Probe Installer'
+          if productbuild --keychain "$KEYCHAIN" --sign "XEL Probe Installer" --package "$PROBE_DIR/probe.pkg" \
+              "$PROBE_DIR/probe-signed.pkg" 2> "$PROBE_DIR/productbuild.err"; then
+            pkgutil --check-signature "$PROBE_DIR/probe-signed.pkg" | grep 'XEL Probe Installer'
+          else
+            cat "$PROBE_DIR/productbuild.err"
+            if grep -q 'Could not find appropriate signing identity for' "$PROBE_DIR/productbuild.err" \
+                && grep -qF "$KEYCHAIN" "$PROBE_DIR/productbuild.err"; then
+              echo "::notice::productbuild searched $KEYCHAIN and refused the self-signed installer identity, as expected"
+            else
+              echo "::error::productbuild failed for another reason"
+              exit 1
+            fi
+          fi
+      - name: Remove the keychain and every throwaway file
+        if: always()
+        run: |
+          if [ -n "${KEYCHAIN:-}" ]; then
+            # The job put the keychain on the user search list. delete-keychain
+            # edits the list this process uses, which on a house Mac is the
+            # system domain's, so the job takes it off the user list itself.
+            kept=()
+            while IFS= read -r k; do
+              k=$(printf '%s' "$k" | sed -e 's/^[[:space:]]*"//' -e 's/"$//')
+              [ "$k" = "$KEYCHAIN" ] || kept+=("$k")
+            done < <(security list-keychains -d user)
+            security list-keychains -d user -s ${kept[@]+"${kept[@]}"} || true
+            security delete-keychain "$KEYCHAIN" || true
+          fi
+          if [ -n "${PROBE_DIR:-}" ]; then
+            rm -rf "$PROBE_DIR"
+          fi
+          status=0
+          if [ -n "${KEYCHAIN:-}" ] && [ -e "$KEYCHAIN" ]; then
+            echo "the keychain file is still there" >&2
+            status=1
+          fi
+          if [ -n "${PROBE_DIR:-}" ] && [ -e "$PROBE_DIR" ]; then
+            echo "the probe directory is still there" >&2
+            status=1
+          fi
+          # Not a check: on a house Mac a write to the user search list does not
+          # always stick, and nothing reads that list (the keychain is named).
+          echo "user search list at the end:"; security list-keychains -d user || true
+          exit "$status"

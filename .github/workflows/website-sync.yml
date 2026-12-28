@@ -11,7 +11,7 @@ on:
 jobs:
   notify-website:
     name: Notify Website
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.HOMELAB_RUNNERS == 'on' && fromJSON('["self-hosted","homelab","linux","x64"]') || 'ubuntu-latest' }}
     # Only run when the merge commit message indicates a release branch merge
     if: startsWith(github.event.head_commit.message, 'Merge pull request') && contains(github.event.head_commit.message, 'release/')
     steps:
