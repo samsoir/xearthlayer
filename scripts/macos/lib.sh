@@ -49,7 +49,9 @@ set_keychain_args() {
             echo "error: MACOS_KEYCHAIN is not a file: $MACOS_KEYCHAIN" >&2
             return 1
         fi
+        # shellcheck disable=SC2034  # read by the scripts that source lib.sh
         KEYCHAIN_LOOKUP_ARGS=("$MACOS_KEYCHAIN")
+        # shellcheck disable=SC2034  # read by the scripts that source lib.sh
         KEYCHAIN_SIGN_ARGS=(--keychain "$MACOS_KEYCHAIN")
     fi
 }

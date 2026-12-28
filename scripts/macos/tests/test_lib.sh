@@ -201,6 +201,7 @@ test_keychain_args_name_the_keychain() {
 
 test_keychain_args_refuse_a_missing_file() {
     . "$SCRIPTS_DIR/lib.sh"
+    # shellcheck disable=SC2034  # read by set_keychain_args
     MACOS_KEYCHAIN=/nonexistent/x.keychain-db
     ! set_keychain_args 2>/dev/null || fail "a missing keychain was accepted"
 }
