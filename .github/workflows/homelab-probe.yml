@@ -223,8 +223,11 @@ jobs:
           codesign --force --options runtime --timestamp=none --keychain "$KEYCHAIN" -s "$HASH" "$PROBE_DIR/probe-bin"
           # Authority lines need --verbose=2, as sign-and-notarize.sh reads them.
           codesign --display --verbose=2 "$PROBE_DIR/probe-bin" 2>&1 | tee /dev/stderr | grep -q 'Authority=XEL Probe Code Signing'
-      # Spec F11. A self-signed installer identity may be refused by
-      # productbuild at run time; this step is the proof, the R4 run decides.
+      # Spec F11. productbuild signs only with a trusted installer identity, and
+      # a job cannot make its self-signed one trusted (trust settings need a user
+      # to approve them). So the step passes either way it can show the named
+      # keychain was searched: a signed package, or the refusal naming that
+      # keychain. The R5 rehearsal signs with the real Developer ID Installer.
       - name: Build a package with pkgbuild and sign it with productbuild
         run: |
           mkdir -p "$PROBE_DIR/root/usr/local/bin"
@@ -233,8 +236,19 @@ jobs:
           # Found in the named keychain, as release.yml and build-pkg.sh do;
           # productbuild takes the identity's name, not a SHA-1.
           security find-identity -p basic "$KEYCHAIN" | grep -q 'XEL Probe Installer'
-          productbuild --keychain "$KEYCHAIN" --sign "XEL Probe Installer" --package "$PROBE_DIR/probe.pkg" "$PROBE_DIR/probe-signed.pkg"
-          pkgutil --check-signature "$PROBE_DIR/probe-signed.pkg" | grep 'XEL Probe Installer'
+          if productbuild --keychain "$KEYCHAIN" --sign "XEL Probe Installer" --package "$PROBE_DIR/probe.pkg" \
+              "$PROBE_DIR/probe-signed.pkg" 2> "$PROBE_DIR/productbuild.err"; then
+            pkgutil --check-signature "$PROBE_DIR/probe-signed.pkg" | grep 'XEL Probe Installer'
+          else
+            cat "$PROBE_DIR/productbuild.err"
+            if grep -q 'Could not find appropriate signing identity for' "$PROBE_DIR/productbuild.err" \
+                && grep -qF "$KEYCHAIN" "$PROBE_DIR/productbuild.err"; then
+              echo "::notice::productbuild searched $KEYCHAIN and refused the self-signed installer identity, as expected"
+            else
+              echo "::error::productbuild failed for another reason"
+              exit 1
+            fi
+          fi
       - name: Remove the keychain and every throwaway file
         if: always()
         run: |
