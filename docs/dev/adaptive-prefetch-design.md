@@ -329,7 +329,7 @@ the demand state and stands aside on its own.
 "A tile appears in the cache" carries four obligations that `LocalPrefetchLane`
 meets by writing through `CacheLayer`, and a remote lane would have to meet too:
 
-1. **Completeness:** only tiles with all 256 chunks persist (#180).
+1. **Completeness:** only whole tiles persist (#180): every chunk the provider has imagery for, a 404 chunk counting as none there (#541).
 2. **Integrity:** the write is atomic and never visible half-written (`write_atomic`).
 3. **Identical encoding:** format and provider match the primary's configuration.
 4. **Survival:** disk GC may evict a prefetched tile before it is used.

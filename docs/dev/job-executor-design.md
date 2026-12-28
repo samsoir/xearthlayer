@@ -80,7 +80,7 @@ This requires a generalized job execution framework.
 |---------|-------------|
 | **Job** | A named unit of work with tasks, error policy, and completion criteria |
 | **Task** | A single async operation that may spawn child jobs |
-| **JobExecutor** | Runs jobs respecting dependencies and concurrency limits |
+| **JobExecutor** | Runs jobs respecting admission, priorities and resource limits |
 | **JobHandle** | Reference to a submitted job for status/cancellation |
 | **TaskContext** | Execution context passed to tasks for spawning children and accessing resources |
 | **ResourcePool** | Semaphore-backed capacity limit for a resource type (network, disk, CPU) |
@@ -257,18 +257,13 @@ pub trait Job: Send + Sync + 'static {
         ErrorPolicy::FailFast
     }
 
-    /// IDs of jobs that must complete before this job can start.
-    fn dependencies(&self) -> Vec<JobId> {
-        vec![]
-    }
-
     /// Priority for this job's tasks. Default: PREFETCH (0).
     fn priority(&self) -> Priority {
         Priority::PREFETCH
     }
 
     /// Create the tasks for this job.
-    /// Called when the job is ready to execute.
+    /// Called when the job is admitted and starts.
     fn create_tasks(&self) -> Vec<Box<dyn Task>>;
 
     /// The completion hook: told the final status once the executor has
@@ -546,7 +541,7 @@ impl Default for Priority {
 ### JobExecutor
 
 ```rust
-/// Executes jobs respecting dependencies, resource pools, and policies.
+/// Executes jobs respecting admission, resource pools, and policies.
 pub struct JobExecutor {
     /// Channel for receiving new jobs (including child jobs).
     job_receiver: mpsc::Receiver<Box<dyn Job>>,
@@ -557,14 +552,12 @@ pub struct JobExecutor {
     /// Priority queue of ready tasks (ordered by priority, then FIFO).
     task_queue: PriorityQueue<QueuedTask>,
 
-    /// Jobs waiting for dependencies.
-    pending: HashMap<JobId, PendingJob>,
+    /// Jobs waiting for admission (a concurrency group permit, the
+    /// admission gate, the admission rate), highest priority first.
+    waiting_for_permit: BinaryHeap<WaitingJob>,
 
     /// Jobs currently executing.
     running: HashMap<JobId, RunningJob>,
-
-    /// Completed jobs (kept for dependency resolution).
-    completed: HashMap<JobId, JobResult>,
 
     /// Resource pools (network, disk, CPU).
     resource_pools: Arc<ResourcePools>,
@@ -660,12 +653,6 @@ impl JobExecutor {
             // ... handle result, notify job ...
         });
     }
-
-    fn dependencies_satisfied(&self, job: &PendingJob) -> bool {
-        job.dependencies
-            .iter()
-            .all(|dep| self.completed.contains_key(dep))
-    }
 }
 ```
 
@@ -716,7 +703,7 @@ impl JobHandle {
 /// Job execution status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobStatus {
-    /// Waiting for dependencies.
+    /// Submitted and not yet started (waiting for admission).
     Pending,
 
     /// Currently executing.
@@ -774,10 +761,10 @@ it. A task that must tell the two apart reads `is_cancelled()` first and
 a cancel seen without it is a kill or an error policy. Contexts built outside
 dispatch (`TaskContext::new`, `with_child_sender`) get a token nobody cancels.
 
-`BuildAndCacheDdsTask` uses it: after a successful encode of a complete tile it
-starts the memory and DDS disk writes unless the executor is shutting down,
-then returns `Cancelled` if the job was cancelled. An incomplete tile is never
-written (#180).
+`BuildAndCacheDdsTask` uses it: after a successful encode of a whole tile
+(`TileChunks::is_whole`, #541) it starts the memory and DDS disk writes unless
+the executor is shutting down, then returns `Cancelled` if the job was
+cancelled. A tile that is not whole is never written (#180).
 
 A job's token is made at submission and shared with its `JobHandle`, so
 `JobHandle::kill` cancels it directly: running tasks see the kill at once,
@@ -801,7 +788,7 @@ paths (#533):
 | A child job, on either of the paths above | its own | runs |
 | Running when the executor shuts down (`shutdown`) | `Cancelled` | runs |
 | Still waiting for admission, or still in the submission channel, at shutdown | none (`Pending`) | does not run: it never started |
-| A task of it panics | none until shutdown, then `Cancelled` | runs at shutdown |
+| A task of it panics (#540): the panic is that task's failure, so one of the paths above | as for any failed task | runs |
 
 The hook runs once the status is decided and before it is published to the
 job's handle, so a caller woken by `JobHandle::wait` finds the hook's work
@@ -822,10 +809,21 @@ Two counts keep a job from completing before its work has run. A job's tasks
 waiting in the task queue count in `queued_tasks` until dispatched, the first
 task of a job and every task of a child job included: before #533 the first
 was not counted, so a job whose only task waited for a pool permit had no
-pending work and was completed, as succeeded, before the task ran. A task that
-panics is the remaining gap: its spawned future never sends its completion, so
-`tasks_in_flight` never falls and the job, and its concurrency group permit,
-are held until shutdown.
+pending work and was completed, as succeeded, before the task ran.
+
+A task that panics is counted back in like any other (#540). Dispatch runs
+each task's future under `catch_unwind` (`dispatch.rs` `run_task`), so a panic
+at any poll of it is logged at error (`Task panicked`, with the job and the
+task) and becomes `TaskResult::Failed` with the message `task panicked:` and
+the panic's own (`crate::panic::panic_message`), its source an
+`ExecutorError::TaskPanicked`, not transient. The completion is sent as for
+any failure: `tasks_in_flight` falls, the error policy decides (under
+`FailFast` the job fails, under `ContinueOnError` its next task runs) and the
+job completes, releasing its concurrency group permit. Before #540 the panic
+unwound past the completion, so `tasks_in_flight` never fell and the job, its
+`tile_generation` permit and its status were held until shutdown; a kill could
+not free it, because a job ended early completes only once no task of it is
+in flight. Dispatch is the only place a `Task`'s future is run outside tests.
 
 ### Telemetry
 
@@ -1353,7 +1351,6 @@ impl Task for BuildAndCacheDdsTask<..> {
         let chunks: ChunkResults = ctx
             .take_output("DownloadChunks", OUTPUT_KEY_CHUNKS)
             .ok_or_else(|| TaskError::missing_input("chunks"))?;
-        let all_downloaded = chunks.is_complete();
         let source = Arc::new(TileChunks::new(chunks));
 
         // Idle CPU permits of the lane, never waited for (#450); only for an
@@ -1374,15 +1371,16 @@ impl Task for BuildAndCacheDdsTask<..> {
         let build = TileBuild { source, helpers, stop: ctx.shutdown_token().clone() };
         let dds = encoder.encode_tile(build, ctx.cancellation_token(), executor).await??;
 
-        // Complete: every chunk downloaded and decoded to 256x256 (#180, #388)
-        let rejected = source.rejected();
-        let tile_complete = all_downloaded && rejected.is_empty();
-        spawn_chunk_discards(rejected); // off the chunk disk tier
+        // Whole: every chunk the provider has imagery for downloaded (a 404
+        // has none, #301) and decoded to 256x256 (#180, #388, #523, #541)
+        let whole = source.is_whole();
+        spawn_chunk_discards(source.rejected()); // off the chunk disk tier
 
-        // Memory and DDS disk cache writes only for complete tiles
-        if tile_complete {
+        // Memory and DDS disk cache writes only for whole tiles
+        if whole {
             spawn_cache_writes(dds.clone());
         }
+        // `missing_imagery` (#523) is `!whole`: one rule for both
         TaskResult::SuccessWithOutput(dds)
     }
 }

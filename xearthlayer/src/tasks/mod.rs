@@ -20,7 +20,8 @@
 //!                      usable header is written to the chunk disk tier
 //! BuildAndCacheDds   → takes "chunks", assembles them, discards the chunks
 //!                      that do not decode from the chunk disk tier (#388),
-//!                      encodes, and writes a complete tile to the memory and
+//!                      encodes, and writes a whole tile (every chunk the
+//!                      provider has imagery for, #541) to the memory and
 //!                      DDS disk tiers
 //! ```
 //!

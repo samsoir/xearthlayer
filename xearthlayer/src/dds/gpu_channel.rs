@@ -5297,11 +5297,17 @@ mod tests {
     /// published, and its processor's slots on both channels.
     #[tokio::test]
     async fn a_started_unit_serves_its_channels_and_publishes_its_load() {
-        let processor = SlottedProcessor::new();
+        // Never the system clock: on a loaded machine a tile could wait past
+        // the deadline in real time and be handed back (#539). Each tile
+        // takes 1 ms on this one, so that it has a latency to publish.
+        let clock = FakeClock::new();
+        let advance = clock.clone();
+        let processor =
+            SlottedProcessor::new().on_finish(move || advance.advance(Duration::from_millis(1)));
         let seen = processor.seen();
         let adapter = test_adapter();
         let health = SharedGpuHealth::new();
-        let spec = UnitSpec::new(adapter.clone());
+        let spec = UnitSpec::new(adapter.clone()).with_clock(clock.shared());
         let (unit, worker) =
             start_gpu_unit(processor, spec, CancellationToken::new(), health.clone()).unwrap();
         assert_eq!(&unit.adapter, &adapter);
@@ -11858,6 +11864,13 @@ mod tests {
 
     /// A tile of `width` on `channel`'s lane: its slot claimed and written,
     /// its request sent (the future polled once). The reply is the future's.
+    ///
+    /// Only while the gate is shut, so that the worker cannot answer. It
+    /// runs on a thread of its own: with the gate dropped it can take,
+    /// encode and answer the request between the send and that one poll's
+    /// look at the reply, and the tile is answered on its first poll with
+    /// nothing wrong (#539). With the gate dropped, the caller awaits
+    /// [`to_send`] instead.
     async fn sent(
         channel: &GpuEncoderChannel,
         width: u32,
@@ -11880,6 +11893,17 @@ mod tests {
             "tile {width} is sent and waits for its reply"
         );
         tile
+    }
+
+    /// [`sent`] for a rig whose gate is dropped: the tile's slot claimed and
+    /// written, its request not yet sent. The caller's await sends it and
+    /// takes the answer, whenever the worker gives it.
+    async fn to_send(
+        channel: &GpuEncoderChannel,
+        width: u32,
+    ) -> futures::future::BoxFuture<'_, Result<TileEnd, DdsError>> {
+        let slot = claimed(channel).await;
+        submit_slotted(channel, width, slot, CancellationToken::new())
     }
 
     async fn encoded_within_the_guard(
@@ -11956,7 +11980,9 @@ mod tests {
     }
 
     /// [`sent_with`] for a prefetch tile that may yield its slot: the
-    /// future answers with the tile when it does.
+    /// future answers with the tile when it does. Only while the worker
+    /// cannot answer it, as for [`sent`]; a yield the worker finds needs no
+    /// gate at all.
     fn lent(
         channel: &GpuEncoderChannel,
         width: u32,
@@ -12053,7 +12079,9 @@ mod tests {
             SlotOutcome::Claimed(slot) => slot,
             other => panic!("expected a slot, got {other:?}"),
         };
-        let tile8 = sent_with(prefetch, 8, slot, CancellationToken::new());
+        // The gate is dropped: the worker may answer before a first poll's
+        // look at the reply.
+        let tile8 = submit_slotted(prefetch, 8, slot, CancellationToken::new());
         encoded_within_the_guard("tile 8", tile8).await;
         assert_eq!(
             rig.steps(),
@@ -12135,7 +12163,7 @@ mod tests {
         encoded_within_the_guard("tile 4", tile4).await;
         encoded_within_the_guard("tile 12", tile12).await;
         // The unit has no demand tile now: tile 8 claims again.
-        let tile8 = sent(prefetch, 8).await;
+        let tile8 = to_send(prefetch, 8).await;
         encoded_within_the_guard("tile 8", tile8).await;
         assert_eq!(
             rig.steps(),
@@ -12294,7 +12322,7 @@ mod tests {
         assert_eq!(prefetch.queued(), 0);
         assert_eq!(begins(&rig.steps(), 8), 0);
         // The slots are whole: a prefetch tile claims and is encoded.
-        encoded_within_the_guard("tile 16", sent(prefetch, 16).await).await;
+        encoded_within_the_guard("tile 16", to_send(prefetch, 16).await).await;
         rig.shutdown.cancel();
         rig.ends().await;
     }
@@ -12827,9 +12855,12 @@ mod tests {
     /// and the operation is the send alone.
     #[tokio::test]
     async fn without_upload_slots_the_operation_sends_the_image_to_the_worker() {
+        // Never the system clock: on a loaded machine the tile could wait
+        // past the deadline in real time and be handed back (#539).
+        let clock = FakeClock::new();
         let (unit, mut worker) = start_gpu_unit(
             SoftwareProcessor,
-            UnitSpec::new(test_adapter()),
+            UnitSpec::new(test_adapter()).with_clock(clock.shared()),
             CancellationToken::new(),
             SharedGpuHealth::new(),
         )
@@ -13486,7 +13517,10 @@ mod tests {
             true
         });
 
-        let tile8 = lent(prefetch, 8, slot, CancellationToken::new());
+        // Not `lent`: the worker answers this yield on its own thread, with
+        // no finish to hold it, so the answer may come before a first
+        // poll's look at the reply.
+        let tile8 = submit_lending(prefetch, 8, slot, CancellationToken::new());
         let yielded = yielded_within_the_guard("tile 8", tile8).await;
         assert_eq!(yielded.image.width(), 8);
         let claims = took

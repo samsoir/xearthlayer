@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 - **Settings that did nothing or are now computed** ([#442](https://github.com/samsoir/xearthlayer/issues/442), [#508](https://github.com/samsoir/xearthlayer/issues/508)): `generation.threads` was never read (how many tiles are generated at once follows the CPU core count), and `prewarm.grid_rows` and `prewarm.grid_cols` give way to the computed prewarm area (below). `xearthlayer config upgrade` removes them, and a file that still sets them loads as before.
+- **`Job::dependencies`, which nothing read** ([#542](https://github.com/samsoir/xearthlayer/issues/542)): the job trait promised that the executor would wait for a job's dependencies and cancel it if one failed, but the executor never read the list and no job declared one. No job needs ordering between jobs (a tile's order is its tasks'), so the method is removed rather than built, and the executor design document no longer describes dependency scheduling. Nothing changes at run time.
 
 ### Fixed
 
@@ -56,9 +57,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A tile the GPU fails is encoded on the CPU, not served magenta** ([#531](https://github.com/samsoir/xearthlayer/issues/531)): with `gpu` or `auto`, a tile the GPU took and then failed (a failed submission or readback, an error from the driver) reached X-Plane as the magenta placeholder, because its image had gone to the GPU with it. XEarthLayer now keeps each GPU tile's downloaded imagery until the tile is done, about 1.6 MB a tile, and builds a failed tile again on the CPU, with the same bytes `ispc` makes. It counts as a fallback in the `GPU encode sample` line, and three failures in a row still take the GPU out of use for the session.
 - **A GPU stuck in its driver no longer holds tiles until they turn magenta** ([#529](https://github.com/samsoir/xearthlayer/issues/529)): with `gpu` or `auto`, a GPU whose driver never returned from a tile stayed in use, and every tile waiting for it, X-Plane's included, waited until X-Plane gave up on it. XEarthLayer now watches each GPU's oldest tile. A tile X-Plane is waiting for that has waited 2 seconds behind a late one is encoded on the CPU instead, and once one tile has run 6 seconds the GPU is taken out of use for the session, with the reason on its Processors line, and every tile still waiting for it is encoded on the CPU. A GPU that stalls once for 6 seconds is now taken out of use even if it would have recovered.
 
+#### Cache
+
+- **A tile over water is cached, not built again on every read** ([#541](https://github.com/samsoir/xearthlayer/issues/541)): a tile whose only missing images are ones the provider has none of (it answers "not found", over open water mostly) was never cached, so each time X-Plane read it, it was built again and those images were asked for again. Such a tile is as complete as it will ever be, so it is now cached like a complete one, magenta where the provider has no imagery, exactly as X-Plane got it the first time. A tile missing an image for any other reason (a timeout, a server error, an image that does not decode) is still served but never cached, so it is downloaded again next time.
+
 #### Prewarm
 
 - **Prewarm covers everything X-Plane loads at startup** ([#508](https://github.com/samsoir/xearthlayer/issues/508)): `run --airport` now prepares X-Plane's scenery window centred on the airport, plus half a degree on every side, instead of a fixed 3 by 4 grid that missed a column at KSFO, where about 520 tiles were downloaded while the simulator waited. At KSFO that is 5 by 6 one-degree areas; ocean costs nothing.
+
+#### Tiles
+
+- **A tile whose work crashes no longer holds a place for the rest of the session** ([#540](https://github.com/samsoir/xearthlayer/issues/540)): when a step of a tile's work panicked, the tile never finished: it kept one of the places that limit how many tiles are generated at once until XEarthLayer stopped, and X-Plane got the magenta placeholder at the timeout. The panic now fails that tile like any other error, logged with the tile's job and step, and its place goes to the next tile.
 
 #### Packages
 

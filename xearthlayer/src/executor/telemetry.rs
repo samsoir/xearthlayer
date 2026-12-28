@@ -52,7 +52,7 @@ pub enum TelemetryEvent {
         priority: Priority,
     },
 
-    /// A job started executing (dependencies satisfied).
+    /// A job was admitted and started executing.
     JobStarted { job_id: JobId },
 
     /// A job completed execution.

@@ -51,7 +51,8 @@ DDS request (FUSE, prefetch or prewarm)
           miss           -> download, then write to chunk disk (spawned)
         BuildAndCacheDdsTask:
           assemble, encode, then write memory + DDS disk (spawned)
-          if every chunk was obtained (#180)
+          if the tile is whole: every chunk the provider has
+          imagery for obtained and decoded (#180, #541)
         -> serve the encoded bytes from the job result
 ```
 
@@ -85,11 +86,32 @@ the next request for that tile retries it. Chunks
 already downloaded when a job is killed keep their writes (#300).
 
 **Memory and DDS disk.** `BuildAndCacheDdsTask` writes both, in two spawned tasks,
-only when the tile is complete: `ChunkResults::is_complete()` (256 chunks
-obtained, no failures) and every chunk decoded to a 256×256 image
-(`TileChunks::rejected()` is empty; #388). A tile with
-any failed or rejected chunk has magenta regions. It is served to X-Plane so the
-sim does not stall, and never persisted (#180). Each rejected chunk is also
+only when the tile is whole (`TileChunks::is_whole`, the one statement of the
+rule): every chunk the provider has imagery for obtained
+(`ChunkResults::has_all_available_imagery()`: each of the 256 downloaded, read
+from the chunk disk tier, or answered HTTP 404, which every shipped provider
+sends only for "no imagery here", #301) and every obtained chunk decoded to a
+256×256 image (no `TileChunks::rejected()` chunk; #388). A tile with a chunk
+failed for a reason that may clear (a timeout, a 5xx, a transport error) or
+rejected at decode has magenta regions where the provider has imagery. It is
+served to X-Plane so the sim does not stall, and never persisted (#180). The
+same rule tells the metrics whether X-Plane got a whole tile (#523). A tile the
+GPU failed and the chunk-row build made again from its kept chunks (#531) is
+judged the same way: the second build fills every chunk row again and records
+each row's rejects once more, the same set, replacing the first.
+
+A tile missing only 404 chunks (open water, mostly) is as whole as it will ever
+be, and is cached like a complete tile (#541): before, it was built again, and
+its 404 chunks asked of the provider again, on every read. A later read is a
+memory or DDS disk hit that serves the same bytes X-Plane got the first time,
+magenta where the provider has no imagery, and the daemon counts it a whole
+tile. The 404 chunks themselves are never written to the chunk disk tier (no
+failed chunk is). The DDS disk tier is per provider
+(`{cache_dir}/{provider}/dds/`), so a tile cached with one provider's 404s
+does not stand in for another provider's imagery. Cache GC treats such a tile
+like any other entry, and night lighting never reads the ortho tiers.
+
+Each rejected chunk is also
 removed from the chunk disk tier (`DiskCache::discard`, in the background), so
 the next request downloads it again instead of rebuilding the same magenta
 square. The discard is by key, whether the chunk came from the cache or from a

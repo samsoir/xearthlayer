@@ -100,18 +100,12 @@ impl ChunkResults {
         self.successes.len() + self.failures.len()
     }
 
-    /// Returns true if all 256 chunks were successful.
-    #[inline]
-    pub fn is_complete(&self) -> bool {
-        self.successes.len() == 256 && self.failures.is_empty()
-    }
-
     /// Whether every chunk the provider has imagery for was downloaded:
     /// each of the 256 either downloaded or answered "no imagery here"
     /// (HTTP 404, #301). A tile missing only such chunks (water, mostly) is
-    /// as whole as it will ever be, so it does not count as served
-    /// incomplete (#523). It is still not [`is_complete`](Self::is_complete),
-    /// which alone decides caching (#180).
+    /// as whole as it will ever be (#523): once its chunks also decode, it
+    /// is cached like a complete tile (#541). The tile's rule, decodes
+    /// included, is `TileChunks::is_whole`.
     pub fn has_all_available_imagery(&self) -> bool {
         self.total_count() == 256 && self.failures.iter().all(|f| f.no_imagery)
     }
@@ -156,7 +150,7 @@ mod tests {
         let results = ChunkResults::new();
         assert_eq!(results.success_count(), 0);
         assert_eq!(results.failure_count(), 0);
-        assert!(!results.is_complete());
+        assert!(!results.has_all_available_imagery());
     }
 
     #[test]
@@ -201,7 +195,7 @@ mod tests {
     }
 
     #[test]
-    fn test_chunk_results_is_complete() {
+    fn test_chunk_results_all_successful() {
         let mut results = ChunkResults::new();
 
         // Add all 256 chunks as successes
@@ -211,7 +205,7 @@ mod tests {
             }
         }
 
-        assert!(results.is_complete());
+        assert!(results.has_all_available_imagery());
         assert_eq!(results.success_rate(), 100.0);
     }
 
@@ -244,13 +238,12 @@ mod tests {
 
     /// #523: a chunk the provider has no imagery for (HTTP 404) can never be
     /// downloaded, so a tile missing only such chunks has all the imagery
-    /// there is. It is still not complete: the cache rule is unchanged.
+    /// there is.
     #[test]
     fn a_tile_missing_only_no_imagery_chunks_has_all_available_imagery() {
         let results = tile_with([((0, 0), true), ((15, 15), true)]);
 
         assert!(results.has_all_available_imagery());
-        assert!(!results.is_complete(), "never cached (#180)");
     }
 
     #[test]
