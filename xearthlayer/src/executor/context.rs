@@ -403,7 +403,6 @@ impl std::fmt::Debug for TaskContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::handle::JobStatus;
     use crate::executor::policy::{ErrorPolicy, Priority};
     use crate::executor::task::Task;
 
@@ -500,14 +499,6 @@ mod tests {
 
         fn create_tasks(&self) -> Vec<Box<dyn Task>> {
             vec![]
-        }
-
-        fn on_complete(&self, result: &super::super::job::JobResult) -> JobStatus {
-            if result.failed_tasks.is_empty() {
-                JobStatus::Succeeded
-            } else {
-                JobStatus::Failed
-            }
         }
     }
 

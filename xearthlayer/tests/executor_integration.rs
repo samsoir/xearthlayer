@@ -590,8 +590,8 @@ impl<J: Job> Job for InGroup<J> {
         self.0.create_tasks()
     }
 
-    fn on_complete(&self, result: &JobResult) -> JobStatus {
-        self.0.on_complete(result)
+    fn on_complete(&self, result: &JobResult, status: JobStatus) {
+        self.0.on_complete(result, status)
     }
 }
 
@@ -631,14 +631,6 @@ impl Job for TestJobWithCounter {
             })
             .collect()
     }
-
-    fn on_complete(&self, result: &JobResult) -> JobStatus {
-        if result.failed_tasks.is_empty() {
-            JobStatus::Succeeded
-        } else {
-            JobStatus::Failed
-        }
-    }
 }
 
 /// Job with zero tasks.
@@ -665,10 +657,6 @@ impl Job for EmptyJob {
 
     fn create_tasks(&self) -> Vec<Box<dyn Task>> {
         Vec::new()
-    }
-
-    fn on_complete(&self, _result: &JobResult) -> JobStatus {
-        JobStatus::Succeeded
     }
 }
 
@@ -719,13 +707,5 @@ impl Job for FailingJobAfterN {
                 }
             })
             .collect()
-    }
-
-    fn on_complete(&self, result: &JobResult) -> JobStatus {
-        if result.failed_tasks.is_empty() {
-            JobStatus::Succeeded
-        } else {
-            JobStatus::Failed
-        }
     }
 }

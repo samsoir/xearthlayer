@@ -277,8 +277,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_drivers_limit_holds_the_lanes_tile_jobs() {
         use crate::executor::{
-            ExecutorConfig, Job, JobConcurrencyLimits, JobExecutor, JobId, JobResult, JobStatus,
-            Priority, Task, TILE_GENERATION_GROUP,
+            ExecutorConfig, Job, JobConcurrencyLimits, JobExecutor, JobId, Priority, Task,
+            TILE_GENERATION_GROUP,
         };
         struct TileJob(u32);
         impl Job for TileJob {
@@ -296,9 +296,6 @@ mod tests {
             }
             fn create_tasks(&self) -> Vec<Box<dyn Task>> {
                 Vec::new()
-            }
-            fn on_complete(&self, _result: &JobResult) -> JobStatus {
-                JobStatus::Succeeded
             }
         }
         let (rate_tx, rate_rx) = tokio::sync::watch::channel(None);

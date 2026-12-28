@@ -62,6 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Logs and dashboard
 
 - **Figures that went stale, and a line that repeated itself** ([#475](https://github.com/samsoir/xearthlayer/issues/475), [#446](https://github.com/samsoir/xearthlayer/issues/446)): the Caches pane and the flight log's disk cache sizes now drop as soon as GC frees space, not at the next write (339 GB was shown against about 294 GB on disk after X-Plane quit). Telemetry coming back is logged (`Telemetry back, marking as connected`, with `gap_ms`), so a short gap can be told from a lost connection. A failed encode reads "Encoding failed" once.
+- **The disk cache's GC reports what it freed** ([#533](https://github.com/samsoir/xearthlayer/issues/533)): GC freed space, but the flight log never had a `GC completed` line and `gc_evicted_mb` read 0 on every flight, because the step that logs and counts a finished GC was only ever run for a kind of job nothing uses. Every job's completion is now reported once it ends, and the GC counts the bytes of the files it deleted rather than how far the cache shrank, which the tiles written during a GC hid. A GC small enough for one batch could also end without deleting anything while the disk was busy; it now waits its turn.
 
 ### Security
 

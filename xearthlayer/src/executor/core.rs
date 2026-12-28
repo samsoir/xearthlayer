@@ -382,9 +382,6 @@ mod tests {
         fn create_tasks(&self) -> Vec<Box<dyn crate::executor::Task>> {
             Vec::new()
         }
-        fn on_complete(&self, _result: &crate::executor::JobResult) -> crate::executor::JobStatus {
-            crate::executor::JobStatus::Succeeded
-        }
     }
 
     /// A job of the tile-generation group with no task: admitted, it is done.
@@ -409,9 +406,6 @@ mod tests {
         fn create_tasks(&self) -> Vec<Box<dyn crate::executor::Task>> {
             Vec::new()
         }
-        fn on_complete(&self, _result: &crate::executor::JobResult) -> crate::executor::JobStatus {
-            crate::executor::JobStatus::Succeeded
-        }
     }
 
     /// A cache GC job: no group, housekeeping.
@@ -432,9 +426,6 @@ mod tests {
         }
         fn create_tasks(&self) -> Vec<Box<dyn crate::executor::Task>> {
             Vec::new()
-        }
-        fn on_complete(&self, _result: &crate::executor::JobResult) -> crate::executor::JobStatus {
-            crate::executor::JobStatus::Succeeded
         }
     }
 
@@ -773,9 +764,6 @@ mod tests {
         fn create_tasks(&self) -> Vec<Box<dyn crate::executor::Task>> {
             vec![Box::new(RunningTask(Arc::clone(&self.0)))]
         }
-        fn on_complete(&self, _result: &crate::executor::JobResult) -> crate::executor::JobStatus {
-            crate::executor::JobStatus::Succeeded
-        }
     }
 
     /// A tile job held for its group's permit spends no token: the token
@@ -885,9 +873,6 @@ mod tests {
         }
         fn create_tasks(&self) -> Vec<Box<dyn crate::executor::Task>> {
             vec![Box::new(RunningTask(Arc::clone(&self.release)))]
-        }
-        fn on_complete(&self, _result: &crate::executor::JobResult) -> crate::executor::JobStatus {
-            crate::executor::JobStatus::Succeeded
         }
     }
 
@@ -1061,9 +1046,6 @@ mod tests {
         fn create_tasks(&self) -> Vec<Box<dyn crate::executor::Task>> {
             vec![Box::new(RunningTask(Arc::clone(&self.0)))]
         }
-        fn on_complete(&self, _result: &crate::executor::JobResult) -> crate::executor::JobStatus {
-            crate::executor::JobStatus::Succeeded
-        }
     }
 
     #[tokio::test]
@@ -1131,9 +1113,6 @@ mod tests {
         fn create_tasks(&self) -> Vec<Box<dyn crate::executor::Task>> {
             vec![Box::new(ShutdownWitnessTask(self.0.clone()))]
         }
-        fn on_complete(&self, _result: &crate::executor::JobResult) -> crate::executor::JobStatus {
-            crate::executor::JobStatus::Succeeded
-        }
     }
 
     /// A task can tell a cancel by executor shutdown from any other (#385):
@@ -1199,9 +1178,6 @@ mod tests {
         }
         fn create_tasks(&self) -> Vec<Box<dyn crate::executor::Task>> {
             vec![Box::new(BorrowWitnessTask(self.0.clone()))]
-        }
-        fn on_complete(&self, _result: &crate::executor::JobResult) -> crate::executor::JobStatus {
-            crate::executor::JobStatus::Succeeded
         }
     }
 

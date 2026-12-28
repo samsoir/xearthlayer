@@ -239,7 +239,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::{JobResult, JobStatus};
 
     /// Mock factory for testing that creates minimal test jobs.
     struct MockDdsJobFactory {
@@ -283,14 +282,6 @@ mod tests {
 
         fn create_tasks(&self) -> Vec<Box<dyn crate::executor::Task>> {
             vec![] // No tasks - this is just for testing factory pattern
-        }
-
-        fn on_complete(&self, result: &JobResult) -> JobStatus {
-            if result.failed_tasks.is_empty() {
-                JobStatus::Succeeded
-            } else {
-                JobStatus::Failed
-            }
         }
     }
 

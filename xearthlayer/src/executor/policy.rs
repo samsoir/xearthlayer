@@ -55,7 +55,10 @@ pub const PRIORITY_HOUSEKEEPING: i32 = -50;
 /// How a job handles task/child failures.
 ///
 /// This policy determines whether a job continues executing after a task fails,
-/// and how it determines its final success/failure status.
+/// and how it determines its final success/failure status. The policy alone
+/// decides the status; the job's completion hook (`Job::on_complete`) is told
+/// it. A `Custom` policy that let the hook decide had no user and was removed
+/// in #533.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum ErrorPolicy {
     /// Stop job immediately on first failure.
@@ -86,12 +89,6 @@ pub enum ErrorPolicy {
         /// Minimum success ratio (0.0 - 1.0).
         threshold: f64,
     },
-
-    /// Custom completion logic (defer to `Job::on_complete`).
-    ///
-    /// The job's `on_complete` method will be called to determine the final
-    /// status based on the full execution results.
-    Custom,
 }
 
 impl ErrorPolicy {
