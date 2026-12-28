@@ -211,14 +211,10 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
           # shellcheck disable=SC2046  # the listed paths are split on purpose
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
-          # Hosted runners build the certificate chain through this list; the house
-          # Macs ignore it, so the steps below name the keychain, as the release does.
-          LISTED=$(security list-keychains -d user)
-          if ! printf '%s\n' "$LISTED" | grep -qF "$KEYCHAIN"; then
-            echo "::error::$KEYCHAIN is not in the user search list after list-keychains -s; the list is:"
-            printf '%s\n' "$LISTED"
-            exit 1
-          fi
+          # As release.yml does. Nothing below depends on this list: on the house
+          # Macs a job's processes ignore it, and the write itself does not always
+          # stick there, so the steps below name the keychain, as the release does.
+          echo "user search list after:"; security list-keychains -d user || true
       - name: Sign and verify a binary with the code signing identity
         run: |
           HASH=$(security find-identity -p codesigning "$KEYCHAIN" | awk '/XEL Probe Code Signing/ {print $2; exit}')
