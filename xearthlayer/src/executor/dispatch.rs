@@ -6,11 +6,16 @@
 use super::active_job::TaskCompletion;
 use super::context::TaskContext;
 use super::core::JobExecutor;
+use super::job::JobId;
 use super::resource_pool::ResourcePermit;
+use super::task::{Task, TaskError, TaskResult};
 use super::telemetry::TelemetryEvent;
+use super::traits::ExecutorError;
+use futures::FutureExt;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Instant;
-use tracing::debug;
+use tracing::{debug, error};
 
 impl JobExecutor {
     /// Dispatches pending tasks for execution.
@@ -144,7 +149,7 @@ impl JobExecutor {
             let start = Instant::now();
 
             let mut ctx = ctx;
-            let result = task_box.execute(&mut ctx).await;
+            let result = run_task(task_box.as_ref(), &mut ctx, &job_id, &task_name).await;
 
             // Permit is dropped here when the future completes
             drop(_permit);
@@ -161,6 +166,38 @@ impl JobExecutor {
     }
 }
 
+/// Runs `task` to its result, a panic included (#540).
+///
+/// A panic at any poll of the task's future is caught, logged at error with
+/// the job and the task, and becomes the task's failure, `task panicked:`
+/// and the panic's message, so the executor counts the task back in and the
+/// job goes through its error policy and completes like any other failure.
+/// Uncaught, the panic unwound past the task's completion report: the job
+/// never completed, kept its concurrency group permit for the session and
+/// was never told or published its status. A task that does not panic
+/// returns its own result unchanged.
+async fn run_task(
+    task: &dyn Task,
+    ctx: &mut TaskContext,
+    job_id: &JobId,
+    task_name: &str,
+) -> TaskResult {
+    match AssertUnwindSafe(task.execute(ctx)).catch_unwind().await {
+        Ok(result) => result,
+        Err(payload) => {
+            let panic = crate::panic::panic_message(payload.as_ref());
+            error!(
+                job_id = %job_id,
+                task_name = %task_name,
+                panic = %panic,
+                "Task panicked"
+            );
+            let err = ExecutorError::TaskPanicked(panic);
+            TaskResult::Failed(TaskError::new(err.to_string()).with_source(err))
+        }
+    }
+}
+
 /// A task that is ready to be dispatched.
 ///
 /// Carries the already-acquired resource permit so that `spawn_task()`
@@ -171,4 +208,103 @@ struct DispatchableTask {
     resource_type: super::resource_pool::ResourceType,
     /// The resource permit acquired during `find_dispatchable_task()`.
     permit: ResourcePermit,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::executor::resource_pool::ResourceType;
+    use std::future::Future;
+    use std::pin::Pin;
+    use tokio_util::sync::CancellationToken;
+
+    /// A task that answers `Success`, or panics with a `&str` or a `String`.
+    enum Behaviour {
+        Succeed,
+        PanicStr,
+        PanicString,
+        PanicAfterYield,
+    }
+
+    struct Probe(Behaviour);
+
+    impl Task for Probe {
+        fn name(&self) -> &str {
+            "Probe"
+        }
+
+        fn resource_type(&self) -> ResourceType {
+            ResourceType::CPU
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _ctx: &'a mut TaskContext,
+        ) -> Pin<Box<dyn Future<Output = TaskResult> + Send + 'a>> {
+            Box::pin(async move {
+                match self.0 {
+                    Behaviour::Succeed => TaskResult::Success,
+                    Behaviour::PanicStr => panic!("probe panicked"),
+                    Behaviour::PanicString => panic!("probe panicked with {}", 42),
+                    Behaviour::PanicAfterYield => {
+                        tokio::task::yield_now().await;
+                        panic!("probe panicked late");
+                    }
+                }
+            })
+        }
+    }
+
+    async fn run(behaviour: Behaviour) -> TaskResult {
+        let job_id = JobId::new("job");
+        let mut ctx = TaskContext::new(job_id.clone(), CancellationToken::new());
+        run_task(&Probe(behaviour), &mut ctx, &job_id, "Probe").await
+    }
+
+    fn failure_message(result: TaskResult) -> String {
+        match result {
+            TaskResult::Failed(err) => {
+                assert!(!err.is_transient(), "a panic is not retried");
+                err.message().to_string()
+            }
+            other => panic!("expected a failure, got {:?}", other.kind()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_task_that_does_not_panic_keeps_its_result() {
+        assert!(matches!(run(Behaviour::Succeed).await, TaskResult::Success));
+    }
+
+    #[tokio::test]
+    async fn a_panic_becomes_the_tasks_failure_with_its_message() {
+        assert_eq!(
+            failure_message(run(Behaviour::PanicStr).await),
+            "task panicked: probe panicked"
+        );
+        assert_eq!(
+            failure_message(run(Behaviour::PanicString).await),
+            "task panicked: probe panicked with 42"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_panic_on_a_later_poll_is_caught_too() {
+        assert_eq!(
+            failure_message(run(Behaviour::PanicAfterYield).await),
+            "task panicked: probe panicked late"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_failure_names_its_cause() {
+        let TaskResult::Failed(err) = run(Behaviour::PanicStr).await else {
+            panic!("expected a failure");
+        };
+        let source = std::error::Error::source(&err).expect("a source");
+        assert!(matches!(
+            source.downcast_ref::<ExecutorError>(),
+            Some(ExecutorError::TaskPanicked(message)) if message == "probe panicked"
+        ));
+    }
 }

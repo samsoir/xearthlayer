@@ -801,7 +801,7 @@ paths (#533):
 | A child job, on either of the paths above | its own | runs |
 | Running when the executor shuts down (`shutdown`) | `Cancelled` | runs |
 | Still waiting for admission, or still in the submission channel, at shutdown | none (`Pending`) | does not run: it never started |
-| A task of it panics | none until shutdown, then `Cancelled` | runs at shutdown |
+| A task of it panics (#540): the panic is that task's failure, so one of the paths above | as for any failed task | runs |
 
 The hook runs once the status is decided and before it is published to the
 job's handle, so a caller woken by `JobHandle::wait` finds the hook's work
@@ -822,10 +822,21 @@ Two counts keep a job from completing before its work has run. A job's tasks
 waiting in the task queue count in `queued_tasks` until dispatched, the first
 task of a job and every task of a child job included: before #533 the first
 was not counted, so a job whose only task waited for a pool permit had no
-pending work and was completed, as succeeded, before the task ran. A task that
-panics is the remaining gap: its spawned future never sends its completion, so
-`tasks_in_flight` never falls and the job, and its concurrency group permit,
-are held until shutdown.
+pending work and was completed, as succeeded, before the task ran.
+
+A task that panics is counted back in like any other (#540). Dispatch runs
+each task's future under `catch_unwind` (`dispatch.rs` `run_task`), so a panic
+at any poll of it is logged at error (`Task panicked`, with the job and the
+task) and becomes `TaskResult::Failed` with the message `task panicked:` and
+the panic's own (`crate::panic::panic_message`), its source an
+`ExecutorError::TaskPanicked`, not transient. The completion is sent as for
+any failure: `tasks_in_flight` falls, the error policy decides (under
+`FailFast` the job fails, under `ContinueOnError` its next task runs) and the
+job completes, releasing its concurrency group permit. Before #540 the panic
+unwound past the completion, so `tasks_in_flight` never fell and the job, its
+`tile_generation` permit and its status were held until shutdown; a kill could
+not free it, because a job ended early completes only once no task of it is
+in flight. Dispatch is the only place a `Task`'s future is run outside tests.
 
 ### Telemetry
 
