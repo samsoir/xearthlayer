@@ -721,7 +721,9 @@ where
                 "DDS request completed"
             );
 
-            // Track cache hit. Only a complete tile is ever cached (#180).
+            // Track cache hit. Only a whole tile is ever cached (#180,
+            // #541): one missing only chunks the provider has no imagery
+            // for is whole too (#523).
             if let Some(client) = metrics_client {
                 client.memory_cache_hit(origin.is_fuse());
                 if origin.is_fuse() {
@@ -1849,7 +1851,7 @@ mod tests {
         assert_eq!(
             served_answers(&mut metrics_rx),
             vec![FuseTileAnswer::Whole],
-            "only complete tiles are cached"
+            "only whole tiles are cached"
         );
         shutdown.cancel();
         let _ = run.await;

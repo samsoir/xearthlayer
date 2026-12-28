@@ -246,8 +246,9 @@ each summed over every thread that worked on the tile.
 `BuildAndCacheDdsTask` takes its chunks out of the download task's output
 (#444), wraps them in `TileChunks`, borrows helpers on the demand lane, and
 calls `encode_tile`. After the build it discards rejected chunks from the
-chunk cache, decides completeness (every chunk downloaded and none
-rejected), and caches a complete tile, as before.
+chunk cache, decides whether the tile is whole (`TileChunks::is_whole`:
+every chunk the provider has imagery for downloaded and none rejected, #541),
+and caches a whole tile.
 
 ## Borrowed CPU permits (#450)
 
@@ -294,7 +295,7 @@ rejected), and caches a complete tile, as before.
 | Event | What happens |
 |---|---|
 | Job cancelled before the build starts | Not built; the task returns `Cancelled`. Nothing is paid for yet. |
-| Job cancelled during the build (FUSE timeout, error policy) | The build finishes. A complete tile is cached, then the task returns `Cancelled` (#385). |
+| Job cancelled during the build (FUSE timeout, error policy) | The build finishes. A whole tile (`TileChunks::is_whole`, #541) is cached, then the task returns `Cancelled` (#385). |
 | Executor shutdown during the build | The owner and every helper stop between chunk rows, finishing the row in hand. Nothing is cached; the task returns `Cancelled`. |
 | GPU route, job cancelled before the GPU starts the tile | Not encoded (#422): a prefetch tile waiting its turn is never assembled, and a tile waiting for a slot or queued ends there. |
 | GPU route, executor shutdown during the canvas assembly | The owner and every helper stop between chunk rows; nothing is sent or cached. |

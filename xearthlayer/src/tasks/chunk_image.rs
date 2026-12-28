@@ -11,8 +11,8 @@
 //!   retried like a transport error.
 //! - [`decode`], when a tile is assembled, for every chunk whether it was
 //!   downloaded or read from the chunk cache. A chunk that fails it is painted
-//!   magenta and makes the tile incomplete, which is served but never cached
-//!   (#180), and is discarded from the chunk cache. Assembly calls it through
+//!   magenta and makes the tile not whole, which is served but never cached
+//!   (#180, `TileChunks::is_whole`), and is discarded from the chunk cache. Assembly calls it through
 //!   [`decode_into`], which gives exactly its result, faster for JPEG (#390).
 //!
 //! The format is whichever of the two `image` recognises from the bytes:

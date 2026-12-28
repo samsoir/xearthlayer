@@ -248,7 +248,9 @@ pub struct JobResult {
     /// failed for a reason that may clear, or did not decode (#523). Such a
     /// tile is served with magenta squares and never cached. A tile missing
     /// only chunks the provider has no imagery for (HTTP 404) is not
-    /// counted here: it is as whole as it will ever be.
+    /// counted here: it is as whole as it will ever be, and cached (#541).
+    /// The build sets it from `TileChunks::is_whole`, the rule that also
+    /// decides its cache writes.
     pub output_missing_imagery: bool,
 }
 

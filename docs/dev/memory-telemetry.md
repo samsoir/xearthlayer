@@ -73,7 +73,7 @@ mebibyte", not necessarily "nothing".
 | `tiles_done` | `state.encodes_completed` | Cumulative DDS encodes completed. The load counter: divide by `uptime_s` for tiles/second. |
 | `encodes_active` | `state.encodes_active` | Encodes in flight right now. On the CPU path each one holds about 16 MiB (16.33 MiB measured: its output file, one chunk row at each of levels 0 to 6 and the level 6 image) plus its tile's downloaded chunk bodies, freed a chunk row at a time (#449; the bodies are not in the measurement); a tile routed to a GPU holds the whole 4096×4096 RGBA image (64 MiB) plus its output file, about 75 MiB, as before (not measured). A demand build lent CPU permits adds about 6 MiB per helper while they are lent (#450). Every encode leaves the gauge however it ends (`metrics::EncodeGuard`, #385); before 0.5.1 a cancelled, failed or panicked encode stayed counted, so the gauge crept up after FUSE timeouts. |
 | `chunks_ok` | `state.chunks_downloaded` | Cumulative successful chunk downloads. |
-| `chunks_failed` | `state.chunks_failed` | Cumulative failed chunk downloads. A rising count means tiles are being served but not persisted (see issue #180). |
+| `chunks_failed` | `state.chunks_failed` | Cumulative failed chunk downloads. A rising count means tiles are being served but not persisted (see issue #180), unless the failures are 404s: a tile missing only those (water) is cached (#541). |
 | `mem_cache_mb` | `state.memory_cache_size_bytes` | Current moka memory cache size. Compare against `cache.memory_size`. |
 | `dds_disk_mb` | `state.dds_disk_cache_size_bytes` | Current DDS disk tier size, from that tier's LRU index. |
 | `chunk_disk_mb` | `state.chunk_disk_cache_size_bytes` | Current chunk disk tier size, from that tier's LRU index. |
@@ -374,7 +374,9 @@ Supporting reads:
   about workload.
 - **`chunks_failed`** rising alongside `tiles_done` means tiles are being served
   to X-Plane but never persisted, so the same tiles will be regenerated
-  repeatedly. That inflates apparent load without inflating cache size.
+  repeatedly. That inflates apparent load without inflating cache size. 404s
+  are the exception: a tile missing only those is cached (#541), so they do not
+  recur on the same tiles.
 
 ## Comparing two runs — read this first
 

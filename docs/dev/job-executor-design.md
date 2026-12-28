@@ -774,10 +774,10 @@ it. A task that must tell the two apart reads `is_cancelled()` first and
 a cancel seen without it is a kill or an error policy. Contexts built outside
 dispatch (`TaskContext::new`, `with_child_sender`) get a token nobody cancels.
 
-`BuildAndCacheDdsTask` uses it: after a successful encode of a complete tile it
-starts the memory and DDS disk writes unless the executor is shutting down,
-then returns `Cancelled` if the job was cancelled. An incomplete tile is never
-written (#180).
+`BuildAndCacheDdsTask` uses it: after a successful encode of a whole tile
+(`TileChunks::is_whole`, #541) it starts the memory and DDS disk writes unless
+the executor is shutting down, then returns `Cancelled` if the job was
+cancelled. A tile that is not whole is never written (#180).
 
 A job's token is made at submission and shared with its `JobHandle`, so
 `JobHandle::kill` cancels it directly: running tasks see the kill at once,
@@ -1353,7 +1353,6 @@ impl Task for BuildAndCacheDdsTask<..> {
         let chunks: ChunkResults = ctx
             .take_output("DownloadChunks", OUTPUT_KEY_CHUNKS)
             .ok_or_else(|| TaskError::missing_input("chunks"))?;
-        let all_downloaded = chunks.is_complete();
         let source = Arc::new(TileChunks::new(chunks));
 
         // Idle CPU permits of the lane, never waited for (#450); only for an
@@ -1374,15 +1373,16 @@ impl Task for BuildAndCacheDdsTask<..> {
         let build = TileBuild { source, helpers, stop: ctx.shutdown_token().clone() };
         let dds = encoder.encode_tile(build, ctx.cancellation_token(), executor).await??;
 
-        // Complete: every chunk downloaded and decoded to 256x256 (#180, #388)
-        let rejected = source.rejected();
-        let tile_complete = all_downloaded && rejected.is_empty();
-        spawn_chunk_discards(rejected); // off the chunk disk tier
+        // Whole: every chunk the provider has imagery for downloaded (a 404
+        // has none, #301) and decoded to 256x256 (#180, #388, #523, #541)
+        let whole = source.is_whole();
+        spawn_chunk_discards(source.rejected()); // off the chunk disk tier
 
-        // Memory and DDS disk cache writes only for complete tiles
-        if tile_complete {
+        // Memory and DDS disk cache writes only for whole tiles
+        if whole {
             spawn_cache_writes(dds.clone());
         }
+        // `missing_imagery` (#523) is `!whole`: one rule for both
         TaskResult::SuccessWithOutput(dds)
     }
 }
