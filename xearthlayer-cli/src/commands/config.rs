@@ -10,6 +10,7 @@ use xearthlayer::config::{
     analyze_config, config_file_path, upgrade_config, ConfigKey, ConfigKeyError, MovedValue,
     MOVED_KEYS, SENSITIVE_VALUE_MASK,
 };
+use xearthlayer::config::{ConfigFile, ConfigUpgradeAnalysis};
 use xearthlayer::preflight::BootstrapContext;
 
 use crate::error::CliError;
@@ -198,6 +199,93 @@ fn moved_hint(moved: &[MovedValue]) -> Option<&'static str> {
         .then_some("Run 'xearthlayer config gpu' to say which GPU X-Plane renders with.")
 }
 
+/// The lines `config upgrade` shows of what it will change: what is added
+/// (with the value written), removed, folded, moved, rewritten, and not kept.
+/// `upgraded` is the file as the upgrade writes it.
+fn upgrade_preview(analysis: &ConfigUpgradeAnalysis, upgraded: &ConfigFile) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    if !analysis.missing_keys.is_empty() {
+        let _ = writeln!(
+            out,
+            "Missing settings to add ({}):",
+            analysis.missing_keys.len()
+        );
+        for key_name in &analysis.missing_keys {
+            if let Ok(config_key) = key_name.parse::<ConfigKey>() {
+                let _ = writeln!(out, "  + {} = {}", key_name, config_key.get(&upgraded));
+            } else {
+                let _ = writeln!(out, "  + {}", key_name);
+            }
+        }
+        out.push('\n');
+    }
+
+    if !analysis.deprecated_keys.is_empty() {
+        let _ = writeln!(
+            out,
+            "Deprecated settings to remove ({}):",
+            analysis.deprecated_keys.len()
+        );
+        for key in &analysis.deprecated_keys {
+            let _ = writeln!(out, "  - {}", key);
+        }
+        out.push('\n');
+    }
+
+    if !analysis.folded_values.is_empty() {
+        let _ = writeln!(
+            out,
+            "Settings that move to another setting ({}):",
+            analysis.folded_values.len()
+        );
+        for fold in &analysis.folded_values {
+            let _ = writeln!(out, "  ~ {}", fold.describe());
+        }
+        out.push('\n');
+    }
+
+    if !analysis.moved_values.is_empty() {
+        let _ = writeln!(
+            out,
+            "Settings that moved ({}):",
+            analysis.moved_values.len()
+        );
+        for moved in &analysis.moved_values {
+            let _ = writeln!(out, "  ~ {}", moved.describe());
+        }
+        if let Some(hint) = moved_hint(&analysis.moved_values) {
+            let _ = writeln!(out, "  {hint}");
+        }
+        out.push('\n');
+    }
+
+    if !analysis.migrated_values.is_empty() {
+        let _ = writeln!(
+            out,
+            "Retired values to rewrite ({}):",
+            analysis.migrated_values.len()
+        );
+        for retired in &analysis.migrated_values {
+            let _ = writeln!(
+                out,
+                "  ~ {} = {} -> {}",
+                retired.key, retired.value, retired.replacement
+            );
+        }
+        out.push('\n');
+    }
+
+    if !analysis.unknown_keys.is_empty() {
+        let _ = writeln!(out, "Unknown settings (not kept; the backup has them):");
+        for key in &analysis.unknown_keys {
+            let _ = writeln!(out, "  ? {}", key);
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// Upgrade configuration file to current version.
 fn run_upgrade(dry_run: bool) -> Result<(), CliError> {
     let path = config_file_path();
@@ -221,75 +309,15 @@ fn run_upgrade(dry_run: bool) -> Result<(), CliError> {
     println!("==============================");
     println!();
 
-    if !analysis.missing_keys.is_empty() {
-        println!("Missing settings to add ({}):", analysis.missing_keys.len());
-        // The values the upgrade writes: a missing key that a retired one
-        // moved to (#487) or folded into shows that value, not its default.
-        let upgraded = super::common::load_config_from(&path)?;
-        for key_name in &analysis.missing_keys {
-            if let Ok(config_key) = key_name.parse::<ConfigKey>() {
-                println!("  + {} = {}", key_name, config_key.get(&upgraded));
-            } else {
-                println!("  + {}", key_name);
-            }
-        }
-        println!();
-    }
-
-    if !analysis.deprecated_keys.is_empty() {
-        println!(
-            "Deprecated settings to remove ({}):",
-            analysis.deprecated_keys.len()
-        );
-        for key in &analysis.deprecated_keys {
-            println!("  - {}", key);
-        }
-        println!();
-    }
-
-    if !analysis.folded_values.is_empty() {
-        println!(
-            "Settings that move to another setting ({}):",
-            analysis.folded_values.len()
-        );
-        for fold in &analysis.folded_values {
-            println!("  ~ {}", fold.describe());
-        }
-        println!();
-    }
-
-    if !analysis.moved_values.is_empty() {
-        println!("Settings that moved ({}):", analysis.moved_values.len());
-        for moved in &analysis.moved_values {
-            println!("  ~ {}", moved.describe());
-        }
-        if let Some(hint) = moved_hint(&analysis.moved_values) {
-            println!("  {hint}");
-        }
-        println!();
-    }
-
-    if !analysis.migrated_values.is_empty() {
-        println!(
-            "Retired values to rewrite ({}):",
-            analysis.migrated_values.len()
-        );
-        for retired in &analysis.migrated_values {
-            println!(
-                "  ~ {} = {} -> {}",
-                retired.key, retired.value, retired.replacement
-            );
-        }
-        println!();
-    }
-
-    if !analysis.unknown_keys.is_empty() {
-        println!("Unknown settings (not kept; the backup has them):");
-        for key in &analysis.unknown_keys {
-            println!("  ? {}", key);
-        }
-        println!();
-    }
+    // The values the upgrade writes: a missing key that a retired one moved
+    // to (#487) or folded into shows that value, not its default. Read only
+    // when there is a missing key to show.
+    let upgraded = if analysis.missing_keys.is_empty() {
+        ConfigFile::default()
+    } else {
+        super::common::load_config_from(&path)?
+    };
+    print!("{}", upgrade_preview(&analysis, &upgraded));
 
     if dry_run {
         println!("[DRY RUN] No changes made.");
@@ -316,7 +344,7 @@ fn run_upgrade(dry_run: bool) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xearthlayer::config::ConfigFile;
+    use crate::commands::common::load_config_from;
 
     /// #401: a file the parser refuses must not be replaced by the defaults
     /// with one setting changed, which is what `config set` did when it
@@ -402,5 +430,50 @@ mod tests {
             .is_some_and(|h| h.contains("xearthlayer config gpu")));
         assert_eq!(moved_hint(&[]), None);
         assert_eq!(moved_hint(&[moved("cache.directory")]), None);
+    }
+
+    /// The preview of the upgrade of `contents` on this platform.
+    fn preview_of(contents: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.ini");
+        std::fs::write(&path, contents).unwrap();
+        let analysis = analyze_config(&path).unwrap();
+        let upgraded = load_config_from(&path).unwrap();
+        upgrade_preview(&analysis, &upgraded)
+    }
+
+    /// A missing setting that a retired one moved to shows the value the
+    /// upgrade writes, not the default it replaces (#487).
+    #[test]
+    fn the_upgrade_preview_shows_the_value_a_moved_setting_writes() {
+        if cfg!(target_os = "macos") {
+            // A Mac writes no [gpu] section.
+            return;
+        }
+        let p = preview_of(
+            "[general]\nlayout_version = 1\n\n[texture]\ncompressor = gpu\ngpu_device = discrete\n",
+        );
+
+        assert!(p.contains("+ gpu.devices = discrete"), "{p}");
+        assert!(!p.contains("gpu.devices = auto"), "{p}");
+    }
+
+    /// `config upgrade` rewrites the whole file, so a setting it does not
+    /// know is not kept; the preview says so.
+    #[test]
+    fn the_upgrade_preview_says_unknown_settings_are_not_kept() {
+        let p = preview_of("[general]\nlayout_version = 1\nno_such_setting = 1\n");
+
+        assert!(p.contains("? general.no_such_setting"), "{p}");
+        assert!(p.contains("not kept"), "{p}");
+        assert!(!p.contains("will be preserved"), "{p}");
+    }
+
+    #[test]
+    fn the_upgrade_preview_lists_a_deprecated_setting_to_remove() {
+        let p = preview_of("[general]\nlayout_version = 1\n\n[texture]\ngpu_device = auto\n");
+
+        assert!(p.contains("Deprecated settings to remove"), "{p}");
+        assert!(p.contains("- texture.gpu_device"), "{p}");
     }
 }
