@@ -343,6 +343,17 @@ fn recipe_lights(
     RecipeField::new(footprint, lookup).has_light(is_lit)
 }
 
+/// A probe's answer before any work, if it has one: dark for a zoom no lit
+/// texture is generated at, else the session's answer (`cached`) when the
+/// footprint has one.
+fn probe_shortcut(zoom: u8, cached: Option<bool>) -> Option<bool> {
+    if !SUPPORTED_LIT_ZOOMS.contains(&zoom) {
+        Some(false)
+    } else {
+        cached
+    }
+}
+
 /// The lit probe's answer for `footprint`, given its recipe step: lit by
 /// its recipes when `recipe_lit`, the roads not consulted (#428); else by
 /// a road of `road_tiles` (those ready when the probe's road wait ended)
@@ -1090,12 +1101,9 @@ impl NightLitSource {
     /// builds were started before the recipe read so they start as early as
     /// they would for a wait.
     async fn has_light(&self, name: &DdsFilename) -> bool {
-        if !SUPPORTED_LIT_ZOOMS.contains(&name.zoom) {
-            return false;
-        }
         let key = (name.row, name.col, name.zoom);
-        if let Some(hit) = self.lit.get(&key) {
-            return *hit;
+        if let Some(lit) = probe_shortcut(name.zoom, self.lit.get(&key).map(|hit| *hit)) {
+            return lit;
         }
         let size = self.layout(name).first_visible;
         let road_tiles = self.roads.as_ref().map(|roads| {
@@ -1675,6 +1683,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!((generated.bytes, generated.roads), (p, RoadsState::Failed));
+    }
+
+    #[test]
+    fn an_unsupported_zoom_is_dark_and_a_cached_answer_returns_before_any_road_work() {
+        assert_eq!(probe_shortcut(40, None), Some(false));
+        assert_eq!(probe_shortcut(40, Some(true)), Some(false), "zoom first");
+        assert_eq!(probe_shortcut(16, Some(true)), Some(true));
+        assert_eq!(probe_shortcut(16, Some(false)), Some(false));
+        assert_eq!(probe_shortcut(16, None), None, "probed");
     }
 
     #[test]
