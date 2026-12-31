@@ -44,7 +44,7 @@ impl PositionSample {
         }
     }
 
-    /// Create a position sample with explicit timestamp (for testing).
+    /// Create a position sample with an explicit timestamp.
     pub fn with_timestamp(latitude: f64, longitude: f64, timestamp: Instant) -> Self {
         Self {
             latitude,
@@ -126,17 +126,22 @@ impl FlightPathHistory {
     /// Respects the sample interval - samples arriving too quickly are ignored.
     /// Returns true if the sample was recorded.
     pub fn record_position(&mut self, latitude: f64, longitude: f64) -> bool {
-        let now = Instant::now();
+        self.try_record_at(latitude, longitude, Instant::now())
+    }
 
+    /// [`record_position`](Self::record_position) at the instant `now`: the
+    /// rate limit is measured against it and the sample is stamped with it.
+    pub fn try_record_at(&mut self, latitude: f64, longitude: f64, now: Instant) -> bool {
         // Rate limiting: only accept samples at configured interval
         if let Some(last) = self.last_sample_time {
-            if now.duration_since(last) < self.config.sample_interval {
+            if now.saturating_duration_since(last) < self.config.sample_interval {
                 return false;
             }
         }
 
-        self.samples
-            .push_back(PositionSample::new(latitude, longitude));
+        self.samples.push_back(PositionSample::with_timestamp(
+            latitude, longitude, now,
+        ));
         self.last_sample_time = Some(now);
 
         // Trim to max samples
@@ -268,12 +273,12 @@ mod tests {
             ..Default::default()
         });
 
-        assert!(history.record_position(53.5, 10.0));
+        let t0 = Instant::now();
+        assert!(history.try_record_at(53.5, 10.0, t0));
         assert_eq!(history.sample_count(), 1);
 
-        // Second sample immediately should also work with short interval
-        std::thread::sleep(Duration::from_millis(2));
-        assert!(history.record_position(53.6, 10.1));
+        // A second sample one interval later is recorded
+        assert!(history.try_record_at(53.6, 10.1, t0 + Duration::from_millis(1)));
         assert_eq!(history.sample_count(), 2);
     }
 
@@ -284,16 +289,16 @@ mod tests {
             ..Default::default()
         });
 
+        let t0 = Instant::now();
         // First sample accepted
-        assert!(history.record_position(53.5, 10.0));
+        assert!(history.try_record_at(53.5, 10.0, t0));
 
-        // Immediate second sample rejected (rate limited)
-        assert!(!history.record_position(53.6, 10.1));
+        // A second sample inside the interval is rejected (rate limited)
+        assert!(!history.try_record_at(53.6, 10.1, t0 + Duration::from_millis(99)));
         assert_eq!(history.sample_count(), 1);
 
-        // After waiting, sample accepted
-        std::thread::sleep(Duration::from_millis(110));
-        assert!(history.record_position(53.6, 10.1));
+        // At the interval it is accepted
+        assert!(history.try_record_at(53.6, 10.1, t0 + Duration::from_millis(100)));
         assert_eq!(history.sample_count(), 2);
     }
 

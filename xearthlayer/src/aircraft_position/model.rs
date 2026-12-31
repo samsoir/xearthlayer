@@ -23,7 +23,7 @@
 //! model.apply_update(telemetry, Duration::from_secs(30));
 //! ```
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::state::{AircraftState, PositionSource, TelemetryStatus};
 
@@ -98,11 +98,16 @@ impl PositionModel {
     /// 2. Equal accuracy: fresher timestamp wins
     /// 3. Stale high-accuracy can be beaten by fresh lower-accuracy
     pub fn should_accept(&self, update: &AircraftState) -> bool {
+        self.should_accept_at(update, Instant::now())
+    }
+
+    /// [`should_accept`](Self::should_accept) judging staleness at `now`.
+    pub fn should_accept_at(&self, update: &AircraftState, now: Instant) -> bool {
         let Some(current) = &self.current else {
             return true; // No position yet - accept anything
         };
 
-        let current_stale = current.is_stale(self.stale_threshold);
+        let current_stale = current.is_stale_at(self.stale_threshold, now);
         let update_more_accurate = update.accuracy.is_better_than(&current.accuracy);
 
         // Higher accuracy always wins
@@ -127,7 +132,12 @@ impl PositionModel {
     ///
     /// Returns true if the update was accepted and applied.
     pub fn apply_update(&mut self, update: AircraftState) -> bool {
-        if self.should_accept(&update) {
+        self.apply_update_at(update, Instant::now())
+    }
+
+    /// [`apply_update`](Self::apply_update) judging staleness at `now`.
+    pub fn apply_update_at(&mut self, update: AircraftState, now: Instant) -> bool {
+        if self.should_accept_at(&update, now) {
             self.current = Some(update);
             true
         } else {
@@ -155,7 +165,6 @@ impl PositionModel {
 mod tests {
     use super::*;
     use crate::aircraft_position::TrackSource;
-    use std::thread;
 
     #[test]
     fn test_new_model_has_no_position() {
@@ -186,15 +195,18 @@ mod tests {
         let mut model = PositionModel::with_stale_threshold(Duration::from_millis(10));
 
         // First manual reference
-        let manual_reference1 = AircraftState::from_manual_reference(43.6, 1.4);
-        assert!(model.apply_update(manual_reference1));
+        let t0 = Instant::now();
+        let mut manual_reference1 = AircraftState::from_manual_reference(43.6, 1.4);
+        manual_reference1.timestamp = t0;
+        assert!(model.apply_update_at(manual_reference1, t0));
 
-        // Wait for it to become stale
-        thread::sleep(Duration::from_millis(20));
+        // 11 ms later it is stale
+        let t1 = t0 + Duration::from_millis(11);
 
         // Second manual reference should replace stale first
-        let manual_reference2 = AircraftState::from_manual_reference(53.5, 10.0);
-        assert!(model.apply_update(manual_reference2));
+        let mut manual_reference2 = AircraftState::from_manual_reference(53.5, 10.0);
+        manual_reference2.timestamp = t1;
+        assert!(model.apply_update_at(manual_reference2, t1));
         assert_eq!(model.position(), Some((53.5, 10.0)));
     }
 
@@ -257,7 +269,8 @@ mod tests {
         let mut model = PositionModel::with_stale_threshold(Duration::from_millis(10));
 
         // Start with telemetry
-        let telemetry = AircraftState::from_telemetry(
+        let t0 = Instant::now();
+        let mut telemetry = AircraftState::from_telemetry(
             53.6,
             10.1,
             Some(90.0),
@@ -266,14 +279,19 @@ mod tests {
             120.0,
             10000.0,
         );
-        model.apply_update(telemetry);
+        telemetry.timestamp = t0;
+        model.apply_update_at(telemetry, t0);
 
-        // Wait for it to become stale
-        thread::sleep(Duration::from_millis(20));
+        // At the threshold the telemetry is not yet stale: a manual reference loses
+        let mut manual = AircraftState::from_manual_reference(53.5, 10.0);
+        manual.timestamp = t0 + Duration::from_millis(10);
+        assert!(!model.apply_update_at(manual, t0 + Duration::from_millis(10)));
 
-        // Now a manual reference can replace it
-        let manual = AircraftState::from_manual_reference(53.5, 10.0);
-        assert!(model.apply_update(manual));
+        // 11 ms later it is stale, and a manual reference can replace it
+        let t1 = t0 + Duration::from_millis(11);
+        let mut manual = AircraftState::from_manual_reference(53.5, 10.0);
+        manual.timestamp = t1;
+        assert!(model.apply_update_at(manual, t1));
         assert_eq!(
             model.position_source(),
             Some(PositionSource::ManualReference)
