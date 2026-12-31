@@ -2852,6 +2852,25 @@ mod tests {
             );
         }
 
+        #[test]
+        fn given_a_road_within_the_glow_reach_the_probe_answers_lit_and_beyond_it_dark() {
+            // The dark footprint's east edge lies just below a cell boundary
+            // of the road map, so a road a quarter of the reach east of it is
+            // in the next cell: a test of the bare footprint would miss it.
+            let name = dark_name();
+            let f = Footprint::from_name(&name);
+            let size = LitLayout::new(name.zoom, 4).first_visible;
+            let reach = reach_deg(&name, size, &RoadModel::DEFAULT);
+            let near = road_past(TILE, &f, f.east + reach / 4.0);
+            assert!(
+                !near.crosses(f.south, f.west, f.north, f.east),
+                "the road is outside the footprint's own cells"
+            );
+            assert_eq!(probe_answer(false, &f, &[near], reach), ProbeAnswer::Road);
+            let far = road_past(TILE, &f, f.east + reach + 2.0 / 256.0);
+            assert_eq!(probe_answer(false, &f, &[far], reach), ProbeAnswer::Dark);
+        }
+
         #[tokio::test]
         async fn a_road_within_the_glow_reach_lights_a_footprint_and_one_beyond_does_not() {
             // The dark footprint's east edge lies just below a cell boundary
@@ -4374,6 +4393,26 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_source_not_shared_queues_no_pregeneration() {
+            let (_t, source) = fixture();
+            source.queue_pregeneration(&lit_name());
+            assert_eq!(source.stats.snapshot().pregen_queued, 0);
+            assert_eq!(source.pregens.len(), 0);
+        }
+
+        #[tokio::test]
+        async fn a_pregeneration_worker_takes_nothing_while_demand_is_in_flight() {
+            let (_t, source) = fixture();
+            let (_demand, in_flight) = tokio::sync::watch::channel(true);
+            let source = source.with_demand_gate(in_flight).shared();
+            let _ = source.pregens.push(lit_name(), &source.stats);
+            let mut worker = std::pin::pin!(pregenerate_queued(Arc::downgrade(&source)));
+            assert!(futures::poll!(&mut worker).is_pending());
+            assert_eq!(source.stats.snapshot().pregen_started, 0);
+            assert_eq!(source.pregens.len(), 1, "still queued");
+        }
+
+        #[tokio::test]
         async fn a_source_not_shared_does_not_pregenerate() {
             let (_t, source) = fixture();
             let white = Arc::new(White::default());
@@ -4885,6 +4924,35 @@ mod tests {
             }
             assert_eq!(write_back_skip(Complete, true, true, true), Some(ArtFailed));
             assert_eq!(write_back_skip(Complete, true, true, false), None);
+        }
+
+        /// A generation of `b"p"` with `roads`, read from no DSF, no doubt.
+        fn generation(roads: RoadsState) -> Generated {
+            Generated {
+                bytes: Bytes::from_static(b"p"),
+                roads,
+                read_from: Vec::new(),
+                art_doubt: None,
+            }
+        }
+
+        /// A payload kept in memory (`Ok`) or not (`Err`, what is served).
+        fn kept(result: Result<Bytes, Uncached>) -> Result<Bytes, Option<Bytes>> {
+            result.map_err(|Uncached(served)| served)
+        }
+
+        #[test]
+        fn memory_only_keeps_what_had_its_roads_and_nothing_else() {
+            let p = Bytes::from_static(b"p");
+            let only = |roads| kept(memory_only(Some(generation(roads))));
+            assert_eq!(only(RoadsState::Complete), Ok(p.clone()));
+            assert_eq!(only(RoadsState::Failed), Ok(p.clone()), "kept this session");
+            assert_eq!(
+                only(RoadsState::TimedOut),
+                Err(Some(p)),
+                "served, kept nowhere"
+            );
+            assert_eq!(kept(memory_only(None)), Err(None), "black");
         }
 
         #[tokio::test]
