@@ -474,6 +474,10 @@ mod tests {
     /// the arena never grew. Unlike the sibling probe below, other tests can
     /// push this figure down, so a floor alone does not make it robust.
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     fn test_configure_allocator_keeps_large_blocks_off_the_arena() {
         if std::env::var_os(ISOLATED_PROBE).is_some() {
