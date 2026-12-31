@@ -567,6 +567,12 @@ where
     }
 }
 
+/// The lit disk entry of `payload` stamped with `fp`, as the two slices it
+/// is written in: the header, then the payload itself, not copied.
+fn write_back_entry(fp: &LitFingerprint, payload: &Bytes) -> Vec<Bytes> {
+    vec![entry_header(fp, payload.len()), payload.clone()]
+}
+
 /// What a payload generated after a disk miss becomes.
 #[derive(Debug)]
 enum WriteBack {
@@ -930,9 +936,7 @@ impl NightLitSource {
         let Some(pending) = self.stats.write_back(MAX_PENDING_WRITE_BACKS) else {
             return Ok(payload);
         };
-        // The header and the payload are written as two slices: the payload
-        // is not copied into the entry.
-        let entry = vec![entry_header(fp, payload.len()), payload.clone()];
+        let entry = write_back_entry(fp, &payload);
         let disk_io = self.disk_io.clone();
         tokio::spawn(async move {
             let Some(_permit) = disk_io.acquire().await else {
@@ -1765,6 +1769,17 @@ mod tests {
             !after_probe(true, true, Some(true)).note_dark_before_roads,
             "lit"
         );
+    }
+
+    #[test]
+    fn a_write_back_entry_is_the_header_then_the_payload_itself() {
+        let fp = LitFingerprint([3; 32]);
+        let payload = Bytes::from(vec![9; 32]);
+        let entry = write_back_entry(&fp, &payload);
+        assert_eq!(entry.len(), 2);
+        assert_eq!(entry[0], entry_header(&fp, payload.len()));
+        assert_eq!(entry[1].as_ptr(), payload.as_ptr(), "not copied");
+        assert_eq!(entry[1].len(), payload.len());
     }
 
     #[test]
