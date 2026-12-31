@@ -977,6 +977,10 @@ mod tests {
     /// executor for [`ExecutorDiskCaches::Off`]: the layer's memory bridge,
     /// `NullDdsDiskCache` and `NullDiskCache`.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn disk_off_tile_is_cached_in_memory_only() {
         let temp_dir = tempdir().unwrap();
         let cache_layer = CacheLayer::new(
@@ -1098,6 +1102,10 @@ mod tests {
     /// discarded, and the next generation downloads the chunk and caches a
     /// complete tile.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_cached_chunk_that_fails_to_decode_is_discarded_and_downloaded_again() {
         let temp_dir = tempdir().unwrap();
         let config = create_test_config(temp_dir.path().to_path_buf());
