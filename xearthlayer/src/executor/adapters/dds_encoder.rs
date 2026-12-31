@@ -1685,12 +1685,11 @@ mod tests {
     /// The worker's answer to `request`: its file, `result` deciding
     /// whether the GPU encoded it (the header and zeros) or failed it.
     fn processed(request: GpuEncodeRequest, failed: Option<&str>) {
-        let result = match failed {
-            None => Ok(request.output),
-            Some(why) => Err(DdsError::CompressionFailed(why.to_string())),
-        };
-        let _ = request.response.send(GpuEncodeReply::Processed {
-            result,
+        request.answer_as_worker(|_, output| GpuEncodeReply::Processed {
+            result: match failed {
+                None => Ok(output),
+                Some(why) => Err(DdsError::CompressionFailed(why.to_string())),
+            },
             timing: GpuTileTiming::default(),
         });
     }
@@ -1869,13 +1868,9 @@ mod tests {
         let scheduler = units.scheduler();
         let fallbacks = || scheduler.records(Unit::Gpu(0), GpuLane::Demand, Outcome::CpuFallback);
         let hand_back = |queue: &mut tokio::sync::mpsc::Receiver<GpuEncodeRequest>| {
-            let mut request = queue.try_recv().expect("the tile is sent");
-            // As the worker's `hand_back` (its `release_places`, private to
-            // the channel): the request's places go before the reply.
-            request.reservation = None;
-            request.slot = None;
-            let _ = request.response.send(GpuEncodeReply::Returned {
-                image: request.image,
+            let request = queue.try_recv().expect("the tile is sent");
+            request.answer_as_worker(|image, _| GpuEncodeReply::Returned {
+                image,
                 reason: "test: handed back".to_string(),
             });
         };

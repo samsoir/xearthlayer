@@ -758,6 +758,18 @@ mod inner {
             self.reservation = None;
             self.slot = None;
         }
+
+        /// Tests only: answers the request as the worker does, its places
+        /// released before its caller hears; `reply` is given the
+        /// request's image and file.
+        #[cfg(test)]
+        pub(crate) fn answer_as_worker(
+            mut self,
+            reply: impl FnOnce(RgbaImage, Vec<u8>) -> GpuEncodeReply,
+        ) {
+            self.release_places();
+            let _ = self.response.send(reply(self.image, self.output));
+        }
     }
 
     /// What a scheduled tile carries to its GPU besides its image (#475).
@@ -7723,13 +7735,10 @@ mod tests {
         // The worker hands it back, and the job is cancelled before its
         // caller reads the reply.
         let request = rx.try_recv().expect("the request was sent");
-        request
-            .response
-            .send(GpuEncodeReply::Returned {
-                image: request.image,
-                reason: "a GPU tile ahead of it missed its deadline".to_string(),
-            })
-            .unwrap();
+        request.answer_as_worker(|image, _| GpuEncodeReply::Returned {
+            image,
+            reason: "a GPU tile ahead of it missed its deadline".to_string(),
+        });
         cancel.cancel();
         let outcome = caller.await;
         assert!(matches!(outcome, Ok(TileEnd::Cancelled)), "{outcome:?}");
@@ -9254,8 +9263,8 @@ mod tests {
         assert!(futures::poll!(&mut tile).is_pending());
         let request = rx.try_recv().expect("the waiting send arrived");
         assert_eq!(request.image.width(), 8);
-        let _ = request.response.send(GpuEncodeReply::Processed {
-            result: Ok(request.output),
+        request.answer_as_worker(|_, output| GpuEncodeReply::Processed {
+            result: Ok(output),
             timing: GpuTileTiming::default(),
         });
         let outcome = futures::FutureExt::now_or_never(tile)
@@ -16500,10 +16509,10 @@ mod tests {
         }
     }
 
-    /// Answers the request with its own file, encoded.
+    /// Answers the request with its own file, encoded, as the worker does.
     fn encode_reply(request: GpuEncodeRequest) {
-        let _ = request.response.send(GpuEncodeReply::Processed {
-            result: Ok(request.output),
+        request.answer_as_worker(|_, output| GpuEncodeReply::Processed {
+            result: Ok(output),
             timing: GpuTileTiming::default(),
         });
     }
@@ -17028,7 +17037,7 @@ mod tests {
                     if case == "failed at shutdown" {
                         shutdown.cancel();
                     }
-                    let _ = request.response.send(failure());
+                    request.answer_as_worker(|_, _| failure());
                     let end = poll_once(tile.as_mut()).expect("answered").unwrap();
                     if case == "failed" {
                         assert!(
@@ -17041,8 +17050,8 @@ mod tests {
                     }
                 }
                 "handed back" => {
-                    let _ = request.response.send(GpuEncodeReply::Returned {
-                        image: request.image,
+                    request.answer_as_worker(|image, _| GpuEncodeReply::Returned {
+                        image,
                         reason: "lost".to_string(),
                     });
                     let end = poll_once(tile.as_mut()).expect("answered").unwrap();
@@ -17061,7 +17070,7 @@ mod tests {
                     );
                 }
                 _ => {
-                    let _ = request.response.send(GpuEncodeReply::Cancelled);
+                    request.answer_as_worker(|_, _| GpuEncodeReply::Cancelled);
                     let end = poll_once(tile.as_mut()).expect("answered");
                     assert!(matches!(end, Ok(Ok(TileEnd::Cancelled))), "{case}");
                 }
