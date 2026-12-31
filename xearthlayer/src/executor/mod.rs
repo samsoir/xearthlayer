@@ -129,6 +129,8 @@ mod active_job;
 mod config;
 mod core;
 mod dispatch;
+#[cfg(test)]
+mod harness_tests;
 mod lifecycle;
 mod signals;
 mod submitter;

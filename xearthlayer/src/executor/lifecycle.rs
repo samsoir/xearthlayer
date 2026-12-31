@@ -182,8 +182,8 @@ impl JobExecutor {
             .admission_rate
             .as_mut()
             .and_then(|rate| *rate.borrow_and_update());
-        self.admission_bucket
-            .set_rate(rate, tokio::time::Instant::now());
+        let now = self.now();
+        self.admission_bucket.set_rate(rate, now);
     }
 
     /// Whether the gate holds a new job: while it is paused, and while a
@@ -235,7 +235,8 @@ impl JobExecutor {
             return;
         }
 
-        match self.try_admit(submitted.job.as_ref(), tokio::time::Instant::now()) {
+        let now = self.now();
+        match self.try_admit(submitted.job.as_ref(), now) {
             Some(admitted) => self.start_job_with_permit(submitted, admitted.permit).await,
             None => self.hold(submitted),
         }
@@ -539,7 +540,7 @@ impl JobExecutor {
             return;
         }
 
-        let now = tokio::time::Instant::now();
+        let now = self.now();
         let mut held = Vec::new();
 
         while let Some(waiting) = self.waiting_for_permit.pop() {

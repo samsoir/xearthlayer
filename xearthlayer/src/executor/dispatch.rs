@@ -20,37 +20,41 @@ use tracing::{debug, error};
 impl JobExecutor {
     /// Dispatches pending tasks for execution.
     ///
-    /// This method:
-    /// 1. Checks resource availability for each queued task
-    /// 2. Verifies job is still active and not paused
-    /// 3. Spawns task execution with proper context
-    /// 4. Respects max concurrent task limits
+    /// Takes each task [`Self::next_dispatch`] gives, up to the max
+    /// concurrent tasks, and spawns it: the spawned future runs the task,
+    /// sends its completion and wakes the loop.
     pub(crate) async fn dispatch_tasks(&mut self) {
-        if self.dispatched_count >= self.config.max_concurrent_tasks {
-            return;
-        }
-
-        loop {
-            let Some(dispatchable) = self.find_dispatchable_task().await else {
+        while self.dispatched_count < self.config.max_concurrent_tasks {
+            let Some(dispatched) = self.next_dispatch().await else {
                 return;
             };
+            let completion_tx = self.completion_tx.clone();
+            let work_notify = Arc::clone(&self.work_notify);
+            tokio::spawn(async move {
+                let _ = completion_tx.send(dispatched.run().await);
+                work_notify.notify_one();
+            });
+        }
+    }
 
+    /// The next task to run, taken from the queue with its resource permit,
+    /// counted as dispatched: the first queued task whose resource is free,
+    /// in priority order. A task of a job that is cancelled or has failed is
+    /// discarded on the way. `None` when no task can run now.
+    pub(crate) async fn next_dispatch(&mut self) -> Option<Dispatched> {
+        loop {
+            let dispatchable = self.find_dispatchable_task().await?;
             let Some(ctx) = self.prepare_task_context(&dispatchable).await else {
                 continue;
             };
-
-            self.spawn_task(dispatchable, ctx).await;
-
-            if self.dispatched_count >= self.config.max_concurrent_tasks {
-                break;
-            }
+            return Some(self.mark_dispatched(dispatchable, ctx).await);
         }
     }
 
     /// Finds a task that can be dispatched (has available resources).
     ///
     /// The acquired resource permit is stored in the returned `DispatchableTask`
-    /// and moved into the spawned future, ensuring exactly one permit per task.
+    /// and moved into the dispatched task, ensuring exactly one permit per task.
     async fn find_dispatchable_task(&self) -> Option<DispatchableTask> {
         let mut queue = self.task_queue.lock().await;
         let mut temp_queue = Vec::new();
@@ -105,12 +109,14 @@ impl JobExecutor {
         Some(ctx)
     }
 
-    /// Spawns a task for execution.
+    /// Counts `task` as dispatched: one more task of its job in flight and
+    /// one fewer queued, one more dispatched, and its start reported.
     ///
-    /// The resource permit from `DispatchableTask` is moved into the spawned
-    /// future and held via RAII until the task completes. This ensures exactly
-    /// one permit acquisition per dispatched task (no double acquisition).
-    async fn spawn_task(&mut self, task: DispatchableTask, ctx: TaskContext) {
+    /// The resource permit from `DispatchableTask` moves into the returned
+    /// task and is held via RAII until the task completes. This ensures
+    /// exactly one permit acquisition per dispatched task (no double
+    /// acquisition).
+    async fn mark_dispatched(&mut self, task: DispatchableTask, ctx: TaskContext) -> Dispatched {
         // Update job state
         {
             let mut jobs = self.active_jobs.lock().await;
@@ -138,31 +144,49 @@ impl JobExecutor {
             resource_type: task.resource_type,
         });
 
-        let completion_tx = self.completion_tx.clone();
-        let work_notify = Arc::clone(&self.work_notify);
-        let job_id = task.job_id;
-        let task_box = task.task;
-        // Move the already-acquired permit into the future (RAII release on drop)
-        let _permit = task.permit;
+        Dispatched {
+            task: task.task,
+            job_id: task.job_id,
+            task_name,
+            ctx,
+            permit: task.permit,
+        }
+    }
+}
 
-        tokio::spawn(async move {
-            let start = Instant::now();
+/// A task taken from the queue to run, with its context and the resource
+/// permit it holds until it ends.
+pub(crate) struct Dispatched {
+    pub(crate) task: Box<dyn Task>,
+    pub(crate) job_id: JobId,
+    pub(crate) task_name: String,
+    pub(crate) ctx: TaskContext,
+    pub(crate) permit: ResourcePermit,
+}
 
-            let mut ctx = ctx;
-            let result = run_task(task_box.as_ref(), &mut ctx, &job_id, &task_name).await;
+impl Dispatched {
+    /// Runs the task to its result, a panic included, and releases its
+    /// permit: the completion the executor is to be sent.
+    pub(crate) async fn run(self) -> TaskCompletion {
+        let start = Instant::now();
+        let Self {
+            task,
+            job_id,
+            task_name,
+            mut ctx,
+            permit,
+        } = self;
+        let result = run_task(task.as_ref(), &mut ctx, &job_id, &task_name).await;
 
-            // Permit is dropped here when the future completes
-            drop(_permit);
+        // The permit is released as the task ends.
+        drop(permit);
 
-            let _ = completion_tx.send(TaskCompletion {
-                job_id,
-                task_name,
-                result,
-                duration: start.elapsed(),
-            });
-
-            work_notify.notify_one();
-        });
+        TaskCompletion {
+            job_id,
+            task_name,
+            result,
+            duration: start.elapsed(),
+        }
     }
 }
 
@@ -200,7 +224,7 @@ async fn run_task(
 
 /// A task that is ready to be dispatched.
 ///
-/// Carries the already-acquired resource permit so that `spawn_task()`
+/// Carries the already-acquired resource permit so that dispatching
 /// doesn't need to acquire a second one (fixing the double permit bug).
 struct DispatchableTask {
     task: Box<dyn super::task::Task>,

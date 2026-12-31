@@ -26,6 +26,10 @@ use tracing::info;
 /// Number of loop iterations between yield points (scheduler fairness).
 pub(crate) const YIELD_EVERY_N_ITERATIONS: u64 = 50;
 
+/// The clock the admission decisions read: tokio's in production, one a
+/// test sets through [`JobExecutor::with_clock`].
+pub(crate) type AdmissionClock = Arc<dyn Fn() -> tokio::time::Instant + Send + Sync>;
+
 // =============================================================================
 // Job Executor
 // =============================================================================
@@ -105,6 +109,9 @@ pub struct JobExecutor {
 
     /// The admission rate's tokens (#475).
     pub(crate) admission_bucket: super::TokenBucket,
+
+    /// The clock the admission decisions read, once per decision.
+    pub(crate) clock: AdmissionClock,
 }
 
 impl JobExecutor {
@@ -135,12 +142,13 @@ impl JobExecutor {
             .unwrap_or_default()
             .as_millis() as u64;
 
+        let clock: AdmissionClock = Arc::new(tokio::time::Instant::now);
         let admission_bucket = super::TokenBucket::new(
             config
                 .admission_rate
                 .as_ref()
                 .and_then(|rate| *rate.borrow()),
-            tokio::time::Instant::now(),
+            clock(),
         );
 
         let executor = Self {
@@ -163,10 +171,29 @@ impl JobExecutor {
             waiting_sequence: 0,
             shutting_down: CancellationToken::new(),
             admission_bucket,
+            clock,
         };
 
         let submitter = JobSubmitter::new(job_tx);
         (executor, submitter)
+    }
+
+    /// The executor with its admission decisions read on `clock`, its
+    /// admission bucket started again at the clock's time.
+    #[cfg(test)]
+    pub(crate) fn with_clock(
+        mut self,
+        clock: impl Fn() -> tokio::time::Instant + Send + Sync + 'static,
+    ) -> Self {
+        self.clock = Arc::new(clock);
+        self.admission_bucket =
+            super::TokenBucket::new(self.admission_bucket.rate(), (self.clock)());
+        self
+    }
+
+    /// The time on the admission clock.
+    pub(crate) fn now(&self) -> tokio::time::Instant {
+        (self.clock)()
     }
 
     /// Runs the executor until shutdown is signalled.
@@ -180,12 +207,7 @@ impl JobExecutor {
         );
 
         loop {
-            self.update_activity_timestamp();
-            // A change read here is marked seen and its select arm will not
-            // fire: admit what it allows now, or an open lane (no timer
-            // armed) would wait for an unrelated event.
-            self.catch_up_admission().await;
-            let token_due = self.admission_token_due();
+            let token_due = self.begin_turn().await;
 
             tokio::select! {
                 biased;
@@ -196,11 +218,7 @@ impl JobExecutor {
                 }
 
                 Some(submitted) = self.job_receiver.recv() => {
-                    // A rate or gate change that arrived with the submission
-                    // is caught up first, so the new job is decided after
-                    // the jobs the change lets in.
-                    self.catch_up_admission().await;
-                    self.handle_job_submission(submitted).await;
+                    self.on_submission(submitted).await;
                 }
 
                 Some(completion) = self.completion_rx.recv() => {
@@ -233,6 +251,27 @@ impl JobExecutor {
             self.update_pending_work_count().await;
             self.maybe_yield().await;
         }
+    }
+
+    /// The top of a turn of the run loop: marks the activity, catches up
+    /// with an admission change and gives the instant a token is due, the
+    /// timer the turn's wait is armed for.
+    ///
+    /// A change read here is marked seen and its select arm will not fire:
+    /// what it allows is admitted now, or an open lane (no timer armed)
+    /// would wait for an unrelated event.
+    pub(crate) async fn begin_turn(&mut self) -> Option<tokio::time::Instant> {
+        self.update_activity_timestamp();
+        self.catch_up_admission().await;
+        self.admission_token_due()
+    }
+
+    /// Takes a submitted job as the run loop does: a rate or gate change
+    /// that arrived with the submission is caught up first, so the new job
+    /// is decided after the jobs the change lets in.
+    pub(crate) async fn on_submission(&mut self, submitted: SubmittedJob) {
+        self.catch_up_admission().await;
+        self.handle_job_submission(submitted).await;
     }
 
     /// Spawns the stall detection watchdog.
