@@ -425,6 +425,7 @@ mod tests {
         assert_eq!(at(59), "59s ago");
         assert_eq!(at(60), "1m ago");
         assert_eq!(at(3599), "59m ago");
+        assert_eq!(at(3600), "1h ago");
         assert_eq!(at(7200), "2h ago");
         assert_eq!(at(86_400), "1d ago");
         // A clock behind the cache's creation reads as no age at all.
