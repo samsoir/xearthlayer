@@ -1549,6 +1549,416 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
+    // The port with no worker: the test answers the GPU (appendix C)
+    // ------------------------------------------------------------------
+
+    use crate::dds::gpu_channel::{GpuEncodeReply, GpuEncodeRequest, GpuTileTiming, WorkerQueues};
+
+    /// The CPU permits lent to a tile: `n` of `pools`.
+    fn lent(pools: &ResourcePools, n: usize) -> Vec<crate::executor::ResourcePermit> {
+        (0..n)
+            .map(|_| pools.try_acquire(ResourceType::CPU).unwrap())
+            .collect()
+    }
+
+    impl CountingExecutor {
+        /// The closures run so far.
+        fn calls(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    /// One GPU unit no worker serves, scheduled in `mode` and ready, with
+    /// two upload slots published, its `L` and `P` both `gpu` and the CPU's
+    /// `C` `cpu` when given, every clock standing at one instant: the test
+    /// is the worker, taking each request off the queues and answering it
+    /// on its own thread, as `encoder.rs`'s
+    /// `a_gpu_file_of_another_length_is_an_error_and_never_a_tile` does.
+    fn workerless(
+        mode: RouteMode,
+        gpu: Duration,
+        cpu: Option<Duration>,
+    ) -> (Arc<ComputeUnits>, WorkerQueues) {
+        use crate::dds::gpu_channel::{gpu_lanes, GpuEncoderChannel, GpuEncoderChannels, GpuUnit};
+        use crate::dds::gpu_upload::test_slots::VecTarget;
+        let t0 = std::time::Instant::now();
+        let clock: SharedClock = Arc::new(MovedClock(Mutex::new(t0)));
+        let slots = UploadSlots::new(2);
+        for index in 0..2 {
+            slots.publish(index, Arc::new(VecTarget::default()));
+        }
+        let (channels, queues) = gpu_lanes(2, 2, SharedGpuHealth::new(), CancellationToken::new());
+        let on_slots = |channel: GpuEncoderChannel| {
+            channel
+                .with_clock(Arc::clone(&clock))
+                .with_upload_slots(Some(Arc::clone(&slots)))
+        };
+        let channels = GpuEncoderChannels {
+            demand: on_slots(channels.demand),
+            prefetch: on_slots(channels.prefetch),
+        };
+        let load = crate::dds::compute::GpuUnitLoad::with_clock(move || t0);
+        load.latency.seed_at(gpu, t0);
+        load.period.seed_at(gpu, t0);
+        load.mark_ready();
+        let unit = GpuUnit {
+            adapter: test_adapter(),
+            channels,
+            load: Arc::new(load),
+        };
+        let units = ComputeUnits::new(mode, vec![unit]).with_clock(move || t0);
+        if let Some(cpu) = cpu {
+            units.scheduler().cpu().compress.seed_at(cpu, t0);
+        }
+        (Arc::new(units), queues)
+    }
+
+    /// The worker taking the next request of `queue`, which it starts.
+    async fn take(queue: &mut tokio::sync::mpsc::Receiver<GpuEncodeRequest>) -> GpuEncodeRequest {
+        let request = queue.recv().await.expect("the tile is sent");
+        assert!(request.claim.start(), "the caller is still there");
+        request
+    }
+
+    /// The worker's answer to `request`: its file, `result` deciding
+    /// whether the GPU encoded it (the header and zeros) or failed it.
+    fn processed(request: GpuEncodeRequest, failed: Option<&str>) {
+        let result = match failed {
+            None => Ok(request.output),
+            Some(why) => Err(DdsError::CompressionFailed(why.to_string())),
+        };
+        let _ = request.response.send(GpuEncodeReply::Processed {
+            result,
+            timing: GpuTileTiming::default(),
+        });
+    }
+
+    /// Encodes `tile` through `encoder` on `blocking` with the test as the
+    /// GPU's worker, `worker` run beside the encode on this thread.
+    async fn beside<W: Future>(
+        encoder: &Arc<DdsEncoder>,
+        tile: TileBuild,
+        blocking: &CountingExecutor,
+        worker: W,
+    ) -> (EncodedTile, W::Output) {
+        let cancel = CancellationToken::new();
+        let (encoded, answered) =
+            futures::join!(encoder.encode_tile(tile, &cancel, blocking), worker);
+        (encoded.unwrap().unwrap(), answered)
+    }
+
+    /// NEW-7: each permit lent to a tile on the CPU route becomes one
+    /// helper on the blocking executor beside the owner.
+    /// Catches: lent permits left unused, or two helpers made of one.
+    #[test]
+    fn a_tile_lent_helpers_gives_each_one_a_helper() {
+        let encoder = Arc::new(DdsEncoder::new(DdsFormat::BC1));
+        let pools = ResourcePools::new(ResourcePoolConfig::new(1, 1, 8));
+        let (counting, cancel) = (CountingExecutor::default(), CancellationToken::new());
+        let encode = encoder.encode_tile(tile_build(464, lent(&pools, 3)), &cancel, &counting);
+        futures::FutureExt::now_or_never(encode)
+            .expect("inline")
+            .unwrap()
+            .unwrap();
+        assert_eq!(counting.calls(), 1 + 3, "the owner and one helper a permit");
+    }
+
+    /// NEW-7: every permit lent to a CPU-route tile is back once it is
+    /// built. Catches: a helper that keeps its permit.
+    #[test]
+    fn a_cpu_encoder_returns_every_lent_permit() {
+        let encoder = Arc::new(DdsEncoder::new(DdsFormat::BC1));
+        let pools = ResourcePools::new(ResourcePoolConfig::new(1, 1, 8));
+        let tile = tile_build(465, lent(&pools, 3));
+        assert_eq!(pools.in_flight(ResourceType::CPU), 3);
+        let (counting, cancel) = (CountingExecutor::default(), CancellationToken::new());
+        let encode = encoder.encode_tile(tile, &cancel, &counting);
+        futures::FutureExt::now_or_never(encode)
+            .expect("inline")
+            .unwrap()
+            .unwrap();
+        assert_eq!(pools.in_flight(ResourceType::CPU), 0);
+    }
+
+    /// NEW-9 (and NEW-7 on the GPU route): a GPU tile's canvas is
+    /// assembled by its owner and one helper a lent permit, its level 0
+    /// written, and every lent permit is back before the request reaches
+    /// the worker; the file is the GPU's, recorded once as the GPU's.
+    /// Catches: permits held through the GPU's encode, helpers left
+    /// unused, the canvas sent without its slot written.
+    #[tokio::test]
+    async fn permits_are_returned_before_the_tile_is_sent() {
+        let (units, mut queues) = workerless(RouteMode::Auto, FAST, Some(SLOW));
+        let pools = ResourcePools::new(ResourcePoolConfig::new(1, 1, 8));
+        let counting = CountingExecutor::default();
+        let worker = async {
+            let request = take(&mut queues.demand).await;
+            let at_the_send = (
+                pools.in_flight(ResourceType::CPU),
+                counting.calls(),
+                request.slot.is_some(),
+            );
+            processed(request, None);
+            at_the_send
+        };
+        let (tile, (held, calls, slotted)) = beside(
+            &on(&units, GpuLane::Demand),
+            tile_build(466, lent(&pools, 2)),
+            &counting,
+            worker,
+        )
+        .await;
+        assert_eq!(held, 0, "lent permits are back before the send");
+        assert_eq!(calls, 1 + 2 + 1, "the owner, two helpers and the write");
+        assert!(slotted, "level 0 went in an upload slot");
+        assert!(tile.dds == fake_gpu_file(), "the GPU's file");
+        assert_eq!(
+            units
+                .scheduler()
+                .records(Unit::Gpu(0), GpuLane::Demand, Outcome::Gpu),
+            1
+        );
+        assert_eq!(units.gpus()[0].load.waiting(GpuLane::Demand), 0);
+    }
+
+    /// NEW-14, the structural stand-in for
+    /// `a_routed_tile_waiting_on_its_gpu_holds_no_blocking_thread`: a GPU
+    /// tile with no helpers runs two closures on the blocking executor,
+    /// its canvas's assembly and its level 0 write, both before its
+    /// request reaches the worker, and none for the wait for the reply.
+    /// Catches: the wait for the worker moved onto a blocking thread.
+    #[tokio::test]
+    async fn a_gpu_tile_takes_its_blocking_calls_before_its_send_and_none_to_wait() {
+        let (units, mut queues) = workerless(RouteMode::Forced, FAST, None);
+        let counting = CountingExecutor::default();
+        let worker = async {
+            let request = take(&mut queues.prefetch).await;
+            let at_the_send = counting.calls();
+            processed(request, None);
+            at_the_send
+        };
+        let (tile, at_the_send) = beside(
+            &on(&units, GpuLane::Prefetch),
+            tile_build(467, Vec::new()),
+            &counting,
+            worker,
+        )
+        .await;
+        assert!(tile.dds == fake_gpu_file(), "the GPU's file");
+        assert_eq!(at_the_send, 2, "the assembly and the write");
+        assert_eq!(counting.calls(), 2, "none for the wait");
+    }
+
+    /// Compresses nothing: every encode on it fails.
+    struct Refuses;
+
+    impl crate::dds::ImageCompressor for Refuses {
+        fn compress(&self, _image: &RgbaImage, _format: DdsFormat) -> Result<Vec<u8>, DdsError> {
+            Err(DdsError::CompressionFailed("refused (test)".to_string()))
+        }
+
+        fn name(&self) -> &str {
+            "refuses"
+        }
+    }
+
+    /// NEW-10: a tile the scheduler puts on the CPU samples `C` with its
+    /// compress time and is recorded once it is built; one whose build
+    /// fails does neither. Catches: a record or a `C` sample for a tile
+    /// that was not encoded, or none for one that was.
+    #[test]
+    fn a_cpu_tile_samples_c_and_is_recorded_only_when_it_succeeds() {
+        let units = Arc::new(ComputeUnits::cpu_only());
+        let scheduler = units.scheduler();
+        let cpu_records = || scheduler.records(Unit::Cpu, GpuLane::Demand, Outcome::CpuSooner);
+        let encode = |encoder: Arc<DdsEncoder>, seed| {
+            futures::FutureExt::now_or_never(encoder.encode_tile(
+                tile_build(seed, Vec::new()),
+                &CancellationToken::new(),
+                &CountingExecutor::default(),
+            ))
+            .expect("inline")
+            .unwrap()
+        };
+        let refusing = Arc::new(
+            DdsEncoder::new(DdsFormat::BC1)
+                .with_compressor(Arc::new(Refuses))
+                .with_scheduler(Arc::clone(&units), GpuLane::Demand),
+        );
+        assert!(encode(refusing, 468).is_err());
+        assert_eq!(cpu_records(), 0);
+        assert_eq!(scheduler.cpu().compress.get(), None);
+
+        let tile = encode(on(&units, GpuLane::Demand), 468).unwrap();
+        assert_eq!(cpu_records(), 1);
+        assert_eq!(
+            scheduler.cpu().compress.get(),
+            Some(tile.encode),
+            "its compress time, the first sample of C"
+        );
+    }
+
+    /// NEW-10, the tile the GPU hands back: its image is encoded on the
+    /// CPU, which samples `C` and records the tile as that GPU's fallback
+    /// once it is encoded; a CPU encode that fails does neither.
+    #[tokio::test]
+    async fn a_handed_back_tile_samples_c_and_is_recorded_only_when_its_cpu_encode_succeeds() {
+        let (units, mut queues) = workerless(RouteMode::Forced, FAST, None);
+        let scheduler = units.scheduler();
+        let fallbacks = || scheduler.records(Unit::Gpu(0), GpuLane::Demand, Outcome::CpuFallback);
+        let hand_back = |queue: &mut tokio::sync::mpsc::Receiver<GpuEncodeRequest>| {
+            let request = queue.try_recv().expect("the tile is sent");
+            let _ = request.response.send(GpuEncodeReply::Returned {
+                image: request.image,
+                reason: "test: handed back".to_string(),
+            });
+        };
+        let refusing = Arc::new(
+            DdsEncoder::new(DdsFormat::BC1)
+                .with_compressor(Arc::new(Refuses))
+                .with_scheduler(Arc::clone(&units), GpuLane::Demand),
+        );
+        let cancel = CancellationToken::new();
+        let counting = CountingExecutor::default();
+        let (failed, ()) = futures::join!(
+            refusing.encode_tile(tile_build(469, Vec::new()), &cancel, &counting),
+            async { hand_back(&mut queues.demand) }
+        );
+        assert!(failed.unwrap().is_err());
+        assert_eq!(fallbacks(), 0);
+        assert_eq!(scheduler.cpu().compress.get(), None);
+
+        let encoder = on(&units, GpuLane::Demand);
+        let (tile, ()) = futures::join!(
+            encoder.encode_tile(tile_build(469, Vec::new()), &cancel, &counting),
+            async { hand_back(&mut queues.demand) }
+        );
+        let tile = tile.unwrap().unwrap();
+        assert_eq!(fallbacks(), 1);
+        assert_eq!(scheduler.cpu().compress.get(), Some(tile.encode));
+    }
+
+    /// NEW-11: the executor's shutdown is read before a tile's turn: a
+    /// prefetch tile whose GPU's every place is held, stopped before its
+    /// encode, ends at once in an encode error, nothing filled and its
+    /// place returned, where the same tile not stopped waits its turn.
+    /// Catches: the turn awaited before the stop is read (the stopped
+    /// tile would wait for a place).
+    #[tokio::test]
+    async fn a_stopped_tile_is_an_encode_error_before_its_turn() {
+        use crate::dds::compute::{Decision, PREFETCH_ASSEMBLY_AHEAD};
+        let (units, _queues) = workerless(RouteMode::Forced, FAST, None);
+        let cancel = CancellationToken::new();
+        let held: Vec<_> = (0..PREFETCH_ASSEMBLY_AHEAD)
+            .map(|_| {
+                let Decision::Gpu(mut ticket) = units.scheduler().decide(GpuLane::Prefetch) else {
+                    panic!("forced to the GPU");
+                };
+                let turn =
+                    futures::FutureExt::now_or_never(units.wait_to_assemble(&mut ticket, &cancel))
+                        .expect("a place is free")
+                        .unwrap();
+                (ticket, turn)
+            })
+            .collect();
+        let encoder = on(&units, GpuLane::Prefetch);
+        let counting = CountingExecutor::default();
+
+        let waiting = encoder.encode_tile(tile_build(470, Vec::new()), &cancel, &counting);
+        assert!(
+            futures::FutureExt::now_or_never(waiting).is_none(),
+            "not stopped, it waits its turn"
+        );
+
+        let source = Arc::new(NoiseSource::new(470));
+        let tile = TileBuild {
+            source: source.clone(),
+            helpers: Vec::new(),
+            stop: CancellationToken::new(),
+        };
+        tile.stop.cancel();
+        let ended = futures::FutureExt::now_or_never(encoder.encode_tile(tile, &cancel, &counting))
+            .expect("the stop is read first")
+            .unwrap();
+        let err = ended.unwrap_err();
+        assert!(err.message.contains("shutting down"), "{}", err.message);
+        assert_eq!(source.fill_counts().iter().sum::<u32>(), 0);
+        assert_eq!(counting.calls(), 0);
+        assert_eq!(
+            units.gpus()[0].load.waiting(GpuLane::Prefetch),
+            PREFETCH_ASSEMBLY_AHEAD,
+            "its own place returned"
+        );
+        drop(held);
+    }
+
+    /// Fills like `NoiseSource` and keeps whether the port asked it to keep
+    /// its chunks before its first fill.
+    struct KeptFirst {
+        inner: NoiseSource,
+        kept: std::sync::atomic::AtomicBool,
+        kept_at_first_fill: Mutex<Option<bool>>,
+    }
+
+    impl ChunkRowSource for KeptFirst {
+        fn fill(&self, chunk_row: u32, pixels: &mut [u8]) {
+            self.kept_at_first_fill
+                .lock()
+                .unwrap()
+                .get_or_insert(self.kept.load(Ordering::SeqCst));
+            self.inner.fill(chunk_row, pixels);
+        }
+
+        fn keep_for_rebuild(&self) {
+            self.kept.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// NEW-12: a GPU tile's chunks are kept for a rebuild before its
+    /// canvas is assembled, so a tile the GPU takes and fails is built
+    /// again from them: ISPC's bytes, each chunk row filled for the canvas
+    /// and again for the build, recorded once as the GPU's fallback.
+    /// Catches: the chunks kept after the canvas took them (too late for a
+    /// source that frees each row as it is decoded), or not at all.
+    #[tokio::test]
+    async fn the_chunks_are_kept_for_a_rebuild_before_the_canvas_is_assembled() {
+        let (units, mut queues) = workerless(RouteMode::Forced, FAST, None);
+        let source = Arc::new(KeptFirst {
+            inner: NoiseSource::new(471),
+            kept: Default::default(),
+            kept_at_first_fill: Mutex::new(None),
+        });
+        let tile = TileBuild {
+            source: source.clone(),
+            helpers: Vec::new(),
+            stop: CancellationToken::new(),
+        };
+        let worker = async {
+            let request = take(&mut queues.demand).await;
+            processed(request, Some("test: readback failed"));
+        };
+        let (tile, ()) = beside(
+            &on(&units, GpuLane::Demand),
+            tile,
+            &CountingExecutor::default(),
+            worker,
+        )
+        .await;
+        assert_eq!(*source.kept_at_first_fill.lock().unwrap(), Some(true));
+        assert_eq!(source.inner.fill_counts(), vec![2; 16]);
+        assert_same_bytes(
+            &tile.dds,
+            &whole_image(&DdsEncoder::new(DdsFormat::BC1), 471),
+        );
+        assert_eq!(
+            units
+                .scheduler()
+                .records(Unit::Gpu(0), GpuLane::Demand, Outcome::CpuFallback),
+            1
+        );
+    }
+
+    // ------------------------------------------------------------------
     // A prefetch tile that lends its slot to demand (#486)
     // ------------------------------------------------------------------
 

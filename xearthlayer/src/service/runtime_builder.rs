@@ -455,11 +455,66 @@ mod tests {
         assert!(Arc::ptr_eq(&demand, &encoder) && Arc::ptr_eq(&prefetch, &own));
     }
 
+    /// Each lane's factory holds its lane's encoder on the session's
+    /// units (#421, #475): the demand factory the demand encoder, the
+    /// prefetch factory the prefetch one, both on the one registry, so a
+    /// tile routed to a GPU reaches that GPU's channel of its own lane
+    /// (`ComputeUnits::channel`). No worker: the units' channels are only
+    /// held.
+    /// Catches: the lanes' encoders swapped or shared between the
+    /// factories, or an encoder on another registry.
+    #[tokio::test]
+    async fn each_lane_factory_holds_its_lanes_encoder() {
+        use crate::dds::compute::{GpuUnitLoad, RouteMode};
+        use crate::dds::gpu_channel::{gpu_lanes, GpuUnit};
+        use crate::dds::gpu_health::SharedGpuHealth;
+        use crate::dds::units::ComputeUnits;
+        use crate::dds::GpuLane;
+        use tokio_util::sync::CancellationToken;
+
+        let (channels, _queues) = gpu_lanes(4, 4, SharedGpuHealth::new(), CancellationToken::new());
+        let unit = GpuUnit {
+            adapter: crate::system::GpuAdapter {
+                name: "Test GPU".to_string(),
+                kind: crate::system::GpuKind::Integrated,
+                backend: "vulkan".to_string(),
+                pci_bus: String::new(),
+            },
+            channels,
+            load: Arc::new(GpuUnitLoad::new()),
+        };
+        let units = Arc::new(ComputeUnits::new(RouteMode::Auto, vec![unit]));
+        let encoders = crate::service::builder::lane_encoders(
+            Arc::new(crate::dds::IspcCompressor),
+            &units,
+            DdsFormat::BC1,
+        );
+        let (_service, memory_bridge) = create_test_memory_bridge().await;
+        let (demand, prefetch) = RuntimeBuilder::lane_factories_with_bridges(
+            encoders,
+            create_test_provider(),
+            memory_bridge,
+            Arc::new(NullDdsDiskCache),
+            Arc::new(NullDiskCache),
+            &DownloadConfig::default(),
+            &LaneSizing::from_configured_share(DEFAULT_PREFETCH_CAPACITY_SHARE),
+        );
+        for (factory, want) in [(&demand, GpuLane::Demand), (&prefetch, GpuLane::Prefetch)] {
+            let (on, lane) = factory.encoder().scheduled().expect("a scheduled encoder");
+            assert!(Arc::ptr_eq(on, &units), "{want:?}: the session's units");
+            assert_eq!(lane, want);
+        }
+    }
+
     /// The wiring test of #421 and #475: each lane's factory encodes
     /// through the scheduler on its own lane, so a tile routed to the GPU
     /// reaches that GPU's channel of the lane, from the service's lane
     /// encoders through the factories the runtime is built with.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn each_lane_factory_encodes_on_its_own_gpu_channel() {
         use crate::dds::compute::{GpuUnitLoad, RouteMode};
         use crate::dds::gpu_channel::{gpu_lanes, GpuEncodeReply, GpuTileTiming, GpuUnit};
@@ -593,6 +648,10 @@ mod tests {
     /// The production path: the cache layer's disk tiers, as
     /// `XEarthLayerService::start` builds the runtime.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn builds_a_runtime_on_the_cache_layers_disk_tiers() {
         let temp_dir = tempfile::tempdir().unwrap();
         let config = crate::service::ServiceConfig::builder()
@@ -625,6 +684,10 @@ mod tests {
     /// #400: with disk caching off the cache layer hands the builder
     /// `ExecutorDiskCaches::Off`, and the runtime starts on null disk caches.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn builds_a_runtime_with_disk_caching_off() {
         let temp_dir = tempfile::tempdir().unwrap();
         let cache_dir = temp_dir.path().join("cache");
