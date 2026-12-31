@@ -375,7 +375,7 @@ mod inner {
         /// read to its end. Returns how many requests were answered.
         ///
         /// Must be called off any runtime, on the worker's own thread.
-        fn drain(&mut self, mut answer: impl FnMut(GpuEncodeRequest)) -> usize {
+        pub(super) fn drain(&mut self, mut answer: impl FnMut(GpuEncodeRequest)) -> usize {
             self.demand.close();
             self.prefetch.close();
             drain(&mut self.demand, &mut answer) + drain(&mut self.prefetch, &mut answer)
@@ -434,6 +434,14 @@ mod inner {
                 .on_lane(GpuLane::Prefetch),
         };
         (channels, WorkerQueues::new(demand_rx, prefetch_rx))
+    }
+
+    /// What each of a unit's channels holds (#486): one request per upload
+    /// slot, `slot_count` (a request is sent holding its slot, so a send
+    /// never finds its channel full), or [`CHANNEL_CAPACITY`] for a
+    /// processor without slots, whose senders wait on the channel.
+    pub(super) fn channel_capacity(slot_count: Option<usize>) -> usize {
+        slot_count.unwrap_or(CHANNEL_CAPACITY)
     }
 
     /// The failure every request still queued at shutdown is answered with.
@@ -3511,7 +3519,7 @@ mod inner {
 
     /// Before the first tile (#475): the start trial, if the unit has one,
     /// then the unit is ready. `Err` ends the loop before any tile.
-    fn prepare<P: PipelinedProcessor>(
+    pub(super) fn prepare<P: PipelinedProcessor>(
         processor: &mut P,
         unit: &mut UnitWorker,
         shutdown: &CancellationToken,
@@ -3619,7 +3627,7 @@ mod inner {
         rule: HangRule,
         clock: SharedClock,
         mut unit: UnitWorker,
-    ) {
+    ) -> LoopEnd {
         // Closes the slots on every way out of the loop, an unwind included.
         let closing = CloseSlots {
             slots: processor.upload_slots(),
@@ -3656,6 +3664,7 @@ mod inner {
                 std::mem::forget(processor);
             }
         }
+        end
     }
 
     /// What becomes of the processor once the loop has ended with `end`: as
@@ -3676,9 +3685,9 @@ mod inner {
     /// Closes a worker's upload slots when dropped (#486): the loop's end,
     /// whatever it was, answers the callers waiting for a slot, which sit
     /// before the queue and so are not seen by its valve.
-    struct CloseSlots {
-        slots: Option<Arc<UploadSlots>>,
-        health: SharedGpuHealth,
+    pub(super) struct CloseSlots {
+        pub(super) slots: Option<Arc<UploadSlots>>,
+        pub(super) health: SharedGpuHealth,
     }
 
     impl Drop for CloseSlots {
@@ -3750,6 +3759,63 @@ mod inner {
         while_idle: bool,
     ) -> bool {
         lane == GpuLane::Demand && slot_waited == Some(false) && while_idle
+    }
+
+    /// What a finished tile gives the unit's load (#475), by
+    /// [`finish_samples`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct FinishSamples {
+        /// Its time, by lane.
+        pub tile: bool,
+        /// Its time as a sample of `L`.
+        pub latency: bool,
+        /// A sample of `P`: the time since the previous finish.
+        pub period: Option<Duration>,
+    }
+
+    impl FinishSamples {
+        /// Nothing: what a failed tile gives.
+        pub(super) const NONE: Self = Self {
+            tile: false,
+            latency: false,
+            period: None,
+        };
+    }
+
+    /// What a tile finished at `finished_at` gives the unit's load (#475),
+    /// the one place this is decided: nothing when it failed (`ok` false);
+    /// else its time, by lane; `L` when it was begun with nothing in
+    /// flight (not `overlapped`); and `P`, the time since the `previous`
+    /// finish, when the worker had more work then (`backlogged`).
+    pub(super) fn finish_samples(
+        ok: bool,
+        overlapped: bool,
+        backlogged: bool,
+        previous: Option<Instant>,
+        finished_at: Instant,
+    ) -> FinishSamples {
+        if !ok {
+            return FinishSamples::NONE;
+        }
+        FinishSamples {
+            tile: true,
+            latency: !overlapped,
+            period: previous
+                .filter(|_| backlogged)
+                .map(|previous| finished_at.saturating_duration_since(previous)),
+        }
+    }
+
+    /// Whether the worker has more work after a finish (#475), so that the
+    /// next finish is a period sample: the tile succeeded (`ok`), and a
+    /// tile is still begun (`begun_left`) or either lane holds a request.
+    pub(super) fn still_backlogged(
+        ok: bool,
+        begun_left: usize,
+        demand: QueueState,
+        prefetch: QueueState,
+    ) -> bool {
+        ok && (begun_left > 0 || demand == QueueState::Ready || prefetch == QueueState::Ready)
     }
 
     /// A request the worker took and admitted, its upload slot secured: to
@@ -4282,38 +4348,35 @@ mod inner {
                     "GPU tile missed its deadline or failed"
                 );
             }
-            // On a miss the queue is handed back before the tile is
-            // answered, so it is the queue that waited behind that tile,
-            // never a request its caller sent after the reply (pinned by
-            // `tests/gpu_hand_back_order.rs`).
-            match verdict {
-                Verdict::InTime => {
-                    let _ = response.send(reply);
-                }
-                Verdict::Missed { late } => {
-                    if late {
-                        // The tiles behind a slow tile go to the CPU now
-                        // rather than wait for the next one, on the lanes
-                        // that have a deadline: prefetch waits (#421). A
-                        // tile already begun behind it is one of them
-                        // (#425).
-                        let reason = "a GPU tile ahead of it missed its deadline";
-                        self.abandon_begun(reason, GpuLane::has_deadline);
-                        for lane in [GpuLane::Demand, GpuLane::Prefetch] {
-                            if lane.has_deadline() {
-                                hand_back_queued(self.queues.lane(lane), reason);
-                            }
+            // What the verdict asks, in order ([`finish_steps`]). The
+            // reason a late tile's hand-backs carry, until the health's
+            // failure replaces it.
+            let mut reason = std::borrow::Cow::Borrowed(MISSED_AHEAD);
+            let mut answer = Some((response, reply));
+            for step in finish_steps(&verdict) {
+                match step {
+                    FinishStep::FailHealth => {
+                        if let Verdict::Failed { reason: why, .. } = &verdict {
+                            self.health.fail(why.clone());
+                        }
+                        reason = self.health.failure().unwrap_or_default().to_string().into();
+                    }
+                    FinishStep::AbandonBegun(BegunLanes::WithDeadline) => {
+                        self.abandon_begun(&reason, GpuLane::has_deadline);
+                    }
+                    FinishStep::AbandonBegun(BegunLanes::All) => {
+                        self.abandon_begun(&reason, |_| true);
+                    }
+                    FinishStep::HandBackQueued(lane) => {
+                        hand_back_queued(self.queues.lane(lane), &reason);
+                    }
+                    FinishStep::HandBackAll => hand_back_all(self.queues, &reason),
+                    FinishStep::Answer => {
+                        if let Some((response, reply)) = answer.take() {
+                            let _ = response.send(reply);
                         }
                     }
-                    let _ = response.send(reply);
-                }
-                Verdict::Failed { reason, hung } => {
-                    self.health.fail(reason);
-                    let reason = self.health.failure().unwrap_or_default().to_string();
-                    self.abandon_begun(&reason, |_| true);
-                    hand_back_all(self.queues, &reason);
-                    let _ = response.send(reply);
-                    return Err(LoopEnd::Missed { hung });
+                    FinishStep::End(end) => return Err(end),
                 }
             }
             Ok(())
@@ -4334,22 +4397,29 @@ mod inner {
             // The figures first, the tiles in flight after: a decision
             // that sees nothing in flight then reads this tile's `L`, not
             // the one before it.
-            if ok {
+            let samples = finish_samples(
+                ok,
+                timing.overlapped,
+                self.backlogged,
+                previous,
+                finished_at,
+            );
+            if samples.tile {
                 self.load.record_tile(lane, timing.process);
-                if !timing.overlapped {
-                    self.load.latency.record(timing.process);
-                }
-                if let (true, Some(previous)) = (self.backlogged, previous) {
-                    self.load
-                        .period
-                        .record(finished_at.saturating_duration_since(previous));
-                }
+            }
+            if samples.latency {
+                self.load.latency.record(timing.process);
+            }
+            if let Some(period) = samples.period {
+                self.load.period.record(period);
             }
             self.load.set_in_flight(self.begun.len(), finished_at);
-            self.backlogged = ok
-                && (!self.begun.is_empty()
-                    || state(&self.queues.demand) == QueueState::Ready
-                    || state(&self.queues.prefetch) == QueueState::Ready);
+            self.backlogged = still_backlogged(
+                ok,
+                self.begun.len(),
+                state(&self.queues.demand),
+                state(&self.queues.prefetch),
+            );
         }
 
         /// Abandons the begun tiles of the lanes `which` selects and hands
@@ -4549,6 +4619,73 @@ mod inner {
             /// Whether any of the misses ran late.
             hung: bool,
         },
+    }
+
+    /// Why a tile behind a late one is handed back (#421, #425).
+    const MISSED_AHEAD: &str = "a GPU tile ahead of it missed its deadline";
+
+    /// Which begun tiles a [`FinishStep::AbandonBegun`] hands back.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum BegunLanes {
+        /// Those of the lanes with a deadline ([`GpuLane::has_deadline`]).
+        WithDeadline,
+        /// Every one.
+        All,
+    }
+
+    /// One thing the worker does once a tile is judged, in the order
+    /// [`finish_steps`] gives.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum FinishStep {
+        /// Fail the GPU with the verdict's reason; the hand-backs after it
+        /// carry the health's failure.
+        FailHealth,
+        /// Hand back the begun tiles of these lanes, oldest first.
+        AbandonBegun(BegunLanes),
+        /// Hand back the requests queued in this lane now.
+        HandBackQueued(GpuLane),
+        /// Close both lanes and hand back every request in either.
+        HandBackAll,
+        /// Answer the tile.
+        Answer,
+        /// End the loop.
+        End(LoopEnd),
+    }
+
+    /// What the worker does with a judged tile, in order: the one place
+    /// this is decided. On a miss the queue is handed back before the tile
+    /// is answered, so it is the queue that waited behind that tile, never
+    /// a request its caller sent after the reply (pinned by
+    /// `tests/gpu_hand_back_order.rs`).
+    ///
+    /// - In time, or a miss in time: the answer.
+    /// - A late miss: the tiles behind it go to the CPU now rather than
+    ///   wait for the next one, on the lanes that have a deadline (prefetch
+    ///   waits, #421), a tile already begun behind it among them (#425).
+    /// - The miss that fails the GPU: the health failed, everything begun
+    ///   and queued handed back, the answer, and the loop's end.
+    pub(super) fn finish_steps(verdict: &Verdict) -> Vec<FinishStep> {
+        match verdict {
+            Verdict::InTime | Verdict::Missed { late: false } => vec![FinishStep::Answer],
+            Verdict::Missed { late: true } => {
+                let mut steps = vec![FinishStep::AbandonBegun(BegunLanes::WithDeadline)];
+                steps.extend(
+                    GpuLane::ALL
+                        .into_iter()
+                        .filter(|lane| lane.has_deadline())
+                        .map(FinishStep::HandBackQueued),
+                );
+                steps.push(FinishStep::Answer);
+                steps
+            }
+            Verdict::Failed { hung, .. } => vec![
+                FinishStep::FailHealth,
+                FinishStep::AbandonBegun(BegunLanes::All),
+                FinishStep::HandBackAll,
+                FinishStep::Answer,
+                FinishStep::End(LoopEnd::Missed { hung: *hung }),
+            ],
+        }
     }
 
     /// The worker's tiles in a row that missed: ended at or past the
@@ -4898,7 +5035,7 @@ mod inner {
             .name(WORKER_THREAD.to_string())
             .spawn(move || {
                 let _ended = guard;
-                run_worker_loop(processor, queues, shutdown, health, rule, clock, unit)
+                run_worker_loop(processor, queues, shutdown, health, rule, clock, unit);
             })?;
         Ok(GpuWorkerHandle {
             thread: Some(thread),
@@ -4958,6 +5095,32 @@ mod inner {
         .expect("the OS starts the GPU worker's thread")
     }
 
+    /// What one tick of a unit's watch did (#529), by [`watch_tick`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum WatchTick {
+        /// The GPU is stuck, found now or before: the watch ends.
+        Stop,
+        /// Tiles are in flight: the unit's waiting callers were woken.
+        WakeCallers,
+        /// Nothing in flight: nobody was woken.
+        Idle,
+    }
+
+    /// One tick of a unit's watch (#529): the stuck rule
+    /// (`ScheduledGpu::fail_if_stuck`), and while tiles are in flight the
+    /// callers waiting for the unit woken, to look again whether they wait
+    /// behind a late tile ([`HangRule::behind_a_late_tile`]).
+    pub(super) fn watch_tick(gpu: &ScheduledGpu) -> WatchTick {
+        if gpu.fail_if_stuck() {
+            return WatchTick::Stop;
+        }
+        if gpu.load.oldest_in_flight_since().is_some() {
+            gpu.load.wake_watchers();
+            return WatchTick::WakeCallers;
+        }
+        WatchTick::Idle
+    }
+
     /// Starts a GPU unit's watch thread (#529), [`WATCH_THREAD`]: it applies
     /// the stuck rule (`ScheduledGpu::fail_if_stuck`) every [`WATCH_EVERY`],
     /// so a GPU stuck in a driver call is failed, and its waiting callers
@@ -4970,13 +5133,8 @@ mod inner {
     /// wait for the worker's valve.
     fn watch_unit(gpu: ScheduledGpu, ended: Arc<Ended>) -> Option<std::thread::JoinHandle<()>> {
         let watch = move || loop {
-            if gpu.fail_if_stuck() {
+            if watch_tick(&gpu) == WatchTick::Stop {
                 return;
-            }
-            // While tiles are in flight, the callers waiting for the unit
-            // look again whether they wait behind a late tile (#529).
-            if gpu.load.oldest_in_flight_since().is_some() {
-                gpu.load.wake_watchers();
             }
             let Ok(flag) = ended.flag.lock() else { return };
             match ended
@@ -5085,9 +5243,7 @@ mod inner {
             move || clock.now()
         }));
         let slots = processor.upload_slots();
-        let capacity = slots
-            .as_ref()
-            .map_or(CHANNEL_CAPACITY, |slots| slots.count());
+        let capacity = channel_capacity(slots.as_ref().map(|slots| slots.count()));
         let (channels, queues) = gpu_lanes(capacity, capacity, health.clone(), shutdown.clone());
         let device = spec.adapter.short_name();
         channels.demand.stats().name_device(&device);
@@ -5227,6 +5383,10 @@ mod tests {
     /// compressor: a request is sent holding its slot, so no send can find
     /// its channel full. Catches: a capacity set by a policy again.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_units_channels_hold_one_request_per_upload_slot() {
         let processor = SlottedProcessor::new();
         let slots = processor.upload_slots().expect("slotted").count();
@@ -5247,6 +5407,10 @@ mod tests {
     /// A unit whose processor has no upload slots keeps the capacity of a
     /// channel that is its tiles' only bound.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_unit_without_slots_keeps_the_waiting_channels_capacity() {
         let (unit, mut worker) = start_gpu_unit(
             SoftwareProcessor,
@@ -5296,6 +5460,10 @@ mod tests {
     /// A unit is a worker on its two channels, its health shared, its load
     /// published, and its processor's slots on both channels.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_started_unit_serves_its_channels_and_publishes_its_load() {
         // Never the system clock: on a loaded machine a tile could wait past
         // the deadline in real time and be handed back (#539). Each tile
@@ -6127,7 +6295,7 @@ mod tests {
         queues: impl Into<WorkerQueues>,
         health: SharedGpuHealth,
         clock: &FakeClock,
-    ) {
+    ) -> LoopEnd {
         super::inner::run_worker_loop(
             processor,
             queues.into(),
@@ -7811,6 +7979,10 @@ mod tests {
     /// ever wake it but a shutdown or a failure. It returns at once, and
     /// the loop sees both channels closed and ends.
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     fn an_idle_worker_with_both_lanes_closed_does_not_wait() {
         use super::inner::{wait_for_work, Woken};
         let (demand_tx, prefetch_tx, mut queues) = lanes();
@@ -7862,6 +8034,10 @@ mod tests {
     /// The worker runs on a thread of its own, named for `top` and
     /// profilers, not on the runtime's blocking pool.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn the_worker_runs_on_its_named_thread() {
         let clock = FakeClock::new();
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
@@ -7885,6 +8061,10 @@ mod tests {
     /// does, finishes the tile in progress, fails the queue and ends the
     /// worker: within one tile, and never before it.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn stopping_the_worker_ends_it_after_the_tile_in_progress() {
         let clock = FakeClock::new();
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
@@ -7926,6 +8106,10 @@ mod tests {
     /// A stop that runs out of time while the tile in progress is held says
     /// so (None) and leaves the worker running: nothing aborts it (#447).
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_stop_past_its_deadline_reports_the_worker_still_running() {
         let clock = FakeClock::new();
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
@@ -7952,6 +8136,10 @@ mod tests {
     /// The blocking stop, as the service's `Drop` uses it: an idle worker
     /// ends; a second wait finds it ended.
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     fn a_blocking_stop_ends_an_idle_worker() {
         let (_tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
         let (processor, _) = recording();
@@ -13814,5 +14002,186 @@ mod tests {
         assert_eq!(rig.slots.states(), vec!["free", "free"]);
         rig.shutdown.cancel();
         rig.ends().await;
+    }
+
+    // =========================================================================
+    // The loop's and the channel's decisions, each given its state
+    // =========================================================================
+    //
+    // The worker loop is synchronous: with every sender dropped before the
+    // call, `next_take` answers `End` once the queues are empty and an idle
+    // wait returns at once with both lanes closed, so the loop runs to its
+    // end on the test's own thread ([`drive`]). What a gate did on a worker
+    // thread is done inside the processor's callbacks: advance the clock,
+    // cancel the shutdown, fail the health, panic. The channel's side is
+    // driven by polling its futures against a raw receiver: the test plays
+    // the worker.
+
+    /// A unit's channels hold one request per upload slot, and a processor
+    /// without slots keeps the channel's own capacity. Catches: a capacity
+    /// set by a policy again.
+    #[test]
+    fn a_units_channels_hold_one_request_per_slot_or_the_default() {
+        assert_eq!(channel_capacity(Some(2)), 2);
+        assert_eq!(channel_capacity(Some(1)), 1);
+        assert_eq!(channel_capacity(None), CHANNEL_CAPACITY);
+    }
+
+    /// With both lanes closed an idle worker's wait returns at once: the
+    /// loop then sees every sender gone. Catches: a wait on two closed
+    /// channels, which only a shutdown or a failure would end.
+    #[test]
+    fn with_both_lanes_closed_the_wake_is_at_once() {
+        let (demand, prefetch, mut queues) = lanes();
+        drop((demand, prefetch));
+        let woken = futures::FutureExt::now_or_never(next_wake(
+            &mut queues,
+            &CancellationToken::new(),
+            &SharedGpuHealth::new(),
+            &mut None,
+            LaneState::default(),
+        ));
+        assert!(matches!(woken, Some(Woken::Signal)));
+    }
+
+    /// What a finished tile gives the unit's load: its time and `L` only
+    /// when it succeeded, `L` only when it was begun with nothing in
+    /// flight, and `P` only when the worker had more work at the previous
+    /// finish. Catches: a period from an idle gap, a latency from a tile
+    /// that shared the GPU, a figure from a failed tile.
+    #[test]
+    fn a_finish_samples_latency_alone_and_period_only_after_a_backlog() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(30);
+        let ms30 = Some(Duration::from_millis(30));
+        for (ok, overlapped, backlogged, previous, samples) in [
+            (true, false, true, Some(t0), (true, true, ms30)),
+            (true, false, false, Some(t0), (true, true, None)),
+            (true, true, false, Some(t0), (true, false, None)),
+            (true, true, true, Some(t0), (true, false, ms30)),
+            (true, false, true, None, (true, true, None)),
+            (false, false, true, Some(t0), (false, false, None)),
+        ] {
+            let s = finish_samples(ok, overlapped, backlogged, previous, t1);
+            assert_eq!(
+                (s.tile, s.latency, s.period),
+                samples,
+                "ok {ok}, overlapped {overlapped}, backlogged {backlogged}, previous {previous:?}"
+            );
+        }
+        assert_eq!(
+            finish_samples(false, true, true, Some(t0), t1),
+            FinishSamples::NONE
+        );
+    }
+
+    /// After a finish the worker is backlogged when the tile succeeded and
+    /// work is left: a tile begun, or a request in either lane. Catches: an
+    /// idle worker's next finish taken as a period, or a failed tile's.
+    #[test]
+    fn a_worker_is_backlogged_after_a_good_finish_with_work_left() {
+        use QueueState::{Closed, Empty, Ready};
+        for (ok, begun, demand, prefetch, backlogged) in [
+            (true, 0, Empty, Empty, false),
+            (true, 0, Closed, Closed, false),
+            (true, 1, Empty, Empty, true),
+            (true, 0, Ready, Empty, true),
+            (true, 0, Empty, Ready, true),
+            (false, 1, Ready, Ready, false),
+        ] {
+            assert_eq!(
+                still_backlogged(ok, begun, demand, prefetch),
+                backlogged,
+                "ok {ok}, begun {begun}, {demand:?}, {prefetch:?}"
+            );
+        }
+    }
+
+    /// On a miss the worker hands back what waited behind the tile before
+    /// it answers the tile, so it is never a request its caller sent after
+    /// the reply; a late tile hands back the lanes with a deadline only;
+    /// three misses fail the GPU, hand back everything, answer and end the
+    /// loop. Catches: the answer moved ahead of a hand-back, prefetch
+    /// handed back for a late tile.
+    #[test]
+    fn a_late_tile_hands_the_queue_back_before_it_is_answered() {
+        use super::inner::{BegunLanes, FinishStep::*};
+        assert_eq!(
+            finish_steps(&Verdict::Missed { late: true }),
+            [
+                AbandonBegun(BegunLanes::WithDeadline),
+                HandBackQueued(GpuLane::Demand),
+                Answer
+            ]
+        );
+        assert_eq!(finish_steps(&Verdict::Missed { late: false }), [Answer]);
+        assert_eq!(finish_steps(&Verdict::InTime), [Answer]);
+        for hung in [false, true] {
+            let failed = Verdict::Failed {
+                reason: "three misses".to_string(),
+                hung,
+            };
+            assert_eq!(
+                finish_steps(&failed),
+                [
+                    FailHealth,
+                    AbandonBegun(BegunLanes::All),
+                    HandBackAll,
+                    Answer,
+                    End(LoopEnd::Missed { hung })
+                ]
+            );
+        }
+    }
+
+    /// A healthy GPU whose load reads `clock`.
+    fn watched_gpu(clock: &FakeClock) -> crate::dds::compute::ScheduledGpu {
+        let reading = clock.clone();
+        crate::dds::compute::ScheduledGpu {
+            health: SharedGpuHealth::new(),
+            load: Arc::new(GpuUnitLoad::with_clock(move || reading.now())),
+        }
+    }
+
+    /// A GPU whose oldest tile in flight has run past the stuck limit is
+    /// failed as stuck, and the watch ends. Catches: a watch that never
+    /// fails a GPU no tile reaches any more.
+    #[test]
+    fn a_stuck_gpu_ends_its_watch() {
+        use crate::dds::compute::STUCK_AFTER;
+        let clock = FakeClock::new();
+        let gpu = watched_gpu(&clock);
+        gpu.load.set_in_flight(1, clock.now());
+        clock.advance(STUCK_AFTER);
+        assert_eq!(watch_tick(&gpu), WatchTick::Stop);
+        assert!(gpu.health.is_stuck());
+    }
+
+    /// While tiles are in flight, and not stuck, each tick wakes the
+    /// callers waiting on the unit, so a demand tile behind a late one
+    /// looks again. Catches: callers left asleep behind a late tile.
+    #[test]
+    fn tiles_in_flight_wake_the_callers() {
+        let clock = FakeClock::new();
+        let gpu = watched_gpu(&clock);
+        gpu.load.set_in_flight(1, clock.now());
+        clock.advance(TILE_DEADLINE);
+        let mut woken = std::pin::pin!(gpu.load.watched());
+        woken.as_mut().enable();
+        assert_eq!(watch_tick(&gpu), WatchTick::WakeCallers);
+        assert!(futures::FutureExt::now_or_never(woken).is_some());
+        assert!(!gpu.health.is_failed());
+    }
+
+    /// An idle unit's tick wakes nobody and fails nothing.
+    #[test]
+    fn an_idle_unit_wakes_nobody() {
+        let clock = FakeClock::new();
+        let gpu = watched_gpu(&clock);
+        let mut woken = std::pin::pin!(gpu.load.watched());
+        woken.as_mut().enable();
+        assert_eq!(watch_tick(&gpu), WatchTick::Idle);
+        assert!(futures::FutureExt::now_or_never(woken).is_none());
+        assert!(!gpu.health.is_failed());
     }
 }
