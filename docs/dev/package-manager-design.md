@@ -9,7 +9,7 @@ The Package Manager is responsible for discovering, downloading, installing, upd
 ## Responsibilities
 
 1. **Discover** available packages from remote library
-2. **Download** packages with resume and parallel support
+2. **Download** packages with parallel parts and per-part retry
 3. **Install** packages to local storage
 4. **Update** packages when new versions are available
 5. **Remove** packages from the system
@@ -137,38 +137,6 @@ User is notified of available updates on first run of XEarthLayer (not repeatedl
 - **Verification**: SHA-256 checksum each part before proceeding
 - **Progress UI**: `indicatif::MultiProgress` bars in CLI (library layer is UI-agnostic)
 
-### Download State
-
-For interrupted downloads, maintain state file:
-
-```
-~/.xearthlayer/packages/.downloads/
-├── zzXEL_na-1.0.0.download_state
-└── zzXEL_na-1.0.0.tar.gz.aa  (partial)
-```
-
-State file format (JSON for simplicity):
-```json
-{
-  "package": "zzXEL_na_ortho",
-  "version": "1.0.0",
-  "total_parts": 5,
-  "completed_parts": ["aa", "ab"],
-  "current_part": "ac",
-  "current_part_bytes": 524288000,
-  "started_at": "2025-12-20T10:30:00Z"
-}
-```
-
-### HTTP Range Requests
-
-For resume support, use HTTP Range header:
-```
-Range: bytes=524288000-
-```
-
-Most CDNs support this. Fall back to full re-download if not supported.
-
 ### Sliding Window Execution
 
 `MultiPartDownloader` (`orchestrator.rs`) uses a semaphore-based sliding window instead of batch-based parallelism. All download threads are spawned immediately; each acquires a semaphore permit before downloading. When a fast part completes, the next queued part starts immediately -- no waiting for the slowest part in a batch.
@@ -194,7 +162,8 @@ Each part's worker (`orchestrator.rs` `run_part_worker`) retries its own part; `
 - **Fresh client:** every retry gets a client, and so a connection, of its own (`uses_fresh_client`, `HttpDownloader::for_retry`); the first attempt shares the downloader's client
 - **A stop is not a failed attempt:** a download that returns `Cancelled` ends the part `Aborted`, its file removed, with no retry, no Failed state and no error
 - **Giving up:** after the third failed attempt the part is Failed with its last error
-- **Abort:** the first part to give up raises the shared abort flag (`Tally::record`). The other parts stop at their next check: once they hold their permit, before an attempt, during a backoff, or between read buffers. `download_all` reports that first failure, naming its file and how many other parts also failed (`Tally::result`), unless the caller cancelled, which wins as `Cancelled`
+- **Abort:** the first part to give up is recorded by `Tally::record`, which returns true for it, and its caller (`download_all`) raises the shared abort flag. The other parts stop at their next check: once they hold their permit, before an attempt, during a backoff, or between read buffers. `download_all` reports that first failure, naming its file and how many other parts did not finish, whether they gave up too or stopped on the abort (`Tally::result`), unless the caller cancelled, which wins as `Cancelled`
+- **No resume:** a download that stops (an abort, a cancel, the process ending) leaves nothing to resume from. There is no download state on disk and no HTTP range request: the next install downloads every part again
 
 ## Installation Process
 

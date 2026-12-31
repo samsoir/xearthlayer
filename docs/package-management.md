@@ -445,8 +445,8 @@ The one step that is never interrupted is the final swap of the new version for 
 
 If a download fails:
 
-1. The partial download is preserved
-2. Re-running the install command will resume where it left off
+1. Each part is tried up to three times, after a pause of 2 s and then 4 s
+2. If a part still fails, the install stops and its temporary files are removed: re-running the install command downloads the package again from the start
 3. Checksums are verified to ensure integrity
 
 ## X-Plane Integration

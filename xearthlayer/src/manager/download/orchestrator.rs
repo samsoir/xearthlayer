@@ -38,7 +38,7 @@ use super::semaphore::CountingSemaphore;
 use super::state::DownloadState;
 use crate::manager::cancel::CancelToken;
 use crate::manager::error::{ManagerError, ManagerResult};
-use crate::manager::traits::{PackageDownloader, ProgressCallback};
+use crate::manager::traits::ProgressCallback;
 
 /// Maximum number of attempts per part.
 ///
@@ -448,37 +448,6 @@ impl MultiPartDownloader {
         counters.signal_done();
 
         tally.result(state, cancel.is_cancelled())
-    }
-
-    /// Retry failed downloads.
-    ///
-    /// Attempts to re-download any parts that failed in a previous attempt.
-    pub fn retry_failed(&self, state: &mut DownloadState) -> ManagerResult<()> {
-        let failed_indices = state.take_failures();
-
-        for i in failed_indices {
-            let url = &state.urls[i];
-            let checksum = &state.checksums[i];
-            let dest = &state.destinations[i];
-
-            match self.downloader.download(url, dest, Some(checksum)) {
-                Ok(bytes) => {
-                    state.record_success(bytes);
-                }
-                Err(_) => {
-                    state.record_failure(i);
-                }
-            }
-        }
-
-        if state.has_failures() {
-            Err(ManagerError::DownloadFailed {
-                url: format!("{} parts still failed", state.failure_count()),
-                reason: format!("Parts {:?} failed to download after retry", state.failed),
-            })
-        } else {
-            Ok(())
-        }
     }
 }
 
