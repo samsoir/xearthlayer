@@ -79,6 +79,9 @@ struct Fake {
     /// download whose last byte arrives as the queue shuts down, or an
     /// install stuck in a long temp-directory delete.
     ignore_cancel: Mutex<HashSet<String>>,
+    /// Downloads whose job is cancelled as their last part arrives: the
+    /// download cancels its token, then completes.
+    cancel_during_download: Mutex<HashSet<String>>,
     /// Title to the stage that panics for it.
     panic_in: Mutex<HashMap<String, &'static str>>,
     /// How many times the queue read the free space.
@@ -218,6 +221,15 @@ impl Stages for FakeStages {
         let title = payload.title.clone();
         self.0.record(format!("download started {title}"));
         self.0.maybe_panic(&title, "download");
+        if self
+            .0
+            .cancel_during_download
+            .lock()
+            .unwrap()
+            .contains(&title)
+        {
+            cancel.cancel();
+        }
         let cancel = if self.0.ignore_cancel.lock().unwrap().contains(&title) {
             &CancelToken::new()
         } else {
@@ -2073,6 +2085,43 @@ fn a_download_done_after_shutdown_or_its_cancel_is_not_queued() {
     st.shutting_down = true;
     assert_eq!(after_download(&st, a, true), AfterDownload::Cancel);
     assert_eq!(after_download(&st, a, false), AfterDownload::Cancel);
+}
+
+/// #500: a download that completes after its job was cancelled (its last
+/// part arriving as the cancel lands) drops its package, deleting its temp
+/// tree, and then finishes the job Cancelled; it is never queued for the
+/// installer.
+#[test]
+fn a_download_cancelled_as_it_completes_drops_its_package_then_finishes() {
+    let stages = FakeStages::new(u64::MAX);
+    Fake::hold(&stages.0.hold_drop, "A").open(); // logs A's temp-tree delete
+    stages
+        .0
+        .cancel_during_download
+        .lock()
+        .unwrap()
+        .insert("A".into());
+    let lock = lock::QueueLock::acquire(stages.temp_dir()).unwrap();
+    let sh = Arc::new(state::Shared::new(
+        stages.clone(),
+        Arc::new(LogObserver(Arc::clone(&stages.0))),
+        lock,
+    ));
+    let a = put(&sh, "A", Phase::Preparing);
+    let token = sh.lock().jobs[&a].token.clone();
+
+    worker::download_one(&sh, a, &meta("A"), &token);
+
+    let log = stages.0.log.lock().unwrap().clone();
+    let at = |line: &str| log.iter().position(|l| l == line);
+    let downloaded = at("downloaded A").expect("the download completed");
+    let dropped = at("dropped A").expect("its package was dropped");
+    let finished = at(&format!("job {} finished cancelled", a.0)).expect("A finished");
+    assert!(downloaded < dropped && dropped < finished, "{log:?}");
+    assert!(
+        sh.lock().installs.is_empty(),
+        "never queued for the installer"
+    );
 }
 
 #[test]
