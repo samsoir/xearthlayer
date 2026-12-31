@@ -139,9 +139,8 @@ impl FlightPathHistory {
             }
         }
 
-        self.samples.push_back(PositionSample::with_timestamp(
-            latitude, longitude, now,
-        ));
+        self.samples
+            .push_back(PositionSample::with_timestamp(latitude, longitude, now));
         self.last_sample_time = Some(now);
 
         // Trim to max samples

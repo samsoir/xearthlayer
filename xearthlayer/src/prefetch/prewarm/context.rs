@@ -57,6 +57,30 @@ const MAX_CONCURRENT: usize = 128;
 /// tiles are in flight to free a slot.
 const LANE_FULL_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// What the submission loop does after the lane refuses a tile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// The lane is full and some of our tiles are in flight: one of their
+    /// outcomes frees a place, so wait for it.
+    WaitForOutcome,
+    /// The lane is full and none of our tiles are in flight, so no outcome
+    /// will come: look again after this long.
+    RetryAfter(std::time::Duration),
+    /// The lane is closed: this many tiles (in flight and queued) will never
+    /// be generated.
+    FailRemaining(usize),
+}
+
+/// Decide what to do after the lane refused a submission, with `in_flight`
+/// tiles of ours submitted and `queued` not yet.
+fn after_refusal(error: LaneError, in_flight: usize, queued: usize) -> Refusal {
+    match error {
+        LaneError::Full if in_flight > 0 => Refusal::WaitForOutcome,
+        LaneError::Full => Refusal::RetryAfter(LANE_FULL_RETRY),
+        LaneError::Closed => Refusal::FailRemaining(in_flight + queued),
+    }
+}
+
 /// Authoritative status of the prewarm operation.
 ///
 /// This struct is the single source of truth for prewarm progress.
@@ -99,6 +123,15 @@ impl PrewarmStatus {
             to_generate: total,
             is_complete: false,
             was_cancelled: false,
+        }
+    }
+
+    /// Count the outcome of one tile: Generated and AlreadyCached are
+    /// completed, Failed and Dropped (a receipt dropped unanswered) failed.
+    fn record(&mut self, outcome: LaneOutcome) {
+        match outcome {
+            LaneOutcome::Generated | LaneOutcome::AlreadyCached => self.completed += 1,
+            LaneOutcome::Failed | LaneOutcome::Dropped => self.failed += 1,
         }
     }
 
@@ -211,21 +244,49 @@ impl<M: MemoryCache + Send + Sync + 'static> PrewarmContext<M> {
         runtime: &Handle,
     ) -> PrewarmHandle {
         let total = tiles.len();
-        let status = Arc::new(Mutex::new(PrewarmStatus::new(icao.clone(), total)));
+        let (context, handle) = Self::new(
+            icao.clone(),
+            tiles,
+            lane,
+            memory_cache,
+            ortho_index,
+            geo_index,
+        );
+
+        if total == 0 {
+            // No tiles to process - mark complete immediately
+            let mut s = context.status.lock();
+            s.is_complete = true;
+            info!(icao = %icao, "Prewarm started with no tiles");
+            drop(s);
+            return handle;
+        }
+
+        info!(icao = %icao, total, "Starting prewarm context");
+        runtime.spawn(context.run());
+
+        handle
+    }
+
+    /// Build the context and its handle without running anything.
+    ///
+    /// [`start`](Self::start) spawns `run` on a runtime; a test awaits it.
+    fn new(
+        icao: String,
+        tiles: Vec<TileCoord>,
+        lane: Arc<dyn PrefetchLane>,
+        memory_cache: Arc<M>,
+        ortho_index: Arc<OrthoUnionIndex>,
+        geo_index: Option<Arc<GeoIndex>>,
+    ) -> (Self, PrewarmHandle) {
+        let total = tiles.len();
+        let status = Arc::new(Mutex::new(PrewarmStatus::new(icao, total)));
         let cancellation = CancellationToken::new();
 
         let handle = PrewarmHandle {
             status: Arc::clone(&status),
             cancellation: cancellation.clone(),
         };
-
-        if tiles.is_empty() {
-            // No tiles to process - mark complete immediately
-            let mut s = status.lock();
-            s.is_complete = true;
-            info!(icao = %icao, "Prewarm started with no tiles");
-            return handle;
-        }
 
         let context = Self {
             tiles,
@@ -237,10 +298,7 @@ impl<M: MemoryCache + Send + Sync + 'static> PrewarmContext<M> {
             cancellation,
         };
 
-        info!(icao = %icao, total, "Starting prewarm context");
-        runtime.spawn(context.run());
-
-        handle
+        (context, handle)
     }
 
     /// Main execution loop.
@@ -328,6 +386,8 @@ impl<M: MemoryCache + Send + Sync + 'static> PrewarmContext<M> {
         let mut queue = to_generate.into_iter().peekable();
 
         loop {
+            // What the lane's refusal, if it refused, tells us to do next.
+            let mut refusal = None;
             while pending.len() < MAX_CONCURRENT {
                 let Some(&tile) = queue.peek() else { break };
                 match self.lane.submit_with_receipt(tile) {
@@ -335,12 +395,17 @@ impl<M: MemoryCache + Send + Sync + 'static> PrewarmContext<M> {
                         queue.next();
                         pending.push(receipt.outcome());
                     }
-                    Err(LaneError::Full) => break,
-                    Err(LaneError::Closed) => {
-                        warn!(?tile, "Prefetch lane closed - failing remaining tiles");
-                        self.mark_all_failed(pending.len() + queue.len());
-                        return;
-                    }
+                    Err(error) => match after_refusal(error, pending.len(), queue.len()) {
+                        Refusal::FailRemaining(count) => {
+                            warn!(?tile, "Prefetch lane closed - failing remaining tiles");
+                            self.mark_all_failed(count);
+                            return;
+                        }
+                        wait => {
+                            refusal = Some(wait);
+                            break;
+                        }
+                    },
                 }
             }
 
@@ -350,12 +415,10 @@ impl<M: MemoryCache + Send + Sync + 'static> PrewarmContext<M> {
 
             // A full lane with nothing of ours in flight has no completion to
             // wait for, so poll for room instead.
-            let nothing_in_flight = pending.is_empty();
             let retry = async {
-                if nothing_in_flight {
-                    tokio::time::sleep(LANE_FULL_RETRY).await;
-                } else {
-                    std::future::pending::<()>().await;
+                match refusal {
+                    Some(Refusal::RetryAfter(delay)) => tokio::time::sleep(delay).await,
+                    _ => std::future::pending::<()>().await,
                 }
             };
 
@@ -385,22 +448,7 @@ impl<M: MemoryCache + Send + Sync + 'static> PrewarmContext<M> {
 
     /// Count the outcome of one tile.
     fn handle_outcome(&self, outcome: LaneOutcome) {
-        match outcome {
-            LaneOutcome::Generated | LaneOutcome::AlreadyCached => self.increment_completed(),
-            LaneOutcome::Failed | LaneOutcome::Dropped => self.increment_failed(),
-        }
-    }
-
-    /// Increment completed count.
-    fn increment_completed(&self) {
-        let mut s = self.status.lock();
-        s.completed += 1;
-    }
-
-    /// Increment failed count.
-    fn increment_failed(&self) {
-        let mut s = self.status.lock();
-        s.failed += 1;
+        self.status.lock().record(outcome);
     }
 
     /// Increment cache hits count.
@@ -650,7 +698,6 @@ mod tests {
 
     /// A submission the test lane received, awaiting the test's answer.
     struct LaneRequest {
-        tile: TileCoord,
         response_tx: Option<oneshot::Sender<LaneOutcome>>,
     }
 
@@ -660,23 +707,15 @@ mod tests {
         sender: mpsc::Sender<LaneRequest>,
     }
 
-    impl TestLane {
-        fn new() -> (Arc<Self>, mpsc::Receiver<LaneRequest>) {
-            let (tx, rx) = mpsc::channel(256);
-            (Arc::new(Self { sender: tx }), rx)
-        }
-    }
-
     impl PrefetchLane for TestLane {
         fn submit(&self, _tile: TileCoord) -> Result<(), LaneError> {
             Ok(())
         }
 
-        fn submit_with_receipt(&self, tile: TileCoord) -> Result<LaneReceipt, LaneError> {
+        fn submit_with_receipt(&self, _tile: TileCoord) -> Result<LaneReceipt, LaneError> {
             let (tx, rx) = oneshot::channel();
             self.sender
                 .try_send(LaneRequest {
-                    tile,
                     response_tx: Some(tx),
                 })
                 .map_err(|_| LaneError::Full)?;
@@ -717,6 +756,56 @@ mod tests {
 
         fn entry_count(&self) -> usize {
             0
+        }
+    }
+
+    /// A lane that answers each receipted submission as it is made, from a
+    /// script: `Some(outcome)` resolves the receipt, `None` drops its sender
+    /// (a receipt dropped unanswered). When the script runs out it repeats
+    /// `Generated`. Nothing has to run beside the test for `run()` to finish.
+    struct AnsweringLane {
+        script: Mutex<std::collections::VecDeque<Option<LaneOutcome>>>,
+        submitted: Mutex<Vec<TileCoord>>,
+    }
+
+    impl AnsweringLane {
+        fn new(script: Vec<Option<LaneOutcome>>) -> Arc<Self> {
+            Arc::new(Self {
+                script: Mutex::new(script.into()),
+                submitted: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn submitted(&self) -> Vec<TileCoord> {
+            self.submitted.lock().clone()
+        }
+
+        fn generating() -> Arc<Self> {
+            Self::new(Vec::new())
+        }
+    }
+
+    impl PrefetchLane for AnsweringLane {
+        fn submit(&self, _tile: TileCoord) -> Result<(), LaneError> {
+            Ok(())
+        }
+
+        fn submit_with_receipt(&self, tile: TileCoord) -> Result<LaneReceipt, LaneError> {
+            self.submitted.lock().push(tile);
+            let answer = self
+                .script
+                .lock()
+                .pop_front()
+                .unwrap_or(Some(LaneOutcome::Generated));
+            let (tx, rx) = oneshot::channel();
+            if let Some(outcome) = answer {
+                let _ = tx.send(outcome);
+            }
+            Ok(LaneReceipt::from_outcome_channel(rx))
+        }
+
+        fn load(&self) -> f64 {
+            0.0
         }
     }
 
@@ -769,32 +858,21 @@ mod tests {
             }, // chunk (96, 224, 16) — NOT on disk
         ];
 
-        let (client, mut rx) = TestLane::new();
-        let memory_cache = Arc::new(EmptyMemoryCache);
-
-        let handle = start_prewarm(
+        let lane = AnsweringLane::generating();
+        let (context, handle) = PrewarmContext::new(
             "TEST".to_string(),
             tiles,
-            client,
-            memory_cache,
+            Arc::clone(&lane) as Arc<dyn PrefetchLane>,
+            Arc::new(EmptyMemoryCache),
             index,
             None,
-            &tokio::runtime::Handle::current(),
         );
+        context.run().await;
 
-        // Respond to the ONE job that should be submitted (tile col=14)
-        if let Some(request) = rx.recv().await {
-            assert_eq!(
-                request.tile.col, 14,
-                "Only non-disk tile should be submitted"
-            );
-            if let Some(tx) = request.response_tx {
-                let _ = tx.send(LaneOutcome::Generated);
-            }
-        }
-
-        // Wait for completion
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // Only the ONE tile not on disk is submitted
+        let submitted = lane.submitted();
+        assert_eq!(submitted.len(), 1, "Only non-disk tile should be submitted");
+        assert_eq!(submitted[0].col, 14);
 
         let status = handle.status();
         assert!(status.is_complete);
@@ -861,31 +939,24 @@ mod tests {
 
         let tiles = vec![tc_patched, tc_patched2, tc_outside];
 
-        let (client, mut rx) = TestLane::new();
-        let memory_cache = Arc::new(EmptyMemoryCache);
-
-        let handle = start_prewarm(
+        let lane = AnsweringLane::generating();
+        let (context, handle) = PrewarmContext::new(
             "PATCH".to_string(),
             tiles,
-            client,
-            memory_cache,
+            Arc::clone(&lane) as Arc<dyn PrefetchLane>,
+            Arc::new(EmptyMemoryCache),
             index,
             Some(geo_index),
-            &tokio::runtime::Handle::current(),
         );
+        context.run().await;
 
         // Only the non-patched tile should be submitted
-        if let Some(request) = rx.recv().await {
-            assert_eq!(
-                request.tile.row, tc_outside.row,
-                "Only non-patched tile should be submitted"
-            );
-            if let Some(tx) = request.response_tx {
-                let _ = tx.send(LaneOutcome::Generated);
-            }
-        }
-
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let submitted = lane.submitted();
+        assert_eq!(submitted.len(), 1);
+        assert_eq!(
+            submitted[0].row, tc_outside.row,
+            "Only non-patched tile should be submitted"
+        );
 
         let status = handle.status();
         assert!(status.is_complete);
@@ -913,22 +984,18 @@ mod tests {
             },
         ];
 
-        let (client, _rx) = TestLane::new();
-        let memory_cache = Arc::new(EmptyMemoryCache);
-
-        let handle = start_prewarm(
+        let lane = AnsweringLane::generating();
+        let (context, handle) = PrewarmContext::new(
             "DISK".to_string(),
             tiles,
-            client,
-            memory_cache,
+            Arc::clone(&lane) as Arc<dyn PrefetchLane>,
+            Arc::new(EmptyMemoryCache),
             index,
             None,
-            &tokio::runtime::Handle::current(),
         );
+        context.run().await;
 
-        // Wait briefly for the async task to complete
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
+        assert!(lane.submitted().is_empty(), "Nothing should be submitted");
         let status = handle.status();
         assert!(
             status.is_complete,
@@ -952,28 +1019,21 @@ mod tests {
     #[tokio::test]
     async fn test_prewarm_counts_each_outcome() {
         let temp = TempDir::new().unwrap();
-        let (lane, mut rx) = TestLane::new();
+        let lane = AnsweringLane::new(vec![
+            Some(LaneOutcome::Generated),
+            Some(LaneOutcome::AlreadyCached),
+            Some(LaneOutcome::Failed),
+        ]);
 
-        let handle = start_prewarm(
+        let (context, handle) = PrewarmContext::new(
             "OUT".to_string(),
             three_tiles(),
             lane,
             Arc::new(EmptyMemoryCache),
             build_test_index(&temp),
             None,
-            &tokio::runtime::Handle::current(),
         );
-
-        let answers = [
-            LaneOutcome::Generated,
-            LaneOutcome::AlreadyCached,
-            LaneOutcome::Failed,
-        ];
-        for answer in answers {
-            let request = rx.recv().await.expect("tile submitted");
-            let _ = request.response_tx.unwrap().send(answer);
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        context.run().await;
 
         let status = handle.status();
         assert!(status.is_complete);
@@ -981,32 +1041,71 @@ mod tests {
         assert_eq!(status.failed, 1);
     }
 
+    #[test]
+    fn test_record_counts_each_outcome() {
+        let mut status = PrewarmStatus::new("X".to_string(), 3);
+
+        status.record(LaneOutcome::Generated);
+        status.record(LaneOutcome::AlreadyCached);
+        status.record(LaneOutcome::Failed);
+
+        assert_eq!((status.completed, status.failed), (2, 1));
+    }
+
+    #[test]
+    fn test_record_counts_a_dropped_receipt_as_failed() {
+        let mut status = PrewarmStatus::new("X".to_string(), 1);
+
+        status.record(LaneOutcome::Dropped);
+
+        assert_eq!((status.completed, status.failed), (0, 1));
+    }
+
     #[tokio::test]
     async fn test_prewarm_counts_a_dropped_receipt_as_failed() {
         let temp = TempDir::new().unwrap();
-        let (lane, mut rx) = TestLane::new();
-
-        let handle = start_prewarm(
+        let (context, handle) = PrewarmContext::new(
             "DROP".to_string(),
             three_tiles()[..1].to_vec(),
-            lane,
+            AnsweringLane::new(vec![None]),
             Arc::new(EmptyMemoryCache),
             build_test_index(&temp),
             None,
-            &tokio::runtime::Handle::current(),
         );
-
-        drop(rx.recv().await.expect("tile submitted").response_tx);
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        context.run().await;
 
         let status = handle.status();
         assert!(status.is_complete);
         assert_eq!(status.failed, 1);
     }
 
+    #[test]
+    fn test_a_full_lane_with_nothing_in_flight_retries() {
+        assert_eq!(
+            after_refusal(LaneError::Full, 0, 1),
+            Refusal::RetryAfter(LANE_FULL_RETRY)
+        );
+        assert_eq!(
+            after_refusal(LaneError::Full, 2, 1),
+            Refusal::WaitForOutcome
+        );
+    }
+
+    #[test]
+    fn test_a_closed_lane_fails_what_is_in_flight_and_queued() {
+        assert_eq!(
+            after_refusal(LaneError::Closed, 2, 3),
+            Refusal::FailRemaining(5)
+        );
+    }
+
     /// A lane that is full and holds none of our tiles has no completion to
     /// wait for; prewarm must poll until room appears, not fail or stall.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn test_prewarm_retries_when_the_lane_is_full() {
         struct FullThenOpen {
             refusals: std::sync::atomic::AtomicUsize,
@@ -1074,16 +1173,15 @@ mod tests {
         }
 
         let temp = TempDir::new().unwrap();
-        let handle = start_prewarm(
+        let (context, handle) = PrewarmContext::new(
             "CLOSED".to_string(),
             three_tiles(),
             Arc::new(ClosedLane),
             Arc::new(EmptyMemoryCache),
             build_test_index(&temp),
             None,
-            &tokio::runtime::Handle::current(),
         );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        context.run().await;
 
         let status = handle.status();
         assert!(status.is_complete);
