@@ -1391,74 +1391,148 @@ mod tests {
         assert_eq!(volume_name_option(mount, true), None);
     }
 
-    /// Mock DdsClient for testing
-    struct MockDdsClient {
-        tx: mpsc::Sender<JobRequest>,
+    /// What a [`StandInClient`] does with a tile request's response sender.
+    enum Reply {
+        /// Keeps it: the job never finishes.
+        Never,
+        /// Drops it: the request's channel closes at once, as when no
+        /// executor takes the request.
+        Dropped,
+        /// Answers at once with `data`, as a cache hit or not.
+        With { data: Bytes, cache_hit: bool },
     }
 
-    impl MockDdsClient {
-        fn new() -> (Arc<Self>, mpsc::Receiver<JobRequest>) {
-            let (tx, rx) = mpsc::channel(10);
-            (Arc::new(Self { tx }), rx)
+    /// A stand-in executor that answers inside `request_dds` itself: no task,
+    /// no channel to a daemon. It counts the tile requests, records what FUSE
+    /// handed the last job (the deadline and the cancellation token) and does
+    /// with its response sender what its [`Reply`] says.
+    ///
+    /// The count matters to the read tests: the kernel splits one X-Plane
+    /// texture read into 12-23 ranged calls, and each one used to become a
+    /// separate executor round trip.
+    struct StandInClient {
+        reply: Reply,
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+        seen: std::sync::Mutex<Option<(tokio::time::Instant, CancellationToken)>>,
+        held: std::sync::Mutex<Option<oneshot::Sender<DdsResponse>>>,
+    }
+
+    impl StandInClient {
+        fn with(reply: Reply) -> Arc<Self> {
+            Arc::new(Self {
+                reply,
+                requests: Default::default(),
+                seen: Default::default(),
+                held: Default::default(),
+            })
+        }
+
+        /// An executor that never answers.
+        fn silent() -> Arc<Self> {
+            Self::with(Reply::Never)
+        }
+
+        /// An executor that takes no request: every response channel closes
+        /// at once.
+        fn closing() -> Arc<Self> {
+            Self::with(Reply::Dropped)
+        }
+
+        /// An executor that answers every request at once, as a cache hit or not.
+        fn answering(cache_hit: bool) -> Arc<Self> {
+            Self::with(Reply::With {
+                data: vec![0u8; 16].into(),
+                cache_hit,
+            })
+        }
+
+        /// An executor that answers every request at once with
+        /// [`Self::valid_dds`], as a cache hit.
+        fn serving_valid_dds() -> Arc<Self> {
+            Self::with(Reply::With {
+                data: Self::valid_dds().into(),
+                cache_hit: true,
+            })
+        }
+
+        /// A DDS that passes `validate_dds_or_placeholder`: right magic, right
+        /// length, and a body whose byte at index i is `i as u8` so a slice
+        /// proves which window was served.
+        fn valid_dds() -> Vec<u8> {
+            let mut data: Vec<u8> = (0..crate::fuse::EXPECTED_DDS_SIZE)
+                .map(|i| i as u8)
+                .collect();
+            data[0..4].copy_from_slice(b"DDS ");
+            data
+        }
+
+        /// The number of tile requests made, shared.
+        fn requests(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+            Arc::clone(&self.requests)
+        }
+
+        fn deadline(&self) -> tokio::time::Instant {
+            self.seen.lock().unwrap().as_ref().expect("a request").0
+        }
+
+        fn cancellation(&self) -> CancellationToken {
+            self.seen
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("a request")
+                .1
+                .clone()
         }
     }
 
-    impl DdsClient for MockDdsClient {
-        fn submit(&self, request: JobRequest) -> Result<(), DdsClientError> {
-            self.tx
-                .try_send(request)
-                .map_err(|_| DdsClientError::ChannelClosed)
+    impl DdsClient for StandInClient {
+        fn submit(&self, _request: JobRequest) -> Result<(), DdsClientError> {
+            Ok(())
         }
 
         fn request_dds(
             &self,
-            tile: TileCoord,
+            _tile: TileCoord,
             cancellation: CancellationToken,
             deadline: tokio::time::Instant,
         ) -> oneshot::Receiver<DdsResponse> {
+            self.requests
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let (tx, rx) = oneshot::channel();
-            let request = JobRequest {
-                tile,
-                priority: Priority::ON_DEMAND,
-                cancellation,
-                response_tx: Some(tx),
-                origin: RequestOrigin::Fuse,
-                created: std::time::Instant::now(),
-                deadline: Some(deadline),
-            };
-            let _ = self.tx.try_send(request);
+            *self.seen.lock().unwrap() = Some((deadline, cancellation));
+            match &self.reply {
+                Reply::Never => *self.held.lock().unwrap() = Some(tx),
+                Reply::Dropped => drop(tx),
+                Reply::With { data, cache_hit } => {
+                    let _ = tx.send(DdsResponse::new(
+                        data.clone(),
+                        *cache_hit,
+                        Duration::from_millis(1),
+                        true,
+                    ));
+                }
+            }
             rx
         }
 
         fn request_dds_with_options(
             &self,
-            tile: TileCoord,
-            priority: Priority,
-            origin: RequestOrigin,
-            cancellation: CancellationToken,
+            _tile: TileCoord,
+            _priority: Priority,
+            _origin: RequestOrigin,
+            _cancellation: CancellationToken,
         ) -> oneshot::Receiver<DdsResponse> {
-            let (tx, rx) = oneshot::channel();
-            let request = JobRequest {
-                tile,
-                priority,
-                cancellation,
-                response_tx: Some(tx),
-                origin,
-                created: std::time::Instant::now(),
-                deadline: None,
-            };
-            let _ = self.tx.try_send(request);
-            rx
+            oneshot::channel().1
         }
 
         fn is_connected(&self) -> bool {
-            !self.tx.is_closed()
+            true
         }
     }
 
     fn create_test_client() -> Arc<dyn DdsClient> {
-        let (client, _rx) = MockDdsClient::new();
-        client
+        StandInClient::closing()
     }
 
     fn create_test_patch(temp: &TempDir, name: &str) {
@@ -1688,73 +1762,6 @@ mod tests {
     // Virtual DDS handle reuse (#234)
     // ========================================================================
 
-    /// A `DdsClient` that answers instantly and counts how many tile requests
-    /// it was asked for. The count is the point: the kernel splits one X-Plane
-    /// texture read into 12-23 ranged calls, and each one used to become a
-    /// separate executor round trip.
-    struct CountingDdsClient {
-        requests: Arc<std::sync::atomic::AtomicUsize>,
-    }
-
-    impl CountingDdsClient {
-        fn new() -> (Arc<Self>, Arc<std::sync::atomic::AtomicUsize>) {
-            let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            (
-                Arc::new(Self {
-                    requests: Arc::clone(&requests),
-                }),
-                requests,
-            )
-        }
-
-        /// A DDS that passes `validate_dds_or_placeholder`: right magic, right
-        /// length, and a body whose byte at index i is `i as u8` so a slice
-        /// proves which window was served.
-        fn valid_dds() -> Vec<u8> {
-            let mut data: Vec<u8> = (0..crate::fuse::EXPECTED_DDS_SIZE)
-                .map(|i| i as u8)
-                .collect();
-            data[0..4].copy_from_slice(b"DDS ");
-            data
-        }
-    }
-
-    impl DdsClient for CountingDdsClient {
-        fn submit(&self, _request: JobRequest) -> Result<(), DdsClientError> {
-            Ok(())
-        }
-
-        fn request_dds(
-            &self,
-            _tile: TileCoord,
-            _cancellation: CancellationToken,
-            _deadline: tokio::time::Instant,
-        ) -> oneshot::Receiver<DdsResponse> {
-            self.requests
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let (tx, rx) = oneshot::channel();
-            let _ = tx.send(DdsResponse::cache_hit(
-                Self::valid_dds().into(),
-                Duration::from_millis(1),
-            ));
-            rx
-        }
-
-        fn request_dds_with_options(
-            &self,
-            tile: TileCoord,
-            _priority: Priority,
-            _origin: RequestOrigin,
-            cancellation: CancellationToken,
-        ) -> oneshot::Receiver<DdsResponse> {
-            self.request_dds(tile, cancellation, tokio::time::Instant::now())
-        }
-
-        fn is_connected(&self) -> bool {
-            true
-        }
-    }
-
     fn virtual_dds_fixture() -> (
         Fuse3OrthoUnionFS,
         Arc<std::sync::atomic::AtomicUsize>,
@@ -1772,7 +1779,8 @@ mod tests {
             .build()
             .unwrap();
 
-        let (client, requests) = CountingDdsClient::new();
+        let client = StandInClient::serving_valid_dds();
+        let requests = client.requests();
         let fs = Fuse3OrthoUnionFS::new(index, client, crate::fuse::EXPECTED_DDS_SIZE);
         (fs, requests, temp)
     }
@@ -1903,7 +1911,7 @@ mod tests {
             .add_package(pkg)
             .build()
             .unwrap();
-        let (client, _requests) = CountingDdsClient::new();
+        let client = StandInClient::serving_valid_dds();
         let fs = Fuse3OrthoUnionFS::new(index, client, crate::fuse::EXPECTED_DDS_SIZE);
 
         let entry = fs
@@ -2409,7 +2417,7 @@ mod tests {
             .add_package(pkg)
             .build()
             .unwrap();
-        let (client, _requests) = CountingDdsClient::new();
+        let client = StandInClient::serving_valid_dds();
         let (metrics_tx, mut metrics_rx) = tokio::sync::mpsc::unbounded_channel();
         let fs = Fuse3OrthoUnionFS::new(index, client, crate::fuse::EXPECTED_DDS_SIZE)
             .with_metrics(crate::metrics::MetricsClient::new(metrics_tx));
@@ -3355,92 +3363,6 @@ mod tests {
             reply.flags, 0,
             "real passthrough files should have default flags (no DIRECT_IO)"
         );
-    }
-
-    /// A stand-in executor that answers inside `request_dds` itself: no task,
-    /// no channel to a daemon. It records what FUSE handed the job (the
-    /// deadline and the cancellation token) and either answers at once with
-    /// `answer` or keeps the response sender, so the job never finishes.
-    struct StandInClient {
-        answer: Option<bool>,
-        seen: std::sync::Mutex<Option<(tokio::time::Instant, CancellationToken)>>,
-        held: std::sync::Mutex<Option<oneshot::Sender<DdsResponse>>>,
-    }
-
-    impl StandInClient {
-        /// An executor that never answers.
-        fn silent() -> Arc<Self> {
-            Arc::new(Self {
-                answer: None,
-                seen: Default::default(),
-                held: Default::default(),
-            })
-        }
-
-        /// An executor that answers every request at once, as a cache hit or not.
-        fn answering(cache_hit: bool) -> Arc<Self> {
-            Arc::new(Self {
-                answer: Some(cache_hit),
-                seen: Default::default(),
-                held: Default::default(),
-            })
-        }
-
-        fn deadline(&self) -> tokio::time::Instant {
-            self.seen.lock().unwrap().as_ref().expect("a request").0
-        }
-
-        fn cancellation(&self) -> CancellationToken {
-            self.seen
-                .lock()
-                .unwrap()
-                .as_ref()
-                .expect("a request")
-                .1
-                .clone()
-        }
-    }
-
-    impl DdsClient for StandInClient {
-        fn submit(&self, _request: JobRequest) -> Result<(), DdsClientError> {
-            Ok(())
-        }
-
-        fn request_dds(
-            &self,
-            _tile: TileCoord,
-            cancellation: CancellationToken,
-            deadline: tokio::time::Instant,
-        ) -> oneshot::Receiver<DdsResponse> {
-            let (tx, rx) = oneshot::channel();
-            *self.seen.lock().unwrap() = Some((deadline, cancellation));
-            match self.answer {
-                Some(cache_hit) => {
-                    let _ = tx.send(DdsResponse::new(
-                        vec![0u8; 16].into(),
-                        cache_hit,
-                        Duration::from_millis(1),
-                        true,
-                    ));
-                }
-                None => *self.held.lock().unwrap() = Some(tx),
-            }
-            rx
-        }
-
-        fn request_dds_with_options(
-            &self,
-            _tile: TileCoord,
-            _priority: Priority,
-            _origin: RequestOrigin,
-            _cancellation: CancellationToken,
-        ) -> oneshot::Receiver<DdsResponse> {
-            oneshot::channel().1
-        }
-
-        fn is_connected(&self) -> bool {
-            true
-        }
     }
 
     /// The DDS filename of the test package's tile, as X-Plane asks for it.
