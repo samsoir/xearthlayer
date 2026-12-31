@@ -126,6 +126,11 @@ pub struct AdaptivePrefetchCoordinator {
     /// Transition throttle for takeoff ramp-up.
     transition_throttle: TransitionThrottle,
 
+    /// Where the coordinator reads the time its phase and throttle rules
+    /// compare. `Instant::now` unless [`with_clock`](Self::with_clock) says
+    /// otherwise.
+    clock: Arc<dyn Fn() -> Instant + Send + Sync>,
+
     /// X-Plane sim state from Web API (direct detection, replaces heuristics).
     sim_state: crate::aircraft_position::web_api::sim_state::SimState,
 
@@ -247,6 +252,7 @@ impl AdaptivePrefetchCoordinator {
             config,
             phase_detector,
             transition_throttle,
+            clock: Arc::new(Instant::now),
             sim_state: crate::aircraft_position::web_api::sim_state::SimState::default(),
             prefetch_lane: None,
             fuse_pressure: None,
@@ -273,6 +279,20 @@ impl AdaptivePrefetchCoordinator {
     /// Create with default configuration.
     pub fn with_defaults() -> Self {
         Self::new(AdaptivePrefetchConfig::default())
+    }
+
+    /// Read the time from `clock` instead of the system clock.
+    ///
+    /// Phase hysteresis, the takeoff timeout and the throttle ramp are
+    /// measured against it, so a test sets the time instead of waiting.
+    pub fn with_clock(mut self, clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        self.clock = Arc::new(clock);
+        self
+    }
+
+    /// The coordinator's time.
+    fn now(&self) -> Instant {
+        (self.clock)()
     }
 
     /// Update the sim state from the Web API adapter.
@@ -432,7 +452,8 @@ impl AdaptivePrefetchCoordinator {
         }
         self.status.enabled = true;
 
-        let phase = self.update_phase(ground_speed_kt, msl_ft);
+        let now = self.now();
+        let phase = self.update_phase(ground_speed_kt, msl_ft, now);
 
         let calibration = PerformanceCalibration::default_opportunistic();
 
@@ -606,11 +627,13 @@ impl AdaptivePrefetchCoordinator {
         };
 
         let fuse_pressure = self.fuse_pressure.as_ref().map_or(0.0, |b| b.fraction());
+        let now = (self.clock)();
         let result = super::plan_executor::execute_plan(
             plan,
             lane.as_ref(),
             fuse_pressure,
             &mut self.transition_throttle,
+            now,
         );
 
         // Per-cycle instrumentation (#172 Part 4): surface the
@@ -646,7 +669,7 @@ impl AdaptivePrefetchCoordinator {
             self.total_deferred_cycles += 1;
         }
         self.status.deferred_last_cycle = result.deferred;
-        self.refresh_throttle_status();
+        self.refresh_throttle_status(now);
         if !result.pending.is_empty() {
             self.pending_tiles = result.pending;
         }
@@ -847,7 +870,7 @@ impl AdaptivePrefetchCoordinator {
 
             // This path returns before `update`, so the phase is followed
             // here: a change the throttle never hears of leaves it held.
-            self.update_phase(state.ground_speed, msl_ft);
+            self.update_phase(state.ground_speed, msl_ft, self.now());
 
             let (filtered_pending, filter_counts) = super::filtering::run_filter_pipeline(
                 pending,
@@ -1261,11 +1284,11 @@ impl AdaptivePrefetchCoordinator {
     }
 
     /// Publish the takeoff throttle's throughput, `None` once it is idle.
-    fn refresh_throttle_status(&mut self) {
+    fn refresh_throttle_status(&mut self, now: Instant) {
         self.status.throttle_fraction = self
             .transition_throttle
             .is_active()
-            .then(|| self.transition_throttle.fraction());
+            .then(|| self.transition_throttle.fraction_at(now));
     }
 
     fn cycle_stats(&self) -> super::status_updater::CycleStats {
@@ -1310,27 +1333,29 @@ impl AdaptivePrefetchCoordinator {
         } else {
             self.phase_detector.reset_to_cruise();
         }
-        self.sync_phase(previous_phase);
+        self.sync_phase(previous_phase, self.now());
     }
 
-    /// Advance the phase detector and pass a change on. Every cycle that
-    /// reads telemetry goes through here, whichever path it then takes.
-    fn update_phase(&mut self, ground_speed_kt: f32, msl_ft: f32) -> FlightPhase {
+    /// Advance the phase detector at `now` and pass a change on. Every
+    /// cycle that reads telemetry goes through here, whichever path it then
+    /// takes.
+    fn update_phase(&mut self, ground_speed_kt: f32, msl_ft: f32, now: Instant) -> FlightPhase {
         let previous_phase = self.phase_detector.current_phase();
-        self.phase_detector.update(ground_speed_kt, msl_ft);
-        self.sync_phase(previous_phase)
+        self.phase_detector.update_at(ground_speed_kt, msl_ft, now);
+        self.sync_phase(previous_phase, now)
     }
 
     /// The one place the detector's phase reaches the status and the
-    /// throttle, so the two cannot disagree with it.
-    fn sync_phase(&mut self, previous_phase: FlightPhase) -> FlightPhase {
+    /// throttle, so the two cannot disagree with it. A ramp a change starts
+    /// is measured from `now`.
+    fn sync_phase(&mut self, previous_phase: FlightPhase, now: Instant) -> FlightPhase {
         let phase = self.phase_detector.current_phase();
         self.status.phase = phase;
         if phase != previous_phase {
             self.transition_throttle
-                .on_phase_change(previous_phase, phase);
+                .on_phase_change_at(previous_phase, phase, now);
         }
-        self.refresh_throttle_status();
+        self.refresh_throttle_status(now);
         phase
     }
 }
@@ -1341,7 +1366,7 @@ mod tests {
     use crate::prefetch::adaptive::coordinator::test_support::{
         ground_state, make_scenery_index, make_scenery_index_covering, patched_region_area,
         test_calibration, test_plan, AlwaysHitDiskChecker, AlwaysHitMemoryCache,
-        BackpressureMockLane, CapLimitedLane, HighLoadLane, MockDiskChecker,
+        BackpressureMockLane, CapLimitedLane, HighLoadLane, MockDiskChecker, TestClock,
     };
     // ─────────────────────────────────────────────────────────────────────────
     // Creation tests
@@ -1414,14 +1439,16 @@ mod tests {
         let mut coord = AdaptivePrefetchCoordinator::with_defaults();
 
         // Fast-forward phase detector into Cruise using short hysteresis + takeoff timeout.
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
         coord.phase_detector.hysteresis_duration = std::time::Duration::from_millis(1);
         coord.phase_detector.takeoff_timeout = std::time::Duration::from_millis(1);
 
         // Prime into Cruise at low speed (just above ground threshold: default 40 kt)
         coord.update((47.0, 8.0), 0.0, 50.0, 10000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
         coord.update((47.0, 8.0), 0.0, 50.0, 10000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
         let _ = coord.update((47.0, 8.0), 0.0, 50.0, 10000.0);
 
         assert_eq!(
@@ -1780,6 +1807,8 @@ mod tests {
     #[test]
     fn test_phase_change_activates_throttle() {
         let mut coord = AdaptivePrefetchCoordinator::with_defaults();
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
         coord.phase_detector.hysteresis_duration = std::time::Duration::from_millis(1);
 
         // Start on ground
@@ -1788,7 +1817,7 @@ mod tests {
 
         // Trigger cruise (high speed, wait for hysteresis)
         coord.update((47.5, 10.5), 270.0, 100.0, 0.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
         coord.update((47.5, 10.5), 270.0, 100.0, 0.0);
 
         // Throttle should now be active (held during transition)
@@ -1802,17 +1831,19 @@ mod tests {
     #[test]
     fn test_throttle_resets_on_landing() {
         let mut coord = AdaptivePrefetchCoordinator::with_defaults();
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
         coord.phase_detector.hysteresis_duration = std::time::Duration::from_millis(1);
 
         // Transition to cruise
         coord.update((47.5, 10.5), 270.0, 100.0, 0.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
         coord.update((47.5, 10.5), 270.0, 100.0, 0.0);
         assert!(coord.transition_throttle.is_active());
 
         // Transition back to ground
         coord.update((47.5, 10.5), 270.0, 10.0, 0.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
         coord.update((47.5, 10.5), 270.0, 10.0, 0.0);
         assert!(!coord.transition_throttle.is_active());
     }
@@ -1985,7 +2016,9 @@ mod tests {
             .with_prefetch_lane(Arc::clone(&client) as Arc<dyn PrefetchLane>)
             .with_scenery_index(empty_index);
 
-        fast_forward_to_cruise(&mut coord);
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
+        fast_forward_to_cruise(&mut coord, &clock);
         assert_eq!(coord.phase_detector.current_phase(), FlightPhase::Cruise);
 
         let state = AircraftState::new(50.0, 10.0, 0.0, 200.0, 35000.0, false);
@@ -2047,7 +2080,9 @@ mod tests {
             .with_geo_index(Arc::clone(&geo_index))
             .with_prefetch_lane(Arc::clone(&client) as Arc<dyn PrefetchLane>);
 
-        fast_forward_to_cruise(&mut coord);
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
+        fast_forward_to_cruise(&mut coord, &clock);
         assert_eq!(coord.phase_detector.current_phase(), FlightPhase::Cruise);
 
         let state = AircraftState::new(50.0, 10.0, 0.0, 200.0, 35000.0, false);
@@ -2990,6 +3025,32 @@ mod tests {
     }
 
     #[test]
+    fn each_coordinator_update_reads_its_clock_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        let t0 = Instant::now();
+        let mut coord = AdaptivePrefetchCoordinator::with_defaults()
+            .with_prefetch_lane(Arc::new(CapLimitedLane::new(10)) as Arc<dyn PrefetchLane>)
+            .with_clock(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                t0
+            });
+
+        // Ground, then a phase change the throttle hears of: one read each.
+        coord.update((47.5, 10.5), 270.0, 10.0, 0.0);
+        assert_eq!(reads.swap(0, Ordering::SeqCst), 1);
+
+        coord.update((47.5, 10.5), 270.0, 100.0, 0.0);
+        assert_eq!(reads.swap(0, Ordering::SeqCst), 1);
+
+        // Executing a plan reads it once as well
+        coord.execute(&test_plan(1));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn test_region_maintenance_runs_when_no_plan_generated() {
         use crate::geo_index::{DsfRegion, GeoIndex, PrefetchedRegion};
 
@@ -3015,19 +3076,23 @@ mod tests {
             .with_geo_index(Arc::clone(&geo_index))
             .with_scenery_index(Arc::clone(&scenery_index));
 
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
         coord.phase_detector.hysteresis_duration = std::time::Duration::from_millis(1);
 
         // Get into cruise
         coord.update((50.0, 7.0), 0.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
         coord.update((50.0, 7.0), 0.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
 
-        // Aircraft at center — no boundary crossings → update returns None
+        // Takeoff timeout not reached: the detector is still in Transition,
+        // which skips prefetch → update returns None without any boundary logic
         let plan = coord.update((50.0, 7.0), 0.0, 200.0, 35000.0);
+        assert_eq!(coord.status.phase, FlightPhase::Transition);
         assert!(
             plan.is_none(),
-            "Should not generate plan when far from boundaries"
+            "Transition generates no plan, so maintenance has to run without one"
         );
 
         // Region maintenance should still have run despite no plan
@@ -3092,12 +3157,14 @@ mod tests {
         // far from all boundaries. Window rows=6, so half_rows=3.
         // Monitor at (50.0, 10.0): lat(47,53), lon(7,13). trigger=1.0.
         // At center (50.0, 10.0), distance to nearest edge = 3.0 > trigger=1.0.
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
         coord.phase_detector.hysteresis_duration = std::time::Duration::from_millis(1);
         coord.phase_detector.takeoff_timeout = std::time::Duration::from_millis(1);
         coord.update((50.0, 10.0), 0.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
         coord.update((50.0, 10.0), 0.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
         coord.update((50.0, 10.0), 0.0, 200.0, 35000.0);
 
         assert_eq!(
@@ -3169,12 +3236,14 @@ mod tests {
             .with_prefetch_lane(Arc::clone(&client) as Arc<dyn PrefetchLane>);
 
         // Fast-forward to cruise
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
         coord.phase_detector.hysteresis_duration = std::time::Duration::from_millis(1);
         coord.phase_detector.takeoff_timeout = std::time::Duration::from_millis(1);
         coord.update((53.0, 10.0), 0.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
         coord.update((53.0, 10.0), 0.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
         coord.update((53.0, 10.0), 0.0, 200.0, 35000.0);
 
         // Manually inject pending tiles (simulating a previous partial submission)
@@ -3222,12 +3291,14 @@ mod tests {
             .with_prefetch_lane(Arc::clone(&client) as Arc<dyn PrefetchLane>);
 
         // Fast-forward phase to cruise so transition throttle activates
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
         coord.phase_detector.hysteresis_duration = std::time::Duration::from_millis(1);
         coord.phase_detector.takeoff_timeout = std::time::Duration::from_millis(1);
         coord.update((50.0, 10.0), 0.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
         coord.update((50.0, 10.0), 0.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
         coord.update((50.0, 10.0), 0.0, 200.0, 35000.0);
 
         assert_eq!(
@@ -3291,12 +3362,14 @@ mod tests {
             .with_prefetch_lane(Arc::clone(&client) as Arc<dyn PrefetchLane>);
 
         // Fast-forward to cruise
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
         coord.phase_detector.hysteresis_duration = std::time::Duration::from_millis(1);
         coord.phase_detector.takeoff_timeout = std::time::Duration::from_millis(1);
         coord.update((50.0, 10.0), 0.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
         coord.update((50.0, 10.0), 0.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
         coord.update((50.0, 10.0), 0.0, 200.0, 35000.0);
 
         assert!(coord.transition_throttle.is_active());
@@ -3427,12 +3500,14 @@ mod tests {
             .with_prefetch_lane(Arc::clone(&client) as Arc<dyn PrefetchLane>);
 
         // Fast-forward to cruise
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
         coord.phase_detector.hysteresis_duration = std::time::Duration::from_millis(1);
         coord.phase_detector.takeoff_timeout = std::time::Duration::from_millis(1);
         coord.update((50.0, 10.0), 0.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
         coord.update((50.0, 10.0), 0.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
         coord.update((50.0, 10.0), 0.0, 200.0, 35000.0);
 
         assert!(coord.transition_throttle.is_active());
@@ -3513,13 +3588,15 @@ mod tests {
         };
         let mut coord = AdaptivePrefetchCoordinator::new(config).with_geo_index(geo_index);
 
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
         coord.phase_detector.hysteresis_duration = std::time::Duration::from_millis(1);
 
         // Enter cruise — no scene tracker or boundary monitors needed
         coord.update((48.0, 15.0), 270.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
         coord.update((48.0, 15.0), 270.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
 
         // First cruise tick should generate a plan from the sliding box
         let plan = coord.update((48.0, 15.0), 270.0, 200.0, 35000.0);
@@ -3546,13 +3623,15 @@ mod tests {
         };
         let mut coord = AdaptivePrefetchCoordinator::new(config).with_geo_index(geo_index);
 
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
         coord.phase_detector.hysteresis_duration = std::time::Duration::from_millis(1);
 
         // Enter cruise
         coord.update((48.0, 15.0), 270.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
         coord.update((48.0, 15.0), 270.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
 
         // First tick — generates plan, marks regions InProgress
         let plan1 = coord.update((48.0, 15.0), 270.0, 200.0, 35000.0);
@@ -3587,14 +3666,16 @@ mod tests {
             .with_geo_index(geo_index)
             .with_scenery_index(scenery_index);
 
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
         coord.phase_detector.hysteresis_duration = std::time::Duration::from_millis(1);
 
         // Enter cruise
         coord.phase_detector.takeoff_timeout = std::time::Duration::from_millis(1);
         coord.update((50.0, 15.0), 270.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
         coord.update((50.0, 15.0), 270.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
 
         let mut plans_generated = 0;
 
@@ -3642,14 +3723,16 @@ mod tests {
             .with_geo_index(Arc::clone(&geo_index))
             .with_scenery_index(wide_scenery_index_at_48_15());
 
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
         coord.phase_detector.hysteresis_duration = std::time::Duration::from_millis(1);
         coord.phase_detector.takeoff_timeout = std::time::Duration::from_millis(1);
 
         // Enter cruise
         coord.update((48.0, 15.0), 270.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
         coord.update((48.0, 15.0), 270.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
 
         let plan = coord.update((48.0, 15.0), 270.0, 200.0, 35000.0);
 
@@ -3742,14 +3825,16 @@ mod tests {
         };
         coord.set_sim_state(paused);
 
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
         coord.phase_detector.hysteresis_duration = std::time::Duration::from_millis(1);
         coord.phase_detector.takeoff_timeout = std::time::Duration::from_millis(1);
 
         // Enter cruise
         coord.update((48.0, 15.0), 270.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
         coord.update((48.0, 15.0), 270.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(std::time::Duration::from_millis(5));
 
         let plan = coord.update((48.0, 15.0), 270.0, 200.0, 35000.0);
         if coord.status.phase == FlightPhase::Cruise {
@@ -3844,13 +3929,16 @@ mod tests {
             .with_prefetch_lane(Arc::clone(&client) as Arc<dyn PrefetchLane>)
             .with_shared_status(Arc::clone(&shared));
 
-        // Held in Transition, the detector about to release to Cruise.
-        coord.phase_detector.takeoff_timeout = std::time::Duration::from_millis(1);
+        // Held in Transition, the detector about to release to Cruise. The
+        // test clock starts after the phase was entered, so moving it by the
+        // takeoff timeout is the timeout passed.
         coord.phase_detector.set_phase(FlightPhase::Transition);
         coord
             .transition_throttle
             .on_phase_change(FlightPhase::Ground, FlightPhase::Transition);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
+        clock.advance(coord.phase_detector.takeoff_timeout);
 
         coord.pending_tiles = (0..20)
             .map(|i| TileCoord {
@@ -3911,13 +3999,11 @@ mod tests {
     /// Helper: fast-forward a coordinator into Cruise phase at (50.0, 10.0)
     /// heading 0° (north). Uses the existing hysteresis/timeout shortcut
     /// pattern from `test_pending_tiles_retained_on_channel_full`.
-    fn fast_forward_to_cruise(coord: &mut AdaptivePrefetchCoordinator) {
-        coord.phase_detector.hysteresis_duration = std::time::Duration::from_millis(1);
-        coord.phase_detector.takeoff_timeout = std::time::Duration::from_millis(1);
+    fn fast_forward_to_cruise(coord: &mut AdaptivePrefetchCoordinator, clock: &TestClock) {
         coord.update((50.0, 10.0), 0.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(coord.phase_detector.hysteresis_duration);
         coord.update((50.0, 10.0), 0.0, 200.0, 35000.0);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock.advance(coord.phase_detector.takeoff_timeout);
         coord.update((50.0, 10.0), 0.0, 200.0, 35000.0);
     }
 
@@ -3951,7 +4037,9 @@ mod tests {
             .with_prefetch_lane(Arc::clone(&client) as Arc<dyn PrefetchLane>)
             .with_scenery_index(wide_scenery_index_at_50_10());
 
-        fast_forward_to_cruise(&mut coord);
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
+        fast_forward_to_cruise(&mut coord, &clock);
         assert_eq!(
             coord.phase_detector.current_phase(),
             FlightPhase::Cruise,
@@ -4000,7 +4088,9 @@ mod tests {
             .with_prefetch_lane(Arc::clone(&client) as Arc<dyn PrefetchLane>)
             .with_scenery_index(wide_scenery_index_at_50_10());
 
-        fast_forward_to_cruise(&mut coord);
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
+        fast_forward_to_cruise(&mut coord, &clock);
         assert_eq!(coord.phase_detector.current_phase(), FlightPhase::Cruise);
 
         let state = AircraftState::new(50.0, 10.0, 0.0, 200.0, 35000.0, false);
@@ -4039,7 +4129,9 @@ mod tests {
             .with_prefetch_lane(Arc::clone(&client) as Arc<dyn PrefetchLane>)
             .with_scenery_index(wide_scenery_index_at_50_10());
 
-        fast_forward_to_cruise(&mut coord);
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
+        fast_forward_to_cruise(&mut coord, &clock);
         assert_eq!(coord.phase_detector.current_phase(), FlightPhase::Cruise);
 
         let state = AircraftState::new(50.0, 10.0, 0.0, 200.0, 35000.0, false);
@@ -4087,7 +4179,9 @@ mod tests {
             .with_prefetch_lane(Arc::clone(&client) as Arc<dyn PrefetchLane>)
             .with_scenery_index(wide_scenery_index_at_50_10());
 
-        fast_forward_to_cruise(&mut coord);
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
+        fast_forward_to_cruise(&mut coord, &clock);
         assert_eq!(coord.phase_detector.current_phase(), FlightPhase::Cruise);
 
         let state = AircraftState::new(50.0, 10.0, 0.0, 200.0, 35000.0, false);
@@ -4149,7 +4243,9 @@ mod tests {
             .with_dds_disk_checker(checker)
             .with_scenery_index(scenery_index);
 
-        fast_forward_to_cruise(&mut coord);
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
+        fast_forward_to_cruise(&mut coord, &clock);
         assert_eq!(coord.phase_detector.current_phase(), FlightPhase::Cruise);
 
         let state = AircraftState::new(50.0, 10.0, 0.0, 200.0, 35000.0, false);
@@ -4220,7 +4316,9 @@ mod tests {
             .with_dds_disk_checker(Arc::clone(&checker))
             .with_scenery_index(wide_scenery_index_at_50_10());
 
-        fast_forward_to_cruise(&mut coord);
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
+        fast_forward_to_cruise(&mut coord, &clock);
         assert_eq!(coord.phase_detector.current_phase(), FlightPhase::Cruise);
 
         let state = AircraftState::new(50.0, 10.0, 0.0, 200.0, 35000.0, false);
@@ -4391,7 +4489,9 @@ mod tests {
             .with_dds_disk_checker(Arc::clone(&checker))
             .with_scenery_index(wide_scenery_index_at_50_10());
 
-        fast_forward_to_cruise(&mut coord);
+        let clock = TestClock::new();
+        coord = coord.with_clock(clock.reader());
+        fast_forward_to_cruise(&mut coord, &clock);
         assert_eq!(coord.phase_detector.current_phase(), FlightPhase::Cruise);
 
         let state = AircraftState::new(50.0, 10.0, 0.0, 200.0, 35000.0, false);

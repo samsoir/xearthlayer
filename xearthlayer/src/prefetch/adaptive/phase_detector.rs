@@ -217,7 +217,12 @@ impl PhaseDetector {
     /// Check if Transition phase should release to Cruise or revert to Ground.
     ///
     /// This bypasses normal hysteresis — release is immediate when conditions are met.
-    fn check_transition_release(&mut self, ground_speed_kt: f32, msl_ft: f32, now: Instant) -> bool {
+    fn check_transition_release(
+        &mut self,
+        ground_speed_kt: f32,
+        msl_ft: f32,
+        now: Instant,
+    ) -> bool {
         // Check if we've climbed enough above takeoff MSL
         if let Some(takeoff_msl) = self.transition_msl {
             if msl_ft - takeoff_msl >= self.takeoff_climb_ft {
