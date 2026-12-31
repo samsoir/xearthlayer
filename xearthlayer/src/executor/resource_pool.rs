@@ -265,7 +265,9 @@ impl ResourcePool {
 /// The permit is owned (no lifetime parameter) so it can be moved across
 /// function boundaries and into spawned futures. This prevents the double
 /// permit acquisition bug where `find_dispatchable_task()` consumed a permit
-/// that was dropped on return, then `spawn_task()` acquired a second one.
+/// that was dropped on return, then the task's spawn acquired a second one:
+/// the permit `find_dispatchable_task()` takes now moves into the `Dispatched`
+/// task `next_dispatch()` returns and is released when `Dispatched::run` ends.
 pub struct ResourcePermit {
     _permit: OwnedSemaphorePermit,
     in_flight: Arc<AtomicUsize>,
@@ -717,7 +719,8 @@ mod tests {
         let permit = pool.try_acquire().unwrap();
         assert_eq!(pool.in_flight(), 1);
 
-        // Phase 2: spawn_task holds the same permit (no second acquire)
+        // Phase 2: the dispatched task (Dispatched::run) holds the same permit
+        // (no second acquire)
         let handle = tokio::spawn(async move {
             let _permit = permit; // Moved into spawned future
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;

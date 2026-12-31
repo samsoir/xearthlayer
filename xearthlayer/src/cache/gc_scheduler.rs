@@ -518,6 +518,8 @@ mod tests {
         let shutdown = CancellationToken::new();
         shutdown.cancel();
 
+        // tokio's first interval tick is immediate and the cancel is checked
+        // first, so one poll finishes it; nothing advances the paused clock
         assert!(daemon.run(shutdown).now_or_never().is_some());
     }
 
