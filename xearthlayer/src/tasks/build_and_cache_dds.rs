@@ -363,13 +363,9 @@ where
                 // down. The job's cancel is read before the shutdown (see
                 // `TaskContext::is_shutting_down`).
                 let cancelled = ctx.is_cancelled();
-                let state = BuildState {
-                    whole,
-                    cancelled,
-                    shutting_down: ctx.is_shutting_down(),
-                };
+                let state = BuildState { whole, cancelled };
 
-                match build_end(&answer, state) {
+                match build_end(&answer, state, || ctx.is_shutting_down()) {
                     BuildEnd::Failed(message) => TaskResult::Failed(TaskError::new(message)),
                     BuildEnd::Cancelled { cache } => {
                         if cache {
@@ -483,8 +479,6 @@ pub(crate) struct BuildState {
     pub whole: bool,
     /// The job's token is cancelled.
     pub cancelled: bool,
-    /// The executor is shutting down.
-    pub shutting_down: bool,
 }
 
 /// What the task does with a built tile and what it returns.
@@ -520,16 +514,24 @@ pub(crate) enum BuildEnd {
 /// An encode that failed under a cancel or a shutdown is a cancel, never a
 /// failure: a shutdown stops the build before it cancels the job. Otherwise
 /// the failure carries one prefix (#446).
-pub(crate) fn build_end(answer: &EncodeAnswer, state: BuildState) -> BuildEnd {
+///
+/// `shutting_down` (whether the executor is shutting down) is read only
+/// where it decides: a whole tile whose job is cancelled, and an encode
+/// that failed with its job not cancelled.
+pub(crate) fn build_end(
+    answer: &EncodeAnswer,
+    state: BuildState,
+    shutting_down: impl Fn() -> bool,
+) -> BuildEnd {
     match answer {
         EncodeAnswer::Encoded if state.cancelled => BuildEnd::Cancelled {
-            cache: state.whole && !state.shutting_down,
+            cache: state.whole && !shutting_down(),
         },
         EncodeAnswer::Encoded => BuildEnd::Served {
             cache: state.whole,
             missing_imagery: !state.whole,
         },
-        _ if state.cancelled || state.shutting_down => BuildEnd::Cancelled { cache: false },
+        _ if state.cancelled || shutting_down() => BuildEnd::Cancelled { cache: false },
         EncodeAnswer::EncoderFailed(message) => {
             BuildEnd::Failed(format!("Encoding failed: {message}"))
         }
@@ -643,18 +645,37 @@ mod tests {
     // How a build ends once its encoder has answered (#180, #385, #541)
     // ------------------------------------------------------------------
 
-    fn state(whole: bool, cancelled: bool, shutting_down: bool) -> BuildState {
-        BuildState {
-            whole,
-            cancelled,
-            shutting_down,
+    /// A tile `whole` or not, its job `cancelled` or not, the executor
+    /// `shutting_down` or not.
+    fn state(whole: bool, cancelled: bool, shutting_down: bool) -> (BuildState, bool) {
+        (BuildState { whole, cancelled }, shutting_down)
+    }
+
+    fn end(answer: &EncodeAnswer, (state, shutting_down): (BuildState, bool)) -> BuildEnd {
+        build_end(answer, state, || shutting_down)
+    }
+
+    /// Whether the executor is shutting down is read only where it decides:
+    /// not for a tile that is not whole and whose job is cancelled, not for
+    /// a tile whose job is not cancelled, not for a failure under a cancel.
+    #[test]
+    fn the_shutdown_is_read_only_where_it_decides() {
+        let unread = || -> bool { panic!("the shutdown is not read here") };
+        let failed = EncodeAnswer::EncoderFailed("x".into());
+        for (answer, whole, cancelled) in [
+            (&EncodeAnswer::Encoded, false, true),
+            (&EncodeAnswer::Encoded, true, false),
+            (&EncodeAnswer::Encoded, false, false),
+            (&failed, true, true),
+        ] {
+            build_end(answer, BuildState { whole, cancelled }, unread);
         }
     }
 
     #[test]
     fn a_tile_not_whole_is_served_and_never_cached() {
         assert_eq!(
-            build_end(&EncodeAnswer::Encoded, state(false, false, false)),
+            end(&EncodeAnswer::Encoded, state(false, false, false)),
             BuildEnd::Served {
                 cache: false,
                 missing_imagery: true
@@ -665,7 +686,7 @@ mod tests {
     #[test]
     fn a_whole_tile_is_served_and_cached() {
         assert_eq!(
-            build_end(&EncodeAnswer::Encoded, state(true, false, false)),
+            end(&EncodeAnswer::Encoded, state(true, false, false)),
             BuildEnd::Served {
                 cache: true,
                 missing_imagery: false
@@ -676,7 +697,7 @@ mod tests {
     #[test]
     fn a_whole_tile_whose_job_is_cancelled_is_cached_then_cancelled() {
         assert_eq!(
-            build_end(&EncodeAnswer::Encoded, state(true, true, false)),
+            end(&EncodeAnswer::Encoded, state(true, true, false)),
             BuildEnd::Cancelled { cache: true }
         );
     }
@@ -684,7 +705,7 @@ mod tests {
     #[test]
     fn a_tile_not_whole_whose_job_is_cancelled_is_not_cached() {
         assert_eq!(
-            build_end(&EncodeAnswer::Encoded, state(false, true, false)),
+            end(&EncodeAnswer::Encoded, state(false, true, false)),
             BuildEnd::Cancelled { cache: false }
         );
     }
@@ -693,7 +714,7 @@ mod tests {
     fn a_shutdown_caches_nothing() {
         for whole in [true, false] {
             assert_eq!(
-                build_end(&EncodeAnswer::Encoded, state(whole, true, true)),
+                end(&EncodeAnswer::Encoded, state(whole, true, true)),
                 BuildEnd::Cancelled { cache: false },
                 "whole: {whole}"
             );
@@ -706,7 +727,7 @@ mod tests {
     #[test]
     fn a_shutdown_that_has_not_reached_the_job_still_caches_a_whole_tile() {
         assert_eq!(
-            build_end(&EncodeAnswer::Encoded, state(true, false, true)),
+            end(&EncodeAnswer::Encoded, state(true, false, true)),
             BuildEnd::Served {
                 cache: true,
                 missing_imagery: false
@@ -718,7 +739,7 @@ mod tests {
     fn an_encode_error_under_a_cancel_or_a_shutdown_is_a_cancel() {
         for whole in [true, false] {
             assert_eq!(
-                build_end(
+                end(
                     &EncodeAnswer::EncoderFailed("x".into()),
                     state(whole, true, false)
                 ),
@@ -726,7 +747,7 @@ mod tests {
                 "encoder, job cancelled, whole: {whole}"
             );
             assert_eq!(
-                build_end(
+                end(
                     &EncodeAnswer::ExecutorFailed("x".into()),
                     state(whole, false, true)
                 ),
@@ -740,14 +761,14 @@ mod tests {
     fn an_encode_error_otherwise_fails_with_one_prefix() {
         for whole in [true, false] {
             assert_eq!(
-                build_end(
+                end(
                     &EncodeAnswer::EncoderFailed("encoder refused the image".into()),
                     state(whole, false, false)
                 ),
                 BuildEnd::Failed("Encoding failed: encoder refused the image".into())
             );
             assert_eq!(
-                build_end(
+                end(
                     &EncodeAnswer::ExecutorFailed("task panicked: p".into()),
                     state(whole, false, false)
                 ),

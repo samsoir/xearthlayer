@@ -1002,7 +1002,7 @@ where
         let missing_imagery = job_result.output_missing_imagery;
 
         // Get DDS data directly from job result (avoids cache race conditions)
-        let anyone_waiting = waiter.response_tx.is_some() || ctx.coalescer.has_waiters(tile);
+        let anyone_waiting = || waiter.response_tx.is_some() || ctx.coalescer.has_waiters(tile);
         let (data, served_from_cache) =
             match job_data(success, job_result.output_data, anyone_waiting) {
                 JobData::Output(d) => {
@@ -1206,12 +1206,13 @@ enum JobData {
 /// the tile read back from the caches when it succeeded without output and
 /// anyone (the request or a request joined to the job) waits for it. A
 /// whole-tile read for nobody is pure cost; a request that joins after this
-/// is told the job succeeded, which is true.
-fn job_data(success: bool, output: Option<Bytes>, anyone_waiting: bool) -> JobData {
+/// is told the job succeeded, which is true. `anyone_waiting` is read only
+/// then.
+fn job_data(success: bool, output: Option<Bytes>, anyone_waiting: impl Fn() -> bool) -> JobData {
     match (success, output) {
         (false, _) => JobData::Failed,
         (true, Some(data)) => JobData::Output(data),
-        (true, None) if anyone_waiting => JobData::ReadBack,
+        (true, None) if anyone_waiting() => JobData::ReadBack,
         (true, None) => JobData::Nothing,
     }
 }
@@ -2804,14 +2805,15 @@ mod tests {
     #[test]
     fn job_data_serves_output_reads_back_only_for_a_listener() {
         let data = Bytes::from_static(b"DDS");
+        let unread = || -> bool { panic!("who waits is read only for a success with no output") };
         assert_eq!(
-            job_data(true, Some(data.clone()), false),
+            job_data(true, Some(data.clone()), unread),
             JobData::Output(data.clone())
         );
-        assert_eq!(job_data(true, None, true), JobData::ReadBack);
-        assert_eq!(job_data(true, None, false), JobData::Nothing);
-        assert_eq!(job_data(false, Some(data), true), JobData::Failed);
-        assert_eq!(job_data(false, None, false), JobData::Failed);
+        assert_eq!(job_data(true, None, || true), JobData::ReadBack);
+        assert_eq!(job_data(true, None, || false), JobData::Nothing);
+        assert_eq!(job_data(false, Some(data), unread), JobData::Failed);
+        assert_eq!(job_data(false, None, unread), JobData::Failed);
     }
 
     #[test]
