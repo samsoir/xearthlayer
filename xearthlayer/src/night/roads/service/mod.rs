@@ -762,20 +762,10 @@ impl RoadService {
     pub async fn tiles_now(&self, tiles: &[Tile]) -> Vec<TileNow> {
         let mut out = Vec::with_capacity(tiles.len());
         for &tile in tiles {
-            let now = if let Some(ready) = self.tiles.get(&tile).await {
-                TileNow::Ready(ready)
-            } else if let Some(build) = self.builds.pending.get(&tile).map(|b| b.roads.clone()) {
-                match settled(&build) {
-                    TileWait::Ready(ready) => TileNow::Ready(ready),
-                    TileWait::Failed => TileNow::Failed,
-                    TileWait::TimedOut => TileNow::Building,
-                }
-            } else if self.builds.failed.contains(&tile) {
-                TileNow::Failed
-            } else {
-                TileNow::Absent
-            };
-            out.push(now);
+            let cached = self.tiles.get(&tile).await;
+            let building = self.builds.pending.get(&tile).map(|b| b.roads.clone());
+            let failed = self.builds.failed.contains(&tile);
+            out.push(tile_now(cached, building.as_ref(), failed));
         }
         out
     }
@@ -1429,6 +1419,24 @@ struct WriteSlot(Arc<std::sync::atomic::AtomicUsize>);
 impl Drop for WriteSlot {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// How a tile is now: ready from the tile cache (`cached`), else as its
+/// build in flight (`building`) has settled or not, else failed or absent.
+fn tile_now(cached: Option<ReadyTile>, building: Option<&Pending>, failed: bool) -> TileNow {
+    if let Some(ready) = cached {
+        TileNow::Ready(ready)
+    } else if let Some(build) = building {
+        match settled(build) {
+            TileWait::Ready(ready) => TileNow::Ready(ready),
+            TileWait::Failed => TileNow::Failed,
+            TileWait::TimedOut => TileNow::Building,
+        }
+    } else if failed {
+        TileNow::Failed
+    } else {
+        TileNow::Absent
     }
 }
 
@@ -2107,6 +2115,31 @@ pub(crate) mod tests {
         assert!(r.complete && !r.timed_out && !waited);
         let (r, waited) = FootprintRoads::from_waits([]);
         assert!(r.complete && !r.timed_out && !waited && r.tiles.is_empty());
+    }
+
+    #[test]
+    fn how_a_tile_is_now_from_cache_build_and_failures() {
+        let running = Build::pending().roads;
+        let answered = Build::finished(Some(ready(TILE))).roads;
+        let failed = Build::finished(None).roads;
+        assert!(matches!(
+            tile_now(Some(ready(TILE)), Some(&running), true),
+            TileNow::Ready(_)
+        ));
+        assert!(matches!(
+            tile_now(None, Some(&running), false),
+            TileNow::Building
+        ));
+        assert!(matches!(
+            tile_now(None, Some(&answered), false),
+            TileNow::Ready(_)
+        ));
+        assert!(matches!(
+            tile_now(None, Some(&failed), false),
+            TileNow::Failed
+        ));
+        assert!(matches!(tile_now(None, None, true), TileNow::Failed));
+        assert!(matches!(tile_now(None, None, false), TileNow::Absent));
     }
 
     // Merging.
