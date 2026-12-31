@@ -682,6 +682,10 @@ mod tests {
     /// checker and night lighting no lit disk tier, and keeps its memory
     /// tier. Runs on its own runtime for the reason given on the test below.
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     fn disk_caching_off_touches_no_cache_directory() {
         use crate::provider::ProviderConfig;
         use tempfile::tempdir;
@@ -722,6 +726,10 @@ mod tests {
     /// own runtime for the reason given on the test below; disk caching off,
     /// so nothing is written.
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     fn expected_dds_size_is_the_read_gate_size_by_default() {
         use crate::cache::integrity::EXPECTED_DDS_SIZE;
         use crate::provider::ProviderConfig;
@@ -767,6 +775,10 @@ mod tests {
     /// is not allowed" error during test cleanup. The separate runtime properly
     /// isolates the test from the `#[tokio::test]` runtime.
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     fn test_start_callable_from_block_on() {
         use crate::provider::ProviderConfig;
         use std::thread;

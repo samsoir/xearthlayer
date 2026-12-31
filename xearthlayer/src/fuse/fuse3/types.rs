@@ -319,6 +319,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     fn test_spawned_mount_handle_creation() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -339,6 +343,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn test_spawned_mount_handle_unmount_async() {
         let (tx, rx) = oneshot::channel();
 
@@ -357,6 +365,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn test_spawn_from_mount_handle_unmount_signal_completes() {
         use std::time::Duration;
 
@@ -386,6 +398,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn test_spawn_from_mount_handle_natural_exit() {
         use std::time::Duration;
 
@@ -413,6 +429,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn test_spawned_mount_handle_unmount_task_already_done() {
         let (tx, _rx) = oneshot::channel();
 
@@ -432,5 +452,53 @@ mod tests {
         // Unmount with no task should succeed
         let result = handle.unmount().await;
         assert!(result.is_ok());
+    }
+
+    /// The unmount signal ends the mount task cleanly, whatever the mount is doing.
+    #[test]
+    fn the_mount_task_ends_cleanly_on_the_unmount_signal() {
+        use futures::FutureExt;
+
+        let (tx, rx) = oneshot::channel();
+        tx.send(()).unwrap();
+
+        let ended =
+            SpawnedMountHandle::mount_task(Box::pin(std::future::pending::<io::Result<()>>()), rx)
+                .now_or_never();
+
+        assert!(matches!(ended, Some(Ok(()))));
+    }
+
+    /// A mount that ends on its own ends the task with the mount's own result.
+    #[test]
+    fn the_mount_task_returns_the_mounts_own_end() {
+        use futures::FutureExt;
+
+        let (_tx, rx) = oneshot::channel();
+        let failed = SpawnedMountHandle::mount_task(
+            Box::pin(std::future::ready(Err(io::Error::other("gone")))),
+            rx,
+        )
+        .now_or_never();
+        let (_tx, rx) = oneshot::channel();
+        let finished =
+            SpawnedMountHandle::mount_task(Box::pin(std::future::ready(Ok(()))), rx).now_or_never();
+
+        assert!(matches!(failed, Some(Err(e)) if e.to_string() == "gone"));
+        assert!(matches!(finished, Some(Ok(()))));
+    }
+
+    /// With no task and no signal left, unmounting has nothing to do and succeeds.
+    #[test]
+    fn unmount_with_nothing_left_is_ok() {
+        use futures::FutureExt;
+
+        let handle = SpawnedMountHandle {
+            task: None,
+            unmount_tx: None,
+            mountpoint: PathBuf::from("/test/mount"),
+        };
+
+        assert!(matches!(handle.unmount().now_or_never(), Some(Ok(()))));
     }
 }

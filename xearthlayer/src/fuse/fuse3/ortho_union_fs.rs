@@ -3357,45 +3357,160 @@ mod tests {
         );
     }
 
-    /// #491: FUSE gives the job the instant it stops waiting, and stops
-    /// waiting at that same instant: the placeholder, and a cancel.
-    #[tokio::test(start_paused = true)]
-    async fn the_fuse_wait_and_the_job_share_one_deadline() {
-        let temp = TempDir::new().unwrap();
-        let index = OrthoUnionIndexBuilder::new()
-            .add_package(create_test_package(&temp, "na"))
-            .build()
-            .unwrap();
-        let (client, mut rx) = MockDdsClient::new();
-        let fs = Fuse3OrthoUnionFS::new(index, client as Arc<dyn DdsClient>, 1024)
-            .with_timeout(Duration::from_secs(7));
+    /// A stand-in executor that answers inside `request_dds` itself: no task,
+    /// no channel to a daemon. It records what FUSE handed the job (the
+    /// deadline and the cancellation token) and either answers at once with
+    /// `answer` or keeps the response sender, so the job never finishes.
+    struct StandInClient {
+        answer: Option<bool>,
+        seen: std::sync::Mutex<Option<(tokio::time::Instant, CancellationToken)>>,
+        held: std::sync::Mutex<Option<oneshot::Sender<DdsResponse>>>,
+    }
 
-        // Stand in for an executor that never answers; hand the request back.
-        let (back, request) = oneshot::channel();
-        tokio::spawn(async move {
-            let _ = back.send(rx.recv().await.expect("FUSE submits a request"));
-        });
+    impl StandInClient {
+        /// An executor that never answers.
+        fn silent() -> Arc<Self> {
+            Arc::new(Self {
+                answer: None,
+                seen: Default::default(),
+                held: Default::default(),
+            })
+        }
+
+        /// An executor that answers every request at once, as a cache hit or not.
+        fn answering(cache_hit: bool) -> Arc<Self> {
+            Arc::new(Self {
+                answer: Some(cache_hit),
+                seen: Default::default(),
+                held: Default::default(),
+            })
+        }
+
+        fn deadline(&self) -> tokio::time::Instant {
+            self.seen.lock().unwrap().as_ref().expect("a request").0
+        }
+
+        fn cancellation(&self) -> CancellationToken {
+            self.seen
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("a request")
+                .1
+                .clone()
+        }
+    }
+
+    impl DdsClient for StandInClient {
+        fn submit(&self, _request: JobRequest) -> Result<(), DdsClientError> {
+            Ok(())
+        }
+
+        fn request_dds(
+            &self,
+            _tile: TileCoord,
+            cancellation: CancellationToken,
+            deadline: tokio::time::Instant,
+        ) -> oneshot::Receiver<DdsResponse> {
+            let (tx, rx) = oneshot::channel();
+            *self.seen.lock().unwrap() = Some((deadline, cancellation));
+            match self.answer {
+                Some(cache_hit) => {
+                    let _ = tx.send(DdsResponse::new(
+                        vec![0u8; 16].into(),
+                        cache_hit,
+                        Duration::from_millis(1),
+                        true,
+                    ));
+                }
+                None => *self.held.lock().unwrap() = Some(tx),
+            }
+            rx
+        }
+
+        fn request_dds_with_options(
+            &self,
+            _tile: TileCoord,
+            _priority: Priority,
+            _origin: RequestOrigin,
+            _cancellation: CancellationToken,
+        ) -> oneshot::Receiver<DdsResponse> {
+            oneshot::channel().1
+        }
+
+        fn is_connected(&self) -> bool {
+            true
+        }
+    }
+
+    /// The DDS filename of the test package's tile, as X-Plane asks for it.
+    fn coords_of_test_tile() -> crate::fuse::DdsFilename {
         let tile = crate::coord::to_tile_coords(33.5, -118.5, 12).unwrap();
-        let coords = crate::fuse::DdsFilename {
+        crate::fuse::DdsFilename {
             row: tile.row * 16,
             col: tile.col * 16,
             zoom: tile.zoom + 4,
             map_type: "BI".to_string(),
             kind: crate::fuse::TextureKind::Ortho,
-        };
+        }
+    }
+
+    /// #491: the job is given the instant FUSE stops waiting: now plus the
+    /// generation timeout, read when the request is made.
+    #[tokio::test(start_paused = true)]
+    async fn the_job_is_given_the_instant_the_fuse_wait_ends() {
+        let temp = TempDir::new().unwrap();
+        let index = OrthoUnionIndexBuilder::new()
+            .add_package(create_test_package(&temp, "na"))
+            .build()
+            .unwrap();
+        let client = StandInClient::silent();
+        let fs = Fuse3OrthoUnionFS::new(index, client.clone() as Arc<dyn DdsClient>, 1024)
+            .with_timeout(Duration::from_secs(7));
         let start = tokio::time::Instant::now();
+        let coords = coords_of_test_tile();
 
-        let _ = fs.request_dds_impl(&coords).await;
+        let request = fs.request_dds_impl(&coords);
+        futures::pin_mut!(request);
+        assert!(futures::poll!(request.as_mut()).is_pending());
 
-        let waited = start.elapsed();
-        let request = request.await.unwrap();
-        assert_eq!(request.deadline, Some(start + Duration::from_secs(7)));
-        assert_eq!(
-            waited,
-            Duration::from_secs(7),
-            "the wait ends at the deadline"
+        assert_eq!(client.deadline(), start + Duration::from_secs(7));
+    }
+
+    /// #491: the wait ends at that same instant, not before, with the
+    /// placeholder, and the job is cancelled.
+    #[tokio::test(start_paused = true)]
+    async fn at_its_deadline_the_wait_serves_the_placeholder_and_kills_the_job() {
+        let temp = TempDir::new().unwrap();
+        let index = OrthoUnionIndexBuilder::new()
+            .add_package(create_test_package(&temp, "na"))
+            .build()
+            .unwrap();
+        let client = StandInClient::silent();
+        let fs = Fuse3OrthoUnionFS::new(index, client.clone() as Arc<dyn DdsClient>, 1024)
+            .with_timeout(Duration::from_secs(7));
+        let coords = coords_of_test_tile();
+
+        let request = fs.request_dds_impl(&coords);
+        futures::pin_mut!(request);
+        assert!(futures::poll!(request.as_mut()).is_pending());
+
+        tokio::time::advance(Duration::from_secs(7) - Duration::from_millis(1)).await;
+        assert!(
+            futures::poll!(request.as_mut()).is_pending(),
+            "one millisecond before the deadline the wait goes on"
         );
-        assert!(request.cancellation.is_cancelled(), "and the job is killed");
+        assert!(!client.cancellation().is_cancelled());
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let futures::task::Poll::Ready(bytes) = futures::poll!(request.as_mut()) else {
+            panic!("the wait ends at the deadline");
+        };
+        assert_eq!(bytes, get_default_placeholder());
+        assert!(
+            client.cancellation().is_cancelled(),
+            "and the job is killed"
+        );
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -3417,8 +3532,9 @@ mod tests {
     /// Drive one full FUSE DDS request against a `Prefetched` region and
     /// return whether that region still carries prefetch state afterwards.
     ///
-    /// `cache_hit` is what the stand-in executor reports back, so the caller
-    /// controls the single input the observer's policy turns on.
+    /// `cache_hit` is what the stand-in executor reports back, inside
+    /// `request_dds`, so the caller controls the single input the observer's
+    /// policy turns on.
     async fn run_dds_request_over_prefetched_region(cache_hit: bool) -> bool {
         use crate::geo_index::{DsfRegion, PrefetchedRegion};
 
@@ -3435,34 +3551,11 @@ mod tests {
         let geo_index = Arc::new(GeoIndex::new());
         geo_index.insert::<PrefetchedRegion>(region, PrefetchedRegion::prefetched());
 
-        let (client, mut rx) = MockDdsClient::new();
+        let client = StandInClient::answering(cache_hit);
         let fs = Fuse3OrthoUnionFS::new(index, client as Arc<dyn DdsClient>, 1024)
             .with_state_observer(Arc::new(PrefetchStateObserver::new(Arc::clone(&geo_index))));
 
-        // Stand in for the executor daemon: answer the one request FUSE makes.
-        let responder = tokio::spawn(async move {
-            let request = rx.recv().await.expect("FUSE must submit a DDS request");
-            request
-                .response_tx
-                .expect("FUSE requests carry a response channel")
-                .send(DdsResponse::new(
-                    vec![0u8; 16].into(),
-                    cache_hit,
-                    Duration::from_millis(1),
-                    true,
-                ))
-                .ok();
-        });
-
-        let coords = crate::fuse::DdsFilename {
-            row: tile.row * 16,
-            col: tile.col * 16,
-            zoom: tile.zoom + 4,
-            map_type: "BI".to_string(),
-            kind: crate::fuse::TextureKind::Ortho,
-        };
-        let _ = fs.request_dds_impl(&coords).await;
-        responder.await.unwrap();
+        let _ = fs.request_dds_impl(&coords_of_test_tile()).await;
 
         geo_index.get::<PrefetchedRegion>(&region).is_some()
     }

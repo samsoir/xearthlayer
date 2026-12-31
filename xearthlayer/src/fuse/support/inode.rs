@@ -397,6 +397,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     fn test_concurrent_inode_allocation() {
         use std::sync::Arc;
         use std::thread;

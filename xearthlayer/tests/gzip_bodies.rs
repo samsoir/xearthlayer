@@ -17,6 +17,10 @@ use xearthlayer::provider::{AsyncHttpClient, MultiplexedClient, ReqwestFactory, 
 const BODY: &[u8] = b"\xFF\xD8\xFF\xE0 a JPEG, for the test";
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 async fn an_imagery_client_decodes_a_gzip_body() {
     let server = tls_server::start(ServerOptions {
         body: BODY,
@@ -33,6 +37,10 @@ async fn an_imagery_client_decodes_a_gzip_body() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn a_package_download_keeps_the_gzip_bytes() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let server = runtime.block_on(tls_server::start(ServerOptions {

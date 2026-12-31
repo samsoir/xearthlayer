@@ -355,6 +355,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn test_multiple_waiters_all_receive_result() {
         let coalescer = Arc::new(RequestCoalescer::new());
         let tile = test_tile(100, 200);
@@ -391,6 +395,47 @@ mod tests {
             let result = handle.await.unwrap();
             assert!(result.is_some());
         }
+    }
+
+    /// Every request coalesced behind the first receives the result.
+    #[test]
+    fn every_coalesced_waiter_receives_the_result() {
+        let coalescer = RequestCoalescer::new();
+        let tile = test_tile(100, 200);
+        let _first = coalescer.register(tile);
+        let mut waiters: Vec<_> = (0..3)
+            .map(|_| match coalescer.register(tile) {
+                CoalesceResult::Coalesced(rx) => rx,
+                CoalesceResult::NewRequest { .. } => panic!("expected a coalesced request"),
+            })
+            .collect();
+
+        coalescer.complete(tile, test_result());
+
+        for rx in &mut waiters {
+            assert_eq!(rx.try_recv().unwrap().data.as_ref(), &[0xDD, 0x53, 0x20]);
+        }
+    }
+
+    /// A result completed before the coalesced request starts waiting is
+    /// still there to be read.
+    #[test]
+    fn wait_for_coalesced_returns_a_result_completed_before_the_wait() {
+        use futures::FutureExt;
+
+        let coalescer = RequestCoalescer::new();
+        let tile = test_tile(100, 200);
+        let _first = coalescer.register(tile);
+        let second = coalescer.register(tile);
+
+        coalescer.complete(tile, test_result());
+
+        let result = second
+            .wait_for_coalesced()
+            .now_or_never()
+            .expect("the result is already there")
+            .expect("a coalesced request gets the result");
+        assert_eq!(result.data.as_ref(), &[0xDD, 0x53, 0x20]);
     }
 
     #[tokio::test]
@@ -431,6 +476,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn test_concurrent_registration() {
         let coalescer = Arc::new(RequestCoalescer::new());
         let tile = test_tile(100, 200);
@@ -458,6 +507,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn test_wait_for_coalesced_returns_result() {
         let coalescer = Arc::new(RequestCoalescer::new());
         let tile = test_tile(100, 200);
@@ -495,6 +548,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn test_high_throughput_registration() {
         // Test that registration is truly lock-free under high contention
         let coalescer = Arc::new(RequestCoalescer::new());
