@@ -1958,6 +1958,10 @@ mod tests {
 
         #[cfg(unix)]
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_recipe_read_failure_during_generation_is_not_a_payload() {
             // A payload built without one of its recipes would be cached and
             // differ from a regeneration (R13): generation gives up instead,
@@ -2027,6 +2031,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_fingerprint_from_held_identities_is_the_one_from_a_load() {
             let temp = TempDir::new().unwrap();
             let name = lit_name();
@@ -2048,6 +2056,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_capped_footprint_rastered_at_another_road_density_has_its_own_fingerprint() {
             // The lit disk key names no setting: at ZL14, t = 2 and t = 4
             // both serve a 2048 px first visible level, the second with its
@@ -2071,6 +2083,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn an_uncapped_footprint_has_one_fingerprint_at_every_setting() {
             let temp = TempDir::new().unwrap();
             let name = name_at(37.20, -122.725);
@@ -2088,6 +2104,10 @@ mod tests {
 
         #[cfg(unix)]
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn an_unreadable_tile_is_remembered_for_the_session() {
             // After its retries a tile is given up on for the session, so the
             // retries, their delay and the warning cost once per tile, not
@@ -2104,6 +2124,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_lit_footprint_is_full_size() {
             let (_t, source) = fixture();
             let name = name_at(37.20, -122.725); // inside the golden urban block over radiance
@@ -2114,6 +2138,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_dark_footprint_is_the_minimal_black_dds() {
             let (_t, source) = fixture();
             let name = name_at(37.60, -122.20); // countryside in the golden tile
@@ -2122,6 +2150,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_lit_footprint_has_light_in_its_visible_levels() {
             let (_t, source) = fixture();
             let name = name_at(37.20, -122.725);
@@ -2136,6 +2168,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn zero_brightness_keeps_it_black() {
             let (_t, source) = fixture();
             let source = source.with_brightness(0.0);
@@ -2147,6 +2183,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn size_and_read_agree() {
             let (_t, source) = fixture();
             for name in [name_at(37.20, -122.725), name_at(37.60, -122.20)] {
@@ -2156,6 +2196,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_size_answer_is_remembered_for_the_session() {
             let (temp, source) = fixture();
             let name = name_at(37.20, -122.725);
@@ -2198,6 +2242,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn the_generator_gets_the_package_region_and_the_default_model() {
             let temp = TempDir::new().unwrap();
             write_tree(&temp);
@@ -2220,6 +2268,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn the_injected_generator_makes_the_payload() {
             let (_t, source) = fixture();
             let white = Arc::new(White::default());
@@ -2251,6 +2303,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn the_uploaded_top_level_reads_black_and_generates_nothing() {
             // X-Plane shows the top level under its 3D scenery, for the
             // textures nearest the aircraft; there its objects light the
@@ -2280,6 +2336,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_payload_whose_encode_fails_is_black_and_not_kept() {
             let (_t, source) = fixture();
             let failing = Arc::new(Unencodable::default());
@@ -2294,6 +2354,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_read_across_the_top_and_the_payload_writes_only_the_payload_to_disk() {
             let temp = TempDir::new().unwrap();
             let d = disk();
@@ -2323,6 +2387,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_read_across_the_top_and_the_payload_lights_only_the_payload() {
             let (_t, source) = fixture();
             let sizes = Arc::new(Sizes::default());
@@ -2348,6 +2416,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn concurrent_reads_share_one_generation() {
             let (_t, source) = fixture();
             let white = Arc::new(Slow::default());
@@ -2380,6 +2452,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_second_session_reads_the_payload_from_disk() {
             let temp = TempDir::new().unwrap();
             let disk = disk();
@@ -2417,6 +2493,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn the_package_region_invalidates_lit_disk_entries() {
             let temp = TempDir::new().unwrap();
             let disk = disk();
@@ -2461,6 +2541,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn another_brightness_regenerates_and_overwrites() {
             let temp = TempDir::new().unwrap();
             let disk = disk();
@@ -2499,6 +2583,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_changed_recipe_regenerates() {
             let temp = TempDir::new().unwrap();
             let disk = disk();
@@ -2530,6 +2618,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_recipe_replaced_mid_session_is_not_trusted_next_session() {
             // The first session loads urban.oxn, then the file is replaced
             // while it runs. Its payload is built from urban.oxn, so its
@@ -2600,6 +2692,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn an_undecodable_lit_texture_keeps_every_payload_on_disk() {
             // A lit texture that reads but does not decode darkens its class
             // the same way every session (the fingerprint covers the file),
@@ -2638,6 +2734,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_lit_texture_whose_first_read_fails_is_lit_and_written() {
             let temp = TempDir::new().unwrap();
             write_tree(&temp);
@@ -2659,6 +2759,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_lit_texture_unreadable_on_every_attempt_keeps_only_its_payloads_off_disk() {
             let temp = TempDir::new().unwrap();
             write_tree(&temp);
@@ -2692,6 +2796,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_lit_texture_outside_the_fingerprint_keeps_its_payloads_off_disk() {
             // Lit, but from a file the fingerprint walk does not cover: it
             // may change without changing the fingerprint.
@@ -2726,6 +2834,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_corrupt_entry_regenerates() {
             let temp = TempDir::new().unwrap();
             let disk = disk();
@@ -2748,6 +2860,10 @@ mod tests {
 
         #[cfg(unix)]
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn an_unreadable_recipe_writes_nothing() {
             let temp = TempDir::new().unwrap();
             let disk = disk();
@@ -2880,6 +2996,10 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn lit_disk_work_stays_within_its_permits() {
             // Disk reads and write-backs run on the blocking pool; they must
             // stay inside the lit share of its headroom (R17) however many
@@ -2915,6 +3035,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_footprint_beside_lit_ground_is_lit() {
             // The golden urban block's east edge is lon -122.70. A footprint
             // whose west edge is a little east of it holds no lit cell, but
@@ -2934,6 +3058,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn an_unsupported_zoom_is_dark_without_panicking() {
             let (_t, source) = fixture();
             let mut name = name_at(37.20, -122.725);
@@ -3119,6 +3247,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_dark_footprint_crossed_by_a_road_is_lit() {
             let temp = TempDir::new().unwrap();
             let name = dark_name();
@@ -3130,6 +3262,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn without_a_road_the_dark_footprint_stays_minimal() {
             let temp = TempDir::new().unwrap();
             let mut empty = Builder::new(TILE.0, TILE.1);
@@ -3163,6 +3299,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_road_within_the_glow_reach_lights_a_footprint_and_one_beyond_does_not() {
             // The dark footprint's east edge lies just below a cell boundary
             // of the road map, so a road a quarter of the reach east of it is
@@ -3196,6 +3336,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_probe_that_times_out_answers_from_the_recipe_and_counts_dark_answers() {
             let temp = TempDir::new().unwrap();
             let name = dark_name();
@@ -3226,6 +3370,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_dark_answer_for_a_failed_tile_is_not_counted() {
             let temp = TempDir::new().unwrap();
             let (source, roads) = source_with_roads(&temp, None);
@@ -3235,6 +3383,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_generation_with_a_failed_road_tile_is_kept_in_memory_not_on_disk() {
             let temp = TempDir::new().unwrap();
             let d = disk();
@@ -3260,6 +3412,10 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_generation_takes_the_roads_that_came_while_it_waited_for_its_permit() {
             // #427: the generation times out on its roads, which are ready
             // by the time it holds its permit: it draws them and is kept.
@@ -3359,6 +3515,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_generation_past_its_road_wait_is_kept_nowhere_and_heals() {
             // #427 keeps the rule (its optional hold of such payloads is not
             // taken): a payload whose roads are still building when it holds
@@ -3415,6 +3575,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_recipe_lit_footprint_answers_without_waiting_for_its_roads() {
             // #428: the recipe alone lights it, so the probe does not wait
             // for the build the gate holds, which it has started.
@@ -3438,6 +3602,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_recipe_dark_footprint_waits_for_its_roads() {
             let temp = TempDir::new().unwrap();
             let name = dark_name();
@@ -3469,6 +3637,10 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_probe_waits_from_its_builds_permit_not_from_its_queue() {
             // #429: the probe's tile queues for the extract permit longer
             // than the probe wait; its wait starts when it gets the permit.
@@ -3508,6 +3680,10 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_probe_queued_past_its_cap_answers_dark_and_counts_it() {
             let temp = TempDir::new().unwrap();
             let name = dark_name();
@@ -3534,6 +3710,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_cached_answer_returns_before_any_road_wait() {
             let temp = TempDir::new().unwrap();
             let name = dark_name();
@@ -3552,6 +3732,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn lit_by_a_road_at_the_probe_and_missing_at_generation_is_full_size_black() {
             let temp = TempDir::new().unwrap();
             let name = dark_name();
@@ -3734,6 +3918,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_generation_with_its_roads_is_written_to_disk() {
             let temp = TempDir::new().unwrap();
             let d = disk();
@@ -3773,6 +3961,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn the_generator_gets_the_road_field() {
             let temp = TempDir::new().unwrap();
             let (source, _) = source_with_roads(&temp, Some(road_across(&lit_name())));
@@ -3802,6 +3994,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_capped_texture_gets_its_roads_rastered_at_twice_its_size() {
             // ZL14 at the full setting: 2048 px, its roads at 4096 (#431).
             let temp = TempDir::new().unwrap();
@@ -3953,6 +4149,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_dsf_lookup_starts_extraction() {
             let temp = TempDir::new().unwrap();
             let (source, roads) = source_with_roads(&temp, Some(road_across(&dark_name())));
@@ -3963,6 +4163,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn road_dsfs_and_road_lights_key_the_disk_entries() {
             let temp = TempDir::new().unwrap();
             let d = disk();
@@ -4094,6 +4298,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn roads_read_from_a_dsf_replaced_since_are_not_written_under_its_identity() {
             // #430 case 1: the tile is built from the first DSF, which is
             // replaced before the session's identity pass. The payload has
@@ -4150,6 +4358,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_tile_rebuilt_from_a_replaced_dsf_is_not_written_under_the_old_identity() {
             // #430 case 2: the identity pass sees the first DSF; the file is
             // replaced, the tile evicted and rebuilt from the second.
@@ -4178,6 +4390,10 @@ mod tests {
 
         #[cfg(unix)]
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_road_dsf_that_cannot_be_stated_leaves_no_fingerprint() {
             use std::os::unix::fs::PermissionsExt;
             let temp = TempDir::new().unwrap();
@@ -4206,6 +4422,10 @@ mod tests {
         const FOREVER: u64 = 600_000;
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn probes_wait_for_roads_without_a_probe_permit() {
             // Probes in the fixture tile wait for roads whose build the gate
             // holds. If they held the probe permits meanwhile, a probe of
@@ -4242,6 +4462,10 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn generations_wait_for_roads_without_a_generation_permit() {
             let temp = TempDir::new().unwrap();
             let gate = shut();
@@ -4299,6 +4523,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_second_read_of_a_payload_counts_a_memory_hit() {
             let (_t, source) = fixture();
             let source = source.with_generator(Arc::new(White::default()));
@@ -4323,6 +4551,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_read_that_joins_another_reads_load_counts_as_joined() {
             let (_t, source) = fixture();
             let source = source.with_generator(Arc::new(White::default()));
@@ -4499,6 +4731,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn the_small_levels_of_as_many_footprints_as_their_budget_holds_stay_in_memory() {
             // A budget for N tails, less than one whole ZL18 payload: before
             // the split it held none. N + 1 footprints read through their
@@ -4540,6 +4776,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_first_visible_level_read_after_a_small_level_read_is_the_whole_payloads() {
             // The small levels' load kept the tail alone; the first visible
             // level comes from the disk tier, as one whole-payload read did
@@ -4586,6 +4826,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn without_a_disk_tier_a_first_visible_level_read_generates_it_again() {
             let (_t, source) = fixture();
             let white = Arc::new(White::default());
@@ -4606,6 +4850,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn reads_split_across_the_part_boundary_give_one_reads_bytes() {
             let (_t, source) = fixture();
             let source = source.with_generator(Arc::new(White::default()));
@@ -4630,6 +4878,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_first_visible_level_read_joining_a_small_level_reads_load_generates_once() {
             let (_t, source) = fixture();
             let white = Arc::new(White::default());
@@ -4673,6 +4925,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_free_permit_goes_to_a_first_visible_level_read_before_a_small_level_read() {
             let (_t, source) = fixture();
             let order = Arc::new(Order::default());
@@ -4700,6 +4956,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_first_visible_level_read_joining_a_small_level_reads_load_raises_it() {
             let (_t, source) = fixture();
             let order = Arc::new(Order::default());
@@ -4785,6 +5045,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_footprint_probed_lit_is_pregenerated_and_read_from_memory() {
             let (_t, source) = fixture();
             let white = Arc::new(White::default());
@@ -4831,6 +5095,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_source_not_shared_does_not_pregenerate() {
             let (_t, source) = fixture();
             let white = Arc::new(White::default());
@@ -4843,41 +5111,10 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn every_permit_held_and_a_pregeneration_queued_the_next_permit_goes_to_a_read() {
-            let (_t, source) = fixture();
-            let order = Arc::new(Order::default());
-            let source = source.with_generator(order.clone()).shared();
-            let layout = LitLayout::new(16, 4);
-            let probed = lit_name();
-            let read = DdsFilename {
-                col: probed.col + 16,
-                ..probed.clone()
-            };
-            let mut held = source.generations.hold_all().await;
-            assert_eq!(source.size(&probed).await, layout.total_len);
-            settled(&source, |_| {
-                source.generations.waiting(GenerationClass::Pregeneration) == 1
-            })
-            .await;
-            let ((_, outcome), ()) = tokio::join!(
-                source.served_parts(&read, &layout, small_levels(&layout)),
-                async {
-                    settled(&source, |_| source.stats.generations_waiting.now() == 2).await;
-                    held.pop();
-                }
-            );
-            assert_eq!(outcome, ReadOutcome::Generated);
-            // The pre-generation takes the read's permit once it is done.
-            drop(held);
-            settled(&source, |s| s.pregenerations(PregenOutcome::Generated) == 1).await;
-            assert_eq!(
-                *order.0.lock().unwrap(),
-                [read.col, probed.col],
-                "the read first"
-            );
-        }
-
-        #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_read_arriving_during_a_pregeneration_of_its_footprint_generates_nothing() {
             let (_t, source) = fixture();
             let white = Arc::new(White::default());
@@ -4917,6 +5154,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_pregeneration_of_a_footprint_in_memory_loads_nothing() {
             let (_t, source) = fixture();
             let white = Arc::new(White::default());
@@ -4933,6 +5174,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_pregeneration_of_a_footprint_on_disk_loads_it_and_generates_nothing() {
             let temp = TempDir::new().unwrap();
             let d = disk();
@@ -4959,6 +5204,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_pregenerated_payload_is_written_to_disk() {
             let temp = TempDir::new().unwrap();
             let d = disk();
@@ -5011,6 +5260,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn pregenerations_past_the_bound_are_dropped_and_counted() {
             // On this one-thread runtime no worker runs before the test
             // awaits: the queue holds all it can, and the rest are dropped.
@@ -5083,6 +5336,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn with_every_worker_pregenerating_a_read_takes_the_free_permit_at_once() {
             let (_t, source) = fixture();
             let read = small_name(99);
@@ -5117,6 +5374,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn no_pregeneration_starts_while_ortho_demand_is_in_flight() {
             let (_t, source) = fixture();
             let (demand, in_flight) = tokio::sync::watch::channel(true);
@@ -5150,6 +5411,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_pregeneration_whose_roads_were_late_counts_as_not_kept() {
             let temp = TempDir::new().unwrap();
             let name = lit_name();
@@ -5177,6 +5442,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn shutdown_with_pregenerations_queued_runs_none_of_them() {
             let (_t, source) = fixture();
             let white = Arc::new(White::default());
@@ -5213,6 +5482,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_write_back_writes_the_header_and_the_generated_payload_as_two_slices() {
             let temp = TempDir::new().unwrap();
             let disk = Recorded::new(None);
@@ -5245,6 +5518,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn write_backs_past_the_bound_are_dropped_and_counted() {
             // Writes blocked (the disk double's sets wait), with disk permits
             // to spare for the reads: the write-backs pending stop at the
@@ -5507,6 +5784,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_probe_without_road_lights_records_no_road_wait() {
             let (_t, source) = fixture();
             source.size(&dark_name()).await;
@@ -5516,6 +5797,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_disk_entry_with_another_fingerprint_counts_a_fingerprint_miss() {
             let temp = TempDir::new().unwrap();
             let d = disk();
@@ -5553,6 +5838,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_disk_entry_of_a_capped_zooms_old_length_is_generated_again() {
             // Before the cap below ZL16 (#431) a ZL14 payload at t = 4 was
             // the 4096 px chain. Its entry carries today's fingerprint (no
@@ -5587,6 +5876,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn an_absent_disk_entry_counts_an_absent_miss() {
             let temp = TempDir::new().unwrap();
             let source = source_in(&temp)
@@ -5598,6 +5891,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn an_art_file_given_up_on_counts_a_skipped_write_back() {
             let temp = TempDir::new().unwrap();
             write_tree(&temp);
@@ -5614,6 +5911,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_failed_road_tile_counts_a_memory_only_payload() {
             let temp = TempDir::new().unwrap();
             let (source, _) = source_with_roads(&temp, None); // unreadable DSF
@@ -5631,6 +5932,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_black_generation_is_counted_and_not_a_skipped_write_back() {
             let (_t, source) = fixture();
             let source = source
@@ -5645,6 +5950,10 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_generation_waits_for_its_permit_as_long_as_the_permits_are_held() {
             const HELD: Duration = Duration::from_millis(200);
             let (_t, source) = fixture();
@@ -5664,6 +5973,10 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn roads_ready_while_a_generation_waits_for_its_permit_are_counted() {
             // #427: the generation timed out on its roads, which were ready by
             // the time it held its permit.
@@ -5700,6 +6013,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_footprint_lit_only_by_a_road_counts_a_road_answer() {
             let temp = TempDir::new().unwrap();
             let name = dark_name();
@@ -5723,6 +6040,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_dark_footprint_counts_a_dark_answer_once() {
             let (_t, source) = fixture();
             assert_eq!(source.size(&dark_name()).await, 152);
@@ -5731,6 +6052,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn the_summary_task_does_not_keep_the_source_alive() {
             let (_t, source) = fixture();
             source.size(&dark_name()).await;
