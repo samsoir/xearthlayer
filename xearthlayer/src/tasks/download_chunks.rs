@@ -255,6 +255,56 @@ enum RequestError {
     Failed(ChunkDownloadError),
 }
 
+/// What a failed attempt at a chunk says about the chunk.
+#[derive(Debug, PartialEq)]
+struct FailedAttempt {
+    /// Why it failed, the chunk's error if it is the last attempt.
+    message: String,
+    /// The provider has no imagery there (HTTP 404, #523).
+    no_imagery: bool,
+    /// Another attempt may succeed.
+    retryable: bool,
+}
+
+/// What a failed attempt says: a timeout may clear and is not "no imagery";
+/// a failed request says itself.
+fn failed_attempt(error: RequestError) -> FailedAttempt {
+    match error {
+        RequestError::Timeout => FailedAttempt {
+            message: "timeout".to_string(),
+            no_imagery: false,
+            retryable: true,
+        },
+        RequestError::Failed(e) => FailedAttempt {
+            message: e.message,
+            no_imagery: e.no_imagery,
+            retryable: e.is_retryable,
+        },
+    }
+}
+
+/// What follows a failed attempt.
+#[derive(Debug, PartialEq)]
+enum AfterFailure {
+    /// Wait `backoff`, then make the next attempt.
+    Retry { backoff: Duration },
+    /// The chunk has failed.
+    GiveUp,
+}
+
+/// After failed attempt `attempt` of `max_retries`: retry with exponential
+/// backoff (200 ms, then 400 ms, ...) while attempts and retryability last
+/// (#388, #523).
+fn after_failure(attempt: u32, max_retries: u32, failed: &FailedAttempt) -> AfterFailure {
+    if failed.retryable && attempt < max_retries {
+        AfterFailure::Retry {
+            backoff: Duration::from_millis(100 * (1 << attempt)),
+        }
+    } else {
+        AfterFailure::GiveUp
+    }
+}
+
 /// Result of a successful chunk download.
 struct ChunkData {
     row: u8,
@@ -524,51 +574,41 @@ where
                     downloaded: true,
                 });
             }
-            Err(RequestError::Failed(e)) => {
-                warn!(
-                    provider = provider.name(),
-                    global_row = global_row,
-                    global_col = global_col,
-                    zoom = chunk_zoom,
-                    attempt = attempt,
-                    error = %e.message,
-                    retryable = e.is_retryable,
-                    "Chunk download error"
-                );
-                last_error = e.message.clone();
-                no_imagery = e.no_imagery;
-                if !e.is_retryable {
-                    break;
+            Err(error) => {
+                match &error {
+                    RequestError::Failed(e) => warn!(
+                        provider = provider.name(),
+                        global_row = global_row,
+                        global_col = global_col,
+                        zoom = chunk_zoom,
+                        attempt = attempt,
+                        error = %e.message,
+                        retryable = e.is_retryable,
+                        "Chunk download error"
+                    ),
+                    RequestError::Timeout => warn!(
+                        provider = provider.name(),
+                        global_row = global_row,
+                        global_col = global_col,
+                        zoom = chunk_zoom,
+                        attempt = attempt,
+                        timeout_secs = policy.timeout.as_secs(),
+                        "Chunk download timeout"
+                    ),
                 }
-                // Emit retry metric if we'll retry
-                if attempt < max_retries {
-                    metrics.download_retried();
-                }
-            }
-            Err(RequestError::Timeout) => {
-                warn!(
-                    provider = provider.name(),
-                    global_row = global_row,
-                    global_col = global_col,
-                    zoom = chunk_zoom,
-                    attempt = attempt,
-                    timeout_secs = policy.timeout.as_secs(),
-                    "Chunk download timeout"
-                );
-                last_error = "timeout".to_string();
-                no_imagery = false;
-                // Emit retry metric if we'll retry
-                if attempt < max_retries {
-                    metrics.download_retried();
+                let failed = failed_attempt(error);
+                let next = after_failure(attempt, max_retries, &failed);
+                last_error = failed.message;
+                no_imagery = failed.no_imagery;
+                match next {
+                    AfterFailure::Retry { backoff } => {
+                        metrics.download_retried();
+                        trace!(backoff_ms = backoff.as_millis(), "Backoff before retry");
+                        tokio::time::sleep(backoff).await;
+                    }
+                    AfterFailure::GiveUp => break,
                 }
             }
-        }
-
-        // Exponential backoff before retry
-        if attempt < max_retries {
-            let backoff = Duration::from_millis(100 * (1 << attempt));
-            trace!(backoff_ms = backoff.as_millis(), "Backoff before retry");
-            tokio::time::sleep(backoff).await;
         }
     }
 
@@ -1070,6 +1110,76 @@ mod tests {
             "the failure says why: {}",
             error.error
         );
+    }
+
+    #[test]
+    fn a_body_that_is_not_a_chunk_is_a_retryable_failure() {
+        assert_eq!(require_chunk_image(jpeg()).ok(), Some(jpeg()));
+
+        let error = require_chunk_image(error_page()).unwrap_err();
+        assert!(error.is_retryable);
+        assert!(!error.no_imagery);
+        assert!(
+            error.message.contains("not a usable chunk") && error.message.contains("not an image"),
+            "{}",
+            error.message
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // What follows a failed attempt (#388, #523)
+    // ------------------------------------------------------------------
+
+    fn failed(error: crate::executor::ChunkDownloadError) -> FailedAttempt {
+        failed_attempt(RequestError::Failed(error))
+    }
+
+    #[test]
+    fn a_retryable_failure_before_the_last_attempt_is_retried() {
+        let unavailable = failed(crate::executor::ChunkDownloadError::retryable("HTTP 503"));
+        assert_eq!(
+            after_failure(1, 3, &unavailable),
+            AfterFailure::Retry { backoff: ms(200) }
+        );
+        assert_eq!(
+            after_failure(2, 3, &unavailable),
+            AfterFailure::Retry { backoff: ms(400) }
+        );
+        assert_eq!(
+            after_failure(1, 3, &failed_attempt(RequestError::Timeout)),
+            AfterFailure::Retry { backoff: ms(200) }
+        );
+    }
+
+    #[test]
+    fn the_last_attempt_gives_up() {
+        let unavailable = failed(crate::executor::ChunkDownloadError::retryable("HTTP 503"));
+        assert_eq!(after_failure(3, 3, &unavailable), AfterFailure::GiveUp);
+
+        let timeout = failed_attempt(RequestError::Timeout);
+        assert_eq!(after_failure(3, 3, &timeout), AfterFailure::GiveUp);
+        assert_eq!(
+            timeout,
+            FailedAttempt {
+                message: "timeout".into(),
+                no_imagery: false,
+                retryable: true,
+            }
+        );
+    }
+
+    #[test]
+    fn a_failure_that_will_not_clear_gives_up_at_once() {
+        let no_imagery = failed(crate::executor::ChunkDownloadError::no_imagery("HTTP 404"));
+        assert_eq!(after_failure(1, 3, &no_imagery), AfterFailure::GiveUp);
+        assert!(no_imagery.no_imagery);
+        assert_eq!(no_imagery.message, "HTTP 404");
+
+        let invalid = failed(crate::executor::ChunkDownloadError::permanent(
+            "invalid response",
+        ));
+        assert_eq!(after_failure(1, 3, &invalid), AfterFailure::GiveUp);
+        assert!(!invalid.no_imagery);
     }
 
     // ------------------------------------------------------------------
