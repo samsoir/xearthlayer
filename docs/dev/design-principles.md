@@ -42,7 +42,7 @@ All developers must use these Make targets instead of running commands directly:
 **Testing:**
 - `make test-unit` - Run unit tests only
 - `make system-tests` - Run the unit and the system tests (see "System Tests" below)
-- `make integration-tests` - Run the plain `#[ignore]`d tests: the built binary, GPU hardware, real providers
+- `make integration-tests` - Run every plain `#[ignore]`d test, in library source and `tests/`: the built binary, GPU hardware, real providers
 - `make coverage` - Generate coverage report
 
 **Release:**
@@ -585,7 +585,7 @@ fn test_worker_answers_every_request() { /* ... */ }
 
 System tests compile in every build and run only on demand, behind the `system-tests` feature of `xearthlayer` and `xearthlayer-cli`: `make system-tests` runs the unit and the system tests. CI does not run them. Every decision a system test covers also has a unit test in the default suite, written before the test gets the attribute. A system test with no decision of its own (wiring: that a thread is started, that tokio calls a hook) needs none.
 
-GPU hardware tests and the measurements against real providers (`tests/http2_real.rs`) keep a plain `#[ignore]`: they need hardware or the internet, not only time, and `make integration-tests` runs them.
+GPU hardware tests and the measurements against real providers (`tests/http2_real.rs`) keep a plain `#[ignore]`: they need hardware or the internet, not only time. `make integration-tests` runs them: `cargo test --workspace --tests` with the `system-tests` feature on and `--ignored`, so it runs every plain `#[ignore]` (in library source and in `tests/` alike) and no system test, which the feature has un-ignored.
 
 #### 3. Property-Based Tests
 Use `proptest` for testing mathematical properties.

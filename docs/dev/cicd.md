@@ -334,7 +334,7 @@ The human gates that close these holes:
 | `make verify-macos` | `make verify` plus live macFUSE mount tests | Before promoting a release to stable, on real Apple Silicon |
 | `make check-casks` | The four Homebrew casks through `brew style` and `brew audit --strict` (CI runs it too) | After changing a cask template, on a Mac with Homebrew |
 | `make system-tests` | The unit tests and the system tests (spawned tasks and threads, daemons, sockets, waits), behind the `system-tests` feature | Manually; CI does not run them |
-| `make integration-tests` | The plain `#[ignore]`d tests: the publisher's built-binary workflow, GPU hardware, real providers | Manually, on real hardware |
+| `make integration-tests` | Every plain `#[ignore]`d test, in library source and `tests/` (`cargo test --workspace --tests` with the `system-tests` feature on and `--ignored`, so no system test): the publisher's built-binary workflow, GPU hardware, real providers | Manually, on real hardware |
 
 ## Version Propagation
 
