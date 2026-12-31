@@ -486,6 +486,9 @@ mod tests {
         }
 
         // Re-run this test binary with only this test in it.
+        // `--include-ignored`: `make test-system` selects this test with
+        // `--ignored` and leaves its feature off, so in the child it is
+        // still ignored and would otherwise not run.
         let name = format!(
             "{}::test_configure_allocator_keeps_large_blocks_off_the_arena",
             module_path!()
@@ -494,7 +497,13 @@ mod tests {
                 .1
         );
         let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .args(["--exact", &name, "--test-threads=1", "--nocapture"])
+            .args([
+                "--exact",
+                &name,
+                "--include-ignored",
+                "--test-threads=1",
+                "--nocapture",
+            ])
             .env(ISOLATED_PROBE, "1")
             .output()
             .expect("the test binary can re-run itself");
