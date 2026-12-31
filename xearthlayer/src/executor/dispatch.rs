@@ -21,15 +21,25 @@ impl JobExecutor {
     /// Dispatches pending tasks for execution.
     ///
     /// Takes each task [`Self::next_dispatch`] gives, up to the max
-    /// concurrent tasks, and spawns it: the spawned future runs the task,
-    /// sends its completion and wakes the loop.
-    pub(crate) async fn dispatch_tasks(&mut self) {
+    /// concurrent tasks, and hands it to `start`: in the run loop the
+    /// spawner of [`Self::task_spawner`], in the step harness the test.
+    pub(crate) async fn dispatch_tasks(&mut self, start: &mut impl FnMut(Dispatched)) {
         while self.dispatched_count < self.config.max_concurrent_tasks {
             let Some(dispatched) = self.next_dispatch().await else {
                 return;
             };
-            let completion_tx = self.completion_tx.clone();
-            let work_notify = Arc::clone(&self.work_notify);
+            start(dispatched);
+        }
+    }
+
+    /// How the run loop starts a dispatched task: spawned, its future runs
+    /// the task, sends its completion and wakes the loop.
+    pub(crate) fn task_spawner(&self) -> impl FnMut(Dispatched) {
+        let completion_tx = self.completion_tx.clone();
+        let work_notify = Arc::clone(&self.work_notify);
+        move |dispatched| {
+            let completion_tx = completion_tx.clone();
+            let work_notify = Arc::clone(&work_notify);
             tokio::spawn(async move {
                 let _ = completion_tx.send(dispatched.run().await);
                 work_notify.notify_one();

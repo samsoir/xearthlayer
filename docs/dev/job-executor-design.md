@@ -661,9 +661,19 @@ each turn of the loop starts with `begin_turn` (marks the activity, catches up
 with an admission rate or gate change, `catch_up_admission`, and gives the
 instant a token is due), waits in a biased `select!` on shutdown, a submission
 (`on_submission`: catch up, then `handle_job_submission`), a task completion
-(`handle_task_completion`), `work_notify` (dispatch), a gate or rate change and
-the token timer, then runs the tail: `process_signals`, `collect_child_jobs`,
-`dispatch_tasks`, `complete_finished_jobs`, `update_pending_work_count`.
+(`handle_task_completion`), `work_notify` (`dispatch_tasks`), a gate or rate
+change and the token timer, then runs the tail, `end_turn`: `process_signals`,
+`collect_child_jobs`, `dispatch_tasks`, `complete_finished_jobs`,
+`update_pending_work_count`. `end_turn` is the one statement of that order; the
+step harness calls it too.
+
+The tail reads the kills before it dispatches, but the `work_notify` arm
+dispatches before any tail: a job killed while held for admission and admitted
+by the catch-up at the top of a turn has its first task dispatched by that
+turn's `work_notify` arm before its kill is read. The task's context is
+already cancelled (the kill cancels the job's token at once, #407), so a task
+that reads its token ends at once; one that never reads it would run. This is
+open (#407).
 
 Dispatch is two steps (`executor/dispatch.rs`). `next_dispatch` is the
 decision: the first queued task, in priority order, whose resource pool has a
@@ -675,8 +685,9 @@ now. It returns a `Dispatched` (the task, its job, its context and its
 permit). `Dispatched::run` runs the task to its `TaskCompletion`, a panic
 included (`run_task`), releasing the permit as it ends. `dispatch_tasks` is the
 only caller in production: it takes `next_dispatch` up to
-`max_concurrent_tasks` and spawns each `Dispatched::run`, sending the
-completion on `completion_tx` and waking the loop through `work_notify`.
+`max_concurrent_tasks` and hands each `Dispatched` to the `start` it is given.
+In `run` that is `task_spawner`, which spawns `Dispatched::run`, sends the
+completion on `completion_tx` and wakes the loop through `work_notify`.
 
 Admission decisions read the executor's admission clock (`JobExecutor::now`),
 tokio's `Instant::now` in production, once per decision; tests set their own
@@ -687,20 +698,26 @@ again at the clock's time.
 
 The executor's rules are tested without its loop running
 (`executor/harness_tests.rs`). The `Harness` holds a `JobExecutor` and its
-`JobSubmitter` on a `TestClock` the test moves (`advance`), and calls the
-loop's steps in the loop's order, with nothing running alongside:
+`JobSubmitter` on a `TestClock` the test moves (`advance`). A test drives a
+turn as `run` does, with nothing running alongside: it gives the turn's event
+(one of the arms below, or `begin_turn` for the top of the turn), then calls
+`tail`, which is `end_turn`, the function `run` calls. So the steps run in the
+loop's order because there is one statement of it.
 
 - `submit` sends a job and takes it from `job_receiver` with `try_recv` into
   `on_submission`, as the select arm does; `submit_undecided_change` calls
   `handle_job_submission` with no catch-up, a decision taken before a change
   was seen.
-- `tail` is the loop's tail with dispatch left to the test.
-- `dispatch` is `next_dispatch`; a task the test has dispatched and not yet
-  finished is a running task.
+- `notified` is the `work_notify` arm when a notification is pending (one poll
+  of `notified()`): `dispatch_tasks`.
+- `tail` is `end_turn`. Where `run` spawns a dispatched task, the harness keeps
+  it in `started`, in order; `started()` takes the next one. A task the loop
+  has dispatched and the test not yet run is a running task.
 - `finish` runs a `Dispatched` in one poll (`now_or_never`, so a task that
   would wait fails the test rather than hanging it) and hands its completion to
-  `handle_task_completion`; `run_ready` turns until nothing is left to
-  dispatch.
+  `handle_task_completion`, the completion arm; `run_ready` runs a tail, then
+  each task dispatched, each completion followed by a tail, until nothing is
+  dispatched.
 
 So a test states the executor's state (jobs submitted, tasks dispatched and
 not finished, the clock), takes one step and asserts the outcome: admission,

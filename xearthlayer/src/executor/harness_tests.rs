@@ -1,13 +1,17 @@
 //! The executor driven one step at a time.
 //!
-//! These tests hold the executor's state and call its steps in the order
-//! its run loop calls them, with nothing running alongside: a submission is
-//! taken as the loop takes it ([`JobExecutor::on_submission`]), the loop's
-//! tail runs its steps, a dispatched task ([`JobExecutor::next_dispatch`])
-//! is run by the test itself, in one poll, and its completion handed back.
-//! A task "running" is one the test has dispatched and not yet run. The
-//! admission clock is the test's ([`JobExecutor::with_clock`]): time passes
-//! only when a test moves it.
+//! These tests hold the executor's state and drive a turn of its run loop
+//! as [`JobExecutor::run`] does, with nothing running alongside: the
+//! turn's event is the test's (a submission taken as the loop takes it,
+//! [`JobExecutor::on_submission`]; a task's completion,
+//! [`JobExecutor::handle_task_completion`]; the work notification's arm,
+//! [`JobExecutor::dispatch_tasks`]), and the turn's tail is
+//! [`JobExecutor::end_turn`], the function `run` calls, so the steps run in
+//! the loop's order. Where `run` spawns a dispatched task, the harness keeps
+//! it: the test runs it itself, in one poll, and hands its completion back.
+//! A task "running" is one the loop has dispatched and the test not yet
+//! run. The admission clock is the test's ([`JobExecutor::with_clock`]):
+//! time passes only when a test moves it.
 
 use super::core::JobExecutor;
 use super::dispatch::Dispatched;
@@ -18,6 +22,7 @@ use super::{
 };
 use crate::metrics::{MetricEvent, MetricsClient};
 use futures::FutureExt;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::{mpsc, watch};
@@ -50,6 +55,8 @@ struct Harness {
     executor: JobExecutor,
     submitter: JobSubmitter,
     clock: TestClock,
+    /// The tasks the loop dispatched, in order, that the test has not run.
+    started: VecDeque<Dispatched>,
 }
 
 impl Harness {
@@ -67,6 +74,7 @@ impl Harness {
             executor,
             submitter,
             clock,
+            started: VecDeque::new(),
         }
     }
 
@@ -91,16 +99,38 @@ impl Harness {
         handle
     }
 
-    /// The run loop's tail, dispatch left to the test.
+    /// The run loop's tail, [`JobExecutor::end_turn`], the tasks it
+    /// dispatches kept for the test.
     async fn tail(&mut self) {
-        self.executor.process_signals().await;
-        self.executor.collect_child_jobs().await;
-        self.executor.complete_finished_jobs().await;
-        self.executor.update_pending_work_count().await;
+        let started = &mut self.started;
+        self.executor
+            .end_turn(&mut |dispatched| started.push_back(dispatched))
+            .await;
     }
 
-    async fn dispatch(&mut self) -> Option<Dispatched> {
-        self.executor.next_dispatch().await
+    /// The work notification's arm, when a notification is pending (one
+    /// poll of it): the tasks it dispatches kept for the test. Whether it
+    /// fired.
+    async fn notified(&mut self) -> bool {
+        if self
+            .executor
+            .work_notify
+            .notified()
+            .now_or_never()
+            .is_none()
+        {
+            return false;
+        }
+        let started = &mut self.started;
+        self.executor
+            .dispatch_tasks(&mut |dispatched| started.push_back(dispatched))
+            .await;
+        true
+    }
+
+    /// The next task the loop dispatched that the test has not run.
+    fn started(&mut self) -> Option<Dispatched> {
+        self.started.pop_front()
     }
 
     /// Runs a dispatched task, which must end in one poll, and hands its
@@ -113,14 +143,14 @@ impl Harness {
         self.executor.handle_task_completion(completion).await;
     }
 
-    /// Turns until nothing is left to dispatch, each task run to its end.
+    /// A tail, then a turn per task dispatched, each task run to its end
+    /// and its completion followed by the tail, until nothing is
+    /// dispatched.
     async fn run_ready(&mut self) {
-        loop {
-            self.tail().await;
-            let Some(dispatched) = self.dispatch().await else {
-                return;
-            };
+        self.tail().await;
+        while let Some(dispatched) = self.started() {
             self.finish(dispatched).await;
+            self.tail().await;
         }
     }
 
@@ -554,7 +584,8 @@ async fn a_change_is_caught_up_at_the_top_of_a_turn() {
     let mut running = Vec::new();
     for i in 0..5 {
         h.submit(StepJob::one_step(&format!("held-{i}"))).await;
-        running.push(h.dispatch().await.expect("its step dispatches"));
+        h.tail().await;
+        running.push(h.started().expect("its step dispatches"));
     }
     assert_eq!(h.admitted_tiles(), 0);
 
@@ -578,7 +609,13 @@ async fn a_tile_job_held_for_its_permit_keeps_its_token() {
     h.clock.advance(Duration::from_secs(1));
     h.tail().await;
     assert_eq!(h.admitted_tiles(), 1, "the first token admits it");
-    let running = h.dispatch().await.expect("its step dispatches");
+    assert!(
+        h.started().is_none(),
+        "the tail dispatches before it admits: the step waits for the next turn"
+    );
+    assert!(h.notified().await, "the admission wakes the loop");
+    h.tail().await;
+    let running = h.started().expect("its step dispatches");
 
     let next = h.submit(TileJob(1)).await;
     h.clock.advance(Duration::from_secs(1));
@@ -708,8 +745,8 @@ async fn job_counts_split_held_and_running_and_the_watchdog_figure_excludes_held
     assert_eq!(h.counts(), (0, 0));
 
     h.submit(StepJob::one_step("running")).await;
-    let running = h.dispatch().await.unwrap();
     h.tail().await;
+    let running = h.started().unwrap();
     assert_eq!(h.counts(), (1, 0), "running until its completion");
     h.finish(running).await;
     h.tail().await;
@@ -729,11 +766,12 @@ async fn a_jobs_tasks_run_one_at_a_time_in_order_and_it_then_succeeds() {
     let job = StepJob::new("steps", ErrorPolicy::FailFast, &[Step::Succeed; 3]);
     let calls = job.calls();
     let handle = h.submit(job).await;
+    h.tail().await;
 
     for step in ["step-0", "step-1", "step-2"] {
-        let dispatched = h.dispatch().await.expect("the next step");
+        let dispatched = h.started().expect("the next step");
         assert_eq!(dispatched.task_name, step);
-        assert!(h.dispatch().await.is_none(), "one at a time");
+        assert!(h.started().is_none(), "one at a time");
         h.finish(dispatched).await;
         h.tail().await;
     }
@@ -759,12 +797,13 @@ async fn after_a_failure_only_a_continuing_policy_dispatches_the_next_task() {
     let job = StepJob::new("fail-fast", ErrorPolicy::FailFast, &steps);
     let (calls, ran) = (job.calls(), job.ran());
     let handle = h.submit(job).await;
-    for _ in 0..2 {
-        let dispatched = h.dispatch().await.unwrap();
-        h.finish(dispatched).await;
-    }
-    assert!(h.dispatch().await.is_none(), "nothing after the failure");
     h.tail().await;
+    for _ in 0..2 {
+        let dispatched = h.started().unwrap();
+        h.finish(dispatched).await;
+        h.tail().await;
+    }
+    assert!(h.started().is_none(), "nothing after the failure");
     assert_eq!(handle.status(), JobStatus::Failed);
     assert_eq!(calls_of(&calls), vec![(JobStatus::Failed, 1, 1, 0)]);
     assert_eq!(ran.load(Ordering::Relaxed), 2);
@@ -773,11 +812,13 @@ async fn after_a_failure_only_a_continuing_policy_dispatches_the_next_task() {
     let job = StepJob::new("continue", ErrorPolicy::ContinueOnError, &steps);
     let calls = job.calls();
     let handle = h.submit(job).await;
+    h.tail().await;
     for _ in 0..2 {
-        let dispatched = h.dispatch().await.unwrap();
+        let dispatched = h.started().unwrap();
         h.finish(dispatched).await;
+        h.tail().await;
     }
-    let last = h.dispatch().await.expect("the step after the failure");
+    let last = h.started().expect("the step after the failure");
     assert_eq!(last.task_name, "step-2");
     h.finish(last).await;
     h.tail().await;
@@ -785,9 +826,10 @@ async fn after_a_failure_only_a_continuing_policy_dispatches_the_next_task() {
     assert_eq!(calls_of(&calls), vec![(JobStatus::Failed, 2, 1, 0)]);
 }
 
-/// A kill cancels the dispatched task's token, not the executor's; the job
-/// then ends Cancelled, dispatches nothing more, and is told once: shutdown
-/// does not tell it again.
+/// A kill cancels the dispatched task's token, not the executor's; the
+/// task ends Cancelled, the tail after its completion reads the kill and
+/// the job ends Cancelled, dispatches nothing more, and is told once:
+/// shutdown does not tell it again.
 #[tokio::test]
 async fn a_kill_cancels_the_dispatched_task_but_not_the_executor() {
     let mut h = Harness::new(ExecutorConfig::default());
@@ -798,16 +840,16 @@ async fn a_kill_cancels_the_dispatched_task_but_not_the_executor() {
     );
     let calls = job.calls();
     let handle = h.submit(job).await;
-    let dispatched = h.dispatch().await.unwrap();
+    h.tail().await;
+    let dispatched = h.started().unwrap();
 
     handle.kill();
     assert!(dispatched.ctx.is_cancelled());
     assert!(!dispatched.ctx.is_shutting_down());
 
-    h.executor.process_signals().await;
     h.finish(dispatched).await;
-    assert!(h.dispatch().await.is_none(), "nothing after the kill");
     h.tail().await;
+    assert!(h.started().is_none(), "nothing after the kill");
     assert_eq!(handle.status(), JobStatus::Cancelled);
     assert_eq!(calls_of(&calls), vec![(JobStatus::Cancelled, 0, 0, 1)]);
 
@@ -815,26 +857,74 @@ async fn a_kill_cancels_the_dispatched_task_but_not_the_executor() {
     assert_eq!(calls_of(&calls).len(), 1, "shutdown does not tell it again");
 }
 
-/// A job killed while it waits for admission is admitted and completed
-/// Cancelled without its task ever being dispatched, and told so.
+/// A job killed while the gate holds it, then admitted by the catch-up at
+/// the top of a turn, is dispatched by that turn's work notification arm
+/// before the turn's tail reads its kill: its task starts with its context
+/// already cancelled, because the kill cancelled the job's token at once
+/// (the job's token is shared with its handle), and the job ends Cancelled
+/// once the tail reads the kill. The arm dispatching before the signals
+/// are read is the open #407 hazard: a task that never reads its token
+/// would run.
 #[tokio::test]
-async fn a_job_killed_before_admission_is_never_dispatched() {
+async fn a_job_killed_while_held_is_dispatched_on_admission_with_its_context_cancelled() {
     let (gate_tx, gate_rx) = watch::channel(true);
     let mut h = Harness::new(ExecutorConfig::default().with_admission_gate(gate_rx));
-    let job = StepJob::one_step("held");
+    let job = StepJob::new("held", ErrorPolicy::FailFast, &[Step::WaitForCancel]);
     let (calls, ran) = (job.calls(), job.ran());
     let handle = h.submit(job).await;
+    h.tail().await;
+    assert_eq!(h.waiting(), 1, "held by the gate");
 
     handle.kill();
     gate_tx.send_replace(false);
     h.executor.begin_turn().await;
-    h.executor.process_signals().await;
-    h.executor.collect_child_jobs().await;
-    assert!(h.dispatch().await.is_none());
-    h.executor.complete_finished_jobs().await;
+    assert!(h.notified().await, "the admission wakes the loop");
+    let dispatched = h
+        .started()
+        .expect("dispatched before the kill is read (#407)");
+    assert!(dispatched.ctx.is_cancelled(), "its context is cancelled");
+    assert_eq!(handle.status(), JobStatus::Running, "the kill not yet read");
 
+    h.tail().await;
     assert_eq!(handle.status(), JobStatus::Cancelled);
-    assert_eq!(ran.load(Ordering::Relaxed), 0, "its task never ran");
+    h.finish(dispatched).await;
+    h.tail().await;
+    assert_eq!(ran.load(Ordering::Relaxed), 1, "its task ran");
+    assert_eq!(calls_of(&calls), vec![(JobStatus::Cancelled, 0, 0, 1)]);
+}
+
+/// The tail reads the kills before it dispatches: a job killed while its
+/// task waits in the queue for a pool permit has its task discarded when
+/// the permit frees, never run, and ends Cancelled.
+#[tokio::test]
+async fn the_tail_reads_a_kill_before_it_dispatches_the_killed_jobs_task() {
+    let mut h = Harness::new(ExecutorConfig {
+        resource_pools: ResourcePoolConfig {
+            network: 1,
+            disk_io: 1,
+            cpu: 1,
+        },
+        ..ExecutorConfig::default()
+    });
+    h.submit(StepJob::one_step("blocker")).await;
+    h.tail().await;
+    let blocker = h.started().unwrap();
+    let queued = StepJob::one_step("queued");
+    let (calls, ran) = (queued.calls(), queued.ran());
+    let queued = h.submit(queued).await;
+    h.tail().await;
+    assert!(h.started().is_none(), "no CPU permit");
+
+    queued.kill();
+    h.finish(blocker).await;
+    h.tail().await;
+
+    assert!(
+        h.started().is_none(),
+        "the killed job's task is not dispatched"
+    );
+    assert_eq!(ran.load(Ordering::Relaxed), 0);
+    assert_eq!(queued.status(), JobStatus::Cancelled);
     assert_eq!(calls_of(&calls), vec![(JobStatus::Cancelled, 0, 0, 0)]);
 }
 
@@ -856,7 +946,8 @@ async fn completing_a_job_releases_its_group_permit() {
         )
         .await;
     let next = h.submit(StepJob::one_step("next").in_group(GROUP)).await;
-    let dispatched = h.dispatch().await.unwrap();
+    h.tail().await;
+    let dispatched = h.started().unwrap();
     assert_eq!(h.available(GROUP), Some(0));
     killed.kill();
     h.tail().await;
@@ -877,7 +968,8 @@ async fn completing_a_job_releases_its_group_permit() {
             .in_group(GROUP),
         )
         .await;
-    let dispatched = h.dispatch().await.unwrap();
+    h.tail().await;
+    let dispatched = h.started().unwrap();
     h.finish(dispatched).await;
     h.tail().await;
     assert_eq!(failed.status(), JobStatus::Failed);
@@ -910,7 +1002,8 @@ async fn shutdown_marks_itself_before_cancelling_and_tells_only_running_jobs() {
     });
     let running_calls = running.calls();
     let running = h.submit(running).await;
-    let dispatched = h.dispatch().await.unwrap();
+    h.tail().await;
+    let dispatched = h.started().unwrap();
 
     gate_tx.send_replace(true);
     let waiting = StepJob::one_step("waiting");
@@ -939,7 +1032,8 @@ async fn a_dispatched_context_borrows_from_its_lanes_cpu_pool() {
     let mut h = Harness::new(ExecutorConfig::default());
     let pools = Arc::clone(&h.executor.resource_pools);
     h.submit(StepJob::one_step("borrower")).await;
-    let dispatched = h.dispatch().await.unwrap();
+    h.tail().await;
+    let dispatched = h.started().unwrap();
 
     assert_eq!(
         dispatched.ctx.try_borrow_cpu(usize::MAX).len(),
@@ -955,14 +1049,15 @@ async fn an_admitted_job_runs_every_task_while_the_gate_is_paused() {
     let mut h = Harness::new(ExecutorConfig::default().with_admission_gate(gate_rx));
     let job = StepJob::new("admitted", ErrorPolicy::FailFast, &[Step::Succeed; 3]);
     let handle = h.submit(job).await;
-    let first = h.dispatch().await.unwrap();
+    h.tail().await;
+    let first = h.started().unwrap();
 
     gate_tx.send_replace(true);
     h.executor.catch_up_admission().await;
     h.finish(first).await;
     for step in ["step-1", "step-2"] {
         h.tail().await;
-        let dispatched = h.dispatch().await.expect("paused, still dispatched");
+        let dispatched = h.started().expect("paused, still dispatched");
         assert_eq!(dispatched.task_name, step);
         h.finish(dispatched).await;
     }
@@ -1017,12 +1112,13 @@ async fn a_child_job_is_started_completed_told_and_counted_in_its_parent() {
     let parent = StepJob::new("parent", ErrorPolicy::FailFast, &[Step::SpawnChild]);
     let (calls, child_calls) = (parent.calls(), Arc::clone(&parent.child_calls));
     let parent = h.submit(parent).await;
-    let spawning = h.dispatch().await.unwrap();
+    h.tail().await;
+    let spawning = h.started().unwrap();
     h.finish(spawning).await;
     h.tail().await;
     assert_eq!(parent.status(), JobStatus::Running, "its child is running");
 
-    let child = h.dispatch().await.expect("the child's step");
+    let child = h.started().expect("the child's step");
     assert_eq!(child.job_id, JobId::new("child"));
     h.finish(child).await;
     h.tail().await;
@@ -1054,18 +1150,20 @@ async fn a_one_task_job_waiting_for_a_pool_permit_is_not_complete() {
         ..ExecutorConfig::default()
     });
     h.submit(StepJob::one_step("blocker")).await;
-    let blocker = h.dispatch().await.unwrap();
+    h.tail().await;
+    let blocker = h.started().unwrap();
     let waiting = StepJob::one_step("waiting");
     let calls = waiting.calls();
     let waiting = h.submit(waiting).await;
 
-    assert!(h.dispatch().await.is_none(), "no CPU permit");
-    h.executor.complete_finished_jobs().await;
+    h.tail().await;
+    assert!(h.started().is_none(), "no CPU permit");
     assert!(!waiting.status().is_terminal());
     assert!(calls_of(&calls).is_empty());
 
     h.finish(blocker).await;
-    let dispatched = h.dispatch().await.expect("the permit is free");
+    h.tail().await;
+    let dispatched = h.started().expect("the permit is free");
     assert_eq!(dispatched.job_id, JobId::new("waiting"));
 }
 
@@ -1129,13 +1227,12 @@ async fn a_job_reports_its_start_at_admission_and_its_finish_at_completion() {
             .submit(StepJob::new("reported", ErrorPolicy::FailFast, steps))
             .await;
         assert_eq!(events(), vec!["started"], "{steps:?}");
-        let dispatched = h.dispatch().await.unwrap();
+        h.tail().await;
+        let dispatched = h.started().unwrap();
         if kill {
             handle.kill();
-            h.executor.process_signals().await;
         }
         h.finish(dispatched).await;
-        h.tail().await;
         h.tail().await;
         assert!(handle.status().is_terminal());
         assert_eq!(events(), vec!["finished"], "{steps:?}");

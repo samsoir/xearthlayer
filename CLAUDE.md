@@ -491,7 +491,7 @@ xearthlayer-publish --library <gen> <command>              # Any command in anot
 | `xearthlayer/src/executor/client.rs` | DdsClient trait and ChannelDdsClient |
 | `xearthlayer/src/executor/job.rs` | Job trait and JobId, JobResult types |
 | `xearthlayer/src/executor/dispatch.rs` | `next_dispatch` (the next task with its permit, counted as dispatched), `Dispatched::run`, `run_task` |
-| `xearthlayer/src/executor/harness_tests.rs` | The step harness: the executor's rules tested one loop step at a time on a test clock, nothing running alongside |
+| `xearthlayer/src/executor/harness_tests.rs` | The step harness: the executor's rules tested a turn at a time on a test clock, nothing running alongside; its tail is `end_turn`, the one statement of the run loop's tail order, which `run` calls too |
 | `xearthlayer/src/executor/task.rs` | Task trait and TaskContext, TaskOutput |
 | `xearthlayer/src/jobs/dds_generate.rs` | DdsGenerateJob - tile generation job |
 | `xearthlayer/src/jobs/factory.rs` | DdsJobFactory trait for job creation |

@@ -8,6 +8,7 @@
 
 use super::active_job::{ActiveJob, TaskCompletion};
 use super::config::ExecutorConfig;
+use super::dispatch::Dispatched;
 use super::job::JobId;
 use super::queue::PriorityQueue;
 use super::resource_pool::ResourcePools;
@@ -206,6 +207,8 @@ impl JobExecutor {
             STALL_WATCHDOG_INTERVAL_SECS
         );
 
+        let mut start = self.task_spawner();
+
         loop {
             let token_due = self.begin_turn().await;
 
@@ -226,7 +229,7 @@ impl JobExecutor {
                 }
 
                 _ = self.work_notify.notified() => {
-                    self.dispatch_tasks().await;
+                    self.dispatch_tasks(&mut start).await;
                 }
 
                 Ok(()) = gate_changed(&mut self.config.admission_gate) => {
@@ -244,13 +247,25 @@ impl JobExecutor {
                 }
             }
 
-            self.process_signals().await;
-            self.collect_child_jobs().await;
-            self.dispatch_tasks().await;
-            self.complete_finished_jobs().await;
-            self.update_pending_work_count().await;
+            self.end_turn(&mut start).await;
             self.maybe_yield().await;
         }
+    }
+
+    /// The tail of every turn of the run loop, after the turn's select arm,
+    /// in its one order: the kill signals, the child jobs spawned, dispatch
+    /// (each task dispatched handed to `start`), the finished jobs completed
+    /// (which admits waiting jobs), the pending-work count.
+    ///
+    /// The one statement of that order: [`Self::run`] calls it with
+    /// [`Self::task_spawner`], the step harness with a `start` that keeps
+    /// the dispatched tasks for the test to run.
+    pub(crate) async fn end_turn(&mut self, start: &mut impl FnMut(Dispatched)) {
+        self.process_signals().await;
+        self.collect_child_jobs().await;
+        self.dispatch_tasks(start).await;
+        self.complete_finished_jobs().await;
+        self.update_pending_work_count().await;
     }
 
     /// The top of a turn of the run loop: marks the activity, catches up
@@ -1333,9 +1348,13 @@ mod tests {
         let _ = run.await;
     }
 
-    /// A job killed while it waits for admission is cancelled without its
-    /// task ever running (#407 keeps this): its handle's kill lands before
-    /// the job's first dispatch.
+    /// A job killed before the executor takes its submission is cancelled
+    /// without its task ever running: the gate opens before the loop's
+    /// first turn, so the job is admitted on submission (never held), and
+    /// that turn's tail reads the kill before it dispatches. A job killed
+    /// while held is not this case: see the step harness's
+    /// `a_job_killed_while_held_is_dispatched_on_admission_with_its_context_cancelled`
+    /// (#407).
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
