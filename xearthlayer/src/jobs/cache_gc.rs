@@ -32,7 +32,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::cache::LruIndex;
 use crate::cache::TierSizeReporter;
@@ -165,27 +165,10 @@ impl CacheGcJob {
             .total_size()
             .saturating_sub(self.target_size_bytes)
     }
-}
 
-impl Job for CacheGcJob {
-    fn id(&self) -> JobId {
-        self.id.clone()
-    }
-
-    fn name(&self) -> &str {
-        "CacheGc"
-    }
-
-    fn priority(&self) -> Priority {
-        Priority::HOUSEKEEPING
-    }
-
-    fn error_policy(&self) -> ErrorPolicy {
-        // Partial cleanup is better than no cleanup
-        ErrorPolicy::ContinueOnError
-    }
-
-    fn create_tasks(&self) -> Vec<Box<dyn Task>> {
+    /// The batch tasks for the entries that are candidates as of `now`
+    /// (`create_tasks` with the clock given).
+    fn tasks_at(&self, now: Instant) -> Vec<Box<dyn Task>> {
         let current_size = self.lru_index.total_size();
 
         // Skip if already under target
@@ -206,9 +189,9 @@ impl Job for CacheGcJob {
         let max_candidates = estimated_files * 2;
 
         // Get eviction candidates from LRU index
-        let candidates = self
-            .lru_index
-            .get_eviction_candidates(self.min_age, max_candidates);
+        let candidates =
+            self.lru_index
+                .get_eviction_candidates_at(self.min_age, max_candidates, now);
 
         if candidates.is_empty() {
             tracing::debug!(
@@ -289,6 +272,29 @@ impl Job for CacheGcJob {
                 Box::new(task) as Box<dyn Task>
             })
             .collect()
+    }
+}
+
+impl Job for CacheGcJob {
+    fn id(&self) -> JobId {
+        self.id.clone()
+    }
+
+    fn name(&self) -> &str {
+        "CacheGc"
+    }
+
+    fn priority(&self) -> Priority {
+        Priority::HOUSEKEEPING
+    }
+
+    fn error_policy(&self) -> ErrorPolicy {
+        // Partial cleanup is better than no cleanup
+        ErrorPolicy::ContinueOnError
+    }
+
+    fn create_tasks(&self) -> Vec<Box<dyn Task>> {
+        self.tasks_at(Instant::now())
     }
 
     /// Logs the outcome and reports the bytes the batches freed, whatever
@@ -424,56 +430,57 @@ mod tests {
     }
 
     #[test]
-    fn gc_job_creates_batched_tasks() {
+    fn gc_tasks_take_entries_older_than_min_age_in_batches() {
         let (temp_dir, index) = create_test_setup();
+        let recorded = Instant::now();
 
         // Add entries with old access times
         // We need to add files that are old enough to be eviction candidates
         for i in 0..10 {
             let key = format!("tile:15:100:{}", i);
             write_cache_file(&temp_dir, &key, 1000);
-            index.record(&key, 1000);
+            index.record_at(&key, 1000, recorded);
         }
-
-        // Sleep to ensure entries are "old enough"
-        std::thread::sleep(Duration::from_millis(100));
+        let now = recorded + Duration::from_millis(100);
 
         // Target is 2KB with 10KB in cache - need to free 8KB
         let job = CacheGcJob::new(index, temp_dir.path().to_path_buf(), 2000)
             .with_min_age(Duration::from_millis(50))
             .with_batch_size(3);
 
-        let tasks = job.create_tasks();
+        let tasks = job.tasks_at(now);
 
-        // Should have created tasks (batches of 3)
-        assert!(!tasks.is_empty());
-        // All tasks should be CacheGcBatch
+        // 8 of the 10 keys free the 8000 bytes over target: batches of 3, 3 and 2
+        assert_eq!(tasks.len(), 3);
         for task in &tasks {
             assert_eq!(task.name(), "CacheGcBatch");
         }
+
+        // Entries younger than min_age are not candidates
+        let too_soon = job.tasks_at(recorded + Duration::from_millis(10));
+        assert!(too_soon.is_empty());
     }
 
     #[test]
     fn gc_job_respects_batch_size() {
         let (temp_dir, index) = create_test_setup();
 
-        // Add 10 entries
+        let recorded = Instant::now();
         for i in 0..10 {
             let key = format!("tile:15:100:{}", i);
-            index.record(&key, 1000);
+            index.record_at(&key, 1000, recorded);
         }
-
-        std::thread::sleep(Duration::from_millis(100));
+        let now = recorded + Duration::from_millis(100);
 
         // Batch size of 2 with 10 entries over target = ~5 batches
         let job = CacheGcJob::new(index, temp_dir.path().to_path_buf(), 0)
             .with_min_age(Duration::from_millis(50))
             .with_batch_size(2);
 
-        let tasks = job.create_tasks();
+        let tasks = job.tasks_at(now);
 
-        // Should have multiple batches
-        assert!(tasks.len() > 1);
+        // All 10 entries must go, two to a task
+        assert_eq!(tasks.len(), 5);
     }
 
     #[test]
@@ -546,6 +553,10 @@ mod tests {
     /// cache, so the job's old figure (the size when it was made less the
     /// size at its end) would have under-reported, here by half.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn gc_through_the_executor_reports_the_bytes_it_freed_to_gc_evicted() {
         let temp_dir = TempDir::new().unwrap();
         let index = Arc::new(LruIndex::new(temp_dir.path().to_path_buf()));
@@ -587,6 +598,10 @@ mod tests {
 
     /// A GC job with nothing to collect reports nothing.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn gc_under_its_target_reports_no_eviction() {
         let temp_dir = TempDir::new().unwrap();
         let index = Arc::new(LruIndex::new(temp_dir.path().to_path_buf()));
@@ -596,6 +611,20 @@ mod tests {
             .with_metrics(MetricsClient::new(tx));
 
         assert_eq!(run_through_executor(job).await, JobStatus::Succeeded);
+        assert!(rx.try_recv().is_err(), "no eviction event");
+    }
+
+    /// A GC that collected nothing reports no eviction event.
+    #[test]
+    fn a_gc_that_collected_nothing_reports_no_eviction() {
+        let temp_dir = TempDir::new().unwrap();
+        let index = Arc::new(LruIndex::new(temp_dir.path().to_path_buf()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let job = CacheGcJob::new(index, temp_dir.path().to_path_buf(), 10_000)
+            .with_metrics(MetricsClient::new(tx));
+
+        job.on_complete(&JobResult::default(), JobStatus::Succeeded);
+
         assert!(rx.try_recv().is_err(), "no eviction event");
     }
 
@@ -668,20 +697,20 @@ mod tests {
         .await
         .unwrap();
 
+        let recorded = Instant::now();
         for i in 0..10 {
             let key = format!("tile:15:100:{}", i);
             let path = crate::cache::key_to_full_path(temp_dir.path(), &key);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, vec![0u8; 1000]).unwrap();
-            index.record(&key, 1000);
+            index.record_at(&key, 1000, recorded);
         }
-        std::thread::sleep(Duration::from_millis(100));
 
         let job = CacheGcJob::new(Arc::clone(&index), temp_dir.path().to_path_buf(), 4000)
             .with_min_age(Duration::from_millis(50))
             .with_batch_size(3)
             .with_size_reporter(provider);
-        for task in job.create_tasks() {
+        for task in job.tasks_at(recorded + Duration::from_millis(100)) {
             let mut ctx = TaskContext::new(JobId::new("gc"), CancellationToken::new());
             assert!(matches!(
                 task.execute(&mut ctx).await,

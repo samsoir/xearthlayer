@@ -16,7 +16,7 @@
 //! Requires a GPU; ignored. Run:
 //!
 //! ```text
-//! cargo test --release -p xearthlayer --test gpu_bc1_quality -- --ignored --nocapture
+//! cargo test --release -p xearthlayer --features external-tests --test gpu_bc1_quality -- --nocapture
 //! ```
 
 #[path = "support/gpu_adapter.rs"]
@@ -99,7 +99,10 @@ fn report(name: &str, levels: &[RgbaImage], decoded: &[RgbaImage]) -> f64 {
 }
 
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs a GPU: make test-external"
+)]
 fn whole_tile_quality_gpu_against_ispc() {
     for kernel in [Bc1Kernel::BlockCompression, Bc1Kernel::FitRefine] {
         quality_of(kernel);

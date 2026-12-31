@@ -208,21 +208,16 @@ mod tests {
         assert!(matches!(redact_url(url), Cow::Borrowed(u) if u == url));
     }
 
-    /// A loopback port nothing listens on, with a key in the query.
-    fn refused_url_with_key() -> String {
-        format!(
-            "{}?z=1&key=SECRETKEY",
-            crate::provider::http::tests::refused_url()
-        )
-    }
-
     #[tokio::test]
     async fn a_reqwest_error_loses_its_credentials_but_keeps_its_host() {
-        let url = refused_url_with_key();
-        let e = reqwest::Client::new().get(&url).send().await.unwrap_err();
+        // reqwest refuses an `ftp` URL before it connects, naming the URL.
+        let url = "ftp://127.0.0.1/x?z=1&key=SECRETKEY";
+        let e = reqwest::Client::new().get(url).send().await.unwrap_err();
         assert!(e.to_string().contains("SECRETKEY"), "precondition: {e}");
-        let text = redact_error(e).to_string();
+        let e = redact_error(e);
+        let (text, debug) = (e.to_string(), format!("{e:?}"));
         assert!(!text.contains("SECRETKEY"), "{text}");
+        assert!(!debug.contains("SECRETKEY"), "{debug}");
         assert!(text.contains("127.0.0.1"), "{text}");
         assert!(text.contains("key=REDACTED"), "{text}");
     }

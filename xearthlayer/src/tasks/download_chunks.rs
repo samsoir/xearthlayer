@@ -176,23 +176,16 @@ where
                 )
                 .await;
 
-                // Check for cancellation after downloads
-                if ctx.is_cancelled() {
-                    return TaskResult::Cancelled;
+                let cancelled = ctx.is_cancelled();
+                if !cancelled {
+                    debug!(
+                        job_id = %job_id,
+                        success_count = chunks.success_count(),
+                        failure_count = chunks.failure_count(),
+                        "Chunk downloads complete"
+                    );
                 }
-
-                debug!(
-                    job_id = %job_id,
-                    success_count = chunks.success_count(),
-                    failure_count = chunks.failure_count(),
-                    "Chunk downloads complete"
-                );
-
-                // Store chunks in task output for next task
-                let mut output = TaskOutput::new();
-                output.set(OUTPUT_KEY_CHUNKS, chunks);
-
-                TaskResult::SuccessWithOutput(output)
+                downloads_end(cancelled, chunks)
             }
             .instrument(span),
         )
@@ -244,8 +237,14 @@ struct AttemptPolicy {
 impl AttemptPolicy {
     /// [`hedge_delay`] for an attempt starting now.
     fn hedge_delay_now(&self) -> Option<Duration> {
+        self.hedge_delay_at(Instant::now())
+    }
+
+    /// [`hedge_delay`] for an attempt starting at `now`: none without a
+    /// deadline.
+    fn hedge_delay_at(&self, now: Instant) -> Option<Duration> {
         let deadline = self.deadline?;
-        hedge_delay(deadline.saturating_duration_since(Instant::now()))
+        hedge_delay(deadline.saturating_duration_since(now))
     }
 }
 
@@ -255,11 +254,63 @@ enum RequestError {
     Failed(ChunkDownloadError),
 }
 
+/// What a failed attempt at a chunk says about the chunk.
+#[derive(Debug, PartialEq)]
+struct FailedAttempt {
+    /// Why it failed, the chunk's error if it is the last attempt.
+    message: String,
+    /// The provider has no imagery there (HTTP 404, #523).
+    no_imagery: bool,
+    /// Another attempt may succeed.
+    retryable: bool,
+}
+
+/// What a failed attempt says: a timeout may clear and is not "no imagery";
+/// a failed request says itself.
+fn failed_attempt(error: RequestError) -> FailedAttempt {
+    match error {
+        RequestError::Timeout => FailedAttempt {
+            message: "timeout".to_string(),
+            no_imagery: false,
+            retryable: true,
+        },
+        RequestError::Failed(e) => FailedAttempt {
+            message: e.message,
+            no_imagery: e.no_imagery,
+            retryable: e.is_retryable,
+        },
+    }
+}
+
+/// What follows a failed attempt.
+#[derive(Debug, PartialEq)]
+enum AfterFailure {
+    /// Wait `backoff`, then make the next attempt.
+    Retry { backoff: Duration },
+    /// The chunk has failed.
+    GiveUp,
+}
+
+/// After failed attempt `attempt` of `max_retries`: retry with exponential
+/// backoff (200 ms, then 400 ms, ...) while attempts and retryability last
+/// (#388, #523).
+fn after_failure(attempt: u32, max_retries: u32, failed: &FailedAttempt) -> AfterFailure {
+    if failed.retryable && attempt < max_retries {
+        AfterFailure::Retry {
+            backoff: Duration::from_millis(100 * (1 << attempt)),
+        }
+    } else {
+        AfterFailure::GiveUp
+    }
+}
+
 /// Result of a successful chunk download.
 struct ChunkData {
     row: u8,
     col: u8,
     data: Bytes,
+    /// Downloaded, not read from the chunk cache: the caller writes it there.
+    downloaded: bool,
 }
 
 /// Result of a failed chunk download.
@@ -326,16 +377,31 @@ where
                 .await
                 .expect("semaphore closed unexpectedly");
 
-            download_chunk_with_cache(
+            let downloaded = download_chunk_with_cache(
                 tile,
                 chunk.chunk_row,
                 chunk.chunk_col,
                 provider,
-                disk_cache,
+                Arc::clone(&disk_cache),
                 &policy,
-                chunk_metrics,
+                chunk_metrics.clone(),
             )
-            .await
+            .await;
+
+            // Cache a downloaded chunk (fire and forget, with metrics)
+            if let Ok(chunk) = &downloaded {
+                if chunk.downloaded {
+                    spawn_cache_write(
+                        disk_cache,
+                        tile,
+                        chunk.row,
+                        chunk.col,
+                        chunk.data.clone(),
+                        chunk_metrics,
+                    );
+                }
+            }
+            downloaded
         });
     }
 
@@ -358,30 +424,7 @@ where
             },
         };
         match result {
-            Ok(Ok(chunk_data)) => {
-                results.add_success(chunk_data.row, chunk_data.col, chunk_data.data);
-            }
-            Ok(Err(chunk_err)) => {
-                warn!(
-                    chunk_row = chunk_err.row,
-                    chunk_col = chunk_err.col,
-                    error = %chunk_err.error,
-                    no_imagery = chunk_err.no_imagery,
-                    "Chunk download failed"
-                );
-                let ChunkError {
-                    row,
-                    col,
-                    attempts,
-                    error,
-                    no_imagery,
-                } = chunk_err;
-                if no_imagery {
-                    results.add_no_imagery(row, col, attempts, error);
-                } else {
-                    results.add_failure(row, col, attempts, error);
-                }
-            }
+            Ok(outcome) => record_chunk(&mut results, outcome),
             Err(join_err) => {
                 warn!(error = %join_err, "Download task panicked");
             }
@@ -391,11 +434,57 @@ where
     results
 }
 
+/// How a download task ends once its chunks are in: `Cancelled` when its
+/// job was cancelled meanwhile (a kill, a timeout or the shutdown, which
+/// also aborted the downloads still in flight, so the chunks are partial),
+/// else the chunks as the task's output for the build task.
+fn downloads_end(cancelled: bool, chunks: ChunkResults) -> TaskResult {
+    if cancelled {
+        return TaskResult::Cancelled;
+    }
+    let mut output = TaskOutput::new();
+    output.set(OUTPUT_KEY_CHUNKS, chunks);
+    TaskResult::SuccessWithOutput(output)
+}
+
+/// Records one chunk's outcome in its tile's results: its body, or its
+/// failure, told apart as "no imagery here" when the provider said so
+/// (#523).
+fn record_chunk(results: &mut ChunkResults, outcome: Result<ChunkData, ChunkError>) {
+    match outcome {
+        Ok(chunk_data) => {
+            results.add_success(chunk_data.row, chunk_data.col, chunk_data.data);
+        }
+        Err(chunk_err) => {
+            warn!(
+                chunk_row = chunk_err.row,
+                chunk_col = chunk_err.col,
+                error = %chunk_err.error,
+                no_imagery = chunk_err.no_imagery,
+                "Chunk download failed"
+            );
+            let ChunkError {
+                row,
+                col,
+                attempts,
+                error,
+                no_imagery,
+            } = chunk_err;
+            if no_imagery {
+                results.add_no_imagery(row, col, attempts, error);
+            } else {
+                results.add_failure(row, col, attempts, error);
+            }
+        }
+    }
+}
+
 /// Downloads a single chunk, checking disk cache first.
 ///
-/// A downloaded body counts as a download, and is written to the chunk
-/// cache, only if [`require_chunk_image`] passes it; otherwise the attempt
-/// failed and is retried like a transport error (#388).
+/// A downloaded body counts as a download, marked `downloaded` for the
+/// caller to write to the chunk cache, only if [`require_chunk_image`]
+/// passes it; otherwise the attempt failed and is retried like a transport
+/// error (#388). Nothing is spawned here.
 ///
 /// Emits metrics events for:
 /// - Disk cache hit/miss
@@ -434,6 +523,7 @@ where
             row: chunk_row,
             col: chunk_col,
             data: cached,
+            downloaded: false,
         });
     }
 
@@ -498,67 +588,48 @@ where
                 // Emit download completed metric
                 metrics.download_completed(bytes, duration_us);
 
-                // Cache the chunk (fire and forget, with metrics)
-                spawn_cache_write(
-                    Arc::clone(&disk_cache),
-                    tile,
-                    chunk_row,
-                    chunk_col,
-                    data.clone(),
-                    metrics.clone(),
-                );
-
                 return Ok(ChunkData {
                     row: chunk_row,
                     col: chunk_col,
                     data,
+                    downloaded: true,
                 });
             }
-            Err(RequestError::Failed(e)) => {
-                warn!(
-                    provider = provider.name(),
-                    global_row = global_row,
-                    global_col = global_col,
-                    zoom = chunk_zoom,
-                    attempt = attempt,
-                    error = %e.message,
-                    retryable = e.is_retryable,
-                    "Chunk download error"
-                );
-                last_error = e.message.clone();
-                no_imagery = e.no_imagery;
-                if !e.is_retryable {
-                    break;
+            Err(error) => {
+                match &error {
+                    RequestError::Failed(e) => warn!(
+                        provider = provider.name(),
+                        global_row = global_row,
+                        global_col = global_col,
+                        zoom = chunk_zoom,
+                        attempt = attempt,
+                        error = %e.message,
+                        retryable = e.is_retryable,
+                        "Chunk download error"
+                    ),
+                    RequestError::Timeout => warn!(
+                        provider = provider.name(),
+                        global_row = global_row,
+                        global_col = global_col,
+                        zoom = chunk_zoom,
+                        attempt = attempt,
+                        timeout_secs = policy.timeout.as_secs(),
+                        "Chunk download timeout"
+                    ),
                 }
-                // Emit retry metric if we'll retry
-                if attempt < max_retries {
-                    metrics.download_retried();
-                }
-            }
-            Err(RequestError::Timeout) => {
-                warn!(
-                    provider = provider.name(),
-                    global_row = global_row,
-                    global_col = global_col,
-                    zoom = chunk_zoom,
-                    attempt = attempt,
-                    timeout_secs = policy.timeout.as_secs(),
-                    "Chunk download timeout"
-                );
-                last_error = "timeout".to_string();
-                no_imagery = false;
-                // Emit retry metric if we'll retry
-                if attempt < max_retries {
-                    metrics.download_retried();
+                let failed = failed_attempt(error);
+                let next = after_failure(attempt, max_retries, &failed);
+                last_error = failed.message;
+                no_imagery = failed.no_imagery;
+                match next {
+                    AfterFailure::Retry { backoff } => {
+                        metrics.download_retried();
+                        trace!(backoff_ms = backoff.as_millis(), "Backoff before retry");
+                        tokio::time::sleep(backoff).await;
+                    }
+                    AfterFailure::GiveUp => break,
                 }
             }
-        }
-
-        // Exponential backoff before retry
-        if attempt < max_retries {
-            let backoff = Duration::from_millis(100 * (1 << attempt));
-            trace!(backoff_ms = backoff.as_millis(), "Backoff before retry");
-            tokio::time::sleep(backoff).await;
         }
     }
 
@@ -702,11 +773,16 @@ mod tests {
     use crate::tasks::chunk_image::test_chunks::{encoded, error_page, jpeg};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
-    use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+    use std::task::Poll;
 
     #[test]
     fn test_task_name() {
-        assert_eq!("DownloadChunks", "DownloadChunks");
+        let task = DownloadChunksTask::new(
+            TILE,
+            Arc::new(PanickingProvider),
+            Arc::new(PanickingDiskCache),
+        );
+        assert_eq!(task.name(), "DownloadChunks");
     }
 
     struct PanickingProvider;
@@ -780,6 +856,28 @@ mod tests {
         ctx.add_task_output(crate::tasks::CACHED_TILE_PROBE_TASK.to_string(), probe);
 
         assert!(matches!(task.execute(&mut ctx).await, TaskResult::Success));
+    }
+
+    /// A job cancelled before its downloads start reports Cancelled and
+    /// neither calls the provider nor reads the chunk cache.
+    #[tokio::test]
+    async fn a_job_cancelled_before_its_downloads_downloads_nothing() {
+        use crate::executor::JobId;
+        use tokio_util::sync::CancellationToken;
+
+        let task = DownloadChunksTask::new(
+            TILE,
+            Arc::new(PanickingProvider),
+            Arc::new(PanickingDiskCache),
+        );
+        let token = CancellationToken::new();
+        token.cancel();
+        let mut ctx = TaskContext::new(JobId::new("test-job"), token);
+
+        assert!(matches!(
+            task.execute(&mut ctx).await,
+            TaskResult::Cancelled
+        ));
     }
 
     /// A chunk cache with nothing in it that accepts every write.
@@ -863,17 +961,88 @@ mod tests {
         }
     }
 
-    /// A chunk cache with nothing in it that reports every write.
-    struct RecordingDiskCache {
-        puts: UnboundedSender<(u8, u8, Bytes)>,
-    }
-    impl RecordingDiskCache {
-        fn new() -> (Self, UnboundedReceiver<(u8, u8, Bytes)>) {
-            let (puts, rx) = unbounded_channel();
-            (Self { puts }, rx)
+    const TILE: TileCoord = TileCoord {
+        row: 100,
+        col: 200,
+        zoom: 15,
+    };
+
+    /// Downloads chunk (3, 4) of [`TILE`] with three attempts, from an
+    /// empty chunk cache.
+    fn download_one(
+        provider: &Arc<ScriptedProvider>,
+    ) -> impl Future<Output = Result<ChunkData, ChunkError>> {
+        let provider = Arc::clone(provider);
+        async move {
+            download_chunk_with_cache(
+                TILE,
+                3,
+                4,
+                provider,
+                Arc::new(EmptyDiskCache),
+                &policy(3, None, 1),
+                None,
+            )
+            .await
         }
     }
-    impl DiskCache for RecordingDiskCache {
+
+    /// Attempts of 10 s, `max_retries` of them, with `permits` HTTP permits
+    /// free for a hedge.
+    fn policy(max_retries: u32, deadline: Option<Instant>, permits: usize) -> AttemptPolicy {
+        AttemptPolicy {
+            timeout: Duration::from_secs(10),
+            max_retries,
+            deadline,
+            permits: Arc::new(tokio::sync::Semaphore::new(permits)),
+        }
+    }
+
+    /// A download the test polls itself, on the paused clock it moves
+    /// itself: nothing runs between polls, and time passes only when the
+    /// test moves it. Tokio fires a timer on the first whole millisecond at
+    /// or after its deadline.
+    struct Driven<F: Future> {
+        download: Pin<Box<F>>,
+        start: Instant,
+    }
+    impl<F: Future> Driven<F> {
+        fn new(download: F) -> Self {
+            Self {
+                download: Box::pin(download),
+                start: Instant::now(),
+            }
+        }
+
+        /// Polls the download once, at the time the clock shows.
+        async fn poll(&mut self) -> Poll<F::Output> {
+            futures::poll!(self.download.as_mut())
+        }
+
+        /// Moves the clock to `at` after the start, then polls once.
+        async fn poll_at(&mut self, at: Duration) -> Poll<F::Output> {
+            let to = self.start + at;
+            assert!(to >= Instant::now(), "the clock only moves forward");
+            tokio::time::advance(to - Instant::now()).await;
+            self.poll().await
+        }
+    }
+
+    /// The download's answer, which it must have given.
+    fn answered<T>(poll: Poll<T>) -> T {
+        match poll {
+            Poll::Ready(answer) => answer,
+            Poll::Pending => panic!("the download has not answered"),
+        }
+    }
+
+    fn ms(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    /// A chunk cache that holds every chunk as a usable JPEG.
+    struct FullDiskCache;
+    impl DiskCache for FullDiskCache {
         fn get(
             &self,
             _tr: u32,
@@ -882,18 +1051,17 @@ mod tests {
             _cr: u8,
             _cc: u8,
         ) -> impl Future<Output = Option<Bytes>> + Send {
-            async { None }
+            async { Some(jpeg()) }
         }
         fn put(
             &self,
             _tr: u32,
             _tc: u32,
             _z: u8,
-            cr: u8,
-            cc: u8,
-            d: Bytes,
+            _cr: u8,
+            _cc: u8,
+            _d: Bytes,
         ) -> impl Future<Output = Result<(), std::io::Error>> + Send {
-            let _ = self.puts.send((cr, cc, d));
             async { Ok(()) }
         }
         fn discard(
@@ -908,85 +1076,80 @@ mod tests {
         }
     }
 
-    const TILE: TileCoord = TileCoord {
-        row: 100,
-        col: 200,
-        zoom: 15,
-    };
-
-    /// Downloads chunk (3, 4) of [`TILE`] with three attempts.
-    async fn download_one(
-        provider: &Arc<ScriptedProvider>,
-        cache: RecordingDiskCache,
-    ) -> Result<ChunkData, ChunkError> {
+    /// Reads chunk (3, 4) of [`TILE`] where the chunk cache holds it.
+    async fn read_cached() -> Result<ChunkData, ChunkError> {
         download_chunk_with_cache(
             TILE,
             3,
             4,
-            Arc::clone(provider),
-            Arc::new(cache),
+            Arc::new(PanickingProvider),
+            Arc::new(FullDiskCache),
             &policy(3, None, 1),
             None,
         )
         .await
     }
 
-    /// Attempts of 10 s, `max_retries` of them, with `permits` HTTP permits
-    /// free for a hedge.
-    fn policy(max_retries: u32, deadline: Option<Instant>, permits: usize) -> AttemptPolicy {
-        AttemptPolicy {
-            timeout: Duration::from_secs(10),
-            max_retries,
-            deadline,
-            permits: Arc::new(tokio::sync::Semaphore::new(permits)),
-        }
+    #[tokio::test]
+    async fn a_cached_chunk_is_read_not_downloaded() {
+        let chunk = read_cached().await.ok().unwrap();
+
+        assert_eq!((chunk.row, chunk.col), (3, 4));
+        assert_eq!(chunk.data, jpeg());
     }
 
-    /// The writes that reach the cache within a short wait. The writes are
-    /// spawned, so "none" means none within the window.
-    async fn puts_within(rx: &mut UnboundedReceiver<(u8, u8, Bytes)>) -> Vec<(u8, u8, Bytes)> {
-        let mut puts = Vec::new();
-        while let Ok(Some(put)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
-        {
-            puts.push(put);
-        }
-        puts
+    /// The caller writes a chunk to the chunk cache when it was downloaded,
+    /// not when it was read from there.
+    #[tokio::test]
+    async fn a_downloaded_chunk_is_marked_for_the_cache_and_a_cached_one_is_not() {
+        let provider = Arc::new(ScriptedProvider::new([jpeg()]));
+
+        let downloaded = download_one(&provider).await.ok().unwrap();
+        let cached = read_cached().await.ok().unwrap();
+
+        assert!(downloaded.downloaded);
+        assert!(!cached.downloaded);
     }
 
+    /// A usable body is the chunk, marked downloaded, which its caller
+    /// writes to the chunk cache.
     #[tokio::test]
     async fn a_usable_chunk_is_cached() {
         let provider = Arc::new(ScriptedProvider::new([jpeg()]));
-        let (cache, mut puts) = RecordingDiskCache::new();
 
-        let chunk = download_one(&provider, cache).await.ok().unwrap();
+        let chunk = download_one(&provider).await.ok().unwrap();
 
         assert_eq!(chunk.data, jpeg());
+        assert!(chunk.downloaded);
         assert_eq!(provider.calls(), 1);
-        assert_eq!(puts_within(&mut puts).await, vec![(3, 4, jpeg())]);
     }
 
-    #[tokio::test]
+    /// An error page is retried after the backoff, and only the retry's
+    /// image is the chunk, the one the caller writes to the chunk cache.
+    #[tokio::test(start_paused = true)]
     async fn a_non_image_body_is_retried_and_never_cached() {
         let provider = Arc::new(ScriptedProvider::new([error_page(), jpeg()]));
-        let (cache, mut puts) = RecordingDiskCache::new();
+        let mut download = Driven::new(download_one(&provider));
 
-        let chunk = download_one(&provider, cache).await.ok().unwrap();
+        assert!(download.poll().await.is_pending(), "backing off");
+        assert_eq!(provider.calls(), 1);
+        let chunk = answered(download.poll_at(ms(200)).await).ok().unwrap();
 
         assert_eq!(chunk.data, jpeg(), "the retry's image is the chunk");
+        assert!(chunk.downloaded);
         assert_eq!(provider.calls(), 2, "the error page is retried");
-        assert_eq!(
-            puts_within(&mut puts).await,
-            vec![(3, 4, jpeg())],
-            "only the image reaches the chunk cache"
-        );
     }
 
-    #[tokio::test]
+    /// A chunk that fails carries no body, so nothing reaches the chunk
+    /// cache.
+    #[tokio::test(start_paused = true)]
     async fn a_persistent_non_image_body_fails_the_chunk_after_its_retries() {
         let provider = Arc::new(ScriptedProvider::new([error_page()]));
-        let (cache, mut puts) = RecordingDiskCache::new();
+        let mut download = Driven::new(download_one(&provider));
 
-        let error = download_one(&provider, cache).await.err().unwrap();
+        assert!(download.poll().await.is_pending());
+        assert!(download.poll_at(ms(200)).await.is_pending());
+        let error = answered(download.poll_at(ms(600)).await).err().unwrap();
 
         assert_eq!(provider.calls(), 3, "every attempt is spent");
         assert_eq!(error.attempts, 3);
@@ -995,7 +1158,76 @@ mod tests {
             "the failure says why: {}",
             error.error
         );
-        assert!(puts_within(&mut puts).await.is_empty());
+    }
+
+    #[test]
+    fn a_body_that_is_not_a_chunk_is_a_retryable_failure() {
+        assert_eq!(require_chunk_image(jpeg()).ok(), Some(jpeg()));
+
+        let error = require_chunk_image(error_page()).unwrap_err();
+        assert!(error.is_retryable);
+        assert!(!error.no_imagery);
+        assert!(
+            error.message.contains("not a usable chunk") && error.message.contains("not an image"),
+            "{}",
+            error.message
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // What follows a failed attempt (#388, #523)
+    // ------------------------------------------------------------------
+
+    fn failed(error: crate::executor::ChunkDownloadError) -> FailedAttempt {
+        failed_attempt(RequestError::Failed(error))
+    }
+
+    #[test]
+    fn a_retryable_failure_before_the_last_attempt_is_retried() {
+        let unavailable = failed(crate::executor::ChunkDownloadError::retryable("HTTP 503"));
+        assert_eq!(
+            after_failure(1, 3, &unavailable),
+            AfterFailure::Retry { backoff: ms(200) }
+        );
+        assert_eq!(
+            after_failure(2, 3, &unavailable),
+            AfterFailure::Retry { backoff: ms(400) }
+        );
+        assert_eq!(
+            after_failure(1, 3, &failed_attempt(RequestError::Timeout)),
+            AfterFailure::Retry { backoff: ms(200) }
+        );
+    }
+
+    #[test]
+    fn the_last_attempt_gives_up() {
+        let unavailable = failed(crate::executor::ChunkDownloadError::retryable("HTTP 503"));
+        assert_eq!(after_failure(3, 3, &unavailable), AfterFailure::GiveUp);
+
+        let timeout = failed_attempt(RequestError::Timeout);
+        assert_eq!(after_failure(3, 3, &timeout), AfterFailure::GiveUp);
+        assert_eq!(
+            timeout,
+            FailedAttempt {
+                message: "timeout".into(),
+                no_imagery: false,
+                retryable: true,
+            }
+        );
+    }
+
+    #[test]
+    fn a_failure_that_will_not_clear_gives_up_at_once() {
+        let no_imagery = failed(crate::executor::ChunkDownloadError::no_imagery("HTTP 404"));
+        assert_eq!(after_failure(1, 3, &no_imagery), AfterFailure::GiveUp);
+        assert!(no_imagery.no_imagery);
+        assert_eq!(no_imagery.message, "HTTP 404");
+
+        let invalid = failed(crate::executor::ChunkDownloadError::permanent(
+            "invalid response",
+        ));
+        assert_eq!(after_failure(1, 3, &invalid), AfterFailure::GiveUp);
+        assert!(!invalid.no_imagery);
     }
 
     // ------------------------------------------------------------------
@@ -1032,28 +1264,32 @@ mod tests {
         }
     }
 
-    async fn download_failing(provider: &Arc<FailingProvider>) -> ChunkError {
-        let (cache, _puts) = RecordingDiskCache::new();
-        download_chunk_with_cache(
-            TILE,
-            3,
-            4,
-            Arc::clone(provider),
-            Arc::new(cache),
-            &policy(3, None, 1),
-            None,
-        )
-        .await
-        .err()
-        .unwrap()
+    /// Downloads chunk (3, 4) of [`TILE`] with three attempts, from an
+    /// empty chunk cache.
+    fn download_failing(
+        provider: &Arc<FailingProvider>,
+    ) -> impl Future<Output = Result<ChunkData, ChunkError>> {
+        let provider = Arc::clone(provider);
+        async move {
+            download_chunk_with_cache(
+                TILE,
+                3,
+                4,
+                provider,
+                Arc::new(EmptyDiskCache),
+                &policy(3, None, 1),
+                None,
+            )
+            .await
+        }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_chunk_with_no_imagery_fails_at_once_as_no_imagery() {
         let provider =
             FailingProvider::new(crate::executor::ChunkDownloadError::no_imagery("HTTP 404"));
 
-        let error = download_failing(&provider).await;
+        let error = download_failing(&provider).await.err().unwrap();
 
         assert!(error.no_imagery);
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1, "never retried");
@@ -1061,19 +1297,110 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_chunk_failing_for_a_reason_that_may_clear_is_not_no_imagery() {
-        for error in [
-            crate::executor::ChunkDownloadError::retryable("HTTP 503"),
-            crate::executor::ChunkDownloadError::permanent("invalid response"),
-        ] {
-            let provider = FailingProvider::new(error);
+        let retryable =
+            FailingProvider::new(crate::executor::ChunkDownloadError::retryable("HTTP 503"));
+        let mut download = Driven::new(download_failing(&retryable));
+        assert!(download.poll().await.is_pending());
+        assert!(download.poll_at(ms(200)).await.is_pending());
+        let error = answered(download.poll_at(ms(600)).await).err().unwrap();
+        assert!(!error.no_imagery, "retried to the end");
+        assert_eq!(retryable.calls.load(Ordering::SeqCst), 3);
 
-            assert!(!download_failing(&provider).await.no_imagery);
+        let permanent = FailingProvider::new(crate::executor::ChunkDownloadError::permanent(
+            "invalid response",
+        ));
+        let error = answered(Driven::new(download_failing(&permanent)).poll().await)
+            .err()
+            .unwrap();
+        assert!(!error.no_imagery, "given up at once");
+        assert_eq!(permanent.calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn chunk_error(no_imagery: bool) -> ChunkError {
+        ChunkError {
+            row: 3,
+            col: 4,
+            attempts: 1,
+            error: "HTTP 404".into(),
+            no_imagery,
         }
+    }
+
+    /// A tile's results with every chunk but (3, 4) downloaded.
+    fn all_but_one_downloaded() -> ChunkResults {
+        let mut results = ChunkResults::new();
+        for row in 0..16u8 {
+            for col in 0..16u8 {
+                if (row, col) != (3, 4) {
+                    results.add_success(row, col, jpeg());
+                }
+            }
+        }
+        results
+    }
+
+    /// A tile has all its imagery when every chunk is accounted for and
+    /// each failure is "no imagery", so the 255 other chunks are there.
+    #[test]
+    fn a_chunk_error_with_no_imagery_is_recorded_as_no_imagery() {
+        let mut water = all_but_one_downloaded();
+        record_chunk(&mut water, Err(chunk_error(true)));
+        assert_eq!(water.failure_count(), 1);
+        assert!(water.has_all_available_imagery());
+
+        let mut failed = all_but_one_downloaded();
+        record_chunk(&mut failed, Err(chunk_error(false)));
+        assert_eq!(failed.failure_count(), 1);
+        assert!(!failed.has_all_available_imagery());
+    }
+
+    /// A job cancelled while its chunks downloaded ends `Cancelled`, never
+    /// as a success carrying the chunks it got; otherwise the chunks go to
+    /// the next task.
+    #[test]
+    fn a_download_ends_cancelled_when_its_job_was_cancelled_and_with_its_chunks_otherwise() {
+        assert!(matches!(
+            downloads_end(true, all_but_one_downloaded()),
+            TaskResult::Cancelled
+        ));
+
+        let TaskResult::SuccessWithOutput(output) = downloads_end(false, all_but_one_downloaded())
+        else {
+            panic!("a download not cancelled succeeds with its chunks");
+        };
+        let chunks: &ChunkResults = output.get(OUTPUT_KEY_CHUNKS).unwrap();
+        assert_eq!(chunks.success_count(), 255);
+        assert_eq!(chunks.failure_count(), 0);
+        assert_eq!(chunks.get(0, 0), Some(&jpeg()[..]));
+    }
+
+    #[test]
+    fn a_chunk_is_recorded_with_its_body() {
+        let mut results = ChunkResults::new();
+        record_chunk(
+            &mut results,
+            Ok(ChunkData {
+                row: 3,
+                col: 4,
+                data: jpeg(),
+                downloaded: true,
+            }),
+        );
+
+        assert_eq!(results.success_count(), 1);
+        assert_eq!(results.failure_count(), 0);
+        let chunk = &results.successes[0];
+        assert_eq!((chunk.row, chunk.col), (3, 4));
+        assert_eq!(chunk.data, jpeg());
     }
 
     /// The tile's results say which failures had no imagery, so a tile over
     /// open water has all the imagery there is.
     #[tokio::test(start_paused = true)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_tile_of_no_imagery_chunks_has_all_available_imagery() {
         let provider =
             FailingProvider::new(crate::executor::ChunkDownloadError::no_imagery("HTTP 404"));
@@ -1097,17 +1424,20 @@ mod tests {
         assert!(results.has_all_available_imagery());
     }
 
-    #[tokio::test]
+    /// A chunk that fails carries no body, so nothing reaches the chunk
+    /// cache.
+    #[tokio::test(start_paused = true)]
     async fn a_wrong_sized_image_is_retried_and_never_cached() {
         let big = encoded(512, 512, image::ImageFormat::Jpeg);
         let provider = Arc::new(ScriptedProvider::new([big]));
-        let (cache, mut puts) = RecordingDiskCache::new();
+        let mut download = Driven::new(download_one(&provider));
 
-        let error = download_one(&provider, cache).await.err().unwrap();
+        assert!(download.poll().await.is_pending());
+        assert!(download.poll_at(ms(200)).await.is_pending());
+        let error = answered(download.poll_at(ms(600)).await).err().unwrap();
 
         assert_eq!(provider.calls(), 3);
         assert!(error.error.contains("512x512"), "{}", error.error);
-        assert!(puts_within(&mut puts).await.is_empty());
     }
 
     /// Counts downloads in flight: incremented when a download starts and
@@ -1149,6 +1479,10 @@ mod tests {
     /// token while chunk downloads are in flight must end the task promptly
     /// and drop every download, not wait for the last one to finish.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn cancellation_aborts_in_flight_chunk_downloads() {
         use crate::executor::JobId;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1222,6 +1556,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_hedge_needs_a_deadline_far_enough_away() {
+        let t0 = Instant::now();
+        assert_eq!(policy(3, None, 1).hedge_delay_at(t0), None, "no deadline");
+        assert_eq!(
+            policy(3, Some(t0 + ms(10_000)), 1).hedge_delay_at(t0),
+            Some(ms(10_000) / 3)
+        );
+        assert_eq!(
+            policy(3, Some(t0 + ms(1_400)), 1).hedge_delay_at(t0),
+            None,
+            "too close to the deadline"
+        );
+        assert_eq!(
+            policy(3, Some(t0), 1).hedge_delay_at(t0 + ms(1_000)),
+            None,
+            "past the deadline"
+        );
+    }
+
     /// One step of a [`PlannedProvider`]'s plan.
     #[derive(Clone)]
     enum Step {
@@ -1291,77 +1645,78 @@ mod tests {
         Step::After(Duration::ZERO, jpeg())
     }
 
-    /// Downloads chunk (3, 4) of [`TILE`] under `policy`, returning how
-    /// long it took on the test's clock.
-    async fn download_planned(
+    /// Downloads chunk (3, 4) of [`TILE`] under `policy`, from an empty
+    /// chunk cache.
+    fn download_planned<'a>(
         provider: &Arc<PlannedProvider>,
-        cache: RecordingDiskCache,
-        policy: &AttemptPolicy,
-    ) -> (Result<ChunkData, ChunkError>, Duration) {
-        let start = Instant::now();
-        let result = download_chunk_with_cache(
+        policy: &'a AttemptPolicy,
+    ) -> impl Future<Output = Result<ChunkData, ChunkError>> + 'a {
+        download_chunk_with_cache(
             TILE,
             3,
             4,
             Arc::clone(provider),
-            Arc::new(cache),
+            Arc::new(EmptyDiskCache),
             policy,
             None,
         )
-        .await;
-        (result, start.elapsed())
     }
 
     fn deadline_in(secs: f64) -> Option<Instant> {
         Some(Instant::now() + Duration::from_secs_f64(secs))
     }
 
+    /// Past the hedge delay of a 10 s budget (10 s / 3), on tokio's
+    /// millisecond timer.
+    const HEDGED_AT: Duration = Duration::from_millis(3_334);
+
     #[tokio::test(start_paused = true)]
     async fn a_stalled_demand_chunk_is_rescued_by_a_hedge() {
         let provider = PlannedProvider::new([Step::Stall, at_once()]);
-        let (cache, mut puts) = RecordingDiskCache::new();
+        let policy = policy(3, deadline_in(10.0), 1);
+        let mut download = Driven::new(download_planned(&provider, &policy));
 
-        let (result, took) =
-            download_planned(&provider, cache, &policy(3, deadline_in(10.0), 1)).await;
+        assert!(download.poll().await.is_pending());
+        assert_eq!(provider.calls(), 1, "no hedge before a third of the budget");
+        let chunk = answered(download.poll_at(HEDGED_AT).await).ok().unwrap();
 
-        assert_eq!(result.ok().unwrap().data, jpeg());
+        assert_eq!(chunk.data, jpeg(), "served by the hedge");
         assert_eq!(provider.calls(), 2, "the stalled request and its hedge");
-        assert!(
-            took < Duration::from_secs(4),
-            "served by the hedge at a third of the budget, took {took:?}"
-        );
         assert_eq!(
             provider.in_flight.load(Ordering::SeqCst),
             0,
             "the loser is dropped"
         );
-        assert_eq!(
-            puts_within(&mut puts).await,
-            vec![(3, 4, jpeg())],
-            "one write"
-        );
+        assert!(chunk.downloaded, "one write, by the caller");
     }
 
     #[tokio::test(start_paused = true)]
     async fn without_a_deadline_a_stalled_chunk_waits_out_its_timeout() {
         let provider = PlannedProvider::new([Step::Stall, at_once()]);
-        let (cache, _puts) = RecordingDiskCache::new();
+        let policy = policy(3, None, 1);
+        let mut download = Driven::new(download_planned(&provider, &policy));
 
-        let (result, took) = download_planned(&provider, cache, &policy(3, None, 1)).await;
+        assert!(download.poll().await.is_pending());
+        assert!(download.poll_at(HEDGED_AT).await.is_pending());
+        assert_eq!(provider.calls(), 1, "no hedge without a deadline");
+        assert!(
+            download.poll_at(ms(10_000)).await.is_pending(),
+            "timed out, backing off"
+        );
+        let result = answered(download.poll_at(ms(10_200)).await);
 
         assert!(result.is_ok(), "the retry answers");
         assert_eq!(provider.calls(), 2, "the timed out attempt and its retry");
-        assert!(took >= Duration::from_secs(10), "took {took:?}");
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_chunk_that_answers_before_the_hedge_delay_is_not_hedged() {
-        let provider =
-            PlannedProvider::new([Step::After(Duration::from_secs(1), jpeg()), at_once()]);
-        let (cache, _puts) = RecordingDiskCache::new();
+        let provider = PlannedProvider::new([Step::After(ms(1_000), jpeg()), at_once()]);
+        let policy = policy(3, deadline_in(10.0), 1);
+        let mut download = Driven::new(download_planned(&provider, &policy));
 
-        let (result, _) =
-            download_planned(&provider, cache, &policy(3, deadline_in(10.0), 1)).await;
+        assert!(download.poll().await.is_pending());
+        let result = answered(download.poll_at(ms(1_000)).await);
 
         assert!(result.is_ok());
         assert_eq!(provider.calls(), 1);
@@ -1369,16 +1724,16 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_slow_first_request_that_answers_first_is_kept() {
-        let provider =
-            PlannedProvider::new([Step::After(Duration::from_secs(4), jpeg()), Step::Stall]);
-        let (cache, _puts) = RecordingDiskCache::new();
+        let provider = PlannedProvider::new([Step::After(ms(4_000), jpeg()), Step::Stall]);
+        let policy = policy(3, deadline_in(10.0), 1);
+        let mut download = Driven::new(download_planned(&provider, &policy));
 
-        let (result, took) =
-            download_planned(&provider, cache, &policy(3, deadline_in(10.0), 1)).await;
-
-        assert_eq!(result.ok().unwrap().data, jpeg());
+        assert!(download.poll().await.is_pending());
+        assert!(download.poll_at(HEDGED_AT).await.is_pending());
         assert_eq!(provider.calls(), 2, "a hedge went out beside it");
-        assert_eq!(took, Duration::from_secs(4), "the first request's answer");
+        let chunk = answered(download.poll_at(ms(4_000)).await).ok().unwrap();
+
+        assert_eq!(chunk.data, jpeg(), "the first request's answer");
         assert_eq!(
             provider.in_flight.load(Ordering::SeqCst),
             0,
@@ -1389,9 +1744,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn no_hedge_is_sent_too_close_to_the_deadline() {
         let provider = PlannedProvider::new([Step::Stall, at_once()]);
-        let (cache, _puts) = RecordingDiskCache::new();
+        let policy = policy(1, deadline_in(1.4), 1);
+        let mut download = Driven::new(download_planned(&provider, &policy));
 
-        let (result, _) = download_planned(&provider, cache, &policy(1, deadline_in(1.4), 1)).await;
+        assert!(download.poll().await.is_pending());
+        assert!(download.poll_at(ms(1_400)).await.is_pending());
+        let result = answered(download.poll_at(ms(10_000)).await);
 
         assert_eq!(result.err().unwrap().error, "timeout");
         assert_eq!(provider.calls(), 1);
@@ -1399,33 +1757,45 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_hedge_waits_for_an_http_permit() {
-        let provider =
-            PlannedProvider::new([Step::After(Duration::from_secs(6), jpeg()), at_once()]);
-        let (cache, _puts) = RecordingDiskCache::new();
+        let provider = PlannedProvider::new([Step::After(ms(6_000), jpeg()), at_once()]);
+        let policy = policy(3, deadline_in(10.0), 0);
+        let mut download = Driven::new(download_planned(&provider, &policy));
 
-        let (result, took) =
-            download_planned(&provider, cache, &policy(3, deadline_in(10.0), 0)).await;
+        assert!(download.poll().await.is_pending());
+        assert!(download.poll_at(HEDGED_AT).await.is_pending());
+        let result = answered(download.poll_at(ms(6_000)).await);
 
-        assert!(result.is_ok());
+        assert!(result.is_ok(), "the first request's answer");
         assert_eq!(
             provider.calls(),
             1,
             "no permit came free, so no hedge went out"
         );
-        assert_eq!(took, Duration::from_secs(6));
     }
 
     #[tokio::test(start_paused = true)]
     async fn when_both_requests_fail_the_chunk_is_retried() {
         let provider = PlannedProvider::new([
-            Step::After(Duration::from_secs(4), error_page()),
-            Step::After(Duration::from_secs(1), error_page()),
+            Step::After(ms(4_000), error_page()),
+            Step::After(ms(1_000), error_page()),
             at_once(),
         ]);
-        let (cache, _puts) = RecordingDiskCache::new();
+        let policy = policy(3, deadline_in(10.0), 1);
+        let mut download = Driven::new(download_planned(&provider, &policy));
 
-        let (result, _) =
-            download_planned(&provider, cache, &policy(3, deadline_in(10.0), 1)).await;
+        assert!(download.poll().await.is_pending());
+        assert!(download.poll_at(HEDGED_AT).await.is_pending());
+        assert_eq!(provider.calls(), 2, "the hedge went out");
+        assert!(
+            download.poll_at(ms(4_000)).await.is_pending(),
+            "the first failed, the hedge has not answered"
+        );
+        assert!(
+            download.poll_at(ms(4_334)).await.is_pending(),
+            "both failed, backing off"
+        );
+        assert_eq!(provider.calls(), 2);
+        let result = answered(download.poll_at(ms(4_534)).await);
 
         assert!(result.is_ok(), "the second attempt answers");
         assert_eq!(provider.calls(), 3);
@@ -1434,6 +1804,10 @@ mod tests {
     /// #300 holds with hedges in flight: a killed job drops both requests of
     /// every chunk and returns every HTTP permit.
     #[tokio::test(start_paused = true)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn cancellation_aborts_hedges_too() {
         use crate::executor::JobId;
         use tokio_util::sync::CancellationToken;

@@ -348,7 +348,25 @@ mod tests {
         assert_eq!(e.get(), Some(ms(12)));
     }
 
+    /// `record` stamps its sample with the time of the call: bracketed by
+    /// two readings of the clock, its age at the second is no more than the
+    /// time between them, and at the first it is none (an age saturates).
+    /// Catches: `record` stamping anything but the time of the call.
     #[test]
+    fn a_sample_recorded_now_is_stamped_between_two_readings() {
+        let e = RunningEstimate::new();
+        let before = Instant::now();
+        e.record(ms(10));
+        let after = Instant::now();
+        assert!(e.age(after).expect("sampled") <= after - before);
+        assert_eq!(e.age(before), Some(Duration::ZERO));
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn a_sample_recorded_now_is_fresh() {
         let e = RunningEstimate::new();
         e.record(ms(10));

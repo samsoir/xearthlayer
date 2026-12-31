@@ -289,31 +289,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_acquire_waits() {
+    async fn acquire_waits_while_the_group_is_full_and_takes_the_released_permit() {
         let limits = JobConcurrencyLimits::empty().with_group("test", 1);
-
         let permit1 = limits.acquire("test").await;
         assert!(permit1.is_some());
 
-        // Spawn a task that will wait for the permit
-        let limits_clone = limits.clone();
-        let handle = tokio::spawn(async move {
-            let _permit = limits_clone.acquire("test").await;
-            "acquired"
-        });
+        let mut waiting = std::pin::pin!(limits.acquire("test"));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
 
-        // Give the task time to start waiting
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-
-        // Release the first permit
         drop(permit1);
 
-        // The waiting task should now complete
-        let result = tokio::time::timeout(std::time::Duration::from_millis(100), handle)
-            .await
-            .expect("task should complete")
-            .expect("task should not panic");
-        assert_eq!(result, "acquired");
+        assert!(matches!(
+            futures::poll!(waiting.as_mut()),
+            std::task::Poll::Ready(Some(_))
+        ));
     }
 
     #[test]

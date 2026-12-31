@@ -32,9 +32,3 @@ impl JobExecutor {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    // Signal processing tests are in the integration tests
-    // since they require full executor setup
-}

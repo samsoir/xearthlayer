@@ -17,7 +17,6 @@ use std::thread::{self, JoinHandle};
 
 use xearthlayer_package::PackageMetadata;
 
-use crate::manager::cancel::CancelToken;
 use crate::manager::error::{ManagerError, ManagerResult};
 use crate::manager::installer::InstallResult;
 
@@ -122,32 +121,9 @@ impl<S: Stages> InstallQueue<S> {
         state: &mut state::State<S::Downloaded>,
         job: Job,
     ) -> ManagerResult<JobId> {
-        let summary = job.summary();
-        if state.shutting_down || state.abandoned {
-            return Err(ManagerError::QueueClosed);
-        }
-        if state.holds(&summary) {
-            return Err(ManagerError::AlreadyQueued {
-                region: summary.region,
-                package_type: summary.package_type.to_string(),
-            });
-        }
-        let id = JobId::next();
-        self.shared.emit(id, JobEvent::Queued(&summary));
-        let kind = summary.kind;
-        state.jobs.insert(
-            id,
-            state::Entry {
-                job,
-                summary,
-                token: CancelToken::new(),
-                phase: state::Phase::Queued,
-            },
-        );
-        match kind {
-            JobKind::Install => state.downloads.push_back(id),
-            JobKind::Remove => state.installs.push_back((id, state::Ready::Remove)),
-        }
+        let id = state.submit(job)?;
+        self.shared
+            .emit(id, JobEvent::Queued(&state.jobs[&id].summary));
         Ok(id)
     }
 
@@ -169,9 +145,7 @@ impl<S: Stages> InstallQueue<S> {
     /// `Cancelled`. Once abandoned, this waits only for a running swap.
     pub fn wait_for(&self, ids: &[JobId]) -> Vec<JobOutcome> {
         let mut state = self.shared.lock();
-        while ids.iter().any(|id| state.jobs.contains_key(id))
-            && !(state.abandoned && !state.swapping)
-        {
+        while state.still_waiting_for(ids) {
             state = self.shared.wait(state);
         }
         ids.iter()
@@ -183,14 +157,14 @@ impl<S: Stages> InstallQueue<S> {
     /// swap is running.
     pub fn wait_idle(&self) {
         let mut state = self.shared.lock();
-        while !state.jobs.is_empty() && !(state.abandoned && !state.swapping) {
+        while state.still_busy() {
             state = self.shared.wait(state);
         }
     }
 
     /// Claim every outcome not yet claimed.
     pub fn take_finished(&self) -> BTreeMap<JobId, JobOutcome> {
-        std::mem::take(&mut self.shared.lock().finished)
+        self.shared.lock().take_finished()
     }
 
     /// Install `packages` and return one result per package, in order.
@@ -228,20 +202,31 @@ impl<S: Stages> InstallQueue<S> {
             .iter()
             .filter_map(|r| r.as_ref().ok().copied())
             .collect();
-        let mut outcomes = self.wait_for(&ids).into_iter();
-        submitted
-            .into_iter()
-            .map(|submitted| {
-                submitted?;
-                match outcomes.next().expect("one outcome per submitted job") {
-                    JobOutcome::Installed(installed) => Ok(installed),
-                    JobOutcome::Cancelled => Err(ManagerError::Cancelled),
-                    JobOutcome::Failed(e) => Err(e),
-                    JobOutcome::Removed => unreachable!("an install never ends as a remove"),
-                }
-            })
-            .collect()
+        let outcomes = self.wait_for(&ids);
+        batch_results(submitted, outcomes)
     }
+}
+
+/// One result per submitted package, in order: a refused submission keeps
+/// its error, and each accepted one takes the next of `outcomes`, which
+/// follow the accepted jobs in order.
+fn batch_results(
+    submitted: Vec<ManagerResult<JobId>>,
+    outcomes: Vec<JobOutcome>,
+) -> Vec<ManagerResult<InstallResult>> {
+    let mut outcomes = outcomes.into_iter();
+    submitted
+        .into_iter()
+        .map(|submitted| {
+            submitted?;
+            match outcomes.next().expect("one outcome per submitted job") {
+                JobOutcome::Installed(installed) => Ok(installed),
+                JobOutcome::Cancelled => Err(ManagerError::Cancelled),
+                JobOutcome::Failed(e) => Err(e),
+                JobOutcome::Removed => unreachable!("an install never ends as a remove"),
+            }
+        })
+        .collect()
 }
 
 impl<S: Stages> Drop for InstallQueue<S> {
@@ -252,16 +237,12 @@ impl<S: Stages> Drop for InstallQueue<S> {
     fn drop(&mut self) {
         let detached = {
             let mut state = self.shared.lock();
-            state.shutting_down = true;
-            for entry in state.jobs.values() {
-                entry.token.cancel();
-            }
-            let queued: Vec<JobId> = state.downloads.drain(..).collect();
-            for id in queued {
+            let down = state.shut_down();
+            for id in down.queued {
                 self.shared.finish(&mut state, id, JobOutcome::Cancelled);
             }
             self.shared.changed.notify_all();
-            state.abandoned || !state.swept
+            down.detach
         };
         if detached {
             return;

@@ -275,6 +275,10 @@ mod tests {
     /// reach the next observation, and an open limit lets the rest in.
     /// Paused clock, no sleep.
     #[tokio::test(start_paused = true)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn the_drivers_limit_holds_the_lanes_tile_jobs() {
         use crate::executor::{
             ExecutorConfig, Job, JobConcurrencyLimits, JobExecutor, JobId, Priority, Task,
@@ -370,9 +374,31 @@ mod tests {
         assert_eq!(reported(), None);
     }
 
+    /// A driver stopped by its shutdown opens the lane it was limiting.
+    #[tokio::test]
+    async fn a_stopped_driver_opens_the_lane() {
+        use futures::FutureExt;
+        let (rate_tx, rate_rx) = tokio::sync::watch::channel(None);
+        let admission = AdmissionControl::new(rate_tx, JobCounts::default());
+        let (governor, _script) = scripted(Limit::TilesPerSecond(5.0));
+        let (mut driver, _view) =
+            GovernorDriver::new(governor, shared_sim_state(), Box::new(|| true), admission);
+        driver.tick(Instant::now());
+        assert_eq!(*rate_rx.borrow(), Some(5.0), "limiting");
+
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        assert_eq!(driver.run(shutdown).now_or_never(), Some(()), "it ends");
+        assert_eq!(*rate_rx.borrow(), None, "the lane is open");
+    }
+
     /// The driver ticks every half second until shut down, and leaves the
     /// lane open.
     #[tokio::test(start_paused = true)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn the_driver_runs_until_shutdown_and_leaves_the_lane_open() {
         let (rate_tx, rate_rx) = tokio::sync::watch::channel(None);
         let admission = AdmissionControl::new(rate_tx, JobCounts::default());

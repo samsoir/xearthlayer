@@ -20,7 +20,7 @@
 //!
 //! Ignored by default because they need macFUSE installed. `make
 //! verify-macos` runs them with:
-//! `cargo test --test macfuse_smoke -- --ignored --nocapture --test-threads=1`
+//! `cargo test -p xearthlayer --features external-tests --test macfuse_smoke -- --nocapture --test-threads=1`
 //!
 //! Run them one at a time: one mount at a time, so a failure or a hang is
 //! attributable to one test.
@@ -54,7 +54,10 @@ use xearthlayer::system::{is_path_mounted, macfuse_mount_in, macos_mount_table, 
 /// actually talks to, exercising lookup → getattr → open → read → readdir →
 /// release on the live code path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires macFUSE 5.3.3+ with its File System Extension on"]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs macFUSE 5.3.3+ with its File System Extension on: make test-external"
+)]
 async fn ortho_union_fs_mounts_and_serves_a_file() {
     // A patches dir holding one patch with a known scenery file.
     let patches = tempfile::tempdir().expect("patches tempdir");
@@ -115,7 +118,10 @@ async fn ortho_union_fs_mounts_and_serves_a_file() {
 /// folder. Without a `volname` the mount appears in Custom Scenery as
 /// `macFUSE Volume 0 (<process>)` rather than `zzXEL_ortho`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires macFUSE 5.3.3+ with its File System Extension on"]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs macFUSE 5.3.3+ with its File System Extension on: make test-external"
+)]
 async fn ortho_union_fs_volume_is_named_after_its_mount_point_folder() {
     let patches = tempfile::tempdir().expect("patches tempdir");
     std::fs::create_dir_all(patches.path().join("TestPatch/terrain")).unwrap();

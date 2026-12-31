@@ -213,6 +213,33 @@ where
         priority: Priority,
         deadline: Option<tokio::time::Instant>,
     ) -> Box<dyn Job> {
+        let job = self.dds_job(tile, priority, deadline);
+        if self.probe_cache {
+            Box::new(job.with_cache_probe())
+        } else {
+            Box::new(job)
+        }
+    }
+}
+
+impl<P, E, M, DD, D, X> DefaultDdsJobFactory<P, E, M, DD, D, X>
+where
+    P: ChunkProvider,
+    E: TextureEncoderAsync,
+    M: MemoryCache,
+    DD: DdsDiskCache,
+    D: DiskCache,
+    X: BlockingExecutor,
+{
+    /// The tile's job as this factory configures it: its deadline when it
+    /// has one and the build helpers it lends. `create_job` boxes it, after
+    /// the cache probe when the factory has one.
+    fn dds_job(
+        &self,
+        tile: TileCoord,
+        priority: Priority,
+        deadline: Option<tokio::time::Instant>,
+    ) -> DdsGenerateJob<P, E, M, DD, D, X> {
         let mut job = DdsGenerateJob::new(
             tile,
             priority,
@@ -227,12 +254,7 @@ where
         if let Some(deadline) = deadline {
             job = job.with_deadline(deadline);
         }
-        job = job.with_build_helpers(self.build_helpers);
-        if self.probe_cache {
-            Box::new(job.with_cache_probe())
-        } else {
-            Box::new(job)
-        }
+        job.with_build_helpers(self.build_helpers)
     }
 }
 
@@ -467,6 +489,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_factory_job_lends_its_build_the_configured_helpers() {
         assert_eq!(helpers_lent_to_a_factory_job(Some(3)).await, 3);
         assert_eq!(
@@ -474,5 +500,44 @@ mod tests {
             0,
             "a factory not told to lend lends none (the prefetch lane)"
         );
+    }
+
+    fn stub_factory() -> DefaultDdsJobFactory<
+        StubProvider,
+        HelperProbe,
+        StubMemory,
+        StubDdsDisk,
+        StubDisk,
+        StubExecutor,
+    > {
+        DefaultDdsJobFactory::with_config(
+            Arc::new(StubProvider),
+            Arc::new(HelperProbe {
+                lent: Mutex::new(None),
+            }),
+            Arc::new(StubMemory),
+            Arc::new(StubDdsDisk),
+            Arc::new(StubDisk),
+            Arc::new(StubExecutor),
+            DownloadConfig::default(),
+        )
+    }
+
+    #[test]
+    fn a_factory_gives_its_jobs_the_configured_helpers() {
+        let tile = TileCoord {
+            row: 100,
+            col: 200,
+            zoom: 15,
+        };
+
+        let configured =
+            stub_factory()
+                .with_build_helpers(3)
+                .dds_job(tile, Priority::ON_DEMAND, None);
+        let unset = stub_factory().dds_job(tile, Priority::PREFETCH, None);
+
+        assert_eq!(configured.build_helpers(), 3);
+        assert_eq!(unset.build_helpers(), 0);
     }
 }

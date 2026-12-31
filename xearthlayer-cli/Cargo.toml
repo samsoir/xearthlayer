@@ -66,6 +66,7 @@ chrono.workspace = true
 [features]
 profiling = ["xearthlayer/profiling"]
 debug-map = ["xearthlayer/debug-map"]
+system-tests = ["xearthlayer/system-tests"]
 
 [dev-dependencies]
 proptest = "1.4"

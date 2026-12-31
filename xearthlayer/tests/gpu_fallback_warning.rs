@@ -88,6 +88,10 @@ impl TileProcessor for Panics {
 /// A panic, the queue behind it, a device-lost callback after it and tiles
 /// after that: one WARN, naming the panic, however many tiles fall back.
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make test-system"
+)]
 async fn a_gpu_failure_logs_one_warning_however_many_tiles_fall_back() {
     use tracing_subscriber::layer::SubscriberExt;
     let warnings = Warnings::default();

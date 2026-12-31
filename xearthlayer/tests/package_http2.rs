@@ -14,6 +14,10 @@ use tls_server::ServerOptions;
 use xearthlayer::manager::{CancelToken, DownloadState, HttpDownloader, MultiPartDownloader};
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make test-system"
+)]
 fn parallel_parts_share_one_connection() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let server = runtime.block_on(tls_server::start(ServerOptions {
@@ -61,6 +65,10 @@ fn parallel_parts_share_one_connection() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make test-system"
+)]
 fn a_failed_attempt_is_retried_on_a_new_connection() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let server = runtime.block_on(tls_server::start(ServerOptions {

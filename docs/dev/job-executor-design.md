@@ -656,6 +656,78 @@ impl JobExecutor {
 }
 ```
 
+The sketch above is the original design. As built (`executor/core.rs` `run`),
+each turn of the loop starts with `begin_turn` (marks the activity, catches up
+with an admission rate or gate change, `catch_up_admission`, and gives the
+instant a token is due), waits in a biased `select!` on shutdown, a submission
+(`on_submission`: catch up, then `handle_job_submission`), a task completion
+(`handle_task_completion`), `work_notify` (`dispatch_tasks`), a gate or rate
+change and the token timer, then runs the tail, `end_turn`: `process_signals`,
+`collect_child_jobs`, `dispatch_tasks`, `complete_finished_jobs`,
+`update_pending_work_count`. `end_turn` is the one statement of that order; the
+step harness calls it too.
+
+The tail reads the kills before it dispatches, but the `work_notify` arm
+dispatches before any tail: a job killed while held for admission and admitted
+by the catch-up at the top of a turn has its first task dispatched by that
+turn's `work_notify` arm before its kill is read. The task's context is
+already cancelled (the kill cancels the job's token at once, #407), so a task
+that reads its token ends at once; one that never reads it would run. This is
+open (#554).
+
+Dispatch is two steps (`executor/dispatch.rs`). `next_dispatch` is the
+decision: the first queued task, in priority order, whose resource pool has a
+permit (`find_dispatchable_task`, `try_acquire`, never waiting), with its
+`TaskContext`, counted as dispatched (`mark_dispatched`: one more task of its
+job in flight, one fewer queued, `TaskStarted` emitted); a task of a job that
+is cancelled or has failed is discarded on the way; `None` when nothing can run
+now. It returns a `Dispatched` (the task, its job, its context and its
+permit). `Dispatched::run` runs the task to its `TaskCompletion`, a panic
+included (`run_task`), releasing the permit as it ends. `dispatch_tasks` is the
+only caller in production: it takes `next_dispatch` up to
+`max_concurrent_tasks` and hands each `Dispatched` to the `start` it is given.
+In `run` that is `task_spawner`, which spawns `Dispatched::run`, sends the
+completion on `completion_tx` and wakes the loop through `work_notify`.
+
+Admission decisions read the executor's admission clock (`JobExecutor::now`),
+tokio's `Instant::now` in production, once per decision; tests set their own
+with `with_clock` (test builds only), which also starts the admission bucket
+again at the clock's time.
+
+#### The step harness
+
+The executor's rules are tested without its loop running
+(`executor/harness_tests.rs`). The `Harness` holds a `JobExecutor` and its
+`JobSubmitter` on a `TestClock` the test moves (`advance`). A test drives a
+turn as `run` does, with nothing running alongside: it gives the turn's event
+(one of the arms below, or `begin_turn` for the top of the turn), then calls
+`tail`, which is `end_turn`, the function `run` calls. So the steps run in the
+loop's order because there is one statement of it.
+
+- `submit` sends a job and takes it from `job_receiver` with `try_recv` into
+  `on_submission`, as the select arm does; `submit_undecided_change` calls
+  `handle_job_submission` with no catch-up, a decision taken before a change
+  was seen.
+- `notified` is the `work_notify` arm when a notification is pending (one poll
+  of `notified()`): `dispatch_tasks`.
+- `tail` is `end_turn`. Where `run` spawns a dispatched task, the harness keeps
+  it in `started`, in order; `started()` takes the next one. A task the loop
+  has dispatched and the test not yet run is a running task.
+- `finish` runs a `Dispatched` in one poll (`now_or_never`, so a task that
+  would wait fails the test rather than hanging it) and hands its completion to
+  `handle_task_completion`, the completion arm; `run_ready` runs a tail, then
+  each task dispatched, each completion followed by a tail, until nothing is
+  dispatched.
+
+So a test states the executor's state (jobs submitted, tasks dispatched and
+not finished, the clock), takes one step and asserts the outcome: admission,
+the rate's tokens, concurrency group permits, task order and error policies,
+kills, shutdown, child jobs and the completion hook. The tests that run the
+real loop on a runtime (`tests/executor_integration.rs`,
+`tests/job_completion_hook.rs`, `tests/task_panic.rs`) are system tests behind
+the `system-tests` feature (`make test-system`, run by release CI); see
+`docs/dev/design-principles.md` "Testing Strategy".
+
 ### JobHandle
 
 ```rust
@@ -768,8 +840,10 @@ cancelled. A tile that is not whole is never written (#180).
 
 A job's token is made at submission and shared with its `JobHandle`, so
 `JobHandle::kill` cancels it directly: running tasks see the kill at once,
-whatever the executor is doing, and a job killed before admission never runs
-(#407). The `Kill` signal it also sends sets the job's status to `Cancelled`
+whatever the executor is doing, and a job killed before admission starts its
+tasks with that token already cancelled (#407). Its first task can still be
+dispatched: the `work_notify` arm dispatches before any tail reads the kill
+(see the run loop above; open, #554). The `Kill` signal it also sends sets the job's status to `Cancelled`
 when the executor next runs `process_signals`, which the cancelled tasks'
 completions bring about.
 
@@ -1369,19 +1443,22 @@ impl Task for BuildAndCacheDdsTask<..> {
         // The executor's shutdown stops the build between rows; a job's
         // cancel does not (#385).
         let build = TileBuild { source, helpers, stop: ctx.shutdown_token().clone() };
-        let dds = encoder.encode_tile(build, ctx.cancellation_token(), executor).await??;
+        let answer = encoder.encode_tile(build, ctx.cancellation_token(), executor).await;
 
         // Whole: every chunk the provider has imagery for downloaded (a 404
         // has none, #301) and decoded to 256x256 (#180, #388, #523, #541)
         let whole = source.is_whole();
         spawn_chunk_discards(source.rejected()); // off the chunk disk tier
 
-        // Memory and DDS disk cache writes only for whole tiles
-        if whole {
-            spawn_cache_writes(dds.clone());
+        // `build_end` decides the rest from the answer, `whole`, the job's
+        // cancel and the shutdown (read in that order): memory and DDS disk
+        // cache writes only for whole tiles, not under a shutdown that
+        // reached the job (#385); `missing_imagery` (#523) is `!whole`.
+        match build_end(&answer, BuildState { whole, cancelled, shutting_down }) {
+            Served { cache, missing_imagery } => { if cache { spawn_cache_writes(dds) } ... }
+            Cancelled { cache } => { if cache { spawn_cache_writes(dds) } TaskResult::Cancelled }
+            Failed(message) => TaskResult::Failed(message),
         }
-        // `missing_imagery` (#523) is `!whole`: one rule for both
-        TaskResult::SuccessWithOutput(dds)
     }
 }
 ```
@@ -1449,7 +1526,9 @@ xearthlayer/src/
 │   ├── context.rs              # TaskContext for task execution (get_output, take_output)
 │   ├── traits.rs               # The ports: ChunkProvider, TextureEncoderAsync, caches, BlockingExecutor
 │   ├── adapters/               # The ports' implementations (dds_encoder.rs: TextureEncoderAsync on DdsEncoder)
-│   ├── core.rs                 # JobExecutor
+│   ├── core.rs                 # JobExecutor, its run loop and admission clock
+│   ├── dispatch.rs             # next_dispatch, Dispatched::run, run_task
+│   ├── harness_tests.rs        # The step harness: the executor driven one step at a time
 │   ├── submitter.rs            # JobSubmitter
 │   ├── handle.rs               # JobHandle and JobStatus
 │   ├── policy.rs               # ErrorPolicy, RetryPolicy, Priority

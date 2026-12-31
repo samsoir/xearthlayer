@@ -248,6 +248,10 @@ mod tests {
     /// Catches: rejects listed in fill order, a row decoded twice, a
     /// failed chunk's magenta lost.
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn a_canvas_assembled_with_helpers_matches_the_reference_and_its_rejects() {
         use crate::dds::chunk_row::test_sources::canvas_with_helpers;
         use std::sync::Arc;
@@ -399,6 +403,24 @@ mod tests {
         ])));
     }
 
+    /// A tile over open water: every chunk a 404. It has all the imagery
+    /// there is, all magenta, and nothing in it was rejected (#541).
+    #[test]
+    fn a_tile_of_only_no_imagery_chunks_is_whole() {
+        let mut water = ChunkResults::new();
+        for row in 0..16u8 {
+            for col in 0..16u8 {
+                water.add_no_imagery(row, col, 1, "HTTP 404".into());
+            }
+        }
+        let tile = TileChunks::new(water);
+
+        assemble_canvas(&tile);
+
+        assert!(tile.is_whole());
+        assert!(tile.rejected().is_empty());
+    }
+
     #[test]
     fn a_chunk_that_may_clear_leaves_the_tile_not_whole() {
         assert!(!whole_once_built(tile_of([
@@ -452,10 +474,13 @@ mod tests {
     /// Build timings for #449 and #450 on 256 distinct textured JPEG
     /// chunks: the whole-image encode, the chunk-row build with 0, 1, 2 and
     /// 4 helper threads, and every thread building tiles back to back. Run
-    /// with `cargo test --release -p xearthlayer --lib chunk_row_build_timing
-    /// -- --ignored --nocapture`.
+    /// with `cargo test --release -p xearthlayer --features measurement-tests --lib chunk_row_build_timing
+    /// -- --nocapture`.
     #[test]
-    #[ignore = "timing; run in release with --ignored --nocapture"]
+    #[cfg_attr(
+        not(feature = "measurement-tests"),
+        ignore = "measurement: make test-measurements"
+    )]
     fn chunk_row_build_timing() {
         use crate::dds::{DdsEncoder, DdsFormat};
         use crate::tasks::chunk_image::test_chunks;

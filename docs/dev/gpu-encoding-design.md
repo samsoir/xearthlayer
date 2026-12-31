@@ -238,16 +238,19 @@ struct GpuEncodeRequest {
 ```
 
 **The loop and the tile work are apart (#419).** The worker loop
-(`try_spawn_unit_worker`, private to the module; tests start it through
-`spawn_tile_worker_with_clock`) runs the loop (receive, shutdown, `catch_unwind`, drain, reply, timing) around any
-`TileProcessor`, whose one method encodes one tile and fills the tile's
-stage times. `WgpuTileProcessor` (device, queue, the mip and BC1 pipelines) is the
-production processor; the service starts the loop with it for each GPU unit
-through `start_gpu_unit`, which gives the loop the unit's load, its upload
-slots and its start trial. Tests
-drive the real loop with processors that panic, sleep, fail or record their
-order, so the loop's failure handling, shutdown and drain are tested without
-a GPU.
+(`run_worker_loop`, started on its own thread by `try_spawn_unit_worker`,
+private to the module) runs the loop (receive, shutdown, `catch_unwind`, drain,
+reply, timing) around any `TileProcessor`, whose one method encodes one tile
+and fills the tile's stage times. `WgpuTileProcessor` (device, queue, the mip
+and BC1 pipelines) is the production processor; the service starts the loop
+with it for each GPU unit through `start_gpu_unit`, which gives the loop the
+unit's load, its upload slots and its start trial. Default tests run
+`run_worker_loop` on the test's own thread over queues they fill
+beforehand, with processors that panic, fail or record their order on a clock
+the test moves, so the loop's failure handling, shutdown and drain are tested
+without a GPU and without a thread. Tests that start a worker on its own
+thread (`spawn_tile_worker_with_clock`) and wait for it are system tests
+(`make test-system`).
 
 **One tile, one submission (#424).** The worker no longer builds mip levels on
 the CPU or uploads them. For each tile it:
@@ -687,7 +690,7 @@ The image a tile is assembled into is moved, never cloned: `TileForGpu` owns it,
 
 ## Performance
 
-The measurements below are dated records. Each was made on the GPU path of its date, which the service no longer runs: before #424 the worker built the mip chain on the CPU, before #486 it wrote level 0 itself, and until 2026-12-25 the suites drove a whole-tile path (`MipmapCompressor`, `create_gpu_encoder_channels`) that has since been deleted. The hardware suites now start a GPU unit as the service does (upload slots, the scheduler), so figures they give from now on are not comparable with these. They are ignored tests (`cargo test --release -- --ignored`): each skips only when it finds no adapter to run on, and fails when the adapter it found cannot be opened or its unit does not start (a failed start trial, a unit not ready in time), so a suite never passes with nothing run.
+The measurements below are dated records. Each was made on the GPU path of its date, which the service no longer runs: before #424 the worker built the mip chain on the CPU, before #486 it wrote level 0 itself, and until 2026-12-25 the suites drove a whole-tile path (`MipmapCompressor`, `create_gpu_encoder_channels`) that has since been deleted. The hardware suites now start a GPU unit as the service does (upload slots, the scheduler), so figures they give from now on are not comparable with these. They are external tests (`make test-external`, a release build): each skips only when it finds no adapter to run on, and fails when the adapter it found cannot be opened or its unit does not start (a failed start trial, a unit not ready in time), so a suite never passes with nothing run.
 
 Measured on 2026-11-24 with `tests/gpu_pipeline_stress.rs` (#419), on a quiet Framework 16 laptop (Ryzen AI 9 HX 370, 24 threads, on AC power) with an integrated Radeon 890M and the laptop RTX 5070. **These are reference figures from one laptop, not representative of most systems**: a desktop GPU, CPU or driver can rank the stages and the two paths differently. Use them to compare stages and changes on the same machine, and rerun the stress test on the hardware in question. The tile is a textured 4096×4096 image with its full 13-level chain, encoded to BC1 in a release build. "Lone" is 10 tiles, one at a time, after a warm-up. "Burst" is 15 tiles submitted at once, then 1 s idle, for 40 s. Times are p50 per tile in ms.
 

@@ -595,26 +595,49 @@ fn run_bounded(mut cmd: Command, timeout: Duration) -> Option<String> {
 
     let deadline = Instant::now() + timeout;
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
+        let wait = child.try_wait().map(|exited| exited.map(|s| s.success()));
+        match bounded_step(wait, Instant::now(), deadline) {
+            BoundedStep::Read => {
                 let output = child.wait_with_output().ok()?;
                 return Some(String::from_utf8_lossy(&output.stdout).into_owned());
             }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    // Best effort: if the kill or reap fails the child is
-                    // already gone, which is the outcome we wanted anyway.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(COMMAND_POLL_INTERVAL);
+            BoundedStep::Fail => return None,
+            BoundedStep::Kill => {
+                // Best effort: if the kill or reap fails the child is
+                // already gone, which is the outcome we wanted anyway.
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
             }
-            Err(_) => return None,
+            BoundedStep::Sleep => std::thread::sleep(COMMAND_POLL_INTERVAL),
         }
+    }
+}
+
+/// What [`run_bounded`] does after one look at its child.
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedStep {
+    /// Exited successfully: read its output.
+    Read,
+    /// Exited with failure, or could not be waited on: no output.
+    Fail,
+    /// Still running at the deadline: kill it.
+    Kill,
+    /// Still running, time left: look again after a pause.
+    Sleep,
+}
+
+/// One turn of `run_bounded`'s poll. `wait` is `try_wait`'s answer, `Some(success)` once exited.
+fn bounded_step(
+    wait: std::io::Result<Option<bool>>,
+    now: Instant,
+    deadline: Instant,
+) -> BoundedStep {
+    match wait {
+        Ok(Some(true)) => BoundedStep::Read,
+        Ok(Some(false)) | Err(_) => BoundedStep::Fail,
+        Ok(None) if now >= deadline => BoundedStep::Kill,
+        Ok(None) => BoundedStep::Sleep,
     }
 }
 
@@ -1207,6 +1230,55 @@ google_api_key = THIS_IS_NOT_A_REAL_KEY_AND_NOT_SENSITIVE
     }
 
     #[test]
+    fn run_bounded_reads_a_command_that_exited_in_time() {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(5);
+        assert_eq!(
+            bounded_step(Ok(Some(true)), t0, deadline),
+            BoundedStep::Read
+        );
+        // Exiting at or past the deadline still counts: it exited.
+        assert_eq!(
+            bounded_step(Ok(Some(true)), deadline + Duration::from_secs(1), deadline),
+            BoundedStep::Read
+        );
+    }
+
+    #[test]
+    fn run_bounded_kills_a_command_still_running_at_the_deadline() {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(5);
+        assert_eq!(
+            bounded_step(Ok(None), deadline, deadline),
+            BoundedStep::Kill
+        );
+        assert_eq!(
+            bounded_step(Ok(None), deadline + Duration::from_secs(1), deadline),
+            BoundedStep::Kill
+        );
+        assert_eq!(
+            bounded_step(Ok(None), deadline - Duration::from_nanos(1), deadline),
+            BoundedStep::Sleep
+        );
+    }
+
+    #[test]
+    fn run_bounded_gives_nothing_for_a_failed_command() {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(5);
+        assert_eq!(
+            bounded_step(Ok(Some(false)), t0, deadline),
+            BoundedStep::Fail
+        );
+        let broken = Err(std::io::Error::other("wait failed"));
+        assert_eq!(bounded_step(broken, t0, deadline), BoundedStep::Fail);
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn run_bounded_returns_stdout_when_command_finishes_in_time() {
         let mut cmd = Command::new("echo");
         cmd.arg("42");
@@ -1215,6 +1287,10 @@ google_api_key = THIS_IS_NOT_A_REAL_KEY_AND_NOT_SENSITIVE
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn run_bounded_returns_none_when_command_outlives_the_deadline() {
         let mut cmd = Command::new("sleep");
         cmd.arg("30");
@@ -1235,6 +1311,10 @@ google_api_key = THIS_IS_NOT_A_REAL_KEY_AND_NOT_SENSITIVE
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn run_bounded_returns_none_when_the_command_fails() {
         let mut cmd = Command::new("false");
         cmd.arg("");

@@ -197,7 +197,10 @@ mod tests {
     /// Each adapter detected is described as wgpu reports it, in order, and
     /// can be opened. Enumerates: by hand.
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     fn a_detected_inventory_describes_what_it_can_open() {
         let inventory = GpuInventory::detect();
         for (index, described) in inventory.adapters().iter().enumerate() {

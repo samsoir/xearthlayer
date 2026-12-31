@@ -52,6 +52,10 @@ fn reported(message: &str) -> bool {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make test-system"
+)]
 fn panics_caught_by_tokio_are_reported_and_the_runtime_keeps_serving() {
     install();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -78,6 +82,10 @@ fn panics_caught_by_tokio_are_reported_and_the_runtime_keeps_serving() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make test-system"
+)]
 fn a_panic_caught_on_a_plain_thread_is_reported_and_the_thread_carries_on() {
     install();
 
@@ -98,6 +106,10 @@ fn a_panic_caught_on_a_plain_thread_is_reported_and_the_thread_carries_on() {
 /// and ends; the runtime carries on and the tile after it is encoded on the
 /// CPU.
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make test-system"
+)]
 fn a_gpu_worker_panic_is_reported_and_tiles_fall_back_to_the_cpu() {
     use std::sync::Arc;
     use std::time::Instant;

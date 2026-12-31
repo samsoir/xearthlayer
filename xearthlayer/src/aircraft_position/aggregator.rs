@@ -116,7 +116,7 @@ impl StateAggregator {
                 longitude,
                 "Position updated from manual reference"
             );
-            self.maybe_broadcast(&mut state);
+            self.maybe_broadcast(&mut state, Instant::now());
             true
         } else {
             tracing::debug!(
@@ -129,18 +129,25 @@ impl StateAggregator {
     }
 
     /// Receive a position update from telemetry.
-    pub fn receive_telemetry(&self, mut aircraft_state: AircraftState) {
+    pub fn receive_telemetry(&self, aircraft_state: AircraftState) {
+        self.receive_telemetry_at(aircraft_state, Instant::now());
+    }
+
+    /// [`receive_telemetry`](Self::receive_telemetry) at the instant `now`:
+    /// the telemetry clock, the gap logged, the flight-path sample and the
+    /// broadcast rate limit are all measured against it.
+    pub fn receive_telemetry_at(&self, mut aircraft_state: AircraftState, now: Instant) {
         let mut state = self.state.write().unwrap();
 
         // Update telemetry tracking
-        let previous = state.last_telemetry.replace(Instant::now());
+        let previous = state.last_telemetry.replace(now);
         if state.model.telemetry_status() == TelemetryStatus::Disconnected {
             // Disconnected after a telemetry means a timeout marked it (the
             // session's first telemetry has no previous one): log the
             // counterpart of the timeout line, once per gap.
             if let Some(previous) = previous {
                 tracing::info!(
-                    gap_ms = previous.elapsed().as_millis() as u64,
+                    gap_ms = now.saturating_duration_since(previous).as_millis() as u64,
                     "Telemetry back, marking as connected"
                 );
             }
@@ -150,7 +157,7 @@ impl StateAggregator {
         // Record position in flight path history
         state
             .flight_path
-            .record_position(aircraft_state.latitude, aircraft_state.longitude);
+            .try_record_at(aircraft_state.latitude, aircraft_state.longitude, now);
 
         // Enrich with derived track if authoritative track unavailable
         if aircraft_state.track.is_none() {
@@ -161,8 +168,8 @@ impl StateAggregator {
         }
 
         // Apply update
-        if state.model.apply_update(aircraft_state) {
-            self.maybe_broadcast(&mut state);
+        if state.model.apply_update_at(aircraft_state, now) {
+            self.maybe_broadcast(&mut state, now);
         }
     }
 
@@ -189,16 +196,21 @@ impl StateAggregator {
 
         // Apply update (competes on accuracy like any other source)
         if state.model.apply_update(aircraft_state) {
-            self.maybe_broadcast(&mut state);
+            self.maybe_broadcast(&mut state, Instant::now());
         }
     }
 
     /// Get the current position status.
     pub fn status(&self) -> AircraftPositionStatus {
+        self.status_at(Instant::now())
+    }
+
+    /// [`status`](Self::status) with the telemetry timeout judged at `now`.
+    pub fn status_at(&self, now: Instant) -> AircraftPositionStatus {
         let mut state = self.state.write().unwrap();
 
         // Check telemetry timeout
-        self.check_telemetry_timeout(&mut state);
+        self.check_telemetry_timeout(&mut state, now);
 
         match state.model.current() {
             Some(current) => {
@@ -219,8 +231,13 @@ impl StateAggregator {
 
     /// Get the current telemetry status.
     pub fn telemetry_status(&self) -> TelemetryStatus {
+        self.telemetry_status_at(Instant::now())
+    }
+
+    /// [`telemetry_status`](Self::telemetry_status) with the timeout judged at `now`.
+    pub fn telemetry_status_at(&self, now: Instant) -> TelemetryStatus {
         let mut state = self.state.write().unwrap();
-        self.check_telemetry_timeout(&mut state);
+        self.check_telemetry_timeout(&mut state, now);
         state.model.telemetry_status()
     }
 
@@ -240,9 +257,9 @@ impl StateAggregator {
     }
 
     /// Check if telemetry has timed out and update status.
-    fn check_telemetry_timeout(&self, state: &mut AggregatorState) {
+    fn check_telemetry_timeout(&self, state: &mut AggregatorState, now: Instant) {
         if let Some(last) = state.last_telemetry {
-            if last.elapsed() > self.config.telemetry_timeout
+            if now.saturating_duration_since(last) > self.config.telemetry_timeout
                 && state.model.telemetry_status() == TelemetryStatus::Connected
             {
                 tracing::info!("Telemetry timeout, marking as disconnected");
@@ -254,16 +271,16 @@ impl StateAggregator {
     }
 
     /// Broadcast position if rate limit allows.
-    fn maybe_broadcast(&self, state: &mut AggregatorState) {
+    fn maybe_broadcast(&self, state: &mut AggregatorState, now: Instant) {
         let should_broadcast = match state.last_broadcast {
             None => true,
-            Some(last) => last.elapsed() >= self.config.min_broadcast_interval,
+            Some(last) => now.saturating_duration_since(last) >= self.config.min_broadcast_interval,
         };
 
         if should_broadcast {
             if let Some(current) = state.model.current() {
                 let _ = self.broadcast_tx.send(current.clone());
-                state.last_broadcast = Some(Instant::now());
+                state.last_broadcast = Some(now);
             }
         }
     }
@@ -310,13 +327,17 @@ mod tests {
     #[test]
     fn test_telemetry_back_is_logged_once_with_the_gap() {
         let aggregator = short_timeout_aggregator();
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
         let log = crate::night::test_log::logged(|| {
-            aggregator.receive_telemetry(make_telemetry_state(53.5, 10.0, 90.0));
-            std::thread::sleep(Duration::from_millis(150));
+            aggregator.receive_telemetry_at(make_telemetry_state(53.5, 10.0, 90.0), t0);
             // The timeout is noticed when the status is read.
-            assert_eq!(aggregator.telemetry_status(), TelemetryStatus::Disconnected);
-            aggregator.receive_telemetry(make_telemetry_state(53.5, 10.0, 90.0));
-            aggregator.receive_telemetry(make_telemetry_state(53.5, 10.0, 90.0));
+            assert_eq!(
+                aggregator.telemetry_status_at(t0 + ms(150)),
+                TelemetryStatus::Disconnected
+            );
+            aggregator.receive_telemetry_at(make_telemetry_state(53.5, 10.0, 90.0), t0 + ms(200));
+            aggregator.receive_telemetry_at(make_telemetry_state(53.5, 10.0, 90.0), t0 + ms(201));
         });
         assert_eq!(
             log.matches("Telemetry timeout, marking as disconnected")
@@ -327,7 +348,7 @@ mod tests {
             log.matches("Telemetry back, marking as connected").count(),
             1
         );
-        assert!(log.contains("gap_ms"), "gap missing: {log}");
+        assert!(log.contains("gap_ms=200"), "gap missing: {log}");
     }
 
     #[test]
@@ -352,13 +373,17 @@ mod tests {
     #[test]
     fn test_each_gap_logs_its_own_return() {
         let aggregator = short_timeout_aggregator();
+        let t0 = Instant::now();
         let log = crate::night::test_log::logged(|| {
-            for _ in 0..2 {
-                aggregator.receive_telemetry(make_telemetry_state(53.5, 10.0, 90.0));
-                std::thread::sleep(Duration::from_millis(150));
-                let _ = aggregator.telemetry_status();
+            for gap in 0..2u32 {
+                let start = t0 + Duration::from_secs(gap as u64);
+                aggregator.receive_telemetry_at(make_telemetry_state(53.5, 10.0, 90.0), start);
+                let _ = aggregator.telemetry_status_at(start + Duration::from_millis(150));
             }
-            aggregator.receive_telemetry(make_telemetry_state(53.5, 10.0, 90.0));
+            aggregator.receive_telemetry_at(
+                make_telemetry_state(53.5, 10.0, 90.0),
+                t0 + Duration::from_secs(2),
+            );
         });
         assert_eq!(log.matches("Telemetry back").count(), 2);
     }
@@ -378,11 +403,15 @@ mod tests {
         let (tx, mut rx) = broadcast::channel(16);
         let aggregator = StateAggregator::new(tx);
 
+        let t0 = Instant::now();
         let state = make_telemetry_state(53.5, 10.0, 90.0);
-        aggregator.receive_telemetry(state);
+        aggregator.receive_telemetry_at(state, t0);
 
         assert!(aggregator.has_position());
-        assert_eq!(aggregator.telemetry_status(), TelemetryStatus::Connected);
+        assert_eq!(
+            aggregator.telemetry_status_at(t0),
+            TelemetryStatus::Connected
+        );
         assert!(aggregator.has_vectors());
 
         // Should have broadcast
@@ -437,15 +466,25 @@ mod tests {
         let aggregator = StateAggregator::with_config(tx, config);
 
         // Receive telemetry
+        let t0 = Instant::now();
         let state = make_telemetry_state(53.5, 10.0, 90.0);
-        aggregator.receive_telemetry(state);
-        assert_eq!(aggregator.telemetry_status(), TelemetryStatus::Connected);
+        aggregator.receive_telemetry_at(state, t0);
+        assert_eq!(
+            aggregator.telemetry_status_at(t0),
+            TelemetryStatus::Connected
+        );
 
-        // Wait for timeout (150ms > 100ms timeout)
-        std::thread::sleep(Duration::from_millis(150));
+        // At the timeout exactly: still connected
+        assert_eq!(
+            aggregator.telemetry_status_at(t0 + Duration::from_millis(100)),
+            TelemetryStatus::Connected
+        );
 
-        // Should now be disconnected
-        assert_eq!(aggregator.telemetry_status(), TelemetryStatus::Disconnected);
+        // Past the timeout: disconnected
+        assert_eq!(
+            aggregator.telemetry_status_at(t0 + Duration::from_millis(101)),
+            TelemetryStatus::Disconnected
+        );
     }
 
     #[test]
@@ -458,52 +497,100 @@ mod tests {
         let aggregator = StateAggregator::with_config(tx, config);
 
         // First update - should broadcast
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
         let state1 = make_telemetry_state(53.5, 10.0, 90.0);
-        aggregator.receive_telemetry(state1);
+        aggregator.receive_telemetry_at(state1, t0);
         assert!(rx.try_recv().is_ok());
 
-        // Immediate second update - should NOT broadcast (rate limited)
+        // A second update inside the interval - should NOT broadcast (rate limited)
         let state2 = make_telemetry_state(53.6, 10.1, 91.0);
-        aggregator.receive_telemetry(state2);
+        aggregator.receive_telemetry_at(state2, t0 + ms(99));
         assert!(rx.try_recv().is_err());
 
-        // Wait and update - should broadcast
-        std::thread::sleep(Duration::from_millis(110));
+        // One at the interval - should broadcast
         let state3 = make_telemetry_state(53.7, 10.2, 92.0);
-        aggregator.receive_telemetry(state3);
+        aggregator.receive_telemetry_at(state3, t0 + ms(100));
         assert!(rx.try_recv().is_ok());
     }
 
     #[test]
     fn test_derived_track_when_no_authoritative_track() {
-        let config = StateAggregatorConfig {
-            min_broadcast_interval: Duration::from_millis(1),
-            ..Default::default()
-        };
         let (tx, _rx) = broadcast::channel(16);
-        let aggregator = StateAggregator::with_config(tx, config);
+        let aggregator = StateAggregator::new(tx);
+        let t0 = Instant::now();
 
-        // Send multiple positions without track (simulating legacy protocol)
-        // Moving north: lat increases
-        aggregator.receive_telemetry(make_telemetry_state_no_track(53.0, 10.0, 0.0));
-        std::thread::sleep(Duration::from_millis(5));
-        aggregator.receive_telemetry(make_telemetry_state_no_track(53.1, 10.0, 0.0));
+        // Send two positions without track (simulating legacy protocol), a
+        // flight-path sample interval apart. Moving north: lat increases
+        aggregator.receive_telemetry_at(make_telemetry_state_no_track(53.0, 10.0, 0.0), t0);
+        aggregator.receive_telemetry_at(
+            make_telemetry_state_no_track(53.1, 10.0, 0.0),
+            t0 + Duration::from_secs(1),
+        );
 
-        // After enough samples, track should be derived
-        let status = aggregator.status();
+        let status = aggregator.status_at(t0 + Duration::from_secs(1));
         let state = status.state.unwrap();
 
-        // Either still Unavailable (not enough samples) or Derived
-        if state.track.is_some() {
-            assert_eq!(state.track_source, TrackSource::Derived);
-            // Should be approximately north (0°)
-            let track = state.track.unwrap();
-            assert!(
-                track < 10.0 || track > 350.0,
-                "Expected ~0°, got {}°",
-                track
-            );
+        assert_eq!(state.track_source, TrackSource::Derived);
+        // Should be approximately north (0°)
+        let track = state.track.unwrap();
+        assert!(
+            track < 10.0 || track > 350.0,
+            "Expected ~0°, got {}°",
+            track
+        );
+    }
+
+    #[test]
+    fn test_position_persists_after_telemetry_timeout() {
+        let aggregator = short_timeout_aggregator();
+        let t0 = Instant::now();
+        aggregator.receive_telemetry_at(make_telemetry_state(53.0, 10.0, 90.0), t0);
+
+        assert_eq!(
+            aggregator.telemetry_status_at(t0 + Duration::from_millis(101)),
+            TelemetryStatus::Disconnected
+        );
+        assert!(aggregator.has_position());
+        assert_eq!(aggregator.position(), Some((53.0, 10.0)));
+    }
+
+    #[test]
+    fn test_latest_telemetry_of_equal_accuracy_wins() {
+        let (tx, mut rx) = broadcast::channel(16);
+        let aggregator = StateAggregator::new(tx);
+        let t0 = Instant::now();
+
+        for i in 0..5u64 {
+            let at = t0 + Duration::from_millis(50 * i);
+            let mut state =
+                make_telemetry_state(53.0 + i as f64 * 0.001, 10.0 + i as f64 * 0.001, 90.0);
+            state.timestamp = at;
+            aggregator.receive_telemetry_at(state, at);
         }
+
+        let (lat, lon) = aggregator.position().unwrap();
+        assert!((lat - 53.004).abs() < 0.0001);
+        assert!((lon - 10.004).abs() < 0.0001);
+        // The first update broadcast; the rest fell inside the interval
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err(), "nothing else broadcast");
+    }
+
+    #[test]
+    fn test_manual_reference_is_broadcast() {
+        let (tx, mut rx) = broadcast::channel(16);
+        let aggregator = StateAggregator::new(tx);
+
+        aggregator.receive_manual_reference(43.629444, 1.363889);
+
+        let state = rx.try_recv().expect("Should receive broadcast");
+        assert_eq!(state.source, PositionSource::ManualReference);
+        assert!((state.latitude - 43.629444).abs() < 0.001);
+        assert_eq!(
+            state.accuracy,
+            super::super::state::PositionAccuracy::MANUAL_REFERENCE
+        );
     }
 
     #[test]

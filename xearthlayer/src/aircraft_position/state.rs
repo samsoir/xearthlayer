@@ -328,7 +328,12 @@ impl AircraftState {
 
     /// Check if this state is stale (older than the given duration).
     pub fn is_stale(&self, max_age: std::time::Duration) -> bool {
-        self.age() > max_age
+        self.is_stale_at(max_age, Instant::now())
+    }
+
+    /// [`is_stale`](Self::is_stale) at the instant `now`.
+    pub fn is_stale_at(&self, max_age: std::time::Duration, now: Instant) -> bool {
+        now.saturating_duration_since(self.timestamp) > max_age
     }
 
     /// Check if vector data (heading, speed, altitude) is meaningful.

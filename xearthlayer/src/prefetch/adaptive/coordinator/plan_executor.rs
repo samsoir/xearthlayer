@@ -4,6 +4,8 @@
 //! manages backpressure thresholds, transition throttle, and
 //! channel-full handling.
 
+use std::time::Instant;
+
 use crate::coord::TileCoord;
 use crate::runtime::{LaneError, PrefetchLane};
 
@@ -67,6 +69,7 @@ pub(crate) fn execute_plan(
     lane: &dyn PrefetchLane,
     fuse_pressure: f64,
     transition_throttle: &mut TransitionThrottle,
+    now: Instant,
 ) -> ExecutionResult {
     let _span = tracing::debug_span!(
         target: "profiling",
@@ -137,7 +140,7 @@ pub(crate) fn execute_plan(
 
     // Apply transition throttle (takeoff ramp-up)
     let max_tiles = if transition_throttle.is_active() {
-        let fraction = transition_throttle.fraction();
+        let fraction = transition_throttle.fraction_at(now);
         if fraction == 0.0 {
             // Store every planned tile as pending so they're submitted once
             // the ramp begins. No cap (see BACKPRESSURE_DEFER_THRESHOLD branch
@@ -261,6 +264,7 @@ mod tests {
             &client,
             client.simulated_fuse_pressure(),
             &mut throttle,
+            Instant::now(),
         );
 
         assert!(
@@ -288,6 +292,7 @@ mod tests {
             &client,
             client.simulated_fuse_pressure(),
             &mut throttle,
+            Instant::now(),
         );
 
         assert!(!result.deferred);
@@ -311,6 +316,7 @@ mod tests {
             &executor_busy,
             executor_busy.simulated_fuse_pressure(),
             &mut throttle,
+            Instant::now(),
         );
 
         assert!(result.deferred, "executor load must still defer on its own");
@@ -331,6 +337,7 @@ mod tests {
             &client,
             client.simulated_fuse_pressure(),
             &mut throttle,
+            Instant::now(),
         );
 
         assert!(!result.deferred);
@@ -352,6 +359,7 @@ mod tests {
             &client,
             client.simulated_fuse_pressure(),
             &mut throttle,
+            Instant::now(),
         );
 
         assert_eq!(result.submitted_count(), 0);
@@ -371,6 +379,7 @@ mod tests {
             &client,
             client.simulated_fuse_pressure(),
             &mut throttle,
+            Instant::now(),
         );
 
         assert_eq!(result.submitted_count(), 5);
@@ -388,6 +397,7 @@ mod tests {
             &client,
             client.simulated_fuse_pressure(),
             &mut throttle,
+            Instant::now(),
         );
 
         assert_eq!(result.submitted_count(), 10);
@@ -400,7 +410,7 @@ mod tests {
         let mut throttle = default_throttle();
         let plan = test_plan(10);
 
-        let result = execute_plan(&plan, &client, 0.0, &mut throttle);
+        let result = execute_plan(&plan, &client, 0.0, &mut throttle, Instant::now());
 
         assert_eq!(result.submitted_count(), 5);
         assert_eq!(result.pending.len(), 5);
@@ -426,7 +436,7 @@ mod tests {
         let cal = test_calibration();
         let plan = PrefetchPlan::with_tiles(tiles.clone(), &cal, "boundary", 0, 5000);
 
-        let result = execute_plan(&plan, client.as_ref(), 0.0, &mut throttle);
+        let result = execute_plan(&plan, client.as_ref(), 0.0, &mut throttle, Instant::now());
 
         assert_eq!(result.submitted_count(), 0);
         assert!(result.deferred);
@@ -463,7 +473,7 @@ mod tests {
         let client = CapLimitedLane::new(3);
         let mut throttle = default_throttle();
 
-        let result = execute_plan(&plan, &client, 0.0, &mut throttle);
+        let result = execute_plan(&plan, &client, 0.0, &mut throttle, Instant::now());
 
         assert_eq!(result.submitted_tiles.len(), 3, "First 3 tiles submit");
         assert_eq!(result.pending.len(), 2, "Last 2 tiles become pending");
@@ -496,6 +506,7 @@ mod tests {
             &client,
             client.simulated_fuse_pressure(),
             &mut throttle,
+            Instant::now(),
         );
 
         assert!(result.submitted_tiles.is_empty());
@@ -525,7 +536,7 @@ mod tests {
         let client = Arc::new(HighLoadLane);
         let mut throttle = default_throttle();
 
-        let result = execute_plan(&plan, client.as_ref(), 0.0, &mut throttle);
+        let result = execute_plan(&plan, client.as_ref(), 0.0, &mut throttle, Instant::now());
 
         assert!(result.submitted_tiles.is_empty(), "High load defers all");
         assert_eq!(

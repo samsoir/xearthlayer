@@ -74,6 +74,10 @@ fn system_tar_gz(pkg: &Path, archive: &Path) {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make test-system"
+)]
 fn an_archive_built_by_system_tar_extracts_to_the_same_tree() {
     let temp = TempDir::new().unwrap();
     let pkg = write_package(&temp.path().join("src"));
@@ -89,6 +93,10 @@ fn an_archive_built_by_system_tar_extracts_to_the_same_tree() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make test-system"
+)]
 fn split_parts_extract_to_the_source_tree() {
     let temp = TempDir::new().unwrap();
     let pkg = write_package(&temp.path().join("src"));

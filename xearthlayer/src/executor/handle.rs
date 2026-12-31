@@ -106,8 +106,10 @@ impl JobHandle {
     ///
     /// The job's cancellation token is cancelled here, so running tasks see
     /// it at once, whatever the executor is doing (#407); a job not yet
-    /// admitted never runs. The job status changes to `Cancelled` when the
-    /// executor processes the signal, on its next turn.
+    /// admitted starts its tasks with the token already cancelled (its
+    /// first task can still be dispatched before the signal is read, #554). The
+    /// job status changes to `Cancelled` when the executor processes the
+    /// signal, on its next turn.
     pub fn kill(&self) {
         self.cancellation.cancel();
         let _ = self.signal_tx.try_send(Signal::Kill);

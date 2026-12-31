@@ -785,7 +785,7 @@ mod tests {
         }
     }
 
-    /// `cargo test --release -p xearthlayer --lib night::roads::dsf::stream::tests::golden -- --ignored --nocapture`
+    /// `cargo test --release -p xearthlayer --features external-tests --lib night::roads::dsf::stream::tests::golden -- --nocapture`
     fn golden(path: &str) {
         let started = std::time::Instant::now();
         let (ours, stats) =
@@ -850,7 +850,10 @@ mod tests {
     /// (raw) and two 7z meshes that declare a network but hold no 32-bit
     /// points. `read_bytes` against the file shows where reading stopped.
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs an X-Plane installation: make test-external"
+    )]
     fn timing_dsfs_without_roads() {
         let xp = "/media/FlightSim/X-Plane 12-beta";
         let mesh = "Custom Scenery/Svalbard4XPlane - MESH/Earth nav data/+70+010";
@@ -989,7 +992,10 @@ mod tests {
 
     /// The largest real road DSF seen: it must read well inside both caps.
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs an X-Plane installation: make test-external"
+    )]
     fn timing_xworld_pro_tokyo() {
         let path = "/media/FlightSim/X-Plane 12-beta/Custom Scenery/simHeaven_X-WORLD-Pro_Asia-13-net3-roads/Earth nav data/+30+130/+35+139.dsf";
         let started = std::time::Instant::now();
@@ -1010,13 +1016,19 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs an X-Plane installation: make test-external"
+    )]
     fn golden_global_scenery() {
         golden("/media/FlightSim/X-Plane 12-beta/Global Scenery/X-Plane 12 Global Scenery/Earth nav data/+40-120/+40-111.dsf");
     }
 
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs an X-Plane installation: make test-external"
+    )]
     fn golden_xworld_pro_roads() {
         golden("/media/FlightSim/X-Plane 12-beta/Custom Scenery/simHeaven_X-WORLD-Pro_Europe-13-net3-roads/Earth nav data/+40+000/+46+006.dsf");
     }

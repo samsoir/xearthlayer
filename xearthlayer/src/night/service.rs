@@ -205,6 +205,8 @@ struct Unreadable;
 struct SessionRecipes {
     store: Arc<RecipeStore>,
     given_up: DashSet<(i32, i32)>,
+    /// Pause between two attempts at a read: [`READ_RETRY_DELAY`].
+    retry_delay: Duration,
 }
 
 impl SessionRecipes {
@@ -212,6 +214,16 @@ impl SessionRecipes {
         Self {
             store,
             given_up: DashSet::new(),
+            retry_delay: READ_RETRY_DELAY,
+        }
+    }
+
+    /// As [`Self::new`], pausing `delay` between two attempts at a read.
+    #[cfg(test)]
+    fn with_retry_delay(store: Arc<RecipeStore>, delay: Duration) -> Self {
+        Self {
+            retry_delay: delay,
+            ..Self::new(store)
         }
     }
 
@@ -221,7 +233,7 @@ impl SessionRecipes {
         if self.given_up.contains(&(lat, lon)) {
             return Err(Unreadable);
         }
-        with_retries(READ_RETRIES, READ_RETRY_DELAY, || {
+        with_retries(READ_RETRIES, self.retry_delay, || {
             self.store.get_with_region(lat, lon)
         })
         .map_err(|e| {
@@ -329,6 +341,45 @@ fn recipe_lights(
     is_lit: impl Fn(&str) -> bool,
 ) -> bool {
     RecipeField::new(footprint, lookup).has_light(is_lit)
+}
+
+/// A probe's answer before any work, if it has one: dark for a zoom no lit
+/// texture is generated at, else the session's answer (`cached`) when the
+/// footprint has one.
+fn probe_shortcut(zoom: u8, cached: Option<bool>) -> Option<bool> {
+    if !SUPPORTED_LIT_ZOOMS.contains(&zoom) {
+        Some(false)
+    } else {
+        cached
+    }
+}
+
+/// Whether a probe waits for its roads: only for a footprint its recipe
+/// leaves dark (`recipe_lit` false, #428), with road lights on
+/// (`roads_attached`).
+fn probe_needs_roads(recipe_lit: bool, roads_attached: bool) -> bool {
+    !recipe_lit && roads_attached
+}
+
+/// What follows a probe's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AfterProbe {
+    /// Queue the footprint for pre-generation (#433).
+    queue_pregeneration: bool,
+    /// Count a dark answer given while a road tile was still building: it
+    /// stands for the session (R7), though the road could have lit it.
+    note_dark_before_roads: bool,
+}
+
+/// What follows a probe's answer (`lit`), when it is this call's
+/// (`committed`): a lit one is pre-generated; a dark one given while its
+/// road wait timed out (`roads_timed_out`; `None`: roads not consulted, a
+/// failed tile is not a timeout) is noted.
+fn after_probe(committed: bool, lit: bool, roads_timed_out: Option<bool>) -> AfterProbe {
+    AfterProbe {
+        queue_pregeneration: committed && lit,
+        note_dark_before_roads: committed && !lit && roads_timed_out == Some(true),
+    }
 }
 
 /// The lit probe's answer for `footprint`, given its recipe step: lit by
@@ -492,6 +543,93 @@ fn road_sources_changed(
                 .is_some_and(|r| r.agrees_with(identities))
         })
         .map(|(tile, _)| *tile)
+}
+
+/// The payload the lit disk tier holds for a footprint, or why it serves
+/// none: without a fingerprint (`fp`) nothing is looked up; else the entry
+/// `get` reads, served when it carries `fp` and `payload_len` bytes
+/// ([`check_entry`]).
+async fn disk_lookup<E, F>(
+    fp: Option<&LitFingerprint>,
+    get: impl FnOnce() -> F,
+    payload_len: u64,
+) -> Result<Bytes, DiskMiss>
+where
+    F: std::future::Future<Output = Result<Option<Bytes>, E>>,
+{
+    let Some(fp) = fp else {
+        return Err(DiskMiss::NoFingerprint);
+    };
+    match get().await {
+        Ok(Some(entry)) => check_entry(entry, fp, payload_len).map_err(Into::into),
+        Ok(None) => Err(DiskMiss::Absent),
+        Err(_) => Err(DiskMiss::ReadError),
+    }
+}
+
+/// The lit disk entry of `payload` stamped with `fp`, as the two slices it
+/// is written in: the header, then the payload itself, not copied.
+fn write_back_entry(fp: &LitFingerprint, payload: &Bytes) -> Vec<Bytes> {
+    vec![entry_header(fp, payload.len()), payload.clone()]
+}
+
+/// What a payload generated after a disk miss becomes.
+#[derive(Debug)]
+enum WriteBack {
+    /// Written back to the lit disk tier (unless [`MAX_PENDING_WRITE_BACKS`]
+    /// are pending already) and kept in memory.
+    Write(Bytes),
+    /// Not written back: kept by [`memory_only`]'s rule.
+    Kept(Result<Bytes, Uncached>),
+}
+
+/// [`write_back_plan`]'s answer: the payload's fate, the reason it is not
+/// written back, if any ([`write_back_skip`]), the first road tile whose
+/// DSFs changed since the fingerprint named them ([`road_sources_changed`]),
+/// and the generation's art doubt, which the skip's debug line names.
+struct WriteBackPlan {
+    payload: WriteBack,
+    skip: Option<WriteBackSkip>,
+    changed: Option<(i32, i32)>,
+    art_doubt: Option<ArtDoubt>,
+}
+
+/// What a generation's payload becomes, a lit disk tier present: written
+/// back under its fingerprint (`fingerprinted`, whose road tiles were read
+/// from `fingerprint_dsfs`) when [`write_back_skip`] gives no reason not
+/// to, else kept by [`memory_only`]'s rule. A black generation (`None`) is
+/// kept nowhere and is not a skip.
+fn write_back_plan(
+    generated: Option<Generated>,
+    fingerprinted: bool,
+    fingerprint_dsfs: &[TileDsfs],
+) -> WriteBackPlan {
+    let Some(mut generated) = generated else {
+        return WriteBackPlan {
+            payload: WriteBack::Kept(memory_only(None)),
+            skip: None,
+            changed: None,
+            art_doubt: None,
+        };
+    };
+    let changed = road_sources_changed(fingerprint_dsfs, &generated.read_from);
+    let skip = write_back_skip(
+        generated.roads,
+        fingerprinted,
+        changed.is_none(),
+        generated.art_doubt.is_some(),
+    );
+    let art_doubt = generated.art_doubt.take();
+    let payload = match skip {
+        None => WriteBack::Write(generated.bytes),
+        Some(_) => WriteBack::Kept(memory_only(Some(generated))),
+    };
+    WriteBackPlan {
+        payload,
+        skip,
+        changed,
+        art_doubt,
+    }
 }
 
 impl NightLitSource {
@@ -682,17 +820,11 @@ impl NightLitSource {
                 self.stats.record_payload_lookup(part, lookup);
             }
         }
-        let outcome = match (
+        let outcome = read_outcome(
             served.parts.is_empty(),
             served.lookup(),
             from_disk.load(Ordering::Relaxed),
-        ) {
-            (true, _, _) => ReadOutcome::Black,
-            (false, PayloadLookup::Hit, _) => ReadOutcome::MemoryHit,
-            (false, PayloadLookup::Joined, _) => ReadOutcome::Joined,
-            (false, PayloadLookup::Loaded, true) => ReadOutcome::DiskHit,
-            (false, PayloadLookup::Loaded, false) => ReadOutcome::Generated,
-        };
+        );
         (served.parts, outcome)
     }
 
@@ -745,14 +877,7 @@ impl NightLitSource {
             Some((fp, road_dsfs)) => (Some(fp), road_dsfs),
             None => (None, Vec::new()),
         };
-        let stored = match &fp {
-            Some(fp) => match disk.get(&key).await {
-                Ok(Some(entry)) => check_entry(entry, fp, layout.payload_len()).map_err(Into::into),
-                Ok(None) => Err(DiskMiss::Absent),
-                Err(_) => Err(DiskMiss::ReadError),
-            },
-            None => Err(DiskMiss::NoFingerprint),
-        };
+        let stored = disk_lookup(fp.as_ref(), || disk.get(&key), layout.payload_len()).await;
         drop(permit);
         self.stats
             .record_disk_lookup(permit_wait, stored.as_ref().err().copied());
@@ -768,17 +893,12 @@ impl NightLitSource {
         }
         let (row, col, zoom) = (name.row, name.col, name.zoom);
         let generated = self.generate(name, &layout, &priority).await;
-        let changed = generated
-            .as_ref()
-            .and_then(|g| road_sources_changed(&road_dsfs, &g.read_from));
-        let skip = generated.as_ref().and_then(|g| {
-            write_back_skip(
-                g.roads,
-                fp.is_some(),
-                changed.is_none(),
-                g.art_doubt.is_some(),
-            )
-        });
+        let WriteBackPlan {
+            payload,
+            skip,
+            changed,
+            art_doubt,
+        } = write_back_plan(generated, fp.is_some(), &road_dsfs);
         if let Some(skip) = skip {
             self.stats.record_write_back_skipped(skip);
         }
@@ -796,14 +916,7 @@ impl NightLitSource {
                 );
             }
         }
-        if let (
-            Some(WriteBackSkip::ArtFailed),
-            Some(Generated {
-                art_doubt: Some(doubt),
-                ..
-            }),
-        ) = (skip, &generated)
-        {
+        if let (Some(WriteBackSkip::ArtFailed), Some(doubt)) = (skip, &art_doubt) {
             debug!(
                 row,
                 col,
@@ -813,18 +926,17 @@ impl NightLitSource {
                 "Night lighting: lit texture kept off disk; an art file it uses may differ next session"
             );
         }
-        let (Some(fp), None, Some(Generated { bytes: payload, .. })) = (&fp, skip, &generated)
-        else {
-            return memory_only(generated);
+        let (payload, fp) = match (payload, &fp) {
+            (WriteBack::Write(payload), Some(fp)) => (payload, fp),
+            (WriteBack::Kept(kept), _) => return kept,
+            // Never: a payload is written only under a fingerprint.
+            (WriteBack::Write(payload), None) => return Ok(payload),
         };
         // Pending from here, so a write-back spawned but not yet run counts.
         let Some(pending) = self.stats.write_back(MAX_PENDING_WRITE_BACKS) else {
-            return Ok(payload.clone());
+            return Ok(payload);
         };
-        // The header and the payload are written as two slices: the payload
-        // is not copied into the entry.
-        let entry = vec![entry_header(fp, payload.len()), payload.clone()];
-        let payload = payload.clone();
+        let entry = write_back_entry(fp, &payload);
         let disk_io = self.disk_io.clone();
         tokio::spawn(async move {
             let Some(_permit) = disk_io.acquire().await else {
@@ -941,70 +1053,34 @@ impl NightLitSource {
             _ => found,
         };
         let roads_state = RoadsState::of(&found);
-        let roads_ready_at_permit =
-            asked_roads == RoadsState::TimedOut && roads_state == RoadsState::Complete;
+        let roads_ready_at_permit = roads_ready_at_permit(asked_roads, roads_state);
         let (road_tiles, read_from) = (found.tiles, found.read_from);
         let started = Instant::now();
-        let (recipes, art, generator, owned, size, brightness, road_model) = (
+        let (recipes, art, generator, owned, brightness, road_model) = (
             Arc::clone(&self.recipes),
             Arc::clone(&self.art),
             Arc::clone(&self.generator),
             name.clone(),
-            size,
             self.brightness,
             self.road_model,
         );
-        let generated = tokio::task::spawn_blocking(move || {
-            // All recipes first: a payload missing one would be cached and
-            // differ from its regeneration (R13).
-            let Ok(fetched) = recipes.for_footprint(&owned) else {
-                return None;
-            };
-            let lookup = |lat: i32, lon: i32| fetched.get(&(lat, lon)).and_then(|(r, _)| r.clone());
-            let regions = |lat: i32, lon: i32| {
-                fetched
-                    .get(&(lat, lon))
-                    .map_or(LedRegion::Unknown, |(_, g)| *g)
-            };
-            // The doubts this payload's art lookups meet decide whether it
-            // may be kept on disk.
-            let art_record = ArtRecord::default();
-            let patterns = |n: &str| art.pattern_recorded(n, &art_record);
-            // The tiles' handles are dropped once rastered: the road cache
-            // alone keeps merged roads. A texture capped below its density
-            // has its roads rastered at the density and averaged down (#431).
-            let roads = RoadField::raster_supersampled(
-                &owned,
-                size,
-                road_supersample,
-                &road_tiles,
-                &road_model,
-            );
-            drop(road_tiles);
-            let image = generator.generate(&LitRequest {
+        let work = tokio::task::spawn_blocking(move || {
+            generate_payload(PayloadInputs {
+                recipes: &recipes,
+                art: &art,
+                generator: &*generator,
                 name: &owned,
                 size,
+                road_supersample,
                 brightness,
-                recipes: &lookup,
-                patterns: &patterns,
-                regions: &regions,
-                led: &LedModel::DEFAULT,
-                roads: &roads,
                 road_model: &road_model,
-            });
-            // Only its stats are wanted now: the field (4 MiB at 1024 px
-            // when a road is lit) is not held through the encode (#440).
-            let road_stats = roads.stats;
-            drop(roads);
-            Some((
-                super::generator::encode_visible(image),
-                road_stats,
-                art_record.into_doubt(),
-            ))
+                road_tiles,
+            })
         })
-        .await;
-        let result = match generated {
-            Ok(None) => {
+        .await
+        .ok();
+        match &work {
+            Some(None) => {
                 // Warned once, when the tile was given up on.
                 debug!(
                     row = name.row,
@@ -1012,9 +1088,8 @@ impl NightLitSource {
                     zoom = name.zoom,
                     "Night lighting: a recipe is unreadable; texture served black"
                 );
-                None
             }
-            Ok(Some((Ok(bytes), road, art_doubt))) => {
+            Some(Some((Ok(_), road, _))) => {
                 debug!(
                     row = name.row,
                     col = name.col,
@@ -1031,22 +1106,15 @@ impl NightLitSource {
                     roads_ready_at_permit,
                     "Night lighting: lit texture generated"
                 );
-                Some(Generated {
-                    bytes,
-                    roads: roads_state,
-                    read_from,
-                    art_doubt,
-                })
             }
-            Ok(Some((Err(e), _, _))) => {
+            Some(Some((Err(e), _, _))) => {
                 warn!(error = %e, "Night lighting: lit encode failed; texture served black");
-                None
             }
-            Err(_) => {
+            None => {
                 warn!("Night lighting: lit generation failed; texture served black");
-                None
             }
-        };
+        }
+        let result = generation_result(work, roads_state, read_from);
         drop(permit);
         self.stats.record_generation(&GenerationRecord {
             class,
@@ -1065,12 +1133,9 @@ impl NightLitSource {
     /// builds were started before the recipe read so they start as early as
     /// they would for a wait.
     async fn has_light(&self, name: &DdsFilename) -> bool {
-        if !SUPPORTED_LIT_ZOOMS.contains(&name.zoom) {
-            return false;
-        }
         let key = (name.row, name.col, name.zoom);
-        if let Some(hit) = self.lit.get(&key) {
-            return *hit;
+        if let Some(lit) = probe_shortcut(name.zoom, self.lit.get(&key).map(|hit| *hit)) {
+            return lit;
         }
         let size = self.layout(name).first_visible;
         let road_tiles = self.roads.as_ref().map(|roads| {
@@ -1114,7 +1179,8 @@ impl NightLitSource {
             Ok(recipe_lit) => {
                 let mut ready = Vec::new();
                 let mut reach = 0.0;
-                if let (false, Some((roads, tiles))) = (recipe_lit, road_tiles) {
+                let needs_roads = probe_needs_roads(recipe_lit, road_tiles.is_some());
+                if let (true, Some((roads, tiles))) = (needs_roads, road_tiles) {
                     // Roads after the permit, and only for a footprint its
                     // recipe leaves dark: a lit task never waits for roads
                     // while holding one.
@@ -1139,7 +1205,9 @@ impl NightLitSource {
             }
         };
         let (lit, committed) = self.commit(key, answer.is_lit());
-        if committed && lit {
+        let roads_timed_out = roads_seen.map(|(_, timed_out)| timed_out);
+        let after = after_probe(committed, lit, roads_timed_out);
+        if after.queue_pregeneration {
             self.queue_pregeneration(name);
         }
         self.stats.record_probe(&ProbeRecord {
@@ -1147,8 +1215,7 @@ impl NightLitSource {
             permit_wait,
             committed: committed.then_some(answer),
         });
-        let roads_timed_out = roads_seen.map(|(_, timed_out)| timed_out);
-        if committed && !lit && roads_timed_out == Some(true) {
+        if after.note_dark_before_roads {
             // A road still building could have lit it; the answer stands
             // for the session (R7).
             if let Some(roads) = &self.roads {
@@ -1318,6 +1385,131 @@ fn pregen_outcome(
     }
 }
 
+/// A generation's blocking work, done: the encoded payload, the road
+/// raster's figures and the first doubt its art lookups met; `None` when a
+/// recipe was unreadable.
+type GenerationWork = Option<(
+    Result<Bytes, crate::dds::DdsError>,
+    super::roads::field::RoadFieldStats,
+    Option<ArtDoubt>,
+)>;
+
+/// What a footprint's payload is generated from: its recipes, the art its
+/// classes draw on, the generator, its name and first visible level's
+/// `size`, the road raster's supersample, `night.brightness`, the road
+/// model and the ready road tiles that can light it.
+struct PayloadInputs<'a> {
+    recipes: &'a SessionRecipes,
+    art: &'a LaminarArt,
+    generator: &'a dyn LitGenerator,
+    name: &'a DdsFilename,
+    size: u32,
+    road_supersample: u32,
+    brightness: f64,
+    road_model: &'a RoadModel,
+    road_tiles: Vec<Arc<MergedRoads>>,
+}
+
+/// A generation's blocking work: every recipe read first (`None` when one
+/// is unreadable, nothing generated), the road tiles rastered at the
+/// supersample, the generator handed each tile's package region and the
+/// default LED model, and the image encoded; with the road raster's
+/// figures and the first doubt the art lookups met. Blocking I/O and CPU.
+fn generate_payload(inputs: PayloadInputs<'_>) -> GenerationWork {
+    let PayloadInputs {
+        recipes,
+        art,
+        generator,
+        name,
+        size,
+        road_supersample,
+        brightness,
+        road_model,
+        road_tiles,
+    } = inputs;
+    // All recipes first: a payload missing one would be cached and
+    // differ from its regeneration (R13).
+    let Ok(fetched) = recipes.for_footprint(name) else {
+        return None;
+    };
+    let lookup = |lat: i32, lon: i32| fetched.get(&(lat, lon)).and_then(|(r, _)| r.clone());
+    let regions = |lat: i32, lon: i32| {
+        fetched
+            .get(&(lat, lon))
+            .map_or(LedRegion::Unknown, |(_, g)| *g)
+    };
+    // The doubts this payload's art lookups meet decide whether it
+    // may be kept on disk.
+    let art_record = ArtRecord::default();
+    let patterns = |n: &str| art.pattern_recorded(n, &art_record);
+    // The tiles' handles are dropped once rastered: the road cache
+    // alone keeps merged roads. A texture capped below its density
+    // has its roads rastered at the density and averaged down (#431).
+    let roads =
+        RoadField::raster_supersampled(name, size, road_supersample, &road_tiles, road_model);
+    drop(road_tiles);
+    let image = generator.generate(&LitRequest {
+        name,
+        size,
+        brightness,
+        recipes: &lookup,
+        patterns: &patterns,
+        regions: &regions,
+        led: &LedModel::DEFAULT,
+        roads: &roads,
+        road_model,
+    });
+    // Only its stats are wanted now: the field (4 MiB at 1024 px
+    // when a road is lit) is not held through the encode (#440).
+    let road_stats = roads.stats;
+    drop(roads);
+    Some((
+        super::generator::encode_visible(image),
+        road_stats,
+        art_record.into_doubt(),
+    ))
+}
+
+/// Whether the roads a generation's wait left out came while it waited for
+/// its permit: the wait timed out (`asked`) and the look at its permit
+/// found them all (`now`).
+fn roads_ready_at_permit(asked: RoadsState, now: RoadsState) -> bool {
+    asked == RoadsState::TimedOut && now == RoadsState::Complete
+}
+
+/// The generated part of a generation whose blocking work came to `work`
+/// (`None`: it panicked), drawn with `roads` read from `read_from`; `None`
+/// (black) when a recipe was unreadable, the encode failed or the work
+/// panicked.
+fn generation_result(
+    work: Option<GenerationWork>,
+    roads: RoadsState,
+    read_from: Vec<Arc<ReadFrom>>,
+) -> Option<Generated> {
+    let (Ok(bytes), _, art_doubt) = work.flatten()? else {
+        return None;
+    };
+    Some(Generated {
+        bytes,
+        roads,
+        read_from,
+        art_doubt,
+    })
+}
+
+/// Where a lit read's visible levels came from: black when it has no part
+/// (`parts_empty`), else as its parts were found (`lookup`), a load of its
+/// own being a disk hit when it read them from the disk tier (`from_disk`).
+fn read_outcome(parts_empty: bool, lookup: PayloadLookup, from_disk: bool) -> ReadOutcome {
+    match (parts_empty, lookup, from_disk) {
+        (true, _, _) => ReadOutcome::Black,
+        (false, PayloadLookup::Hit, _) => ReadOutcome::MemoryHit,
+        (false, PayloadLookup::Joined, _) => ReadOutcome::Joined,
+        (false, PayloadLookup::Loaded, true) => ReadOutcome::DiskHit,
+        (false, PayloadLookup::Loaded, false) => ReadOutcome::Generated,
+    }
+}
+
 /// Logs `Night lighting: summary` every [`SUMMARY_INTERVAL`] until the
 /// source is dropped.
 async fn log_summaries(stats: Weak<LitStats>, payloads: Weak<PayloadMemory>) {
@@ -1478,6 +1670,117 @@ impl LitTextureSource for NightLitSource {
 mod tests {
     use super::*;
     use crate::fuse::{DdsFilename, TextureKind};
+
+    #[test]
+    fn a_reads_outcome_follows_how_its_parts_were_found() {
+        use PayloadLookup::{Hit, Joined, Loaded};
+        assert_eq!(read_outcome(true, Loaded, true), ReadOutcome::Black);
+        assert_eq!(read_outcome(true, Hit, false), ReadOutcome::Black);
+        assert_eq!(read_outcome(false, Hit, false), ReadOutcome::MemoryHit);
+        assert_eq!(read_outcome(false, Joined, true), ReadOutcome::Joined);
+        assert_eq!(read_outcome(false, Loaded, true), ReadOutcome::DiskHit);
+        assert_eq!(read_outcome(false, Loaded, false), ReadOutcome::Generated);
+    }
+
+    #[test]
+    fn roads_are_ready_at_the_permit_only_when_the_wait_timed_out_and_the_recheck_completed() {
+        use RoadsState::{Complete, Failed, TimedOut};
+        assert!(roads_ready_at_permit(TimedOut, Complete));
+        assert!(!roads_ready_at_permit(Complete, Complete));
+        assert!(!roads_ready_at_permit(TimedOut, TimedOut));
+        assert!(!roads_ready_at_permit(TimedOut, Failed));
+        assert!(!roads_ready_at_permit(Failed, Complete));
+    }
+
+    #[test]
+    fn a_generation_without_a_payload_is_black() {
+        use crate::night::roads::field::RoadFieldStats;
+        let stats = RoadFieldStats::default();
+        let p = Bytes::from_static(b"p");
+        let unreadable = None;
+        assert!(generation_result(Some(unreadable), RoadsState::Complete, vec![]).is_none());
+        let unencodable = Err(crate::dds::DdsError::CompressionFailed("x".into()));
+        assert!(generation_result(
+            Some(Some((unencodable, stats, None))),
+            RoadsState::Complete,
+            vec![]
+        )
+        .is_none());
+        assert!(
+            generation_result(None, RoadsState::Complete, vec![]).is_none(),
+            "panicked"
+        );
+        let generated = generation_result(
+            Some(Some((Ok(p.clone()), stats, None))),
+            RoadsState::Failed,
+            vec![],
+        )
+        .unwrap();
+        assert_eq!((generated.bytes, generated.roads), (p, RoadsState::Failed));
+    }
+
+    #[test]
+    fn an_unsupported_zoom_is_dark_and_a_cached_answer_returns_before_any_road_work() {
+        assert_eq!(probe_shortcut(40, None), Some(false));
+        assert_eq!(probe_shortcut(40, Some(true)), Some(false), "zoom first");
+        assert_eq!(probe_shortcut(16, Some(true)), Some(true));
+        assert_eq!(probe_shortcut(16, Some(false)), Some(false));
+        assert_eq!(probe_shortcut(16, None), None, "probed");
+    }
+
+    #[test]
+    fn only_a_recipe_dark_footprint_with_road_lights_waits_for_roads() {
+        assert!(probe_needs_roads(false, true));
+        assert!(!probe_needs_roads(true, true), "lit by its recipe");
+        assert!(!probe_needs_roads(false, false), "no road lights");
+        assert!(!probe_needs_roads(true, false));
+    }
+
+    #[test]
+    fn only_a_committed_lit_answer_queues_a_pregeneration() {
+        assert!(after_probe(true, true, None).queue_pregeneration);
+        assert!(after_probe(true, true, Some(false)).queue_pregeneration);
+        assert!(
+            !after_probe(false, true, None).queue_pregeneration,
+            "not this call's"
+        );
+        assert!(
+            !after_probe(true, false, Some(true)).queue_pregeneration,
+            "dark"
+        );
+    }
+
+    #[test]
+    fn a_committed_dark_answer_before_late_roads_is_noted_and_a_failed_tile_is_not() {
+        assert!(after_probe(true, false, Some(true)).note_dark_before_roads);
+        assert!(
+            !after_probe(true, false, Some(false)).note_dark_before_roads,
+            "a failed tile"
+        );
+        assert!(
+            !after_probe(false, false, Some(true)).note_dark_before_roads,
+            "not this call's answer"
+        );
+        assert!(
+            !after_probe(true, false, None).note_dark_before_roads,
+            "roads not consulted"
+        );
+        assert!(
+            !after_probe(true, true, Some(true)).note_dark_before_roads,
+            "lit"
+        );
+    }
+
+    #[test]
+    fn a_write_back_entry_is_the_header_then_the_payload_itself() {
+        let fp = LitFingerprint([3; 32]);
+        let payload = Bytes::from(vec![9; 32]);
+        let entry = write_back_entry(&fp, &payload);
+        assert_eq!(entry.len(), 2);
+        assert_eq!(entry[0], entry_header(&fp, payload.len()));
+        assert_eq!(entry[1].as_ptr(), payload.as_ptr(), "not copied");
+        assert_eq!(entry[1].len(), payload.len());
+    }
 
     #[test]
     fn every_outcome_of_a_read_has_its_own_part_value() {
@@ -1655,6 +1958,10 @@ mod tests {
 
         #[cfg(unix)]
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_recipe_read_failure_during_generation_is_not_a_payload() {
             // A payload built without one of its recipes would be cached and
             // differ from a regeneration (R13): generation gives up instead,
@@ -1667,6 +1974,39 @@ mod tests {
             }
             assert_eq!(source.served_payload(&name, &layout).await.0, None);
             assert_eq!(source.payloads.entry_count(), 0, "nothing cached");
+        }
+
+        #[test]
+        fn production_session_recipes_wait_the_read_retry_delay() {
+            let temp = TempDir::new().unwrap();
+            let store = Arc::new(RecipeStore::new(vec![temp.path().join("pkg")]));
+            assert_eq!(SessionRecipes::new(store).retry_delay, READ_RETRY_DELAY);
+            assert_eq!(source_in(&temp).recipes.retry_delay, READ_RETRY_DELAY);
+        }
+
+        #[test]
+        fn a_tile_given_up_on_fails_at_once_and_warns_once() {
+            let temp = TempDir::new().unwrap();
+            write_tree(&temp);
+            let store = Arc::new(RecipeStore::new(vec![temp.path().join("pkg")]));
+            let recipes = SessionRecipes::with_retry_delay(Arc::clone(&store), Duration::ZERO);
+            store.set_readable(37, -123, false);
+            let log = crate::night::test_log::logged(|| {
+                assert_eq!(recipes.get(37, -123).unwrap_err(), Unreadable);
+                assert_eq!(recipes.get(37, -123).unwrap_err(), Unreadable);
+            });
+            assert_eq!(log.matches("unreadable after retries").count(), 1, "{log}");
+            store.set_readable(37, -123, true);
+            assert_eq!(
+                recipes.get(37, -123).unwrap_err(),
+                Unreadable,
+                "given up on for the session"
+            );
+            let fresh = SessionRecipes::with_retry_delay(
+                Arc::new(RecipeStore::new(vec![temp.path().join("pkg")])),
+                Duration::ZERO,
+            );
+            assert!(fresh.get(37, -123).is_ok(), "the file reads again");
         }
 
         #[test]
@@ -1688,6 +2028,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_fingerprint_from_held_identities_is_the_one_from_a_load() {
             let temp = TempDir::new().unwrap();
             let name = lit_name();
@@ -1709,6 +2053,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_capped_footprint_rastered_at_another_road_density_has_its_own_fingerprint() {
             // The lit disk key names no setting: at ZL14, t = 2 and t = 4
             // both serve a 2048 px first visible level, the second with its
@@ -1732,6 +2080,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn an_uncapped_footprint_has_one_fingerprint_at_every_setting() {
             let temp = TempDir::new().unwrap();
             let name = name_at(37.20, -122.725);
@@ -1749,6 +2101,10 @@ mod tests {
 
         #[cfg(unix)]
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn an_unreadable_tile_is_remembered_for_the_session() {
             // After its retries a tile is given up on for the session, so the
             // retries, their delay and the warning cost once per tile, not
@@ -1765,6 +2121,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_lit_footprint_is_full_size() {
             let (_t, source) = fixture();
             let name = name_at(37.20, -122.725); // inside the golden urban block over radiance
@@ -1775,6 +2135,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_dark_footprint_is_the_minimal_black_dds() {
             let (_t, source) = fixture();
             let name = name_at(37.60, -122.20); // countryside in the golden tile
@@ -1783,6 +2147,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_lit_footprint_has_light_in_its_visible_levels() {
             let (_t, source) = fixture();
             let name = name_at(37.20, -122.725);
@@ -1797,6 +2165,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn zero_brightness_keeps_it_black() {
             let (_t, source) = fixture();
             let source = source.with_brightness(0.0);
@@ -1808,6 +2180,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn size_and_read_agree() {
             let (_t, source) = fixture();
             for name in [name_at(37.20, -122.725), name_at(37.60, -122.20)] {
@@ -1817,6 +2193,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_size_answer_is_remembered_for_the_session() {
             let (temp, source) = fixture();
             let name = name_at(37.20, -122.725);
@@ -1859,6 +2239,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn the_generator_gets_the_package_region_and_the_default_model() {
             let temp = TempDir::new().unwrap();
             write_tree(&temp);
@@ -1881,6 +2265,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn the_injected_generator_makes_the_payload() {
             let (_t, source) = fixture();
             let white = Arc::new(White::default());
@@ -1912,6 +2300,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn the_uploaded_top_level_reads_black_and_generates_nothing() {
             // X-Plane shows the top level under its 3D scenery, for the
             // textures nearest the aircraft; there its objects light the
@@ -1941,6 +2333,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_payload_whose_encode_fails_is_black_and_not_kept() {
             let (_t, source) = fixture();
             let failing = Arc::new(Unencodable::default());
@@ -1955,6 +2351,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_read_across_the_top_and_the_payload_writes_only_the_payload_to_disk() {
             let temp = TempDir::new().unwrap();
             let d = disk();
@@ -1984,6 +2384,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_read_across_the_top_and_the_payload_lights_only_the_payload() {
             let (_t, source) = fixture();
             let sizes = Arc::new(Sizes::default());
@@ -2009,6 +2413,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn concurrent_reads_share_one_generation() {
             let (_t, source) = fixture();
             let white = Arc::new(Slow::default());
@@ -2041,6 +2449,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_second_session_reads_the_payload_from_disk() {
             let temp = TempDir::new().unwrap();
             let disk = disk();
@@ -2078,6 +2490,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn the_package_region_invalidates_lit_disk_entries() {
             let temp = TempDir::new().unwrap();
             let disk = disk();
@@ -2122,6 +2538,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn another_brightness_regenerates_and_overwrites() {
             let temp = TempDir::new().unwrap();
             let disk = disk();
@@ -2160,6 +2580,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_changed_recipe_regenerates() {
             let temp = TempDir::new().unwrap();
             let disk = disk();
@@ -2191,6 +2615,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_recipe_replaced_mid_session_is_not_trusted_next_session() {
             // The first session loads urban.oxn, then the file is replaced
             // while it runs. Its payload is built from urban.oxn, so its
@@ -2261,6 +2689,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn an_undecodable_lit_texture_keeps_every_payload_on_disk() {
             // A lit texture that reads but does not decode darkens its class
             // the same way every session (the fingerprint covers the file),
@@ -2299,6 +2731,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_lit_texture_whose_first_read_fails_is_lit_and_written() {
             let temp = TempDir::new().unwrap();
             write_tree(&temp);
@@ -2320,6 +2756,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_lit_texture_unreadable_on_every_attempt_keeps_only_its_payloads_off_disk() {
             let temp = TempDir::new().unwrap();
             write_tree(&temp);
@@ -2353,6 +2793,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_lit_texture_outside_the_fingerprint_keeps_its_payloads_off_disk() {
             // Lit, but from a file the fingerprint walk does not cover: it
             // may change without changing the fingerprint.
@@ -2387,6 +2831,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_corrupt_entry_regenerates() {
             let temp = TempDir::new().unwrap();
             let disk = disk();
@@ -2409,6 +2857,10 @@ mod tests {
 
         #[cfg(unix)]
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn an_unreadable_recipe_writes_nothing() {
             let temp = TempDir::new().unwrap();
             let disk = disk();
@@ -2541,6 +2993,10 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn lit_disk_work_stays_within_its_permits() {
             // Disk reads and write-backs run on the blocking pool; they must
             // stay inside the lit share of its headroom (R17) however many
@@ -2576,6 +3032,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_footprint_beside_lit_ground_is_lit() {
             // The golden urban block's east edge is lon -122.70. A footprint
             // whose west edge is a little east of it holds no lit cell, but
@@ -2595,6 +3055,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn an_unsupported_zoom_is_dark_without_panicking() {
             let (_t, source) = fixture();
             let mut name = name_at(37.20, -122.725);
@@ -2780,6 +3244,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_dark_footprint_crossed_by_a_road_is_lit() {
             let temp = TempDir::new().unwrap();
             let name = dark_name();
@@ -2791,6 +3259,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn without_a_road_the_dark_footprint_stays_minimal() {
             let temp = TempDir::new().unwrap();
             let mut empty = Builder::new(TILE.0, TILE.1);
@@ -2804,7 +3276,30 @@ mod tests {
             );
         }
 
+        #[test]
+        fn given_a_road_within_the_glow_reach_the_probe_answers_lit_and_beyond_it_dark() {
+            // The dark footprint's east edge lies just below a cell boundary
+            // of the road map, so a road a quarter of the reach east of it is
+            // in the next cell: a test of the bare footprint would miss it.
+            let name = dark_name();
+            let f = Footprint::from_name(&name);
+            let size = LitLayout::new(name.zoom, 4).first_visible;
+            let reach = reach_deg(&name, size, &RoadModel::DEFAULT);
+            let near = road_past(TILE, &f, f.east + reach / 4.0);
+            assert!(
+                !near.crosses(f.south, f.west, f.north, f.east),
+                "the road is outside the footprint's own cells"
+            );
+            assert_eq!(probe_answer(false, &f, &[near], reach), ProbeAnswer::Road);
+            let far = road_past(TILE, &f, f.east + reach + 2.0 / 256.0);
+            assert_eq!(probe_answer(false, &f, &[far], reach), ProbeAnswer::Dark);
+        }
+
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_road_within_the_glow_reach_lights_a_footprint_and_one_beyond_does_not() {
             // The dark footprint's east edge lies just below a cell boundary
             // of the road map, so a road a quarter of the reach east of it is
@@ -2838,6 +3333,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_probe_that_times_out_answers_from_the_recipe_and_counts_dark_answers() {
             let temp = TempDir::new().unwrap();
             let name = dark_name();
@@ -2868,6 +3367,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_dark_answer_for_a_failed_tile_is_not_counted() {
             let temp = TempDir::new().unwrap();
             let (source, roads) = source_with_roads(&temp, None);
@@ -2877,6 +3380,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_generation_with_a_failed_road_tile_is_kept_in_memory_not_on_disk() {
             let temp = TempDir::new().unwrap();
             let d = disk();
@@ -2902,6 +3409,10 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_generation_takes_the_roads_that_came_while_it_waited_for_its_permit() {
             // #427: the generation times out on its roads, which are ready
             // by the time it holds its permit: it draws them and is kept.
@@ -3001,6 +3512,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_generation_past_its_road_wait_is_kept_nowhere_and_heals() {
             // #427 keeps the rule (its optional hold of such payloads is not
             // taken): a payload whose roads are still building when it holds
@@ -3057,6 +3572,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_recipe_lit_footprint_answers_without_waiting_for_its_roads() {
             // #428: the recipe alone lights it, so the probe does not wait
             // for the build the gate holds, which it has started.
@@ -3080,6 +3599,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_recipe_dark_footprint_waits_for_its_roads() {
             let temp = TempDir::new().unwrap();
             let name = dark_name();
@@ -3111,6 +3634,10 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_probe_waits_from_its_builds_permit_not_from_its_queue() {
             // #429: the probe's tile queues for the extract permit longer
             // than the probe wait; its wait starts when it gets the permit.
@@ -3150,6 +3677,10 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_probe_queued_past_its_cap_answers_dark_and_counts_it() {
             let temp = TempDir::new().unwrap();
             let name = dark_name();
@@ -3176,6 +3707,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_cached_answer_returns_before_any_road_wait() {
             let temp = TempDir::new().unwrap();
             let name = dark_name();
@@ -3194,6 +3729,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn lit_by_a_road_at_the_probe_and_missing_at_generation_is_full_size_black() {
             let temp = TempDir::new().unwrap();
             let name = dark_name();
@@ -3376,6 +3915,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_generation_with_its_roads_is_written_to_disk() {
             let temp = TempDir::new().unwrap();
             let d = disk();
@@ -3415,6 +3958,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn the_generator_gets_the_road_field() {
             let temp = TempDir::new().unwrap();
             let (source, _) = source_with_roads(&temp, Some(road_across(&lit_name())));
@@ -3444,6 +3991,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_capped_texture_gets_its_roads_rastered_at_twice_its_size() {
             // ZL14 at the full setting: 2048 px, its roads at 4096 (#431).
             let temp = TempDir::new().unwrap();
@@ -3467,7 +4018,135 @@ mod tests {
             assert_eq!(*seen.0.lock().unwrap(), [(2048, 2048, field(2))]);
         }
 
+        /// The fixture tree's recipes, in region `Na`, retried at once.
+        fn recipes_in_na(temp: &TempDir) -> SessionRecipes {
+            let store = RecipeStore::with_regions(vec![(temp.path().join("pkg"), LedRegion::Na)]);
+            SessionRecipes::with_retry_delay(Arc::new(store), Duration::ZERO)
+        }
+
+        /// The inputs of `name`'s payload at the full setting, with no road.
+        fn inputs<'a>(
+            recipes: &'a SessionRecipes,
+            art: &'a LaminarArt,
+            generator: &'a dyn crate::night::LitGenerator,
+            name: &'a DdsFilename,
+        ) -> PayloadInputs<'a> {
+            let layout = LitLayout::new(name.zoom, 4);
+            PayloadInputs {
+                recipes,
+                art,
+                generator,
+                name,
+                size: layout.first_visible,
+                road_supersample: layout.road_supersample(),
+                brightness: DEFAULT_NIGHT_BRIGHTNESS,
+                road_model: &RoadModel::DEFAULT,
+                road_tiles: Vec::new(),
+            }
+        }
+
+        #[test]
+        fn a_generation_reads_every_recipe_first_and_stops_at_an_unreadable_one() {
+            let temp = TempDir::new().unwrap();
+            write_tree(&temp);
+            let (recipes, art) = (
+                recipes_in_na(&temp),
+                LaminarArt::new(temp.path().join("art")),
+            );
+            let recording = Recording::default();
+            recipes.store.set_readable(37, -123, false);
+            let name = lit_name();
+            assert!(generate_payload(inputs(&recipes, &art, &recording, &name)).is_none());
+            assert_eq!(*recording.0.lock().unwrap(), None, "nothing generated");
+        }
+
+        #[test]
+        fn a_generation_hands_the_generator_the_package_region_and_the_default_model() {
+            let temp = TempDir::new().unwrap();
+            write_tree(&temp);
+            let (recipes, art) = (
+                recipes_in_na(&temp),
+                LaminarArt::new(temp.path().join("art")),
+            );
+            let recording = Recording::default();
+            let name = lit_name();
+            let (payload, _, doubt) =
+                generate_payload(inputs(&recipes, &art, &recording, &name)).unwrap();
+            assert!(payload.is_ok());
+            assert_eq!(doubt, None);
+            assert_eq!(*recording.0.lock().unwrap(), Some((LedRegion::Na, true)));
+        }
+
+        #[test]
+        fn the_generator_gets_the_road_field_rastered_at_the_supersample() {
+            // ZL14 at the full setting: 2048 px, its roads at 4096 (#431).
+            let temp = TempDir::new().unwrap();
+            write_tree(&temp);
+            let (recipes, art) = (
+                recipes_in_na(&temp),
+                LaminarArt::new(temp.path().join("art")),
+            );
+            let name = name_at_zoom(37.20, -122.725, 14);
+            let f = Footprint::from_name(&name);
+            let road = road_past(TILE, &f, (f.west + f.east) / 2.0);
+            let seen = RoadDigests::default();
+            let mut asked = inputs(&recipes, &art, &seen, &name);
+            assert_eq!((asked.size, asked.road_supersample), (2048, 2));
+            asked.road_tiles = vec![Arc::clone(&road)];
+            let _ = generate_payload(asked);
+            let field = |s| {
+                let f = RoadField::raster_supersampled(
+                    &name,
+                    2048,
+                    s,
+                    std::slice::from_ref(&road),
+                    &RoadModel::DEFAULT,
+                );
+                assert!(!f.is_empty());
+                crate::night::roads::field::tests::field_digest(&f)
+            };
+            assert_ne!(field(2), field(1));
+            assert_eq!(*seen.0.lock().unwrap(), [(2048, 2048, field(2))]);
+        }
+
+        /// Looks up the urban class's pattern, as a generator over the
+        /// fixture's urban block does, and draws white.
+        struct LooksUpUrban;
+
+        impl crate::night::LitGenerator for LooksUpUrban {
+            fn generate(&self, r: &crate::night::generator::LitRequest<'_>) -> image::RgbaImage {
+                let _ = (r.patterns)("lib/g10/terrain10/urban_tmp_sdry3.ter");
+                image::RgbaImage::from_pixel(r.size, r.size, image::Rgba([255, 255, 255, 255]))
+            }
+        }
+
+        #[test]
+        fn an_art_doubt_met_during_generation_comes_back_with_the_payload() {
+            let temp = TempDir::new().unwrap();
+            write_tree(&temp);
+            let lit = fixture_lit_file(&temp);
+            let files = Arc::new(FlakyArtFiles::new(lit.clone(), usize::MAX));
+            let art = LaminarArt::with_files(temp.path().join("art"), files)
+                .with_retry_delay(Duration::ZERO);
+            let recipes = recipes_in_na(&temp);
+            let name = lit_name();
+            let (payload, _, doubt) =
+                generate_payload(inputs(&recipes, &art, &LooksUpUrban, &name)).unwrap();
+            assert!(payload.is_ok());
+            assert_eq!(
+                doubt,
+                Some(ArtDoubt {
+                    file: Arc::from(lit.as_path()),
+                    kind: crate::night::laminar::art::ArtDoubtKind::GivenUp,
+                })
+            );
+        }
+
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_dsf_lookup_starts_extraction() {
             let temp = TempDir::new().unwrap();
             let (source, roads) = source_with_roads(&temp, Some(road_across(&dark_name())));
@@ -3478,6 +4157,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn road_dsfs_and_road_lights_key_the_disk_entries() {
             let temp = TempDir::new().unwrap();
             let d = disk();
@@ -3609,6 +4292,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn roads_read_from_a_dsf_replaced_since_are_not_written_under_its_identity() {
             // #430 case 1: the tile is built from the first DSF, which is
             // replaced before the session's identity pass. The payload has
@@ -3665,6 +4352,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_tile_rebuilt_from_a_replaced_dsf_is_not_written_under_the_old_identity() {
             // #430 case 2: the identity pass sees the first DSF; the file is
             // replaced, the tile evicted and rebuilt from the second.
@@ -3693,6 +4384,10 @@ mod tests {
 
         #[cfg(unix)]
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_road_dsf_that_cannot_be_stated_leaves_no_fingerprint() {
             use std::os::unix::fs::PermissionsExt;
             let temp = TempDir::new().unwrap();
@@ -3720,7 +4415,77 @@ mod tests {
         /// test's own bound instead of finishing late.
         const FOREVER: u64 = 600_000;
 
+        /// Puts a build of each road tile of `name` in flight that answers
+        /// no roads, recording `held(source)` when a caller first waits for
+        /// it: what the caller holds while it asks for its roads.
+        fn record_when_roads_are_asked(
+            source: &Arc<NightLitSource>,
+            roads: &Arc<RoadService>,
+            name: &DdsFilename,
+            held: fn(&NightLitSource) -> usize,
+        ) -> Arc<std::sync::Mutex<Vec<usize>>> {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            for tile in tiles_of(source, name) {
+                let (source, seen) = (Arc::downgrade(source), Arc::clone(&seen));
+                roads.build_answering(tile, move || {
+                    let source = source.upgrade().expect("the asking source");
+                    seen.lock().unwrap().push(held(&source));
+                    None
+                });
+            }
+            seen
+        }
+
+        /// #428: a probe whose recipe leaves its footprint dark asks for its
+        /// roads holding no probe permit: every permit is free then.
+        #[tokio::test]
+        async fn a_probe_asks_for_its_roads_holding_no_probe_permit() {
+            let temp = TempDir::new().unwrap();
+            let roads = roads(xp_install(&temp, None), FOREVER, FOREVER, None);
+            let source = Arc::new(source_sharing(&temp, &roads).with_roads(roads.clone()));
+            let name = dark_name();
+            let free = record_when_roads_are_asked(&source, &roads, &name, |source| {
+                source.probes.available_permits()
+            });
+
+            assert_eq!(source.size(&name).await, 152, "dark, no roads");
+
+            let free = free.lock().unwrap();
+            assert!(!free.is_empty(), "the probe asked for its roads");
+            assert!(free.iter().all(|&n| n == LIT_PROBE_PERMITS), "{free:?}");
+        }
+
+        /// #428: a generation asks for its roads before it takes a
+        /// generation permit: every permit is free then.
+        #[tokio::test]
+        async fn a_generation_asks_for_its_roads_holding_no_generation_permit() {
+            let temp = TempDir::new().unwrap();
+            let roads = roads(xp_install(&temp, None), FOREVER, FOREVER, None);
+            let source = Arc::new(
+                source_sharing(&temp, &roads)
+                    .with_generator(Arc::new(White::default()))
+                    .with_roads(roads.clone()),
+            );
+            // ZL18 in the lit block: a small texture, quick to generate.
+            let name = name_at_zoom(37.20, -122.725, 18);
+            let all = source.generations.free();
+            let free = record_when_roads_are_asked(&source, &roads, &name, |source| {
+                source.generations.free()
+            });
+
+            let (payload, _) = source.served_payload(&name, &LitLayout::new(18, 4)).await;
+
+            assert!(payload.is_some(), "generated");
+            let free = free.lock().unwrap();
+            assert!(!free.is_empty(), "the generation asked for its roads");
+            assert!(free.iter().all(|&n| n == all), "{free:?} of {all}");
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn probes_wait_for_roads_without_a_probe_permit() {
             // Probes in the fixture tile wait for roads whose build the gate
             // holds. If they held the probe permits meanwhile, a probe of
@@ -3757,6 +4522,10 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn generations_wait_for_roads_without_a_generation_permit() {
             let temp = TempDir::new().unwrap();
             let gate = shut();
@@ -3814,6 +4583,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_second_read_of_a_payload_counts_a_memory_hit() {
             let (_t, source) = fixture();
             let source = source.with_generator(Arc::new(White::default()));
@@ -3838,6 +4611,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_read_that_joins_another_reads_load_counts_as_joined() {
             let (_t, source) = fixture();
             let source = source.with_generator(Arc::new(White::default()));
@@ -4014,6 +4791,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn the_small_levels_of_as_many_footprints_as_their_budget_holds_stay_in_memory() {
             // A budget for N tails, less than one whole ZL18 payload: before
             // the split it held none. N + 1 footprints read through their
@@ -4055,6 +4836,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_first_visible_level_read_after_a_small_level_read_is_the_whole_payloads() {
             // The small levels' load kept the tail alone; the first visible
             // level comes from the disk tier, as one whole-payload read did
@@ -4101,6 +4886,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn without_a_disk_tier_a_first_visible_level_read_generates_it_again() {
             let (_t, source) = fixture();
             let white = Arc::new(White::default());
@@ -4121,6 +4910,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn reads_split_across_the_part_boundary_give_one_reads_bytes() {
             let (_t, source) = fixture();
             let source = source.with_generator(Arc::new(White::default()));
@@ -4145,6 +4938,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_first_visible_level_read_joining_a_small_level_reads_load_generates_once() {
             let (_t, source) = fixture();
             let white = Arc::new(White::default());
@@ -4188,6 +4985,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_free_permit_goes_to_a_first_visible_level_read_before_a_small_level_read() {
             let (_t, source) = fixture();
             let order = Arc::new(Order::default());
@@ -4215,6 +5016,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_first_visible_level_read_joining_a_small_level_reads_load_raises_it() {
             let (_t, source) = fixture();
             let order = Arc::new(Order::default());
@@ -4300,6 +5105,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_footprint_probed_lit_is_pregenerated_and_read_from_memory() {
             let (_t, source) = fixture();
             let white = Arc::new(White::default());
@@ -4326,6 +5135,30 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_source_not_shared_queues_no_pregeneration() {
+            let (_t, source) = fixture();
+            source.queue_pregeneration(&lit_name());
+            assert_eq!(source.stats.snapshot().pregen_queued, 0);
+            assert_eq!(source.pregens.len(), 0);
+        }
+
+        #[tokio::test]
+        async fn a_pregeneration_worker_takes_nothing_while_demand_is_in_flight() {
+            let (_t, source) = fixture();
+            let (_demand, in_flight) = tokio::sync::watch::channel(true);
+            let source = source.with_demand_gate(in_flight).shared();
+            let _ = source.pregens.push(lit_name(), &source.stats);
+            let mut worker = std::pin::pin!(pregenerate_queued(Arc::downgrade(&source)));
+            assert!(futures::poll!(&mut worker).is_pending());
+            assert_eq!(source.stats.snapshot().pregen_started, 0);
+            assert_eq!(source.pregens.len(), 1, "still queued");
+        }
+
+        #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_source_not_shared_does_not_pregenerate() {
             let (_t, source) = fixture();
             let white = Arc::new(White::default());
@@ -4338,41 +5171,10 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn every_permit_held_and_a_pregeneration_queued_the_next_permit_goes_to_a_read() {
-            let (_t, source) = fixture();
-            let order = Arc::new(Order::default());
-            let source = source.with_generator(order.clone()).shared();
-            let layout = LitLayout::new(16, 4);
-            let probed = lit_name();
-            let read = DdsFilename {
-                col: probed.col + 16,
-                ..probed.clone()
-            };
-            let mut held = source.generations.hold_all().await;
-            assert_eq!(source.size(&probed).await, layout.total_len);
-            settled(&source, |_| {
-                source.generations.waiting(GenerationClass::Pregeneration) == 1
-            })
-            .await;
-            let ((_, outcome), ()) = tokio::join!(
-                source.served_parts(&read, &layout, small_levels(&layout)),
-                async {
-                    settled(&source, |_| source.stats.generations_waiting.now() == 2).await;
-                    held.pop();
-                }
-            );
-            assert_eq!(outcome, ReadOutcome::Generated);
-            // The pre-generation takes the read's permit once it is done.
-            drop(held);
-            settled(&source, |s| s.pregenerations(PregenOutcome::Generated) == 1).await;
-            assert_eq!(
-                *order.0.lock().unwrap(),
-                [read.col, probed.col],
-                "the read first"
-            );
-        }
-
-        #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_read_arriving_during_a_pregeneration_of_its_footprint_generates_nothing() {
             let (_t, source) = fixture();
             let white = Arc::new(White::default());
@@ -4412,6 +5214,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_pregeneration_of_a_footprint_in_memory_loads_nothing() {
             let (_t, source) = fixture();
             let white = Arc::new(White::default());
@@ -4428,6 +5234,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_pregeneration_of_a_footprint_on_disk_loads_it_and_generates_nothing() {
             let temp = TempDir::new().unwrap();
             let d = disk();
@@ -4454,6 +5264,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_pregenerated_payload_is_written_to_disk() {
             let temp = TempDir::new().unwrap();
             let d = disk();
@@ -4506,6 +5320,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn pregenerations_past_the_bound_are_dropped_and_counted() {
             // On this one-thread runtime no worker runs before the test
             // awaits: the queue holds all it can, and the rest are dropped.
@@ -4578,6 +5396,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn with_every_worker_pregenerating_a_read_takes_the_free_permit_at_once() {
             let (_t, source) = fixture();
             let read = small_name(99);
@@ -4612,6 +5434,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn no_pregeneration_starts_while_ortho_demand_is_in_flight() {
             let (_t, source) = fixture();
             let (demand, in_flight) = tokio::sync::watch::channel(true);
@@ -4645,6 +5471,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_pregeneration_whose_roads_were_late_counts_as_not_kept() {
             let temp = TempDir::new().unwrap();
             let name = lit_name();
@@ -4672,6 +5502,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn shutdown_with_pregenerations_queued_runs_none_of_them() {
             let (_t, source) = fixture();
             let white = Arc::new(White::default());
@@ -4708,6 +5542,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_write_back_writes_the_header_and_the_generated_payload_as_two_slices() {
             let temp = TempDir::new().unwrap();
             let disk = Recorded::new(None);
@@ -4740,6 +5578,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn write_backs_past_the_bound_are_dropped_and_counted() {
             // Writes blocked (the disk double's sets wait), with disk permits
             // to spare for the reads: the write-backs pending stop at the
@@ -4839,7 +5681,173 @@ mod tests {
             assert_eq!(write_back_skip(Complete, true, true, false), None);
         }
 
+        /// A generation of `b"p"` with `roads`, read from no DSF, no doubt.
+        fn generation(roads: RoadsState) -> Generated {
+            Generated {
+                bytes: Bytes::from_static(b"p"),
+                roads,
+                read_from: Vec::new(),
+                art_doubt: None,
+            }
+        }
+
+        /// A payload kept in memory (`Ok`) or not (`Err`, what is served).
+        fn kept(result: Result<Bytes, Uncached>) -> Result<Bytes, Option<Bytes>> {
+            result.map_err(|Uncached(served)| served)
+        }
+
+        #[test]
+        fn memory_only_keeps_what_had_its_roads_and_nothing_else() {
+            let p = Bytes::from_static(b"p");
+            let only = |roads| kept(memory_only(Some(generation(roads))));
+            assert_eq!(only(RoadsState::Complete), Ok(p.clone()));
+            assert_eq!(only(RoadsState::Failed), Ok(p.clone()), "kept this session");
+            assert_eq!(
+                only(RoadsState::TimedOut),
+                Err(Some(p)),
+                "served, kept nowhere"
+            );
+            assert_eq!(kept(memory_only(None)), Err(None), "black");
+        }
+
+        /// Whether a plan writes its payload, and the payload it serves
+        /// (`Ok`: kept in memory; `Err`: served, kept nowhere).
+        fn planned(write_back: WriteBack) -> (bool, Result<Bytes, Option<Bytes>>) {
+            match write_back {
+                WriteBack::Write(payload) => (true, Ok(payload)),
+                WriteBack::Kept(result) => (false, kept(result)),
+            }
+        }
+
+        fn dsf_id(path: &str) -> crate::night::roads::service::DsfIdentity {
+            crate::night::roads::service::DsfIdentity {
+                path: path.into(),
+                len: 1,
+                mtime_nanos: 1,
+            }
+        }
+
+        /// The fixture tile fingerprinted with `/a.dsf`.
+        fn fingerprinted_a() -> Vec<TileDsfs> {
+            vec![(TILE, Arc::from(vec![dsf_id("/a.dsf")]))]
+        }
+
+        /// A complete generation whose fixture tile was read from `path`.
+        fn read_from(path: &str) -> Generated {
+            Generated {
+                read_from: vec![Arc::new(ReadFrom {
+                    tile: TILE,
+                    dsfs: vec![dsf_id(path)],
+                    whole: true,
+                })],
+                ..generation(RoadsState::Complete)
+            }
+        }
+
+        #[test]
+        fn a_payload_with_complete_roads_and_a_fingerprint_is_written() {
+            let plan = write_back_plan(Some(read_from("/a.dsf")), true, &fingerprinted_a());
+            assert_eq!(planned(plan.payload), (true, Ok(Bytes::from_static(b"p"))));
+            assert_eq!((plan.skip, plan.changed), (None, None));
+            let plan = write_back_plan(Some(generation(RoadsState::Complete)), true, &[]);
+            assert!(planned(plan.payload).0, "no road tile fingerprinted");
+        }
+
+        #[test]
+        fn a_skipped_payload_is_kept_by_memory_only() {
+            let p = Bytes::from_static(b"p");
+            let plan = write_back_plan(Some(generation(RoadsState::Failed)), true, &[]);
+            assert_eq!(plan.skip, Some(WriteBackSkip::RoadFailed));
+            assert_eq!(planned(plan.payload), (false, Ok(p.clone())));
+            let plan = write_back_plan(Some(generation(RoadsState::TimedOut)), true, &[]);
+            assert_eq!(plan.skip, Some(WriteBackSkip::RoadsLate));
+            assert_eq!(planned(plan.payload), (false, Err(Some(p.clone()))));
+            let doubt = ArtDoubt {
+                file: Arc::from(std::path::Path::new("/art/x_LIT.dds")),
+                kind: crate::night::laminar::art::ArtDoubtKind::GivenUp,
+            };
+            let doubted = Generated {
+                art_doubt: Some(doubt.clone()),
+                ..generation(RoadsState::Complete)
+            };
+            let plan = write_back_plan(Some(doubted), true, &[]);
+            assert_eq!(plan.skip, Some(WriteBackSkip::ArtFailed));
+            assert_eq!(plan.art_doubt, Some(doubt), "for the skip's debug line");
+            assert_eq!(planned(plan.payload), (false, Ok(p)));
+        }
+
+        #[test]
+        fn a_black_generation_is_kept_nowhere_and_is_not_a_skip() {
+            let plan = write_back_plan(None, true, &fingerprinted_a());
+            assert_eq!(planned(plan.payload), (false, Err(None)));
+            assert_eq!((plan.skip, plan.changed), (None, None));
+        }
+
+        #[test]
+        fn roads_from_changed_dsfs_name_their_tile() {
+            let plan = write_back_plan(Some(read_from("/old.dsf")), true, &fingerprinted_a());
+            assert_eq!(
+                (plan.skip, plan.changed),
+                (Some(WriteBackSkip::RoadSourcesChanged), Some(TILE))
+            );
+            assert_eq!(planned(plan.payload), (false, Ok(Bytes::from_static(b"p"))));
+        }
+
         #[tokio::test]
+        async fn a_disk_lookup_says_why_it_missed() {
+            use crate::night::encode_entry;
+            const LEN: usize = 64;
+            let (fp, other) = (LitFingerprint([1; 32]), LitFingerprint([2; 32]));
+            let payload = vec![7; LEN];
+            let lookup = |got: Result<Option<Bytes>, std::io::Error>| {
+                disk_lookup(Some(&fp), || async { got }, LEN as u64)
+            };
+            assert_eq!(
+                disk_lookup(
+                    None,
+                    || -> std::future::Ready<Result<Option<Bytes>, ()>> {
+                        unreachable!("no lookup without a fingerprint")
+                    },
+                    LEN as u64
+                )
+                .await,
+                Err(DiskMiss::NoFingerprint)
+            );
+            assert_eq!(lookup(Ok(None)).await, Err(DiskMiss::Absent));
+            assert_eq!(
+                lookup(Err(std::io::Error::other("down"))).await,
+                Err(DiskMiss::ReadError)
+            );
+            assert_eq!(
+                lookup(Ok(Some(Bytes::from_static(b"torn")))).await,
+                Err(DiskMiss::Corrupt)
+            );
+            assert_eq!(
+                lookup(Ok(Some(encode_entry(&other, &payload)))).await,
+                Err(DiskMiss::Fingerprint)
+            );
+            assert_eq!(
+                lookup(Ok(Some(encode_entry(&fp, &payload[..LEN - 8])))).await,
+                Err(DiskMiss::Length)
+            );
+            assert_eq!(
+                lookup(Ok(Some(encode_entry(&fp, &payload)))).await,
+                Ok(Bytes::from(payload))
+            );
+        }
+
+        #[test]
+        fn without_a_fingerprint_nothing_is_written() {
+            let plan = write_back_plan(Some(generation(RoadsState::Complete)), false, &[]);
+            assert_eq!(plan.skip, Some(WriteBackSkip::NoFingerprint));
+            assert_eq!(planned(plan.payload), (false, Ok(Bytes::from_static(b"p"))));
+        }
+
+        #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_probe_without_road_lights_records_no_road_wait() {
             let (_t, source) = fixture();
             source.size(&dark_name()).await;
@@ -4849,6 +5857,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_disk_entry_with_another_fingerprint_counts_a_fingerprint_miss() {
             let temp = TempDir::new().unwrap();
             let d = disk();
@@ -4886,6 +5898,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_disk_entry_of_a_capped_zooms_old_length_is_generated_again() {
             // Before the cap below ZL16 (#431) a ZL14 payload at t = 4 was
             // the 4096 px chain. Its entry carries today's fingerprint (no
@@ -4920,6 +5936,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn an_absent_disk_entry_counts_an_absent_miss() {
             let temp = TempDir::new().unwrap();
             let source = source_in(&temp)
@@ -4931,6 +5951,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn an_art_file_given_up_on_counts_a_skipped_write_back() {
             let temp = TempDir::new().unwrap();
             write_tree(&temp);
@@ -4947,6 +5971,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_failed_road_tile_counts_a_memory_only_payload() {
             let temp = TempDir::new().unwrap();
             let (source, _) = source_with_roads(&temp, None); // unreadable DSF
@@ -4964,6 +5992,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_black_generation_is_counted_and_not_a_skipped_write_back() {
             let (_t, source) = fixture();
             let source = source
@@ -4978,6 +6010,10 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_generation_waits_for_its_permit_as_long_as_the_permits_are_held() {
             const HELD: Duration = Duration::from_millis(200);
             let (_t, source) = fixture();
@@ -4997,6 +6033,10 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn roads_ready_while_a_generation_waits_for_its_permit_are_counted() {
             // #427: the generation timed out on its roads, which were ready by
             // the time it held its permit.
@@ -5033,6 +6073,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_footprint_lit_only_by_a_road_counts_a_road_answer() {
             let temp = TempDir::new().unwrap();
             let name = dark_name();
@@ -5056,6 +6100,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn a_dark_footprint_counts_a_dark_answer_once() {
             let (_t, source) = fixture();
             assert_eq!(source.size(&dark_name()).await, 152);
@@ -5064,6 +6112,10 @@ mod tests {
         }
 
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make test-system"
+        )]
         async fn the_summary_task_does_not_keep_the_source_alive() {
             let (_t, source) = fixture();
             source.size(&dark_name()).await;

@@ -129,6 +129,8 @@ mod active_job;
 mod config;
 mod core;
 mod dispatch;
+#[cfg(test)]
+mod harness_tests;
 mod lifecycle;
 mod signals;
 mod submitter;
@@ -203,9 +205,9 @@ pub use lane_sizing::{
 #[cfg(test)]
 pub(crate) use traits::encode_canvas;
 pub use traits::{
-    BlockingExecutor, ChunkDownloadError, ChunkProvider, ConcurrentResults, ConcurrentRunner,
-    DdsDiskCache, DdsDiskCacheChecker, DiskCache, EncodedTile, ExecutorError, MemoryCache,
-    TextureEncodeError, TextureEncoderAsync, TileBuild, Timer, TokioExecutor,
+    BlockingExecutor, ChunkDownloadError, ChunkProvider, DdsDiskCache, DdsDiskCacheChecker,
+    DiskCache, EncodedTile, ExecutorError, MemoryCache, TextureEncodeError, TextureEncoderAsync,
+    TileBuild, TokioExecutor,
 };
 
 // Chunk results (for download/assemble stages)

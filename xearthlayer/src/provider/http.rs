@@ -63,6 +63,23 @@ pub const DEFAULT_HTTP2_KEEPALIVE_TIMEOUT_SECS: u64 = 10;
 // download is cancelled first and its retry opens yet another connect.
 const _: () = assert!(DEFAULT_CONNECT_TIMEOUT_SECS < crate::config::DEFAULT_REQUEST_TIMEOUT_SECS);
 
+/// The error for a non-success response, `None` for a success.
+///
+/// One statement of the mapping every HTTP client here applies: the status
+/// as a number (a 404 is a permanent "no imagery here", a 5xx is retried,
+/// see `executor/adapters/provider.rs`) and the URL as requested, credentials
+/// included; `ProviderError`'s `Display` and `Debug` redact it.
+pub(crate) fn status_error(status: reqwest::StatusCode, url: &str) -> Option<ProviderError> {
+    if status.is_success() {
+        None
+    } else {
+        Some(ProviderError::HttpStatus {
+            status: status.as_u16(),
+            url: url.to_string(),
+        })
+    }
+}
+
 /// A request's reqwest error as a `ProviderError`, the same for every
 /// provider client: a connect failure is `Connect`, anything else
 /// `HttpError`. `context` says what failed ("Request failed",
@@ -70,10 +87,20 @@ const _: () = assert!(DEFAULT_CONNECT_TIMEOUT_SECS < crate::config::DEFAULT_REQU
 /// redacted first ([`redact_error`]): its text names the URL.
 pub(crate) fn request_error(context: &str, e: reqwest::Error) -> ProviderError {
     let e = redact_error(e);
-    if e.is_connect() {
-        ProviderError::Connect(format!("{context}: {e}"))
+    classify(context, &e, e.is_connect())
+}
+
+/// A failure to reach the host (`is_connect`) is `Connect`, anything else
+/// `HttpError`, each with `context` and the error's text.
+pub(crate) fn classify(
+    context: &str,
+    error: impl std::fmt::Display,
+    is_connect: bool,
+) -> ProviderError {
+    if is_connect {
+        ProviderError::Connect(format!("{context}: {error}"))
     } else {
-        ProviderError::HttpError(format!("{context}: {e}"))
+        ProviderError::HttpError(format!("{context}: {error}"))
     }
 }
 
@@ -204,18 +231,48 @@ pub(crate) fn imagery_builder(
         // the pool finishes in the background included, holds a permit,
         // and gives up after the connect timeout, its wait included.
         .connector_layer(connect_limit)
-        .connect_timeout(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
-        .pool_idle_timeout(Duration::from_secs(DEFAULT_POOL_IDLE_TIMEOUT_SECS))
-        .tcp_keepalive(Duration::from_secs(DEFAULT_TCP_KEEPALIVE_SECS))
-        .tcp_nodelay(true)
+        .connect_timeout(IMAGERY.connect_timeout)
+        .pool_idle_timeout(IMAGERY.pool_idle_timeout)
+        .tcp_keepalive(IMAGERY.tcp_keepalive)
+        .tcp_nodelay(IMAGERY.tcp_nodelay)
         // A connection gone silent is closed, so its requests are reported
         // and its slot reconnects (see the constants). Not while idle.
-        .http2_keep_alive_interval(Duration::from_secs(DEFAULT_HTTP2_KEEPALIVE_INTERVAL_SECS))
-        .http2_keep_alive_timeout(Duration::from_secs(DEFAULT_HTTP2_KEEPALIVE_TIMEOUT_SECS))
-        .http2_adaptive_window(true)
+        .http2_keep_alive_interval(IMAGERY.http2_keepalive_interval)
+        .http2_keep_alive_timeout(IMAGERY.http2_keepalive_timeout)
+        .http2_keep_alive_while_idle(IMAGERY.http2_keepalive_while_idle)
+        .http2_adaptive_window(IMAGERY.http2_adaptive_window)
         // Decode `Content-Encoding: gzip`; chunk checks then see the image.
-        .gzip(true)
+        .gzip(IMAGERY.gzip)
 }
+
+/// What every imagery client is built with besides its timeout, user agent
+/// and connect limit ([`imagery_builder`]): the one statement of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ImagerySettings {
+    pub connect_timeout: Duration,
+    pub pool_idle_timeout: Duration,
+    pub tcp_keepalive: Duration,
+    pub tcp_nodelay: bool,
+    pub http2_keepalive_interval: Duration,
+    pub http2_keepalive_timeout: Duration,
+    /// Never: pings go out only while requests are in flight.
+    pub http2_keepalive_while_idle: bool,
+    pub http2_adaptive_window: bool,
+    pub gzip: bool,
+}
+
+/// The imagery clients' settings.
+pub(crate) const IMAGERY: ImagerySettings = ImagerySettings {
+    connect_timeout: Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
+    pool_idle_timeout: Duration::from_secs(DEFAULT_POOL_IDLE_TIMEOUT_SECS),
+    tcp_keepalive: Duration::from_secs(DEFAULT_TCP_KEEPALIVE_SECS),
+    tcp_nodelay: true,
+    http2_keepalive_interval: Duration::from_secs(DEFAULT_HTTP2_KEEPALIVE_INTERVAL_SECS),
+    http2_keepalive_timeout: Duration::from_secs(DEFAULT_HTTP2_KEEPALIVE_TIMEOUT_SECS),
+    http2_keepalive_while_idle: false,
+    http2_adaptive_window: true,
+    gzip: true,
+};
 
 /// Real HTTP client implementation using reqwest.
 #[derive(Clone)]
@@ -271,11 +328,8 @@ impl HttpClient for ReqwestClient {
             .map_err(|e| request_error("Request failed", e))?;
 
         // Check HTTP status
-        if !response.status().is_success() {
-            return Err(ProviderError::HttpStatus {
-                status: response.status().as_u16(),
-                url: url.to_string(),
-            });
+        if let Some(error) = status_error(response.status(), url) {
+            return Err(error);
         }
 
         // Read response body
@@ -294,11 +348,8 @@ impl HttpClient for ReqwestClient {
             .map_err(|e| request_error("Request failed", e))?;
 
         // Check HTTP status
-        if !response.status().is_success() {
-            return Err(ProviderError::HttpStatus {
-                status: response.status().as_u16(),
-                url: url.to_string(),
-            });
+        if let Some(error) = status_error(response.status(), url) {
+            return Err(error);
         }
 
         // Read response body
@@ -318,11 +369,8 @@ impl HttpClient for ReqwestClient {
             .map_err(|e| request_error("POST request failed", e))?;
 
         // Check HTTP status
-        if !response.status().is_success() {
-            return Err(ProviderError::HttpStatus {
-                status: response.status().as_u16(),
-                url: format!("POST {}", url),
-            });
+        if let Some(error) = status_error(response.status(), &format!("POST {}", url)) {
+            return Err(error);
         }
 
         // Read response body
@@ -438,16 +486,13 @@ impl AsyncHttpClient for AsyncReqwestClient {
         };
 
         // Check HTTP status
-        if !response.status().is_success() {
+        if let Some(error) = status_error(response.status(), url) {
             warn!(
                 url = %redact_url(url),
                 status = response.status().as_u16(),
                 "HTTP error status"
             );
-            return Err(ProviderError::HttpStatus {
-                status: response.status().as_u16(),
-                url: url.to_string(),
-            });
+            return Err(error);
         }
 
         // Read response body
@@ -481,11 +526,8 @@ impl AsyncHttpClient for AsyncReqwestClient {
             .map_err(|e| request_error("Request failed", e))?;
 
         // Check HTTP status
-        if !response.status().is_success() {
-            return Err(ProviderError::HttpStatus {
-                status: response.status().as_u16(),
-                url: url.to_string(),
-            });
+        if let Some(error) = status_error(response.status(), url) {
+            return Err(error);
         }
 
         // Read response body
@@ -510,11 +552,8 @@ impl AsyncHttpClient for AsyncReqwestClient {
             .map_err(|e| request_error("Request failed", e))?;
 
         // Check HTTP status
-        if !response.status().is_success() {
-            return Err(ProviderError::HttpStatus {
-                status: response.status().as_u16(),
-                url: url.to_string(),
-            });
+        if let Some(error) = status_error(response.status(), url) {
+            return Err(error);
         }
 
         // Read response body
@@ -536,11 +575,8 @@ impl AsyncHttpClient for AsyncReqwestClient {
             .map_err(|e| request_error("POST request failed", e))?;
 
         // Check HTTP status
-        if !response.status().is_success() {
-            return Err(ProviderError::HttpStatus {
-                status: response.status().as_u16(),
-                url: format!("POST {}", url),
-            });
+        if let Some(error) = status_error(response.status(), &format!("POST {}", url)) {
+            return Err(error);
         }
 
         // Read response body
@@ -556,6 +592,35 @@ impl AsyncHttpClient for AsyncReqwestClient {
 pub mod tests {
     use super::*;
 
+    #[test]
+    fn a_failed_status_becomes_http_status_with_the_url_as_requested() {
+        let url = "https://tiles.example/1/2/3?key=SECRET";
+
+        for code in [404u16, 503, 403, 301] {
+            let status = reqwest::StatusCode::from_u16(code).unwrap();
+            let error = status_error(status, url).expect("a non-success status is an error");
+            match &error {
+                ProviderError::HttpStatus { status, url: kept } => {
+                    assert_eq!(*status, code);
+                    assert_eq!(kept, url, "the URL is kept as requested");
+                }
+                other => panic!("expected HttpStatus, got {other:?}"),
+            }
+            assert!(
+                !format!("{error} {error:?}").contains("SECRET"),
+                "neither Display nor Debug shows the credential"
+            );
+        }
+    }
+
+    #[test]
+    fn a_success_status_is_not_an_error() {
+        for code in [200u16, 204, 206] {
+            let status = reqwest::StatusCode::from_u16(code).unwrap();
+            assert_eq!(status_error(status, "https://tiles.example/t"), None);
+        }
+    }
+
     /// A URL on a loopback port nothing listens on: a refused connection.
     pub fn refused_url() -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -564,40 +629,62 @@ pub mod tests {
         format!("http://127.0.0.1:{port}/x")
     }
 
-    #[tokio::test]
-    async fn a_request_error_never_shows_a_credential_in_its_url() {
-        let url = format!("{}?z=1&key=secret", refused_url());
-        let e = reqwest::Client::new().get(&url).send().await.unwrap_err();
-        let text = request_error("Request failed", e).to_string();
+    #[test]
+    fn a_connect_failure_is_connect_and_anything_else_http_error() {
+        assert!(matches!(
+            classify("Request failed", "refused", true),
+            ProviderError::Connect(m) if m == "Request failed: refused"
+        ));
+        assert!(matches!(
+            classify("Failed to read response", "reset", false),
+            ProviderError::HttpError(m) if m == "Failed to read response: reset"
+        ));
+    }
+
+    /// reqwest refuses an `ftp` URL before it connects, and its error names
+    /// the URL: an error with a credential in it, and no socket.
+    const UNSENDABLE: &str = "ftp://127.0.0.1/x?z=1&key=secret&accessKey=secret";
+
+    /// Neither the error's `Display` nor its `Debug` shows "secret".
+    fn assert_no_secret(error: &impl std::fmt::Debug, text: String) {
+        let debug = format!("{error:?}");
         assert!(!text.contains("secret"), "{text}");
+        assert!(!debug.contains("secret"), "{debug}");
+    }
+
+    #[tokio::test]
+    async fn request_error_redacts_before_it_classifies() {
+        let e = reqwest::Client::new()
+            .get(UNSENDABLE)
+            .send()
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("secret"), "precondition: {e}");
+        let error = request_error("Request failed", e);
+        assert_no_secret(&error, error.to_string());
+        assert!(matches!(error, ProviderError::HttpError(_)), "{error:?}");
     }
 
     #[test]
     fn the_sync_client_never_shows_a_credential_in_its_errors() {
-        let url = format!("{}?z=1&key=secret", refused_url());
-        let text = ReqwestClient::new()
-            .unwrap()
-            .get(&url)
-            .unwrap_err()
-            .to_string();
-        assert!(!text.contains("secret"), "{text}");
+        let error = ReqwestClient::new().unwrap().get(UNSENDABLE).unwrap_err();
+        assert_no_secret(&error, error.to_string());
     }
 
     #[tokio::test]
     async fn the_async_client_never_shows_a_credential_in_its_errors() {
-        let url = format!("{}?z=1&accessKey=secret", refused_url());
         let client = AsyncReqwestClient::new().unwrap();
-        let text = client.get(&url).await.unwrap_err().to_string();
-        assert!(!text.contains("secret"), "{text}");
-        let text = client
-            .get_with_headers(&url, &[])
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(!text.contains("secret"), "{text}");
+        let error = client.get(UNSENDABLE).await.unwrap_err();
+        assert_no_secret(&error, error.to_string());
+        let error = client.get_with_headers(UNSENDABLE, &[]).await.unwrap_err();
+        assert_no_secret(&error, error.to_string());
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn the_sync_client_reports_a_refused_connection_as_connect() {
         let result = ReqwestClient::new().unwrap().get(&refused_url());
         assert!(
@@ -607,6 +694,10 @@ pub mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn the_async_client_reports_a_refused_connection_as_connect() {
         let client = AsyncReqwestClient::new().unwrap();
         let result = client.get(&refused_url()).await;
@@ -643,6 +734,22 @@ pub mod tests {
         assert!(NetworkLevel::ALL
             .iter()
             .all(|&level| max_connecting(level) <= pool_max_idle_per_host(level)));
+    }
+
+    #[test]
+    fn imagery_connections_ping_only_while_carrying_requests_and_decode_gzip() {
+        assert_eq!(IMAGERY.http2_keepalive_interval, Duration::from_secs(10));
+        assert_eq!(IMAGERY.http2_keepalive_timeout, Duration::from_secs(10));
+        assert!(
+            !IMAGERY.http2_keepalive_while_idle,
+            "an idle connection is never pinged"
+        );
+        assert!(IMAGERY.http2_adaptive_window);
+        assert!(IMAGERY.gzip, "chunk checks see the image, not gzip");
+        assert_eq!(IMAGERY.connect_timeout, Duration::from_secs(5));
+        assert_eq!(IMAGERY.pool_idle_timeout, Duration::from_secs(90));
+        assert_eq!(IMAGERY.tcp_keepalive, Duration::from_secs(30));
+        assert!(IMAGERY.tcp_nodelay);
     }
 
     #[test]

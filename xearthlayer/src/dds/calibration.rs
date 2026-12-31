@@ -140,17 +140,23 @@ pub fn kernel_name(kernel: Option<Bc1Kernel>) -> &'static str {
 /// it is timed.
 pub fn cpu_trial(tile: &RgbaImage, runs: usize) -> Duration {
     let encoder = DdsEncoder::new(DdsFormat::BC1).with_compressor(Arc::new(IspcCompressor));
-    let mut samples = Vec::with_capacity(runs);
-    for run in 0..=runs {
+    let timed = (0..=runs).map(|_| {
         let image = tile.clone();
         let started = Instant::now();
         let encoded = encoder.encode(image);
-        let took = started.elapsed();
-        if encoded.is_ok() && run > 0 {
-            samples.push(took);
-        }
-    }
-    median(&mut samples)
+        (encoded.is_ok(), started.elapsed())
+    });
+    median(&mut trial_samples(timed))
+}
+
+/// The times a trial counts of its `runs`, each whether its encode
+/// succeeded and how long it took, in the order they ran: every run after
+/// the first, a warm-up, whose encode succeeded.
+fn trial_samples(runs: impl IntoIterator<Item = (bool, Duration)>) -> Vec<Duration> {
+    runs.into_iter()
+        .skip(1)
+        .filter_map(|(ok, took)| ok.then_some(took))
+        .collect()
 }
 
 fn splitmix(mut z: u64) -> u64 {
@@ -352,7 +358,27 @@ mod tests {
         assert_eq!(tile.image().dimensions(), (8, 8));
     }
 
+    /// The trial leaves out its first run, a warm-up, and every failed
+    /// run, and keeps the others' times in order. Catches: the warm-up
+    /// counted, a failed encode's time counted, or a run left out.
     #[test]
+    fn the_trial_leaves_out_its_first_run_and_failed_runs() {
+        let s = trial_samples([
+            (true, ms(50)),
+            (true, ms(10)),
+            (false, ms(99)),
+            (true, ms(30)),
+        ]);
+        assert_eq!(s, [ms(10), ms(30)]);
+        assert!(trial_samples([(true, ms(50))]).is_empty());
+        assert_eq!(trial_samples([(false, ms(50)), (true, ms(20))]), [ms(20)]);
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn the_cpu_trial_times_an_ispc_encode() {
         assert!(cpu_trial(&synthetic_ortho(64), 2) > Duration::ZERO);
     }

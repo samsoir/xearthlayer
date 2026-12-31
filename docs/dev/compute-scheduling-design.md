@@ -768,8 +768,21 @@ sample` carries `governor` (`none`, `waiting`, `open`, `limiting` or
 ## Testing
 
 - Routing is a pure function, tested state by state.
-- The start trial and the scheduling are driven through the real worker loop
-  with fake processors (#419): no GPU and no timers.
+- The scheduler's clock is an input: its tests decide at a given instant
+  (`decide_at`, `still_sooner_at`, figures sampled with `record_at` and
+  `seed_at`) or on a clock they move (`Scheduler::with_clock`, through
+  `ComputeUnits::with_clock` in tests); production reads `Instant::now`
+  once per decision and once per check at the send.
+- The encode port without a worker: one GPU unit on `gpu_lanes` with
+  published upload slots, the test taking each request off the queues and
+  answering it beside the encode on its own thread (`futures::join!`, an
+  inline blocking executor). The port's own mappings are pure functions
+  (`after_turn`, `after_gpu`), as are the service's start-failure policy
+  (`start_each`) and whether the CPU trial is wanted (`wants_cpu_trial`).
+- The start trial and the scheduling are also driven through the real
+  worker loop with fake processors (#419): no GPU and no timers. Those tests
+  start worker and watch threads, so they are system tests, run by
+  `make test-system` and ignored otherwise.
 - Bytes: a tile is what its unit alone makes. Tiles from the CPU are
   identical to `ispc`'s; tiles from a GPU to that kernel's reference.
 - Preflight: when each GPU check applies (command, compressor, platform),
@@ -793,7 +806,7 @@ sample` carries `governor` (`none`, `waiting`, `open`, `limiting` or
   `GpuEncoderChannel::send_tile` through the real worker loop with fake
   processors; the prefetch assembly bound; the hardware suites start a GPU
   unit as the service does.
-- The hardware suites are ignored tests (`cargo test -- --ignored`). Each
+- The hardware suites are external tests (`make test-external`). Each
   skips only when it finds no adapter to run on, and fails when the adapter
   it found cannot be opened or its unit does not start (a failed start trial,
   a unit not ready in time), so a suite never passes with nothing run.

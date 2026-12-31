@@ -495,8 +495,6 @@ pub trait BlockingExecutor: Send + Sync + 'static {
 pub enum ExecutorError {
     /// A spawned task panicked
     TaskPanicked(String),
-    /// Operation timed out
-    Timeout,
     /// Executor was shut down
     Shutdown,
 }
@@ -505,7 +503,6 @@ impl std::fmt::Display for ExecutorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ExecutorError::TaskPanicked(msg) => write!(f, "task panicked: {}", msg),
-            ExecutorError::Timeout => write!(f, "operation timed out"),
             ExecutorError::Shutdown => write!(f, "executor shut down"),
         }
     }
@@ -544,97 +541,6 @@ impl BlockingExecutor for TokioExecutor {
             tokio::task::spawn_blocking(f)
                 .await
                 .map_err(|e| ExecutorError::TaskPanicked(e.to_string()))
-        })
-    }
-}
-
-// ============================================================================
-// Concurrent Runner Trait
-// ============================================================================
-
-/// Type alias for concurrent execution results to reduce type complexity.
-pub type ConcurrentResults<R> = Pin<Box<dyn Future<Output = Vec<Result<R, ExecutorError>>> + Send>>;
-
-/// Trait for running multiple futures concurrently and collecting results.
-///
-/// This abstracts over `tokio::task::JoinSet` and similar patterns.
-pub trait ConcurrentRunner: Send + Sync + 'static {
-    /// Runs multiple futures concurrently and collects their results.
-    ///
-    /// Results are returned as they complete (not in submission order).
-    /// If a task panics, its result is an error.
-    fn run_concurrent<F, R>(&self, futures: Vec<F>) -> ConcurrentResults<R>
-    where
-        F: Future<Output = R> + Send + 'static,
-        R: Send + 'static;
-}
-
-impl ConcurrentRunner for TokioExecutor {
-    fn run_concurrent<F, R>(&self, futures: Vec<F>) -> ConcurrentResults<R>
-    where
-        F: Future<Output = R> + Send + 'static,
-        R: Send + 'static,
-    {
-        Box::pin(async move {
-            use tokio::task::JoinSet;
-
-            let mut set = JoinSet::new();
-            for fut in futures {
-                set.spawn(fut);
-            }
-
-            let mut results = Vec::with_capacity(set.len());
-            while let Some(result) = set.join_next().await {
-                results.push(result.map_err(|e| ExecutorError::TaskPanicked(e.to_string())));
-            }
-            results
-        })
-    }
-}
-
-// ============================================================================
-// Timer Trait
-// ============================================================================
-
-/// Trait for timing operations (timeouts, delays).
-pub trait Timer: Send + Sync + 'static {
-    /// Wraps a future with a timeout.
-    ///
-    /// Returns `Err(ExecutorError::Timeout)` if the future doesn't complete
-    /// within the specified duration.
-    fn timeout<F, R>(
-        &self,
-        duration: std::time::Duration,
-        future: F,
-    ) -> Pin<Box<dyn Future<Output = Result<R, ExecutorError>> + Send>>
-    where
-        F: Future<Output = R> + Send + 'static,
-        R: Send + 'static;
-
-    /// Sleeps for the specified duration.
-    fn sleep(&self, duration: std::time::Duration) -> Pin<Box<dyn Future<Output = ()> + Send>>;
-}
-
-impl Timer for TokioExecutor {
-    fn timeout<F, R>(
-        &self,
-        duration: std::time::Duration,
-        future: F,
-    ) -> Pin<Box<dyn Future<Output = Result<R, ExecutorError>> + Send>>
-    where
-        F: Future<Output = R> + Send + 'static,
-        R: Send + 'static,
-    {
-        Box::pin(async move {
-            tokio::time::timeout(duration, future)
-                .await
-                .map_err(|_| ExecutorError::Timeout)
-        })
-    }
-
-    fn sleep(&self, duration: std::time::Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        Box::pin(async move {
-            tokio::time::sleep(duration).await;
         })
     }
 }
@@ -696,7 +602,6 @@ mod tests {
             format!("{}", ExecutorError::TaskPanicked("oops".to_string())),
             "task panicked: oops"
         );
-        assert_eq!(format!("{}", ExecutorError::Timeout), "operation timed out");
         assert_eq!(format!("{}", ExecutorError::Shutdown), "executor shut down");
     }
 
@@ -705,56 +610,6 @@ mod tests {
         let executor = TokioExecutor::new();
         let result = executor.execute_blocking(|| 42).await;
         assert_eq!(result.unwrap(), 42);
-    }
-
-    #[tokio::test]
-    async fn test_tokio_executor_concurrent() {
-        let executor = TokioExecutor::new();
-
-        // Use Pin<Box<...>> to give all futures the same type
-        let futures: Vec<Pin<Box<dyn Future<Output = i32> + Send>>> = vec![
-            Box::pin(async { 1 }),
-            Box::pin(async { 2 }),
-            Box::pin(async { 3 }),
-        ];
-
-        let results: Vec<_> = executor
-            .run_concurrent(futures)
-            .await
-            .into_iter()
-            .map(|r| r.unwrap())
-            .collect();
-
-        // Results may be in any order
-        assert_eq!(results.len(), 3);
-        assert!(results.contains(&1));
-        assert!(results.contains(&2));
-        assert!(results.contains(&3));
-    }
-
-    #[tokio::test]
-    async fn test_tokio_executor_timeout_success() {
-        let executor = TokioExecutor::new();
-
-        let result = executor
-            .timeout(std::time::Duration::from_secs(1), async { 42 })
-            .await;
-
-        assert_eq!(result.unwrap(), 42);
-    }
-
-    #[tokio::test]
-    async fn test_tokio_executor_timeout_expires() {
-        let executor = TokioExecutor::new();
-
-        let result = executor
-            .timeout(std::time::Duration::from_millis(10), async {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                42
-            })
-            .await;
-
-        assert!(matches!(result, Err(ExecutorError::Timeout)));
     }
 
     #[test]

@@ -244,6 +244,62 @@ impl ChannelDdsClient {
     }
 }
 
+/// What a request refused by the channel gets, decided by
+/// [`when_refused`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    /// Answered empty at once: its caller asks again if it still wants the
+    /// tile.
+    AnswerEmpty,
+    /// Waits for room on the channel, up to [`ON_DEMAND_SEND_TIMEOUT`].
+    WaitForRoom,
+}
+
+/// What a request the channel refused gets: an ON_DEMAND request waits for
+/// room on a full channel, because its FUSE caller is already waiting on
+/// the answer; any other request, and any request on a closed channel, is
+/// answered empty at once.
+fn when_refused(priority: Priority, channel_full: bool) -> Refused {
+    if channel_full && priority >= Priority::ON_DEMAND {
+        Refused::WaitForRoom
+    } else {
+        Refused::AnswerEmpty
+    }
+}
+
+/// How a wait for room on the channel ended, by [`send_within`].
+#[derive(Debug)]
+enum Sent {
+    /// The request is on the channel.
+    Queued,
+    /// The channel closed during the wait; the request is handed back.
+    Closed(JobRequest),
+    /// No room within the limit. The request was dropped with the send, so
+    /// its caller sees its response channel closed and handles it as a
+    /// timeout.
+    TimedOut,
+}
+
+/// Sends `request`, waiting up to `limit` for room on the channel.
+async fn send_within(
+    sender: &mpsc::Sender<JobRequest>,
+    request: JobRequest,
+    limit: Duration,
+) -> Sent {
+    match tokio::time::timeout(limit, sender.send(request)).await {
+        Ok(Ok(())) => Sent::Queued,
+        Ok(Err(send_err)) => Sent::Closed(send_err.0),
+        Err(_timeout) => Sent::TimedOut,
+    }
+}
+
+/// Answers a request nobody will work on with an empty response.
+fn answer_empty(request: JobRequest) {
+    if let Some(response_tx) = request.response_tx {
+        let _ = response_tx.send(DdsResponse::empty(Duration::ZERO));
+    }
+}
+
 impl ChannelDdsClient {
     /// Sends a request whose caller awaits its response channel. An
     /// ON_DEMAND request waits up to [`ON_DEMAND_SEND_TIMEOUT`] for room on
@@ -251,37 +307,24 @@ impl ChannelDdsClient {
     fn send_awaited(&self, request: JobRequest) {
         let priority = request.priority;
         // Try non-blocking send first (fast path)
-        if let Err(e) = self.tx.try_send(request) {
-            let req = match e {
-                mpsc::error::TrySendError::Full(req) => req,
-                mpsc::error::TrySendError::Closed(req) => {
-                    // Channel closed — immediate empty response
-                    if let Some(response_tx) = req.response_tx {
-                        let _ = response_tx.send(DdsResponse::empty(Duration::ZERO));
-                    }
-                    return;
-                }
-            };
+        let (req, channel_full) = match self.tx.try_send(request) {
+            Ok(()) => return,
+            Err(mpsc::error::TrySendError::Full(req)) => (req, true),
+            Err(mpsc::error::TrySendError::Closed(req)) => (req, false),
+        };
 
-            if priority >= Priority::ON_DEMAND {
-                // ON_DEMAND: spawn background task to wait for channel capacity.
-                // The FUSE caller is already waiting on the oneshot rx, so this
-                // is transparent. The 500ms timeout prevents indefinite blocking.
+        match when_refused(priority, channel_full) {
+            Refused::AnswerEmpty => answer_empty(req),
+            Refused::WaitForRoom => {
+                // The FUSE caller is already waiting on the oneshot rx, so
+                // the wait is transparent to it, and bounded by the limit.
                 let sender = self.tx.clone();
                 let tile_debug = format!("{:?}", req.tile);
                 tokio::spawn(async move {
-                    match tokio::time::timeout(ON_DEMAND_SEND_TIMEOUT, sender.send(req)).await {
-                        Ok(Ok(())) => {} // Successfully queued
-                        Ok(Err(send_err)) => {
-                            // Channel closed during wait
-                            if let Some(response_tx) = send_err.0.response_tx {
-                                let _ = response_tx.send(DdsResponse::empty(Duration::ZERO));
-                            }
-                        }
-                        Err(_timeout) => {
-                            // Timed out — req was consumed by send() and dropped with
-                            // the future. The response_tx drop causes RecvError on the
-                            // oneshot receiver; FUSE handles this as a timeout.
+                    match send_within(&sender, req, ON_DEMAND_SEND_TIMEOUT).await {
+                        Sent::Queued => {}
+                        Sent::Closed(req) => answer_empty(req),
+                        Sent::TimedOut => {
                             tracing::warn!(
                                 tile = %tile_debug,
                                 "ON_DEMAND request timed out waiting for executor channel"
@@ -289,11 +332,6 @@ impl ChannelDdsClient {
                         }
                     }
                 });
-            } else {
-                // PREFETCH / HOUSEKEEPING: fire-and-forget, immediate empty response
-                if let Some(response_tx) = req.response_tx {
-                    let _ = response_tx.send(DdsResponse::empty(Duration::ZERO));
-                }
             }
         }
     }
@@ -400,8 +438,8 @@ mod tests {
         let request = JobRequest::prefetch(test_tile());
         assert!(client.submit(request).is_ok());
 
-        // Verify request was received
-        let received = rx.recv().await.unwrap();
+        // The request is on the channel when submit returns.
+        let received = rx.try_recv().unwrap();
         assert_eq!(received.tile, test_tile());
         assert_eq!(received.origin, RequestOrigin::Prefetch);
     }
@@ -440,8 +478,8 @@ mod tests {
         let deadline = soon();
         let response_rx = client.request_dds(test_tile(), CancellationToken::new(), deadline);
 
-        // Verify request was received
-        let received = rx.recv().await.unwrap();
+        // The request is on the channel when request_dds returns.
+        let received = rx.try_recv().unwrap();
         assert_eq!(received.tile, test_tile());
         assert_eq!(
             received.deadline,
@@ -474,12 +512,16 @@ mod tests {
             CancellationToken::new(),
         );
 
-        let received = rx.recv().await.unwrap();
+        let received = rx.try_recv().unwrap();
         assert_eq!(received.priority, Priority::PREFETCH);
         assert_eq!(received.origin, RequestOrigin::Prewarm);
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_channel_client_request_dds_channel_full_on_demand_waits() {
         let (tx, _rx) = mpsc::channel(1);
         let client = ChannelDdsClient::new(tx);
@@ -528,6 +570,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_fuse_request_retries_on_channel_full() {
         // Channel capacity of 1
         let (tx, mut rx) = mpsc::channel(1);
@@ -603,5 +649,92 @@ mod tests {
         let client = ChannelDdsClient::new(tx);
 
         assert!(client.pinned_budget().is_none());
+    }
+
+    #[test]
+    fn a_full_channel_answers_or_waits_by_priority() {
+        assert_eq!(
+            when_refused(Priority::ON_DEMAND, true),
+            Refused::WaitForRoom
+        );
+        assert_eq!(when_refused(Priority::PREFETCH, true), Refused::AnswerEmpty);
+        assert_eq!(
+            when_refused(Priority::HOUSEKEEPING, true),
+            Refused::AnswerEmpty
+        );
+        assert_eq!(
+            when_refused(Priority::ON_DEMAND, false),
+            Refused::AnswerEmpty,
+            "a closed channel never has room"
+        );
+        assert_eq!(
+            when_refused(Priority::PREFETCH, false),
+            Refused::AnswerEmpty
+        );
+    }
+
+    #[test]
+    fn a_refused_request_that_does_not_wait_is_answered_empty_at_once() {
+        let (tx, _rx) = mpsc::channel(1);
+        let client = ChannelDdsClient::new(tx);
+        client.submit(JobRequest::prefetch(test_tile())).unwrap();
+        let mut response = client.request_dds_with_options(
+            test_tile(),
+            Priority::PREFETCH,
+            RequestOrigin::Prewarm,
+            CancellationToken::new(),
+        );
+        assert!(!response.try_recv().expect("answered at once").has_data());
+
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let client = ChannelDdsClient::new(tx);
+        let mut response = client.request_dds(test_tile(), CancellationToken::new(), soon());
+        assert!(!response.try_recv().expect("answered at once").has_data());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_for_room_gives_up_after_its_limit() {
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send(JobRequest::prefetch(test_tile())).unwrap();
+        let (request, mut response) = JobRequest::fuse(test_tile(), CancellationToken::new());
+
+        let mut wait = std::pin::pin!(send_within(&tx, request, ON_DEMAND_SEND_TIMEOUT));
+        assert!(futures::poll!(&mut wait).is_pending());
+        tokio::time::advance(ON_DEMAND_SEND_TIMEOUT - Duration::from_millis(1)).await;
+        assert!(
+            futures::poll!(&mut wait).is_pending(),
+            "still within its limit"
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(matches!(
+            futures::poll!(&mut wait),
+            std::task::Poll::Ready(Sent::TimedOut)
+        ));
+        assert!(
+            matches!(
+                response.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ),
+            "the request is dropped: its caller sees the channel closed"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_for_room_hands_back_a_request_whose_channel_closed() {
+        let (tx, rx) = mpsc::channel(1);
+        tx.try_send(JobRequest::prefetch(test_tile())).unwrap();
+        let (request, _response) = JobRequest::fuse(test_tile(), CancellationToken::new());
+
+        let mut wait = std::pin::pin!(send_within(&tx, request, ON_DEMAND_SEND_TIMEOUT));
+        assert!(futures::poll!(&mut wait).is_pending());
+        drop(rx);
+        let std::task::Poll::Ready(Sent::Closed(request)) = futures::poll!(&mut wait) else {
+            panic!("a closed channel hands the request back");
+        };
+        assert!(
+            request.response_tx.is_some(),
+            "so its caller can be answered"
+        );
     }
 }

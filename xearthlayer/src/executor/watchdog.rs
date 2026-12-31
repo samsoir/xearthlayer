@@ -101,6 +101,12 @@ impl StallWatchdog {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
+        self.elapsed_since_last_activity_at(now_ms)
+    }
+
+    /// Milliseconds from the last activity to `now_ms` (Unix milliseconds),
+    /// zero when the activity is stamped after `now_ms`.
+    fn elapsed_since_last_activity_at(&self, now_ms: u64) -> u64 {
         let last_ms = self.last_activity_ms.load(Ordering::Relaxed);
         now_ms.saturating_sub(last_ms)
     }
@@ -125,36 +131,23 @@ mod tests {
     }
 
     #[test]
-    fn test_elapsed_calculation() {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
+    fn elapsed_is_now_less_the_last_activity() {
+        let last_activity = Arc::new(AtomicU64::new(1_000));
+        let watchdog = StallWatchdog::new(last_activity, Arc::new(AtomicU64::new(0)));
 
-        let last_activity = Arc::new(AtomicU64::new(now_ms - 5000)); // 5 seconds ago
-        let pending_work = Arc::new(AtomicU64::new(0));
-
-        let watchdog = StallWatchdog::new(last_activity, pending_work);
-        let elapsed = watchdog.elapsed_since_last_activity();
-
-        // Should be approximately 5000ms (allow some tolerance)
-        assert!(elapsed >= 4900 && elapsed <= 6000);
+        assert_eq!(watchdog.elapsed_since_last_activity_at(6_000), 5_000);
+        assert_eq!(watchdog.elapsed_since_last_activity_at(500), 0);
     }
 
-    #[tokio::test]
-    async fn test_watchdog_stops_on_cancellation() {
-        let last_activity = Arc::new(AtomicU64::new(0));
-        let pending_work = Arc::new(AtomicU64::new(0));
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_watchdog_ends_at_its_first_tick() {
+        use futures::FutureExt;
+
+        let watchdog = StallWatchdog::new(Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let shutdown = CancellationToken::new();
-
-        let watchdog = StallWatchdog::new(last_activity, pending_work);
-
-        // Cancel immediately
         shutdown.cancel();
 
-        // Should complete quickly
-        let result = tokio::time::timeout(Duration::from_millis(100), watchdog.run(shutdown)).await;
-
-        assert!(result.is_ok());
+        // tokio's first interval tick is immediate, so one poll finishes it
+        assert!(watchdog.run(shutdown).now_or_never().is_some());
     }
 }

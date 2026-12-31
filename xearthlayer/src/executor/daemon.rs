@@ -57,7 +57,7 @@
 
 use crate::coord::TileCoord;
 use crate::executor::{
-    DemandGuard, DemandTracker, ExecutorConfig, Job, JobExecutor, JobHandle, JobStatus,
+    DemandGuard, DemandTracker, ExecutorConfig, Job, JobExecutor, JobHandle, JobResult, JobStatus,
     JobSubmitter as ExecutorSubmitter, SubmitError, TelemetrySink, TracingTelemetrySink,
 };
 use crate::jobs::DdsJobFactory;
@@ -66,8 +66,8 @@ use crate::runtime::{DdsResponse, JobRequest, RequestOrigin};
 use bytes::Bytes;
 use dashmap::DashMap;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{broadcast, mpsc};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn, Instrument};
 
@@ -523,6 +523,23 @@ where
         self
     }
 
+    /// Whether this daemon counts its submitted jobs as FUSE demand.
+    #[cfg(test)]
+    pub(crate) fn counts_demand(&self) -> bool {
+        self.demand.is_some()
+    }
+
+    /// The admission gate this daemon's executor reads, if it has one (the
+    /// prefetch lane's is the demand tracker's receiver). A daemon with none
+    /// reads as not paused.
+    #[cfg(test)]
+    pub(crate) fn admission_gate(&self) -> tokio::sync::watch::Receiver<bool> {
+        match &self.executor.config.admission_gate {
+            Some(gate) => gate.clone(),
+            None => tokio::sync::watch::channel(false).1,
+        }
+    }
+
     /// Returns a clone of the internal job submitter.
     ///
     /// This allows external components (like the GC scheduler) to submit
@@ -640,7 +657,67 @@ where
         submitted.map(|handle| (handle, guard))
     }
 
+    /// Handles one request: [`triage`](Self::triage) decides it, and what
+    /// must wait (a promotion to memory, a joined job's answer, a submitted
+    /// job's end) is spawned here.
     async fn handle_request(request: JobRequest, ctx: &RequestContext<'_, F, M, DD>) {
+        let tile = request.tile;
+        match Self::triage(request, ctx, Instant::now).await {
+            Triage::Answered {
+                promote: Some(data),
+            } => {
+                // Promote back to memory cache (fire-and-forget).
+                // Size metrics are reported internally by the provider.
+                let cache = Arc::clone(ctx.memory_cache);
+                tokio::spawn(async move {
+                    cache.put(tile.row, tile.col, tile.zoom, data).await;
+                });
+            }
+            Triage::Answered { promote: None } | Triage::Refused => {}
+            Triage::Joined { mut rx, waiter } => {
+                tokio::spawn(async move {
+                    let response = match rx.recv().await {
+                        Ok(result) => result.into_response(false),
+                        // Channel closed without result - job was cancelled or failed
+                        Err(_) => DdsResponse::empty(waiter.created.elapsed()),
+                    };
+                    waiter.answer(response);
+                });
+            }
+            Triage::Submitted {
+                mut handle,
+                guard,
+                waiter,
+            } => {
+                let completion = ctx.completion();
+                let cancellation = waiter.cancellation.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        result = handle.wait() => {
+                            let status = handle.status();
+                            Self::finish(waiter, result, status, guard, &completion, Instant::now())
+                                .await;
+                        }
+                        _ = cancellation.cancelled() => {
+                            Self::abandon(waiter, &handle, guard, &completion, Instant::now());
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    /// Decides a request as far as it can be decided now: a request
+    /// cancelled before it was reached, a memory hit and a DDS disk hit are
+    /// answered; a request for a tile in flight joins its job; any other
+    /// submits a job, which is refused (and answered empty) when the
+    /// executor sheds it or is gone. `now` reads the clock, at each point a
+    /// duration is measured from the request's `created`.
+    async fn triage(
+        request: JobRequest,
+        ctx: &RequestContext<'_, F, M, DD>,
+        now: impl Fn() -> Instant,
+    ) -> Triage {
         let RequestContext {
             submitter,
             factory,
@@ -651,13 +728,14 @@ where
             demand,
             wait_for_executor,
         } = *ctx;
+        let priority = request.priority;
+        let deadline = request.deadline;
         // The producer's clock, so every duration below counts the time the
         // request sat queued on the channel: X-Plane was already waiting.
-        let start = request.created;
-        let tile = request.tile;
-        let priority = request.priority;
-        let origin = request.origin;
-        let deadline = request.deadline;
+        let waiter = Waiter::from(request);
+        let start = waiter.created;
+        let tile = waiter.tile;
+        let origin = waiter.origin;
 
         // Calculate geographic context for analysis logging
         let (tile_lat, tile_lon) = tile.to_lat_lon();
@@ -676,21 +754,20 @@ where
         );
 
         // Check for cancellation first
-        if request.cancellation.is_cancelled() {
+        if waiter.cancellation.is_cancelled() {
             debug!(tile = ?tile, "Request already cancelled");
             // A FUSE request cancelled before the daemon reached it timed out
             // while queued on the channel. X-Plane waited the whole time, so
             // it is reported like any other FUSE timeout; otherwise queue
             // stalls would vanish from the no-harm measure.
+            let waited = now().saturating_duration_since(start);
             if origin.is_fuse() {
                 if let Some(client) = metrics_client {
-                    client.job_timed_out(start.elapsed().as_micros() as u64);
+                    client.job_timed_out(waited.as_micros() as u64);
                 }
             }
-            if let Some(tx) = request.response_tx {
-                let _ = tx.send(DdsResponse::empty(start.elapsed()));
-            }
-            return;
+            waiter.answer(DdsResponse::empty(waited));
+            return Triage::Answered { promote: None };
         }
 
         // Fast path: check memory cache first
@@ -708,7 +785,7 @@ where
             .instrument(tracing::trace_span!(target: "profiling", "cache_check"))
             .await;
         if let Some(data) = cache_result {
-            let duration = start.elapsed();
+            let duration = now().saturating_duration_since(start);
             debug!(
                 tile_row = tile.row,
                 tile_col = tile.col,
@@ -742,10 +819,8 @@ where
                 crate::debug_map::activity::TileCacheResult::CacheHit,
             );
 
-            if let Some(tx) = request.response_tx {
-                let _ = tx.send(DdsResponse::cache_hit(data, duration));
-            }
-            return;
+            waiter.answer(DdsResponse::cache_hit(data, duration));
+            return Triage::Answered { promote: None };
         }
 
         // Medium path: check DDS disk cache (avoids re-encoding)
@@ -770,7 +845,7 @@ where
             );
         }
         if let Some(data) = dds_disk_result {
-            let duration = start.elapsed();
+            let duration = now().saturating_duration_since(start);
             debug!(
                 tile_row = tile.row,
                 tile_col = tile.col,
@@ -804,31 +879,15 @@ where
                 crate::debug_map::activity::TileCacheResult::CacheHit,
             );
 
-            // Promote back to memory cache (fire-and-forget).
-            // Size metrics are reported internally by the provider.
-            let cache = Arc::clone(memory_cache);
-            let data_for_promote = data.clone();
-            let tile_for_promote = tile;
-            tokio::spawn(async move {
-                cache
-                    .put(
-                        tile_for_promote.row,
-                        tile_for_promote.col,
-                        tile_for_promote.zoom,
-                        data_for_promote,
-                    )
-                    .await;
-            });
-
-            if let Some(tx) = request.response_tx {
-                let _ = tx.send(DdsResponse::cache_hit(data, duration));
-            }
-            return;
+            waiter.answer(DdsResponse::cache_hit(data.clone(), duration));
+            return Triage::Answered {
+                promote: Some(data),
+            };
         }
 
         // Check coalescer for in-flight job
         match coalescer.register(tile) {
-            Ok(mut receiver) => {
+            Ok(rx) => {
                 // Job already in-flight, wait for result
                 debug!(
                     tile_row = tile.row,
@@ -838,24 +897,7 @@ where
                     origin = %origin,
                     "Coalesced with in-flight job"
                 );
-
-                // Spawn task to wait for coalesced result
-                tokio::spawn(async move {
-                    match receiver.recv().await {
-                        Ok(result) => {
-                            if let Some(tx) = request.response_tx {
-                                let _ = tx.send(result.into_response(false));
-                            }
-                        }
-                        Err(_) => {
-                            // Channel closed without result - job was cancelled or failed
-                            if let Some(tx) = request.response_tx {
-                                let _ = tx.send(DdsResponse::empty(start.elapsed()));
-                            }
-                        }
-                    }
-                });
-                return;
+                return Triage::Joined { rx, waiter };
             }
             Err(_sender) => {
                 // New request, proceed with job creation
@@ -887,173 +929,18 @@ where
             .await;
 
         match handle {
-            Ok((mut handle, demand_guard)) => {
+            Ok((handle, guard)) => {
                 debug!(job_id = %job_id, "Job submitted to executor");
 
                 // Track job submitted (FUSE requests are from RequestOrigin::Fuse)
-                let is_fuse = origin.is_fuse();
                 if let Some(client) = metrics_client {
-                    client.job_submitted(is_fuse);
+                    client.job_submitted(origin.is_fuse());
                 }
-
-                let memory_cache = Arc::clone(memory_cache);
-                let dds_disk_cache = Arc::clone(dds_disk_cache);
-                let coalescer = Arc::clone(coalescer);
-                let cancellation = request.cancellation.clone();
-                let metrics_for_completion = metrics_client.clone();
-                let dsf_tile_for_log = dsf_tile.clone();
-
-                tokio::spawn(async move {
-                    // Released when this task ends, on the success, failure
-                    // and cancellation arms alike.
-                    let _demand_guard = demand_guard;
-
-                    // Wait for job completion
-                    tokio::select! {
-                        job_result = handle.wait() => {
-                            let status = handle.status();
-                            let duration = start.elapsed();
-
-                            // Track job completion
-                            let success = status == JobStatus::Succeeded;
-                            if let Some(ref client) = metrics_for_completion {
-                                client.job_completed(success, duration.as_micros() as u64, origin.is_fuse());
-                            }
-                            let missing_imagery = job_result.output_missing_imagery;
-
-                            // Get DDS data directly from job result (avoids cache race conditions)
-                            let (data, served_from_cache) = if success {
-                                match job_result.output_data {
-                                    Some(d) => {
-                                        debug!(
-                                            tile_row = tile.row,
-                                            tile_col = tile.col,
-                                            tile_zoom = tile.zoom,
-                                            dsf_tile = %dsf_tile_for_log,
-                                            origin = %origin,
-                                            cache_status = "generated",
-                                            latency_ms = duration.as_millis(),
-                                            data_size = d.len(),
-                                            "DDS request completed"
-                                        );
-
-                                        #[cfg(feature = "debug-map")]
-                                        record_debug_tile_activity(
-                                            tile_lat, tile_lon, tile.row, tile.col, tile.zoom,
-                                            origin.is_fuse(),
-                                            crate::debug_map::activity::TileCacheResult::Generated,
-                                        );
-
-                                        (d, false)
-                                    }
-                                    // A job skipped by the prefetch lane's cache probe
-                                    // succeeds without output: its tile was cached while it
-                                    // waited, often on DDS disk only. With nobody to answer,
-                                    // reading the tile back would cost a whole-tile read for
-                                    // nothing. A waiter that joins after this check is told
-                                    // the job succeeded, which is true.
-                                    None if request.response_tx.is_none()
-                                        && !coalescer.has_waiters(tile) =>
-                                    {
-                                        (Bytes::new(), true)
-                                    }
-                                    None => {
-                                        let cached = match memory_cache
-                                            .get(tile.row, tile.col, tile.zoom)
-                                            .await
-                                        {
-                                            Some(d) => Some(d),
-                                            None => {
-                                                dds_disk_cache
-                                                    .get(tile.row, tile.col, tile.zoom)
-                                                    .await
-                                            }
-                                        };
-                                        match cached {
-                                            Some(d) => (d, true),
-                                            None => {
-                                                warn!(
-                                                    tile_row = tile.row,
-                                                    tile_col = tile.col,
-                                                    tile_zoom = tile.zoom,
-                                                    dsf_tile = %dsf_tile_for_log,
-                                                    duration_ms = duration.as_millis(),
-                                                    "Job succeeded with no output and the tile is in no cache"
-                                                );
-                                                (Bytes::new(), false)
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                warn!(
-                                    tile_row = tile.row,
-                                    tile_col = tile.col,
-                                    tile_zoom = tile.zoom,
-                                    dsf_tile = %dsf_tile_for_log,
-                                    latency_ms = duration.as_millis(),
-                                    "Job failed - returning empty data"
-                                );
-                                (Bytes::new(), false)
-                            };
-
-                            // What X-Plane gets (#523): no data becomes the
-                            // placeholder in FUSE.
-                            if origin.is_fuse() {
-                                if let Some(ref client) = metrics_for_completion {
-                                    client.fuse_tile_served(job_answer(&data, missing_imagery));
-                                }
-                            }
-
-                            // Broadcast result to coalesced waiters
-                            let coalesced_result = CoalescedDdsResult::new(
-                                data.clone(),
-                                duration,
-                                success,
-                            );
-                            coalescer.complete(tile, coalesced_result);
-
-                            // Create response with job_succeeded flag set correctly
-                            let response = if served_from_cache {
-                                DdsResponse::cache_hit(data, duration)
-                            } else {
-                                DdsResponse::new(data, false, duration, success)
-                            };
-
-                            // Send response if requested
-                            if let Some(tx) = request.response_tx {
-                                let _ = tx.send(response);
-                            }
-                        }
-                        _ = cancellation.cancelled() => {
-                            debug!(
-                                tile_row = tile.row,
-                                tile_col = tile.col,
-                                tile_zoom = tile.zoom,
-                                dsf_tile = %dsf_tile_for_log,
-                                latency_ms = start.elapsed().as_millis(),
-                                "DDS request cancelled"
-                            );
-                            handle.kill();
-
-                            // A cancelled FUSE request is a FUSE timeout. Its
-                            // wait feeds the latency window: a stall must not
-                            // vanish from the no-harm measure.
-                            if origin.is_fuse() {
-                                if let Some(ref client) = metrics_for_completion {
-                                    client.job_timed_out(start.elapsed().as_micros() as u64);
-                                }
-                            }
-
-                            // Remove from coalescer so other waiters know job was cancelled
-                            coalescer.cancel(tile);
-
-                            if let Some(tx) = request.response_tx {
-                                let _ = tx.send(DdsResponse::empty(start.elapsed()));
-                            }
-                        }
-                    }
-                });
+                Triage::Submitted {
+                    handle,
+                    guard,
+                    waiter,
+                }
             }
             Err(err) if err.is_back_pressure() => {
                 // Not a failure. The executor's queue is full, so this tile is
@@ -1074,9 +961,8 @@ where
                 // Remove from coalescer
                 coalescer.cancel(tile);
 
-                if let Some(tx) = request.response_tx {
-                    let _ = tx.send(DdsResponse::empty(start.elapsed()));
-                }
+                waiter.answer(DdsResponse::empty(now().saturating_duration_since(start)));
+                Triage::Refused
             }
             Err(err) => {
                 warn!(tile = ?tile, reason = %err, "Failed to submit job - executor may be shutdown");
@@ -1085,10 +971,269 @@ where
                 // Remove from coalescer
                 coalescer.cancel(tile);
 
-                if let Some(tx) = request.response_tx {
-                    let _ = tx.send(DdsResponse::empty(start.elapsed()));
-                }
+                waiter.answer(DdsResponse::empty(now().saturating_duration_since(start)));
+                Triage::Refused
             }
+        }
+    }
+
+    /// Answers a request whose job ended, at `now`: reports the job's
+    /// completion and what X-Plane gets, gives the tile to the requests
+    /// joined to the job and to the request itself, and ends the demand
+    /// guard with the answer.
+    async fn finish(
+        waiter: Waiter,
+        job_result: JobResult,
+        status: JobStatus,
+        _demand_guard: Option<DemandGuard>,
+        ctx: &CompletionContext<M, DD>,
+        now: Instant,
+    ) {
+        let tile = waiter.tile;
+        let origin = waiter.origin;
+        let dsf_tile = tile.to_dsf_tile_name();
+        let duration = now.saturating_duration_since(waiter.created);
+
+        // Track job completion
+        let success = status == JobStatus::Succeeded;
+        if let Some(ref client) = ctx.metrics_client {
+            client.job_completed(success, duration.as_micros() as u64, origin.is_fuse());
+        }
+        let missing_imagery = job_result.output_missing_imagery;
+
+        // Get DDS data directly from job result (avoids cache race conditions)
+        let anyone_waiting = || waiter.response_tx.is_some() || ctx.coalescer.has_waiters(tile);
+        let (data, served_from_cache) =
+            match job_data(success, job_result.output_data, anyone_waiting) {
+                JobData::Output(d) => {
+                    debug!(
+                        tile_row = tile.row,
+                        tile_col = tile.col,
+                        tile_zoom = tile.zoom,
+                        dsf_tile = %dsf_tile,
+                        origin = %origin,
+                        cache_status = "generated",
+                        latency_ms = duration.as_millis(),
+                        data_size = d.len(),
+                        "DDS request completed"
+                    );
+
+                    #[cfg(feature = "debug-map")]
+                    {
+                        let (tile_lat, tile_lon) = tile.to_lat_lon();
+                        record_debug_tile_activity(
+                            tile_lat,
+                            tile_lon,
+                            tile.row,
+                            tile.col,
+                            tile.zoom,
+                            origin.is_fuse(),
+                            crate::debug_map::activity::TileCacheResult::Generated,
+                        );
+                    }
+
+                    (d, false)
+                }
+                JobData::Nothing => (Bytes::new(), true),
+                JobData::ReadBack => {
+                    let cached = match ctx.memory_cache.get(tile.row, tile.col, tile.zoom).await {
+                        Some(d) => Some(d),
+                        None => ctx.dds_disk_cache.get(tile.row, tile.col, tile.zoom).await,
+                    };
+                    match cached {
+                        Some(d) => (d, true),
+                        None => {
+                            warn!(
+                                tile_row = tile.row,
+                                tile_col = tile.col,
+                                tile_zoom = tile.zoom,
+                                dsf_tile = %dsf_tile,
+                                duration_ms = duration.as_millis(),
+                                "Job succeeded with no output and the tile is in no cache"
+                            );
+                            (Bytes::new(), false)
+                        }
+                    }
+                }
+                JobData::Failed => {
+                    warn!(
+                        tile_row = tile.row,
+                        tile_col = tile.col,
+                        tile_zoom = tile.zoom,
+                        dsf_tile = %dsf_tile,
+                        latency_ms = duration.as_millis(),
+                        "Job failed - returning empty data"
+                    );
+                    (Bytes::new(), false)
+                }
+            };
+
+        // What X-Plane gets (#523): no data becomes the
+        // placeholder in FUSE.
+        if origin.is_fuse() {
+            if let Some(ref client) = ctx.metrics_client {
+                client.fuse_tile_served(job_answer(&data, missing_imagery));
+            }
+        }
+
+        // Broadcast result to coalesced waiters
+        let coalesced_result = CoalescedDdsResult::new(data.clone(), duration, success);
+        ctx.coalescer.complete(tile, coalesced_result);
+
+        // Create response with job_succeeded flag set correctly
+        let response = if served_from_cache {
+            DdsResponse::cache_hit(data, duration)
+        } else {
+            DdsResponse::new(data, false, duration, success)
+        };
+        waiter.answer(response);
+    }
+
+    /// Gives up on a request cancelled while its job runs, at `now`: kills
+    /// the job, reports a FUSE request's wait as a timeout, closes the
+    /// requests joined to the job and answers empty.
+    fn abandon(
+        waiter: Waiter,
+        handle: &JobHandle,
+        _demand_guard: Option<DemandGuard>,
+        ctx: &CompletionContext<M, DD>,
+        now: Instant,
+    ) {
+        let tile = waiter.tile;
+        let waited = now.saturating_duration_since(waiter.created);
+        debug!(
+            tile_row = tile.row,
+            tile_col = tile.col,
+            tile_zoom = tile.zoom,
+            dsf_tile = %tile.to_dsf_tile_name(),
+            latency_ms = waited.as_millis(),
+            "DDS request cancelled"
+        );
+        handle.kill();
+
+        // A cancelled FUSE request is a FUSE timeout. Its
+        // wait feeds the latency window: a stall must not
+        // vanish from the no-harm measure.
+        if waiter.origin.is_fuse() {
+            if let Some(ref client) = ctx.metrics_client {
+                client.job_timed_out(waited.as_micros() as u64);
+            }
+        }
+
+        // Remove from coalescer so other waiters know job was cancelled
+        ctx.coalescer.cancel(tile);
+
+        waiter.answer(DdsResponse::empty(waited));
+    }
+}
+
+// =============================================================================
+// Request handling decisions
+// =============================================================================
+
+/// The part of a request that is answered: who asked, for what, when, and
+/// whether they still wait.
+struct Waiter {
+    tile: TileCoord,
+    origin: RequestOrigin,
+    /// When the producer made the request: every duration counts from here.
+    created: Instant,
+    response_tx: Option<oneshot::Sender<DdsResponse>>,
+    cancellation: CancellationToken,
+}
+
+impl From<JobRequest> for Waiter {
+    fn from(request: JobRequest) -> Self {
+        Self {
+            tile: request.tile,
+            origin: request.origin,
+            created: request.created,
+            response_tx: request.response_tx,
+            cancellation: request.cancellation,
+        }
+    }
+}
+
+impl Waiter {
+    /// Sends `response` to the requester, if it asked for one.
+    fn answer(self, response: DdsResponse) {
+        if let Some(tx) = self.response_tx {
+            let _ = tx.send(response);
+        }
+    }
+}
+
+/// How [`ExecutorDaemon::triage`] decided a request.
+enum Triage {
+    /// Answered at once; a DDS disk hit carries the tile to promote to
+    /// memory.
+    Answered { promote: Option<Bytes> },
+    /// Joined the job already running for its tile: answered with that
+    /// job's result, or empty if it is cancelled.
+    Joined {
+        rx: broadcast::Receiver<CoalescedDdsResult>,
+        waiter: Waiter,
+    },
+    /// A job was submitted for it: answered when the job ends
+    /// ([`ExecutorDaemon::finish`]) or the request is cancelled first
+    /// ([`ExecutorDaemon::abandon`]). The guard counts it as demand until
+    /// then.
+    Submitted {
+        handle: JobHandle,
+        guard: Option<DemandGuard>,
+        waiter: Waiter,
+    },
+    /// The executor shed the job or is gone: answered empty, its tile freed.
+    Refused,
+}
+
+/// What a request whose job ended is answered with, by [`job_data`].
+#[derive(Debug, PartialEq)]
+enum JobData {
+    /// The tile the job produced.
+    Output(Bytes),
+    /// Nothing: a job skipped by the prefetch lane's cache probe, with
+    /// nobody to answer, is not read back.
+    Nothing,
+    /// The tile read back from the caches: a job skipped by the probe
+    /// succeeds without output, its tile cached while it waited.
+    ReadBack,
+    /// Nothing: the job failed.
+    Failed,
+}
+
+/// What a request whose job ended gets: the job's output when it has one,
+/// the tile read back from the caches when it succeeded without output and
+/// anyone (the request or a request joined to the job) waits for it. A
+/// whole-tile read for nobody is pure cost; a request that joins after this
+/// is told the job succeeded, which is true. `anyone_waiting` is read only
+/// then.
+fn job_data(success: bool, output: Option<Bytes>, anyone_waiting: impl Fn() -> bool) -> JobData {
+    match (success, output) {
+        (false, _) => JobData::Failed,
+        (true, Some(data)) => JobData::Output(data),
+        (true, None) if anyone_waiting() => JobData::ReadBack,
+        (true, None) => JobData::Nothing,
+    }
+}
+
+/// What answering a request needs once its job ends, owned so the task
+/// waiting for the job can hold it.
+struct CompletionContext<M, DD> {
+    memory_cache: Arc<M>,
+    dds_disk_cache: Arc<DD>,
+    coalescer: Arc<DaemonCoalescer>,
+    metrics_client: Option<MetricsClient>,
+}
+
+impl<F, M, DD> RequestContext<'_, F, M, DD> {
+    /// The context a submitted request's answer needs.
+    fn completion(&self) -> CompletionContext<M, DD> {
+        CompletionContext {
+            memory_cache: Arc::clone(self.memory_cache),
+            dds_disk_cache: Arc::clone(self.dds_disk_cache),
+            coalescer: Arc::clone(self.coalescer),
+            metrics_client: self.metrics_client.clone(),
         }
     }
 }
@@ -1365,6 +1510,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_demand_count_returns_to_zero_after_success() {
         let (daemon, tx, tracker) = demand_daemon(Arc::new(MockJobFactory::new()));
         let shutdown = CancellationToken::new();
@@ -1380,6 +1529,10 @@ mod tests {
     /// #491: the waiter's deadline reaches the job, so its downloads can
     /// hedge; a request with none creates a job with none.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn the_request_deadline_reaches_the_job() {
         let factory = Arc::new(MockJobFactory::new());
         let (daemon, tx, _tracker) = demand_daemon(Arc::clone(&factory));
@@ -1407,6 +1560,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_demand_count_returns_to_zero_after_failure() {
         let (daemon, tx, tracker) = demand_daemon(Arc::new(MockJobFactory::failing()));
         let shutdown = CancellationToken::new();
@@ -1420,6 +1577,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_demand_count_returns_to_zero_after_cancellation() {
         let (daemon, tx, tracker) = demand_daemon(Arc::new(MockJobFactory::new()));
         let shutdown = CancellationToken::new();
@@ -1491,6 +1652,10 @@ mod tests {
     /// daemon, the lane's request channel fills, and the coordinator keeps
     /// the tile pending.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_waiting_submit_holds_a_job_until_the_executor_has_room() {
         let config = ExecutorConfig {
             job_channel_capacity: 1,
@@ -1643,6 +1808,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_probe_skipped_job_is_served_from_dds_disk_as_a_cache_hit() {
         let disk = Arc::new(OneTileDdsDisk::default());
         let (daemon, tx) = ExecutorDaemon::new(
@@ -1674,6 +1843,10 @@ mod tests {
     /// X-Plane starts waiting when FUSE makes the request, not when the
     /// daemon takes it off the channel, so time spent queued is latency.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_fuse_latency_includes_time_queued_before_the_daemon() {
         use crate::metrics::MetricEvent;
         const QUEUED: Duration = Duration::from_millis(150);
@@ -1785,6 +1958,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_whole_generated_tile_is_served_whole() {
         use crate::metrics::FuseTileAnswer;
         let request = JobRequest::fuse(test_tile(), CancellationToken::new());
@@ -1797,6 +1974,10 @@ mod tests {
     /// #523: a tile lacking imagery the provider has is served, and counted
     /// as incomplete.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_tile_lacking_imagery_is_served_incomplete() {
         use crate::metrics::FuseTileAnswer;
         let request = JobRequest::fuse(test_tile(), CancellationToken::new());
@@ -1809,6 +1990,10 @@ mod tests {
     /// A failed job is answered with nothing, which FUSE turns into the
     /// placeholder.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_failed_job_is_served_as_the_placeholder() {
         use crate::metrics::FuseTileAnswer;
         let request = JobRequest::fuse(test_tile(), CancellationToken::new());
@@ -1821,6 +2006,10 @@ mod tests {
     /// Only X-Plane's requests are counted: prefetch, prewarm and manual
     /// requests are not tile requests from the sim.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_request_not_from_x_plane_is_never_counted_as_served() {
         for factory in [MockJobFactory::new(), MockJobFactory::missing_imagery()] {
             let request = JobRequest::prewarm(test_tile());
@@ -1829,6 +2018,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_memory_cache_hit_is_served_whole() {
         use crate::metrics::FuseTileAnswer;
         let (metrics_tx, mut metrics_rx) = mpsc::unbounded_channel();
@@ -1861,6 +2054,10 @@ mod tests {
     /// reports its start while it runs and its finish once it is done,
     /// whether it succeeded or failed.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_a_running_job_reports_its_start_then_its_finish() {
         for (factory, fails) in [
             (MockJobFactory::new(), false),
@@ -1893,6 +2090,10 @@ mod tests {
     /// A job killed by its request's cancellation (the FUSE timeout) still
     /// reports its finish, or `jobs_active` would grow by one per timeout.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_a_killed_job_reports_its_finish() {
         let (daemon, tx, mut metrics_rx) = metrics_daemon(MockJobFactory::new());
         let shutdown = CancellationToken::new();
@@ -1919,6 +2120,10 @@ mod tests {
     /// placeholder, so it is a timeout like any other: if it went unreported,
     /// queue stalls would vanish from the no-harm measure.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_fuse_request_cancelled_while_queued_reports_a_timeout() {
         use crate::metrics::MetricEvent;
         const QUEUED: Duration = Duration::from_millis(150);
@@ -1976,6 +2181,10 @@ mod tests {
     /// With no response channel and no coalesced waiter, nobody wants the
     /// skipped job's tile, so reading it back from disk is pure cost.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_probe_skipped_job_without_listeners_reads_nothing_back() {
         let disk = Arc::new(OneTileDdsDisk::default());
         let (daemon, tx) = ExecutorDaemon::new(
@@ -2037,6 +2246,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_cache_hit_fast_path() {
         let factory = Arc::new(MockJobFactory::new());
         let cache = Arc::new(MockMemoryCache::new());
@@ -2080,38 +2293,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_prefetch_request_no_response() {
-        let factory = Arc::new(MockJobFactory::new());
-        let cache = Arc::new(MockMemoryCache::new());
-
-        let config = ExecutorDaemonConfig::default();
-        let (daemon, tx) = ExecutorDaemon::new(
-            config,
-            factory,
-            cache,
-            Arc::new(super::super::NullDdsDiskCache),
-        );
-
-        let shutdown = CancellationToken::new();
-        let shutdown_clone = shutdown.clone();
-
-        let daemon_handle = tokio::spawn(async move {
-            daemon.run(shutdown_clone).await;
-        });
-
-        // Send prefetch request (no response channel)
-        let request = JobRequest::prefetch(test_tile());
-        tx.send(request).await.unwrap();
-
-        // Give it a moment to process
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        // Shutdown
-        shutdown.cancel();
-        let _ = daemon_handle.await;
-    }
-
-    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_cancelled_request_returns_empty() {
         let factory = Arc::new(MockJobFactory::new());
         let cache = Arc::new(MockMemoryCache::new());
@@ -2157,6 +2342,10 @@ mod tests {
     // coalesced into a single job execution.
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_concurrent_requests_same_tile_create_one_job() {
         // GIVEN: A daemon with a factory that tracks job creation count
         let factory = Arc::new(MockJobFactory::new());
@@ -2210,6 +2399,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_different_tiles_create_separate_jobs() {
         // GIVEN: A daemon with a factory that tracks job creation count
         let factory = Arc::new(MockJobFactory::new());
@@ -2264,6 +2457,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_coalesced_requests_all_receive_same_result() {
         // GIVEN: A daemon
         let factory = Arc::new(MockJobFactory::new());
@@ -2318,6 +2515,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_sequential_requests_after_completion_create_new_jobs() {
         // GIVEN: A daemon
         let factory = Arc::new(MockJobFactory::new());
@@ -2370,5 +2571,664 @@ mod tests {
 
         shutdown.cancel();
         let _ = daemon_handle.await;
+    }
+
+    // =========================================================================
+    // The coalescer and what X-Plane gets, one call at a time
+    // =========================================================================
+
+    fn coalesced(data: &'static [u8]) -> CoalescedDdsResult {
+        CoalescedDdsResult::new(Bytes::from_static(data), Duration::ZERO, true)
+    }
+
+    #[test]
+    fn a_second_request_for_a_tile_in_flight_joins_it() {
+        let coalescer = DaemonCoalescer::new();
+        assert!(
+            coalescer.register(test_tile()).is_err(),
+            "the first starts a job"
+        );
+        let joined = coalescer.register(test_tile());
+        assert!(joined.is_ok(), "the second waits for it");
+        assert!(coalescer.has_waiters(test_tile()));
+    }
+
+    #[test]
+    fn requests_for_different_tiles_start_separate_jobs() {
+        let coalescer = DaemonCoalescer::new();
+        let other = TileCoord {
+            row: test_tile().row + 1,
+            ..test_tile()
+        };
+        assert!(coalescer.register(test_tile()).is_err());
+        assert!(coalescer.register(other).is_err());
+    }
+
+    #[test]
+    fn completing_a_tile_answers_every_waiter_and_frees_it() {
+        let coalescer = DaemonCoalescer::new();
+        let _ = coalescer.register(test_tile());
+        let mut first = coalescer.register(test_tile()).unwrap();
+        let mut second = coalescer.register(test_tile()).unwrap();
+
+        coalescer.complete(test_tile(), coalesced(b"DDS"));
+
+        assert_eq!(first.try_recv().unwrap().data, Bytes::from_static(b"DDS"));
+        assert_eq!(second.try_recv().unwrap().data, Bytes::from_static(b"DDS"));
+        assert!(!coalescer.has_waiters(test_tile()));
+        assert!(
+            coalescer.register(test_tile()).is_err(),
+            "the next request starts a new job"
+        );
+    }
+
+    #[test]
+    fn cancelling_a_tile_closes_its_waiters() {
+        let coalescer = DaemonCoalescer::new();
+        let _ = coalescer.register(test_tile());
+        let mut waiter = coalescer.register(test_tile()).unwrap();
+
+        coalescer.cancel(test_tile());
+
+        assert!(matches!(
+            waiter.try_recv(),
+            Err(broadcast::error::TryRecvError::Closed)
+        ));
+        assert!(coalescer.register(test_tile()).is_err());
+    }
+
+    #[test]
+    fn a_tile_with_no_subscriber_has_no_waiters() {
+        let coalescer = DaemonCoalescer::new();
+        let _ = coalescer.register(test_tile());
+        assert!(!coalescer.has_waiters(test_tile()));
+    }
+
+    #[test]
+    fn the_answer_follows_the_data_and_missing_imagery() {
+        let data = Bytes::from_static(b"DDS");
+        assert_eq!(
+            job_answer(&Bytes::new(), false),
+            FuseTileAnswer::Placeholder
+        );
+        assert_eq!(job_answer(&Bytes::new(), true), FuseTileAnswer::Placeholder);
+        assert_eq!(job_answer(&data, true), FuseTileAnswer::Incomplete);
+        assert_eq!(job_answer(&data, false), FuseTileAnswer::Whole);
+    }
+
+    // =========================================================================
+    // Request handling, one decision at a time
+    // =========================================================================
+    //
+    // Each test holds a lane's request dependencies around an executor that
+    // never runs: what the daemon queued is read off the executor's channel,
+    // what it reported off the metrics channel, and what it answered off the
+    // request's own response channel. Time is the instant the test passes.
+
+    use crate::metrics::MetricEvent;
+    use futures::FutureExt;
+    use std::time::Instant;
+
+    type UnitDaemon = ExecutorDaemon<MockJobFactory, MockMemoryCache, OneTileDdsDisk>;
+
+    /// How long the requests below sat queued before the daemon decided.
+    const QUEUED: Duration = Duration::from_millis(150);
+
+    impl OneTileDdsDisk {
+        fn holding(tile: TileCoord, data: &'static [u8]) -> Self {
+            Self {
+                tile: Mutex::new(Some((tile, Bytes::from_static(data)))),
+                gets: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    fn other_tile() -> TileCoord {
+        TileCoord {
+            row: test_tile().row + 1,
+            ..test_tile()
+        }
+    }
+
+    fn cancelled() -> CancellationToken {
+        let token = CancellationToken::new();
+        token.cancel();
+        token
+    }
+
+    /// A lane's request dependencies, its executor never run.
+    struct Lane {
+        executor: Option<JobExecutor>,
+        submitter: ExecutorSubmitter,
+        factory: Arc<MockJobFactory>,
+        memory: Arc<MockMemoryCache>,
+        disk: Arc<OneTileDdsDisk>,
+        coalescer: Arc<DaemonCoalescer>,
+        metrics: Option<MetricsClient>,
+        events: mpsc::UnboundedReceiver<MetricEvent>,
+        demand: Option<DemandTracker>,
+    }
+
+    impl Lane {
+        fn new() -> Self {
+            Self::with_queue(ExecutorConfig::default().job_channel_capacity)
+        }
+
+        /// A lane whose executor queue holds `capacity` jobs.
+        fn with_queue(capacity: usize) -> Self {
+            let (executor, submitter) = JobExecutor::new(ExecutorConfig {
+                job_channel_capacity: capacity,
+                ..Default::default()
+            });
+            let (metrics_tx, events) = mpsc::unbounded_channel();
+            Self {
+                executor: Some(executor),
+                submitter,
+                factory: Arc::new(MockJobFactory::new()),
+                memory: Arc::new(MockMemoryCache::new()),
+                disk: Arc::new(OneTileDdsDisk::default()),
+                coalescer: Arc::new(DaemonCoalescer::new()),
+                metrics: Some(MetricsClient::new(metrics_tx)),
+                events,
+                demand: None,
+            }
+        }
+
+        /// The demand lane: its submitted jobs count as FUSE demand.
+        fn counting_demand(mut self) -> Self {
+            self.demand = Some(DemandTracker::new());
+            self
+        }
+
+        fn with_disk(mut self, disk: OneTileDdsDisk) -> Self {
+            self.disk = Arc::new(disk);
+            self
+        }
+
+        fn in_flight(&self) -> usize {
+            self.demand.as_ref().expect("a demand lane").in_flight()
+        }
+
+        fn context(&self) -> RequestContext<'_, MockJobFactory, MockMemoryCache, OneTileDdsDisk> {
+            RequestContext {
+                submitter: &self.submitter,
+                factory: &self.factory,
+                memory_cache: &self.memory,
+                dds_disk_cache: &self.disk,
+                coalescer: &self.coalescer,
+                metrics_client: &self.metrics,
+                demand: &self.demand,
+                wait_for_executor: false,
+            }
+        }
+
+        /// Triages `request` with the clock reading `now`.
+        fn triage(&self, request: JobRequest, now: Instant) -> Triage {
+            UnitDaemon::triage(request, &self.context(), move || now)
+                .now_or_never()
+                .expect("a triage on this lane is decided in one poll")
+        }
+
+        fn finish(
+            &self,
+            waiter: Waiter,
+            result: JobResult,
+            status: JobStatus,
+            guard: Option<DemandGuard>,
+            now: Instant,
+        ) {
+            UnitDaemon::finish(
+                waiter,
+                result,
+                status,
+                guard,
+                &self.context().completion(),
+                now,
+            )
+            .now_or_never()
+            .expect("finishing is decided in one poll")
+        }
+
+        /// The job the daemon queued on the executor, if any.
+        fn queued(&mut self) -> Option<crate::executor::submitter::SubmittedJob> {
+            self.executor.as_mut()?.job_receiver.try_recv().ok()
+        }
+
+        /// The metric events reported since the last call, as written.
+        fn events(&mut self) -> Vec<String> {
+            std::iter::from_fn(|| self.events.try_recv().ok())
+                .map(|event| format!("{event:?}"))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn job_data_serves_output_reads_back_only_for_a_listener() {
+        let data = Bytes::from_static(b"DDS");
+        let unread = || -> bool { panic!("who waits is read only for a success with no output") };
+        assert_eq!(
+            job_data(true, Some(data.clone()), unread),
+            JobData::Output(data.clone())
+        );
+        assert_eq!(job_data(true, None, || true), JobData::ReadBack);
+        assert_eq!(job_data(true, None, || false), JobData::Nothing);
+        assert_eq!(job_data(false, Some(data), unread), JobData::Failed);
+        assert_eq!(job_data(false, None, unread), JobData::Failed);
+    }
+
+    #[test]
+    fn a_request_cancelled_before_it_is_reached_is_a_fuse_timeout_only() {
+        let mut lane = Lane::new();
+
+        let (request, mut rx) = JobRequest::fuse(test_tile(), cancelled());
+        let now = request.created + QUEUED;
+        assert!(matches!(
+            lane.triage(request, now),
+            Triage::Answered { promote: None }
+        ));
+        let response = rx.try_recv().expect("answered at once");
+        assert!(!response.has_data());
+        assert_eq!(response.duration, QUEUED);
+        assert_eq!(lane.events(), ["JobTimedOut { duration_us: 150000 }"]);
+
+        let request = JobRequest {
+            cancellation: cancelled(),
+            ..JobRequest::prefetch(test_tile())
+        };
+        let now = request.created + QUEUED;
+        assert!(matches!(
+            lane.triage(request, now),
+            Triage::Answered { promote: None }
+        ));
+        assert!(lane.events().is_empty(), "a prefetch request is no timeout");
+        assert_eq!(lane.factory.jobs_created(), 0);
+        assert!(lane.queued().is_none());
+    }
+
+    #[test]
+    fn a_memory_hit_is_answered_whole() {
+        let mut lane = Lane::new();
+        let tile = test_tile();
+        lane.memory
+            .insert(tile.row, tile.col, tile.zoom, b"MEM".to_vec());
+
+        let (request, mut rx) = JobRequest::fuse(tile, CancellationToken::new());
+        let now = request.created + QUEUED;
+        assert!(matches!(
+            lane.triage(request, now),
+            Triage::Answered { promote: None }
+        ));
+        let response = rx.try_recv().expect("answered at once");
+        assert_eq!(response.data, Bytes::from_static(b"MEM"));
+        assert!(response.cache_hit);
+        assert_eq!(response.duration, QUEUED);
+        assert_eq!(
+            lane.events(),
+            [
+                "MemoryCacheHit { is_fuse: true }",
+                "FuseTileServed { answer: Whole }"
+            ]
+        );
+
+        let (request, _rx) = JobRequest::prewarm(tile);
+        let now = request.created;
+        lane.triage(request, now);
+        assert_eq!(lane.events(), ["MemoryCacheHit { is_fuse: false }"]);
+        assert_eq!(lane.factory.jobs_created(), 0);
+    }
+
+    #[test]
+    fn a_disk_hit_is_answered_and_promoted() {
+        let mut lane = Lane::new().with_disk(OneTileDdsDisk::holding(test_tile(), b"ON-DISK"));
+
+        let (request, mut rx) = JobRequest::fuse(test_tile(), CancellationToken::new());
+        let now = request.created + QUEUED;
+        let Triage::Answered {
+            promote: Some(promoted),
+        } = lane.triage(request, now)
+        else {
+            panic!("a disk hit is answered and promoted to memory");
+        };
+        assert_eq!(promoted, Bytes::from_static(b"ON-DISK"));
+        let response = rx.try_recv().expect("answered at once");
+        assert_eq!(response.data, Bytes::from_static(b"ON-DISK"));
+        assert!(response.cache_hit);
+        assert_eq!(response.duration, QUEUED);
+        assert_eq!(
+            lane.events(),
+            [
+                "DdsDiskCacheHit { bytes: 7, is_fuse: true }",
+                "FuseTileServed { answer: Whole }"
+            ]
+        );
+
+        let (request, _rx) = JobRequest::prewarm(test_tile());
+        let now = request.created;
+        assert!(matches!(
+            lane.triage(request, now),
+            Triage::Answered { promote: Some(_) }
+        ));
+        assert_eq!(
+            lane.events(),
+            ["DdsDiskCacheHit { bytes: 7, is_fuse: false }"]
+        );
+        assert_eq!(lane.factory.jobs_created(), 0);
+    }
+
+    #[test]
+    fn a_miss_submits_a_job_with_the_requests_deadline_and_counts_demand() {
+        let mut lane = Lane::new().counting_demand();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+
+        let (request, mut rx) = JobRequest::fuse(test_tile(), CancellationToken::new());
+        let now = request.created;
+        let Triage::Submitted {
+            guard,
+            waiter: _waiter,
+            ..
+        } = lane.triage(request.with_deadline(deadline), now)
+        else {
+            panic!("a miss submits a job");
+        };
+        assert!(guard.is_some(), "the demand lane holds a guard");
+        assert_eq!(lane.in_flight(), 1);
+        assert!(rx.try_recv().is_err(), "not answered before its job ends");
+        assert!(
+            lane.queued().is_some(),
+            "the job is on the executor's queue"
+        );
+        assert_eq!(
+            lane.events(),
+            [
+                "DdsDiskCacheMiss { is_fuse: true }",
+                "MemoryCacheMiss { is_fuse: true }",
+                "JobSubmitted { is_fuse: true }"
+            ]
+        );
+
+        let (request, _rx) = JobRequest::manual(other_tile());
+        let now = request.created;
+        assert!(matches!(
+            lane.triage(request, now),
+            Triage::Submitted { .. }
+        ));
+        assert_eq!(
+            *lane.factory.deadlines.lock().unwrap(),
+            vec![Some(deadline), None]
+        );
+        drop(guard);
+        assert_eq!(lane.in_flight(), 0);
+
+        let lane = Lane::new();
+        let request = JobRequest::prefetch(test_tile());
+        let now = request.created;
+        assert!(
+            matches!(
+                lane.triage(request, now),
+                Triage::Submitted { guard: None, .. }
+            ),
+            "a lane that does not count demand holds no guard"
+        );
+    }
+
+    #[test]
+    fn a_request_for_a_tile_in_flight_joins_it() {
+        let lane = Lane::new();
+
+        let (first, _first_rx) = JobRequest::fuse(test_tile(), CancellationToken::new());
+        let now = first.created;
+        let _submitted = lane.triage(first, now);
+        let (second, _second_rx) = JobRequest::fuse(test_tile(), CancellationToken::new());
+        let Triage::Joined { mut rx, .. } = lane.triage(second, now) else {
+            panic!("a second request for the tile joins its job");
+        };
+        assert_eq!(lane.factory.jobs_created(), 1);
+
+        lane.coalescer.complete(test_tile(), coalesced(b"DDS"));
+        assert_eq!(rx.try_recv().unwrap().data, Bytes::from_static(b"DDS"));
+    }
+
+    #[test]
+    fn a_refused_submission_answers_empty_and_frees_the_tile() {
+        let mut lane = Lane::with_queue(1);
+        lane.submitter.try_submit_boxed(mock_job()).unwrap();
+
+        let (request, mut rx) = JobRequest::fuse(test_tile(), CancellationToken::new());
+        let now = request.created + QUEUED;
+        assert!(matches!(lane.triage(request, now), Triage::Refused));
+        let response = rx.try_recv().expect("answered at once");
+        assert!(!response.has_data());
+        assert_eq!(response.duration, QUEUED);
+        assert!(lane
+            .events()
+            .contains(&"FuseTileServed { answer: Placeholder }".into()));
+        assert!(
+            lane.coalescer.register(test_tile()).is_err(),
+            "the tile is free: its next request starts a job"
+        );
+
+        let (request, mut rx) = JobRequest::prewarm(other_tile());
+        let now = request.created;
+        assert!(matches!(lane.triage(request, now), Triage::Refused));
+        assert!(!rx.try_recv().unwrap().has_data());
+        assert!(!lane
+            .events()
+            .iter()
+            .any(|e| e.starts_with("FuseTileServed")));
+
+        // An executor gone refuses the same way.
+        let mut lane = Lane::new();
+        lane.executor = None;
+        let (request, mut rx) = JobRequest::fuse(test_tile(), CancellationToken::new());
+        let now = request.created;
+        assert!(matches!(lane.triage(request, now), Triage::Refused));
+        assert!(!rx.try_recv().unwrap().has_data());
+        assert!(lane
+            .events()
+            .contains(&"FuseTileServed { answer: Placeholder }".into()));
+        assert!(lane.coalescer.register(test_tile()).is_err());
+    }
+
+    #[test]
+    fn finishing_reports_what_x_plane_gets() {
+        let tracker = DemandTracker::new();
+        for (missing_imagery, answer) in [(false, "Whole"), (true, "Incomplete")] {
+            let mut lane = Lane::new();
+            let _ = lane.coalescer.register(test_tile());
+            let mut joined = lane.coalescer.register(test_tile()).unwrap();
+            let (request, mut rx) = JobRequest::fuse(test_tile(), CancellationToken::new());
+            let now = request.created + QUEUED;
+            let guard = tracker.begin();
+            assert_eq!(tracker.in_flight(), 1);
+
+            let result = JobResult {
+                output_data: Some(Bytes::from_static(b"DDS")),
+                output_missing_imagery: missing_imagery,
+                ..JobResult::new()
+            };
+            lane.finish(
+                Waiter::from(request),
+                result,
+                JobStatus::Succeeded,
+                Some(guard),
+                now,
+            );
+
+            let response = rx.try_recv().expect("answered");
+            assert_eq!(response.data, Bytes::from_static(b"DDS"));
+            assert!(!response.cache_hit);
+            assert!(response.job_succeeded);
+            assert_eq!(response.duration, QUEUED);
+            assert_eq!(joined.try_recv().unwrap().data, Bytes::from_static(b"DDS"));
+            assert_eq!(
+                lane.events(),
+                [
+                    "JobCompleted { success: true, duration_us: 150000, is_fuse: true }"
+                        .to_string(),
+                    format!("FuseTileServed {{ answer: {answer} }}"),
+                ]
+            );
+            assert_eq!(tracker.in_flight(), 0, "the guard ends with the answer");
+            assert!(
+                lane.coalescer.register(test_tile()).is_err(),
+                "the tile is free"
+            );
+        }
+
+        let mut lane = Lane::new();
+        let (request, mut rx) = JobRequest::fuse(test_tile(), CancellationToken::new());
+        let now = request.created + QUEUED;
+        lane.finish(
+            Waiter::from(request),
+            JobResult::new(),
+            JobStatus::Failed,
+            None,
+            now,
+        );
+        let response = rx.try_recv().expect("answered");
+        assert!(!response.has_data());
+        assert!(!response.job_succeeded);
+        assert_eq!(
+            lane.events(),
+            [
+                "JobCompleted { success: false, duration_us: 150000, is_fuse: true }",
+                "FuseTileServed { answer: Placeholder }"
+            ]
+        );
+
+        let (request, _rx) = JobRequest::prewarm(test_tile());
+        let now = request.created + QUEUED;
+        let result = JobResult {
+            output_data: Some(Bytes::from_static(b"DDS")),
+            ..JobResult::new()
+        };
+        lane.finish(
+            Waiter::from(request),
+            result,
+            JobStatus::Succeeded,
+            None,
+            now,
+        );
+        assert_eq!(
+            lane.events(),
+            ["JobCompleted { success: true, duration_us: 150000, is_fuse: false }"],
+            "a request not from X-Plane is never counted as served"
+        );
+    }
+
+    #[test]
+    fn a_probe_skipped_job_is_read_back_only_for_a_listener() {
+        let skipped = |lane: &Lane, request: JobRequest| {
+            let now = request.created;
+            lane.finish(
+                Waiter::from(request),
+                JobResult::new(),
+                JobStatus::Succeeded,
+                None,
+                now,
+            );
+        };
+
+        let lane = Lane::new().with_disk(OneTileDdsDisk::holding(test_tile(), b"ON-DISK"));
+        let (request, mut rx) = JobRequest::prewarm(test_tile());
+        skipped(&lane, request);
+        let response = rx.try_recv().expect("answered");
+        assert_eq!(response.data, Bytes::from_static(b"ON-DISK"));
+        assert!(response.cache_hit, "a skipped job reports AlreadyCached");
+        assert!(response.is_success());
+
+        let lane = Lane::new().with_disk(OneTileDdsDisk::holding(test_tile(), b"ON-DISK"));
+        skipped(&lane, JobRequest::prefetch(test_tile()));
+        assert_eq!(
+            lane.disk.gets.load(Ordering::SeqCst),
+            0,
+            "nobody listens: nothing is read back"
+        );
+
+        let lane = Lane::new().with_disk(OneTileDdsDisk::holding(test_tile(), b"ON-DISK"));
+        let _ = lane.coalescer.register(test_tile());
+        let mut joined = lane.coalescer.register(test_tile()).unwrap();
+        skipped(&lane, JobRequest::prefetch(test_tile()));
+        assert_eq!(
+            joined.try_recv().unwrap().data,
+            Bytes::from_static(b"ON-DISK"),
+            "a request joined to the job is a listener"
+        );
+    }
+
+    #[test]
+    fn abandoning_a_request_kills_its_job_and_reports_a_timeout() {
+        let mut lane = Lane::new().counting_demand();
+        let (request, mut rx) = JobRequest::fuse(test_tile(), CancellationToken::new());
+        let now = request.created + QUEUED;
+        let Triage::Submitted {
+            handle,
+            guard,
+            waiter,
+        } = lane.triage(request, now)
+        else {
+            panic!("a miss submits a job");
+        };
+        let mut job = lane.queued().expect("the job is queued");
+        let mut joined = lane.coalescer.register(test_tile()).unwrap();
+        lane.events();
+
+        UnitDaemon::abandon(waiter, &handle, guard, &lane.context().completion(), now);
+
+        assert!(job.cancellation.is_cancelled(), "the job is killed at once");
+        assert_eq!(job.signal_rx.try_recv(), Ok(crate::executor::Signal::Kill));
+        assert_eq!(lane.events(), ["JobTimedOut { duration_us: 150000 }"]);
+        let response = rx.try_recv().expect("answered");
+        assert!(!response.has_data());
+        assert_eq!(response.duration, QUEUED);
+        assert_eq!(lane.in_flight(), 0);
+        assert!(matches!(
+            joined.try_recv(),
+            Err(broadcast::error::TryRecvError::Closed)
+        ));
+        assert!(
+            lane.coalescer.register(test_tile()).is_err(),
+            "the tile is free"
+        );
+
+        let request = JobRequest::prefetch(other_tile());
+        let now = request.created;
+        let Triage::Submitted {
+            handle,
+            guard,
+            waiter,
+        } = lane.triage(request, now)
+        else {
+            panic!("a miss submits a job");
+        };
+        lane.events();
+        UnitDaemon::abandon(waiter, &handle, guard, &lane.context().completion(), now);
+        assert!(lane.events().is_empty(), "a prefetch request is no timeout");
+    }
+
+    #[tokio::test]
+    async fn a_waiting_submit_holds_until_the_queue_has_room() {
+        let config = ExecutorConfig {
+            job_channel_capacity: 1,
+            ..Default::default()
+        };
+        let (mut executor, submitter) = JobExecutor::new(config);
+        submitter.try_submit_boxed(mock_job()).unwrap();
+
+        let mut submit = std::pin::pin!(TestDaemon::submit_tracked(
+            &submitter,
+            mock_job(),
+            &None,
+            true
+        ));
+        assert!(
+            futures::poll!(&mut submit).is_pending(),
+            "with the queue full, a waiting submit holds, not sheds"
+        );
+        executor.job_receiver.try_recv().expect("the first job");
+        assert!(matches!(
+            futures::poll!(&mut submit),
+            std::task::Poll::Ready(Ok(_))
+        ));
     }
 }

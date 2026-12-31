@@ -158,6 +158,10 @@ mod tests {
     /// This reproduces the exact production scenario where prefetch writes
     /// a tile and FUSE later reads it.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_fire_and_forget_write_then_read() {
         let (bridge, service, _dir) = create_disk_bridge().await;
         let bridge = Arc::new(bridge);

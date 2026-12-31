@@ -162,9 +162,15 @@ impl PhaseDetector {
     ///
     /// `true` if the phase changed, `false` otherwise.
     pub fn update(&mut self, ground_speed_kt: f32, msl_ft: f32) -> bool {
+        self.update_at(ground_speed_kt, msl_ft, Instant::now())
+    }
+
+    /// [`update`](Self::update) at the instant `now`: every elapsed time the
+    /// rules compare (hysteresis, takeoff timeout) is measured against it.
+    pub fn update_at(&mut self, ground_speed_kt: f32, msl_ft: f32, now: Instant) -> bool {
         // If currently in Transition, check for immediate release (no hysteresis)
         if self.current_phase == FlightPhase::Transition {
-            return self.check_transition_release(ground_speed_kt, msl_ft);
+            return self.check_transition_release(ground_speed_kt, msl_ft, now);
         }
 
         let detected_phase = self.detect_phase(ground_speed_kt);
@@ -184,8 +190,6 @@ impl PhaseDetector {
             detected_phase
         };
 
-        let now = Instant::now();
-
         // Select hysteresis duration based on transition direction
         let required_hysteresis = if self.current_phase == FlightPhase::Cruise {
             self.landing_hysteresis
@@ -197,8 +201,8 @@ impl PhaseDetector {
         if let Some((pending_phase, started_at)) = self.pending_transition {
             if pending_phase == target_phase {
                 // Same pending phase, check if hysteresis duration passed
-                if now.duration_since(started_at) >= required_hysteresis {
-                    return self.commit_transition(target_phase, ground_speed_kt, msl_ft);
+                if now.saturating_duration_since(started_at) >= required_hysteresis {
+                    return self.commit_transition(target_phase, ground_speed_kt, msl_ft, now);
                 }
                 // Still waiting for hysteresis
                 return false;
@@ -213,31 +217,36 @@ impl PhaseDetector {
     /// Check if Transition phase should release to Cruise or revert to Ground.
     ///
     /// This bypasses normal hysteresis — release is immediate when conditions are met.
-    fn check_transition_release(&mut self, ground_speed_kt: f32, msl_ft: f32) -> bool {
+    fn check_transition_release(
+        &mut self,
+        ground_speed_kt: f32,
+        msl_ft: f32,
+        now: Instant,
+    ) -> bool {
         // Check if we've climbed enough above takeoff MSL
         if let Some(takeoff_msl) = self.transition_msl {
             if msl_ft - takeoff_msl >= self.takeoff_climb_ft {
-                return self.commit_transition(FlightPhase::Cruise, ground_speed_kt, msl_ft);
+                return self.commit_transition(FlightPhase::Cruise, ground_speed_kt, msl_ft, now);
             }
         }
 
         // Check if timeout has elapsed
-        if self.phase_entered_at.elapsed() >= self.takeoff_timeout {
-            return self.commit_transition(FlightPhase::Cruise, ground_speed_kt, msl_ft);
+        if now.saturating_duration_since(self.phase_entered_at) >= self.takeoff_timeout {
+            return self.commit_transition(FlightPhase::Cruise, ground_speed_kt, msl_ft, now);
         }
 
         // Check if we've returned to ground conditions (aborted takeoff)
         let detected = self.detect_phase(ground_speed_kt);
         if detected == FlightPhase::Ground {
             // Use standard hysteresis for reverting to ground
-            let now = Instant::now();
             if let Some((pending_phase, started_at)) = self.pending_transition {
                 if pending_phase == FlightPhase::Ground {
-                    if now.duration_since(started_at) >= self.hysteresis_duration {
+                    if now.saturating_duration_since(started_at) >= self.hysteresis_duration {
                         return self.commit_transition(
                             FlightPhase::Ground,
                             ground_speed_kt,
                             msl_ft,
+                            now,
                         );
                     }
                     return false;
@@ -258,10 +267,11 @@ impl PhaseDetector {
         new_phase: FlightPhase,
         ground_speed_kt: f32,
         msl_ft: f32,
+        now: Instant,
     ) -> bool {
         let old_phase = self.current_phase;
         self.current_phase = new_phase;
-        self.phase_entered_at = Instant::now();
+        self.phase_entered_at = now;
         self.pending_transition = None;
 
         // Track MSL on entering Transition
@@ -381,48 +391,47 @@ mod tests {
         assert_eq!(detector.detect_phase(40.0), FlightPhase::Cruise); // At threshold
     }
 
+    const MS: Duration = Duration::from_millis(1);
+
     #[test]
     fn test_phase_detector_hysteresis() {
+        let t0 = Instant::now();
         let mut detector = PhaseDetector::with_defaults();
-        detector.hysteresis_duration = std::time::Duration::from_millis(10);
+        detector.hysteresis_duration = 10 * MS;
 
-        // Start on ground
         assert_eq!(detector.current_phase(), FlightPhase::Ground);
 
         // First update with airborne conditions - should NOT transition yet
-        let changed = detector.update(100.0, 0.0);
-        assert!(!changed);
+        assert!(!detector.update_at(100.0, 0.0, t0));
         assert_eq!(detector.current_phase(), FlightPhase::Ground);
 
-        // Wait for hysteresis
-        std::thread::sleep(std::time::Duration::from_millis(15));
+        // One tick short of the hysteresis: still waiting
+        assert!(!detector.update_at(100.0, 0.0, t0 + 9 * MS));
+        assert_eq!(detector.current_phase(), FlightPhase::Ground);
 
-        // Second update - should transition to Transition (not directly to Cruise)
-        let changed = detector.update(100.0, 0.0);
-        assert!(changed);
+        // At the hysteresis: Transition (not directly Cruise)
+        assert!(detector.update_at(100.0, 0.0, t0 + 10 * MS));
         assert_eq!(detector.current_phase(), FlightPhase::Transition);
     }
 
     #[test]
     fn test_phase_detector_cancelled_transition() {
+        let t0 = Instant::now();
         let mut detector = PhaseDetector::with_defaults();
-        detector.hysteresis_duration = std::time::Duration::from_millis(50);
+        detector.hysteresis_duration = 50 * MS;
 
-        // Start on ground
         assert_eq!(detector.current_phase(), FlightPhase::Ground);
 
         // Start transition to airborne
-        detector.update(100.0, 0.0);
+        detector.update_at(100.0, 0.0, t0);
         assert_eq!(detector.current_phase(), FlightPhase::Ground);
 
         // Before hysteresis completes, go back to ground conditions
-        detector.update(10.0, 0.0);
+        detector.update_at(10.0, 0.0, t0 + MS);
         assert_eq!(detector.current_phase(), FlightPhase::Ground);
 
-        // Wait and update with ground conditions - should stay ground
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        let changed = detector.update(10.0, 0.0);
-        assert!(!changed);
+        // Past the hysteresis, with ground conditions - should stay ground
+        assert!(!detector.update_at(10.0, 0.0, t0 + 60 * MS));
         assert_eq!(detector.current_phase(), FlightPhase::Ground);
     }
 
@@ -432,14 +441,14 @@ mod tests {
 
     #[test]
     fn test_ground_to_transition_at_40kt() {
+        let t0 = Instant::now();
         let mut detector = PhaseDetector::with_defaults();
-        detector.hysteresis_duration = std::time::Duration::from_millis(10);
+        detector.hysteresis_duration = 10 * MS;
 
         assert_eq!(detector.current_phase(), FlightPhase::Ground);
 
-        detector.update(100.0, 500.0);
-        std::thread::sleep(std::time::Duration::from_millis(15));
-        let changed = detector.update(100.0, 500.0);
+        detector.update_at(40.0, 500.0, t0);
+        let changed = detector.update_at(40.0, 500.0, t0 + 10 * MS);
 
         assert!(changed);
         assert_eq!(detector.current_phase(), FlightPhase::Transition);
@@ -447,12 +456,12 @@ mod tests {
 
     #[test]
     fn test_transition_records_msl() {
+        let t0 = Instant::now();
         let mut detector = PhaseDetector::with_defaults();
-        detector.hysteresis_duration = std::time::Duration::from_millis(10);
+        detector.hysteresis_duration = 10 * MS;
 
-        detector.update(100.0, 500.0);
-        std::thread::sleep(std::time::Duration::from_millis(15));
-        detector.update(100.0, 500.0);
+        detector.update_at(100.0, 500.0, t0);
+        detector.update_at(100.0, 500.0, t0 + 10 * MS);
 
         assert_eq!(detector.current_phase(), FlightPhase::Transition);
         assert_eq!(detector.transition_msl(), Some(500.0));
@@ -460,52 +469,58 @@ mod tests {
 
     #[test]
     fn test_transition_to_cruise_on_climb() {
+        let t0 = Instant::now();
         let config = AdaptivePrefetchConfig {
             takeoff_climb_ft: 1000.0,
             ..Default::default()
         };
         let mut detector = PhaseDetector::new(&config);
-        detector.hysteresis_duration = std::time::Duration::from_millis(10);
+        detector.hysteresis_duration = 10 * MS;
 
-        detector.update(100.0, 500.0);
-        std::thread::sleep(std::time::Duration::from_millis(15));
-        detector.update(100.0, 500.0);
+        detector.update_at(100.0, 500.0, t0);
+        let t1 = t0 + 10 * MS;
+        detector.update_at(100.0, 500.0, t1);
         assert_eq!(detector.current_phase(), FlightPhase::Transition);
 
-        let changed = detector.update(200.0, 1500.0);
+        // No time passes: the climb alone releases
+        let changed = detector.update_at(200.0, 1500.0, t1);
         assert!(changed);
         assert_eq!(detector.current_phase(), FlightPhase::Cruise);
     }
 
     #[test]
     fn test_transition_to_cruise_on_timeout() {
+        let t0 = Instant::now();
         let config = AdaptivePrefetchConfig {
             takeoff_climb_ft: 1000.0,
-            takeoff_timeout: Duration::from_millis(50),
+            takeoff_timeout: 50 * MS,
             ..Default::default()
         };
         let mut detector = PhaseDetector::new(&config);
-        detector.hysteresis_duration = std::time::Duration::from_millis(10);
+        detector.hysteresis_duration = 10 * MS;
 
-        detector.update(50.0, 6000.0);
-        std::thread::sleep(std::time::Duration::from_millis(15));
-        detector.update(50.0, 6000.0);
+        detector.update_at(50.0, 6000.0, t0);
+        let t1 = t0 + 10 * MS;
+        detector.update_at(50.0, 6000.0, t1);
         assert_eq!(detector.current_phase(), FlightPhase::Transition);
 
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        let changed = detector.update(80.0, 6200.0);
+        // One tick short of the timeout: still Transition
+        assert!(!detector.update_at(80.0, 6200.0, t1 + 49 * MS));
+        assert_eq!(detector.current_phase(), FlightPhase::Transition);
+
+        let changed = detector.update_at(80.0, 6200.0, t1 + 50 * MS);
         assert!(changed);
         assert_eq!(detector.current_phase(), FlightPhase::Cruise);
     }
 
     #[test]
     fn test_no_direct_ground_to_cruise() {
+        let t0 = Instant::now();
         let mut detector = PhaseDetector::with_defaults();
-        detector.hysteresis_duration = std::time::Duration::from_millis(10);
+        detector.hysteresis_duration = 10 * MS;
 
-        detector.update(100.0, 500.0);
-        std::thread::sleep(std::time::Duration::from_millis(15));
-        detector.update(100.0, 500.0);
+        detector.update_at(100.0, 500.0, t0);
+        detector.update_at(100.0, 500.0, t0 + 10 * MS);
 
         assert_eq!(detector.current_phase(), FlightPhase::Transition);
         assert_ne!(detector.current_phase(), FlightPhase::Cruise);
@@ -513,16 +528,19 @@ mod tests {
 
     #[test]
     fn test_cruise_to_ground_sustained() {
+        let t0 = Instant::now();
         let config = AdaptivePrefetchConfig {
-            landing_hysteresis: Duration::from_millis(50),
+            landing_hysteresis: 50 * MS,
             ..Default::default()
         };
         let mut detector = PhaseDetector::new(&config);
         detector.set_phase(FlightPhase::Cruise);
 
-        detector.update(10.0, 500.0);
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        let changed = detector.update(10.0, 500.0);
+        detector.update_at(10.0, 500.0, t0);
+        assert!(!detector.update_at(10.0, 500.0, t0 + 49 * MS));
+        assert_eq!(detector.current_phase(), FlightPhase::Cruise);
+
+        let changed = detector.update_at(10.0, 500.0, t0 + 50 * MS);
 
         assert!(changed);
         assert_eq!(detector.current_phase(), FlightPhase::Ground);
@@ -569,20 +587,21 @@ mod tests {
 
     #[test]
     fn test_helicopter_immediate_release() {
+        let t0 = Instant::now();
         let config = AdaptivePrefetchConfig {
             takeoff_climb_ft: 1000.0,
             ..Default::default()
         };
         let mut detector = PhaseDetector::new(&config);
-        detector.hysteresis_duration = std::time::Duration::from_millis(10);
+        detector.hysteresis_duration = 10 * MS;
 
-        detector.update(50.0, 1600.0);
-        std::thread::sleep(std::time::Duration::from_millis(15));
-        detector.update(50.0, 1600.0);
+        detector.update_at(50.0, 1600.0, t0);
+        let t1 = t0 + 10 * MS;
+        detector.update_at(50.0, 1600.0, t1);
 
         assert_eq!(detector.current_phase(), FlightPhase::Transition);
 
-        let changed = detector.update(55.0, 2700.0);
+        let changed = detector.update_at(55.0, 2700.0, t1);
         assert!(changed);
         assert_eq!(detector.current_phase(), FlightPhase::Cruise);
     }

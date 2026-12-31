@@ -193,6 +193,12 @@ impl MetricsDaemon {
 
     /// Processes a single event, updating the aggregated state.
     fn process_event(&mut self, event: MetricEvent) {
+        self.process_event_at(event, Instant::now);
+    }
+
+    /// [`Self::process_event`] with the clock given; only the pause tracking
+    /// calls it, so every other event costs no clock read.
+    fn process_event_at(&mut self, event: MetricEvent, now: impl FnOnce() -> Instant) {
         match event {
             // Download events
             MetricEvent::DownloadStarted => {
@@ -437,7 +443,7 @@ impl MetricsDaemon {
                 self.state.demand_in_flight = count;
             }
             MetricEvent::PrefetchPaused { paused } => {
-                let now = Instant::now();
+                let now = now();
                 match (paused, self.state.prefetch_paused_since.take()) {
                     (true, Some(since)) => self.state.prefetch_paused_since = Some(since),
                     (true, None) => self.state.prefetch_paused_since = Some(now),
@@ -572,11 +578,15 @@ impl MetricsDaemon {
     /// default-level flight log is enough to judge the #176 acceptance
     /// criteria without running an entire flight at `--debug`.
     fn log_prefetch_sample(&mut self) {
+        self.log_prefetch_sample_at(Instant::now());
+    }
+
+    /// [`Self::log_prefetch_sample`] at `now`.
+    fn log_prefetch_sample_at(&mut self, now: Instant) {
         // Close this sample's windows before borrowing state for the line.
         let latency = self.fuse_latency_window.take();
         self.fuse_recent.close(self.fuse_demand_counts());
         let timeouts = std::mem::take(&mut self.fuse_timeouts_in_window);
-        let now = Instant::now();
         let mut paused = std::mem::take(&mut self.state.prefetch_paused_accum);
         if let Some(since) = self.state.prefetch_paused_since {
             paused += now.saturating_duration_since(since);
@@ -660,7 +670,11 @@ impl MetricsDaemon {
 
     /// Samples current rates for time-series history.
     fn sample_time_series(&mut self) {
-        let now = Instant::now();
+        self.sample_time_series_at(Instant::now());
+    }
+
+    /// [`Self::sample_time_series`] at `now`.
+    fn sample_time_series_at(&mut self, now: Instant) {
         let elapsed = now.duration_since(self.last_sample).as_secs_f64();
 
         if elapsed > 0.0 {
@@ -761,6 +775,16 @@ mod tests {
     fn create_daemon() -> (MetricsDaemon, mpsc::UnboundedSender<MetricEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (MetricsDaemon::new(rx), tx)
+    }
+
+    #[test]
+    fn a_gc_eviction_adds_its_bytes_to_disk_bytes_evicted() {
+        let (mut daemon, _tx) = create_daemon();
+
+        daemon.process_event(MetricEvent::DiskCacheEvicted { bytes_freed: 3000 });
+        daemon.process_event(MetricEvent::DiskCacheEvicted { bytes_freed: 4000 });
+
+        assert_eq!(daemon.state.disk_bytes_evicted, 7000);
     }
 
     #[test]
@@ -1084,16 +1108,12 @@ mod tests {
         daemon.state.chunk_disk_bytes_written = 5_000;
         daemon.state.jobs_completed = 2;
 
-        // Wait a bit and sample
-        std::thread::sleep(Duration::from_millis(10));
-        daemon.sample_time_series();
+        // Sample 10 ms after the last one: 10_000 bytes in 10 ms is 1 MB/s.
+        daemon.sample_time_series_at(daemon.last_sample + Duration::from_millis(10));
 
         assert_eq!(daemon.history.network_throughput.len(), 1);
         assert_eq!(daemon.history.job_rate.len(), 1);
-
-        // Verify rates are non-zero
-        let net_rate = daemon.history.network_throughput.last().unwrap();
-        assert!(net_rate > 0.0);
+        assert_eq!(daemon.history.network_throughput.last(), Some(1_000_000.0));
     }
 
     #[test]
@@ -1260,6 +1280,10 @@ mod tests {
     /// "Memory sample" on its first tick (#471). Run alone, nothing else
     /// registers a dispatcher, which is the case that failed.
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn a_capture_sees_a_callsite_a_thread_with_no_subscriber_reached_first() {
         fn emit() {
             tracing::info!("capture probe");
@@ -2009,30 +2033,32 @@ mod tests {
     #[test]
     fn test_prefetch_paused_time_accumulates_per_sample() {
         let (mut daemon, _tx) = create_daemon();
-        daemon.process_event(MetricEvent::PrefetchPaused { paused: true });
-        std::thread::sleep(Duration::from_millis(20));
-        daemon.process_event(MetricEvent::PrefetchPaused { paused: false });
-        let closed = daemon.state.prefetch_paused_accum;
-        assert!(closed >= Duration::from_millis(20));
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        daemon.process_event_at(MetricEvent::PrefetchPaused { paused: true }, || t0);
+        daemon.process_event_at(MetricEvent::PrefetchPaused { paused: false }, || {
+            t0 + ms(20)
+        });
+        assert_eq!(daemon.state.prefetch_paused_accum, ms(20));
 
         // Still paused at sample time: the open interval counts and restarts.
-        daemon.process_event(MetricEvent::PrefetchPaused { paused: true });
-        std::thread::sleep(Duration::from_millis(20));
-        let events = capture_events(|| daemon.log_prefetch_sample());
+        let t1 = t0 + ms(100);
+        daemon.process_event_at(MetricEvent::PrefetchPaused { paused: true }, || t1);
+        let events = capture_events(|| daemon.log_prefetch_sample_at(t1 + ms(20)));
         let secs: f64 = sample_field(&events, "prefetch_paused_secs")
             .unwrap()
             .parse()
             .unwrap();
-        assert!(secs >= 0.04, "closed plus open interval, got {secs}");
+        assert_eq!(secs, 0.04, "closed plus open interval");
         assert!(daemon.state.prefetch_paused, "still paused");
         assert_eq!(daemon.state.prefetch_paused_accum, Duration::ZERO);
 
-        let events = capture_events(|| daemon.log_prefetch_sample());
+        let events = capture_events(|| daemon.log_prefetch_sample_at(t1 + ms(20)));
         let secs: f64 = sample_field(&events, "prefetch_paused_secs")
             .unwrap()
             .parse()
             .unwrap();
-        assert!(secs < 0.04, "window restarted, got {secs}");
+        assert_eq!(secs, 0.0, "window restarted");
     }
 
     #[test]
@@ -2160,7 +2186,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_a_pause_event_reads_the_clock() {
+        let (mut daemon, _tx) = create_daemon();
+        let no_clock = || -> Instant { panic!("the clock was read") };
+        daemon.process_event_at(MetricEvent::DownloadStarted, no_clock);
+        daemon.process_event_at(MetricEvent::DemandInFlight { count: 2 }, no_clock);
+        assert_eq!(daemon.state.downloads_active, 1);
+    }
+
+    #[test]
+    fn the_state_is_published_to_the_shared_handle() {
+        let (mut daemon, _tx) = create_daemon();
+        let handle = daemon.state_handle();
+
+        daemon.process_event(MetricEvent::DownloadCompleted {
+            bytes: 1024,
+            duration_us: 5000,
+        });
+        daemon.update_shared_state();
+
+        assert_eq!(handle.read().unwrap().state.bytes_downloaded, 1024);
+    }
+
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_daemon_run_and_shutdown() {
         let (tx, rx) = mpsc::unbounded_channel();
         let daemon = MetricsDaemon::new(rx);

@@ -109,14 +109,19 @@ impl<F: ConnectionFactory> MultiplexedClient<F> {
         let route = self.route(&key);
         let lease = route.lease(|kind| self.inner.factory.open(kind)).await?;
         let result = lease.connection().send(&request).await;
-        let outcome = match &result {
-            Ok(answer) => Outcome::Answered(answer.protocol),
-            Err(_) => Outcome::Failed,
-        };
-        if let Some(change) = route.report(lease, outcome) {
+        if let Some(change) = route.report(lease, outcome_of(&result)) {
             log_change(&key, change, self.inner.limits);
         }
         result
+    }
+}
+
+/// What a request tells its route: any response, whatever its status, says
+/// the connection works; only a transport error or timeout counts against it.
+fn outcome_of(result: &Result<Answer, ProviderError>) -> Outcome {
+    match result {
+        Ok(answer) => Outcome::Answered(answer.protocol),
+        Err(_) => Outcome::Failed,
     }
 }
 
@@ -338,6 +343,37 @@ mod tests {
             FakeFactory::new(protocol, status),
             RouteLimits::for_requests_in_flight(1536),
         )
+    }
+
+    #[test]
+    fn a_transport_error_is_a_failure_and_any_status_an_answer() {
+        let answer = |protocol, status| {
+            Ok(Answer {
+                protocol,
+                status,
+                body: bytes::Bytes::new(),
+            })
+        };
+        assert_eq!(
+            outcome_of(&answer(Protocol::Http2, 404)),
+            Outcome::Answered(Protocol::Http2)
+        );
+        assert_eq!(
+            outcome_of(&answer(Protocol::Http1, 503)),
+            Outcome::Answered(Protocol::Http1)
+        );
+        assert_eq!(
+            outcome_of(&answer(Protocol::Http2, 200)),
+            Outcome::Answered(Protocol::Http2)
+        );
+        assert_eq!(
+            outcome_of(&Err(ProviderError::HttpError("reset".into()))),
+            Outcome::Failed
+        );
+        assert_eq!(
+            outcome_of(&Err(ProviderError::Connect("refused".into()))),
+            Outcome::Failed
+        );
     }
 
     #[tokio::test]

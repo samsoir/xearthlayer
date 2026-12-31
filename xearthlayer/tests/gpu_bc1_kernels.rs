@@ -16,7 +16,7 @@
 //! measurement at a time on a quiet machine:
 //!
 //! ```text
-//! cargo test --release -p xearthlayer --test gpu_bc1_kernels -- --ignored --nocapture --test-threads=1
+//! cargo test --release -p xearthlayer --features external-tests --test gpu_bc1_kernels -- --nocapture --test-threads=1
 //! ```
 //!
 //! `XEL_BENCH_GPUS`, `XEL_BENCH_CHUNKS` and `XEL_BENCH_TILE`: see
@@ -263,7 +263,10 @@ fn run_kernel(
 }
 
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs a GPU: make test-external"
+)]
 fn bc1_kernels_throughput_and_quality() {
     eprintln!("Machine: {}", machine_label());
     let images: Vec<(String, Vec<RgbaImage>)> = test_images()

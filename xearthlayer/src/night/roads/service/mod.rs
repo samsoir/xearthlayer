@@ -295,6 +295,36 @@ pub struct FootprintRoads {
     pub timed_out: bool,
 }
 
+impl FootprintRoads {
+    /// The footprint of its tiles' ends, in the order asked, each with
+    /// whether its caller waited for it; and whether any did.
+    fn from_waits(found: impl IntoIterator<Item = (TileWait, bool)>) -> (Self, bool) {
+        let found = found.into_iter();
+        let mut out = FootprintRoads {
+            tiles: Vec::with_capacity(found.size_hint().0),
+            read_from: Vec::with_capacity(found.size_hint().0),
+            complete: true,
+            timed_out: false,
+        };
+        let mut waited = false;
+        for (state, tile_waited) in found {
+            waited |= tile_waited;
+            match state {
+                TileWait::Ready(ready) => {
+                    out.tiles.push(ready.roads);
+                    out.read_from.push(ready.read_from);
+                }
+                TileWait::Failed => out.complete = false,
+                TileWait::TimedOut => {
+                    out.complete = false;
+                    out.timed_out = true;
+                }
+            }
+        }
+        (out, waited)
+    }
+}
+
 /// Where a tile is at one instant, as [`RoadService::tiles_now`] finds it.
 #[derive(Debug, Clone)]
 pub enum TileNow {
@@ -334,6 +364,78 @@ impl Build {
             permitted: watch::channel(None).1,
         }
     }
+
+    /// A build still running, that never answers.
+    #[cfg(test)]
+    fn pending() -> Self {
+        Self {
+            roads: futures::future::pending().boxed().shared(),
+            permitted: watch::channel(None).1,
+        }
+    }
+}
+
+/// The tiles' builds in flight, the tiles that failed, and when each
+/// build's first callers asked for it.
+#[derive(Default)]
+struct BuildTable {
+    /// Builds in flight, one per tile.
+    pending: DashMap<Tile, Build>,
+    /// Tiles with an unreadable DSF: no roads for the session.
+    failed: DashSet<Tile>,
+    /// When the first caller of each purpose asked for a tile's current
+    /// build, which with the build's permit sets the purpose's deadline;
+    /// cleared when a new build starts.
+    first_asked: DashMap<(Tile, Purpose), Instant>,
+    /// `start` marks its tile failed between its two checks, as a build
+    /// failing on another thread at that moment would.
+    #[cfg(test)]
+    fail_between_checks: AtomicBool,
+}
+
+impl BuildTable {
+    /// The tile's build: the pending one, or `make()`'s, inserted; `None`
+    /// for a failed tile. A new build clears the tile's first-asked
+    /// instants, so its first callers set fresh deadlines. `make` runs
+    /// under the tile's entry lock and must not touch this table.
+    fn start(&self, tile: Tile, make: impl FnOnce() -> Build) -> Option<Build> {
+        if self.failed.contains(&tile) {
+            return None;
+        }
+        #[cfg(test)]
+        if self.fail_between_checks.load(Ordering::SeqCst) {
+            self.failed.insert(tile);
+        }
+        match self.pending.entry(tile) {
+            Entry::Occupied(e) => Some(e.get().clone()),
+            Entry::Vacant(e) => {
+                // A build that failed after the check above marked the tile
+                // before its guard removed the entry this lock now guards.
+                if self.failed.contains(&tile) {
+                    return None;
+                }
+                for purpose in [Purpose::Probe, Purpose::Generate] {
+                    self.first_asked.remove(&(tile, purpose));
+                }
+                Some(e.insert(make()).clone())
+            }
+        }
+    }
+
+    /// The tile's build ended, `answered` or not; `true` when this fails
+    /// the tile (no answer, the first time).
+    fn end(&self, tile: Tile, answered: bool) -> bool {
+        // `failed` first: `start` re-checks it under the `pending` lock.
+        let fails = !answered && self.failed.insert(tile);
+        self.pending.remove(&tile);
+        fails
+    }
+
+    /// When the first caller of `purpose` asked for the tile's current
+    /// build: `asked` when this is that caller.
+    fn first_asked(&self, tile: Tile, purpose: Purpose, asked: Instant) -> Instant {
+        *self.first_asked.entry((tile, purpose)).or_insert(asked)
+    }
 }
 
 /// Merged roads per tile, built on demand. See the module documentation.
@@ -349,29 +451,20 @@ pub struct RoadService {
     index: OnceLock<Shared<BoxFuture<'static, Arc<PackIndex>>>>,
     /// Ready tiles. A failed build caches nothing.
     tiles: moka::future::Cache<Tile, ReadyTile>,
-    /// Builds in flight, one per tile.
-    pending: DashMap<Tile, Build>,
-    /// Tiles with an unreadable DSF: no roads for the session.
-    failed: DashSet<Tile>,
-    /// When the first caller of each purpose asked for a tile's current
-    /// build, which with the build's permit sets the purpose's deadline;
-    /// cleared when a new build starts.
-    first_asked: DashMap<(Tile, Purpose), Instant>,
-    /// Tiles a probe has asked for, for the lead time: the first probe's
-    /// instant while the tile is not ready yet, `None` once noted.
-    probed: DashMap<Tile, Option<Instant>>,
+    /// Builds in flight, failed tiles and the builds' first asks.
+    builds: BuildTable,
+    /// When tiles were first probed and first ready, for the lead time.
+    leads: LeadTimes,
     /// Every source's identity, taken once per tile; concurrent first
     /// callers share one pass. A failed pass is not kept.
     identities: DashMap<Tile, Arc<OnceCell<Arc<[DsfIdentity]>>>>,
-    /// When each tile was first ready, for the lead time.
-    ready_at: DashMap<Tile, Instant>,
     /// Held by a build.
     extract: Arc<Semaphore>,
     /// The lit disk tier's permits, given at construction and shared with
     /// the lit source; held by the write of a build's entries.
     disk_io: LitDiskPermits,
     /// Tiles whose entries are waiting for their write or being written.
-    writes_pending: Arc<std::sync::atomic::AtomicUsize>,
+    writes: WriteBacklog,
     stats: Stats,
     summary_started: AtomicBool,
     #[cfg(test)]
@@ -382,32 +475,24 @@ pub struct RoadService {
 #[cfg(test)]
 #[derive(Default)]
 struct TestProbes {
-    writes_peak: std::sync::atomic::AtomicUsize,
-    /// Road entry writes waiting for a lit disk permit.
-    writes_awaiting_permit: std::sync::atomic::AtomicUsize,
-    /// Times a caller started waiting for a build, and the instant the
-    /// latest of them waited until.
+    /// Tasks writing a tile's road entries that have started.
+    write_tasks_started: std::sync::atomic::AtomicUsize,
+    /// Times a caller started waiting for a build.
     waits_entered: std::sync::atomic::AtomicUsize,
-    last_wait_until: std::sync::Mutex<Option<Instant>>,
     index_builds: std::sync::atomic::AtomicUsize,
     identity_passes: std::sync::atomic::AtomicUsize,
     leads_noted: std::sync::atomic::AtomicUsize,
-    /// `start` marks its tile failed between its two checks, as a build
-    /// failing on another thread at that moment would.
-    fail_between_checks: AtomicBool,
 }
 
 #[cfg(test)]
 impl TestProbes {
-    fn note_wait(&self, until: Instant) {
+    fn note_wait(&self) {
         self.waits_entered.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut last) = self.last_wait_until.lock() {
-            *last = Some(until);
-        }
     }
 }
 
 /// A source that stopped a tile build.
+#[derive(Debug, PartialEq, Eq)]
 struct Unreadable {
     path: String,
     error: String,
@@ -444,6 +529,63 @@ struct Extracted {
     encode_us: u64,
 }
 
+/// How far a tile's merge got through its sources, highest priority first.
+#[derive(Debug, Default)]
+struct MergeProgress {
+    /// The identities of the sources read, in order.
+    read: Vec<DsfIdentity>,
+    /// Sources looked at, gone ones included.
+    reached: usize,
+    /// Sources that existed and were read.
+    dsfs: usize,
+    /// Overlays merged.
+    overlays_read: usize,
+    /// Base meshes passed over at their header.
+    base_skipped: usize,
+}
+
+impl MergeProgress {
+    /// A source is looked at.
+    fn reach(&mut self) {
+        self.reached += 1;
+    }
+
+    /// A source read as `id` gave the merge `absorbed`, after which a zone
+    /// `covered` the tile or not: `true` when reading should stop, as an
+    /// overlay left the tile covered and no lower source can add roads.
+    fn absorbed(&mut self, id: DsfIdentity, absorbed: Absorbed, covered: bool) -> bool {
+        self.dsfs += 1;
+        self.read.push(id);
+        match absorbed {
+            Absorbed::Merged => {
+                self.overlays_read += 1;
+                covered
+            }
+            Absorbed::Base => {
+                self.base_skipped += 1;
+                false
+            }
+            Absorbed::Mismatch(_) => false,
+        }
+    }
+
+    /// What the merge of `tile`'s `sources` sources read: whole when it
+    /// reached every one.
+    fn read_from(&self, tile: Tile, sources: usize) -> ReadFrom {
+        ReadFrom {
+            tile,
+            dsfs: self.read.clone(),
+            whole: self.reached == sources,
+        }
+    }
+
+    /// Of `sources` sources, those never reached because a zone covered
+    /// the tile.
+    fn skipped(&self, sources: usize) -> usize {
+        sources - self.reached
+    }
+}
+
 /// What a source gave a tile's merge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Absorbed {
@@ -466,6 +608,96 @@ fn absorb(merger: &mut Merger, tile: Tile, roads: &DsfRoads) -> Absorbed {
     }
 }
 
+/// When each tile was first probed and first ready, so that the lead time
+/// of the tile's first probe is noted exactly once: at that probe when the
+/// tile has been ready, else when its build makes it ready, so a negative
+/// lead is how long after the probe the roads came, whoever waited for
+/// them. A tile that never becomes ready notes none.
+#[derive(Default)]
+struct LeadTimes {
+    /// Tiles a probe has asked for: the first probe's instant while the
+    /// tile is not ready yet, `None` once noted.
+    probed: DashMap<Tile, Option<Instant>>,
+    /// When each tile was first ready.
+    ready_at: DashMap<Tile, Instant>,
+}
+
+impl LeadTimes {
+    /// A probe asked for `tile` at `at`: `(first_probe, ready)` when a
+    /// lead is to be noted now.
+    fn probe(&self, tile: Tile, at: Instant) -> Option<(Instant, Instant)> {
+        // The entry's lock is held while `ready_at` is read: a build that
+        // makes the tile ready meanwhile sets `ready_at` first, then waits
+        // for this lock in `ready`, so the lead is noted exactly once.
+        let Entry::Vacant(e) = self.probed.entry(tile) else {
+            return None;
+        };
+        let ready = self.ready_at.get(&tile).map(|r| *r);
+        match ready {
+            Some(ready) => {
+                e.insert(None);
+                Some((at, ready))
+            }
+            None => {
+                e.insert(Some(at));
+                None
+            }
+        }
+    }
+
+    /// The tile was ready at `at`: `(first_probe, ready)` when a probe
+    /// asked before and this is the tile's first readiness.
+    fn ready(&self, tile: Tile, at: Instant) -> Option<(Instant, Instant)> {
+        // `ready_at` before `probed` (see `probe`); its guard is dropped
+        // first.
+        let first = match self.ready_at.entry(tile) {
+            Entry::Vacant(e) => {
+                e.insert(at);
+                true
+            }
+            Entry::Occupied(_) => false,
+        };
+        if !first {
+            return None;
+        }
+        let probed = match self.probed.get_mut(&tile) {
+            Some(mut first) => first.take(),
+            None => None,
+        };
+        probed.map(|first_probe| (first_probe, at))
+    }
+}
+
+/// The ready tiles' cache, weighted by [`MergedRoads::bytes`] up to
+/// `bytes`. LRU, not moka's default TinyLFU: admission by popularity would
+/// reject a tile just built once the cache is full, and every request for
+/// it would rebuild it.
+fn tile_cache(bytes: u64) -> moka::future::Cache<Tile, ReadyTile> {
+    moka::future::Cache::builder()
+        .eviction_policy(EvictionPolicy::lru())
+        .max_capacity(bytes)
+        .weigher(|_, v: &ReadyTile| v.roads.bytes().try_into().unwrap_or(u32::MAX))
+        .eviction_listener(|tile: Arc<Tile>, ready: ReadyTile, cause| {
+            if cause == RemovalCause::Size {
+                debug!(
+                    lat = tile.0,
+                    lon = tile.1,
+                    bytes_held = ready.roads.bytes(),
+                    "Night roads: LRU"
+                );
+            }
+        })
+        .build()
+}
+
+/// Whether `ensure` starts a build for its `trigger`: a DSF-open hint is
+/// ignored while [`ROAD_HINT_BACKLOG`] builds are `pending`, unless its own
+/// tile is one of them (no new build then); what a probe or a generation
+/// asks for is never refused.
+fn hint_admitted(trigger: Trigger, tile_pending: bool, pending: usize) -> bool {
+    trigger != Trigger::DsfOpen || tile_pending || pending < ROAD_HINT_BACKLOG
+}
+
 /// Ends a build's `pending` entry however its task ends. A task that ends
 /// without an answer (a panic in the build's async part) fails the tile for
 /// the session, so later callers get `None` at once instead of waiting on a
@@ -478,15 +710,13 @@ struct PendingGuard {
 
 impl Drop for PendingGuard {
     fn drop(&mut self) {
-        // `failed` first: `start` re-checks it under the `pending` lock.
-        if !self.answered && self.svc.failed.insert(self.tile) {
+        if self.svc.builds.end(self.tile, self.answered) {
             debug!(
                 lat = self.tile.0,
                 lon = self.tile.1,
                 "Night roads: tile build ended without an answer; no road lights this session"
             );
         }
-        self.svc.pending.remove(&self.tile);
     }
 }
 
@@ -517,25 +747,9 @@ impl RoadService {
         disk_permits: LitDiskPermits,
         config: RoadServiceConfig,
     ) -> Arc<Self> {
-        // LRU, not moka's default TinyLFU: admission by popularity would
-        // reject a tile just built once the cache is full, and every request
-        // for it would rebuild it.
-        let tiles = moka::future::Cache::builder()
-            .eviction_policy(EvictionPolicy::lru())
-            .max_capacity(config.tile_cache_bytes)
-            .weigher(|_, v: &ReadyTile| v.roads.bytes().try_into().unwrap_or(u32::MAX))
-            .eviction_listener(|tile: Arc<Tile>, ready: ReadyTile, cause| {
-                if cause == RemovalCause::Size {
-                    debug!(
-                        lat = tile.0,
-                        lon = tile.1,
-                        bytes_held = ready.roads.bytes(),
-                        "Night roads: LRU"
-                    );
-                }
-            })
-            .build();
+        let tiles = tile_cache(config.tile_cache_bytes);
         let permits = config.extract_permits.clamp(1, ROAD_EXTRACT_PERMITS);
+        let writes = WriteBacklog::new(config.write_backlog);
         Arc::new(Self {
             install,
             skip,
@@ -543,15 +757,12 @@ impl RoadService {
             config,
             index: OnceLock::new(),
             tiles,
-            pending: DashMap::new(),
-            failed: DashSet::new(),
-            first_asked: DashMap::new(),
-            probed: DashMap::new(),
+            builds: BuildTable::default(),
+            leads: LeadTimes::default(),
             identities: DashMap::new(),
-            ready_at: DashMap::new(),
             extract: Arc::new(Semaphore::new(permits)),
             disk_io: disk_permits,
-            writes_pending: Arc::default(),
+            writes,
             stats: Stats::default(),
             summary_started: AtomicBool::new(false),
             #[cfg(test)]
@@ -571,17 +782,15 @@ impl RoadService {
         if self.tiles.contains_key(&tile) {
             return;
         }
-        if trigger == Trigger::DsfOpen && !self.pending.contains_key(&tile) {
-            let pending = self.pending.len();
-            if pending >= ROAD_HINT_BACKLOG {
-                debug!(
-                    lat = tile.0,
-                    lon = tile.1,
-                    pending,
-                    "Night roads: hint ignored"
-                );
-                return;
-            }
+        let pending = self.builds.pending.len();
+        if !hint_admitted(trigger, self.builds.pending.contains_key(&tile), pending) {
+            debug!(
+                lat = tile.0,
+                lon = tile.1,
+                pending,
+                "Night roads: hint ignored"
+            );
+            return;
         }
         let _ = self.start(tile, trigger);
     }
@@ -597,33 +806,14 @@ impl RoadService {
                 self.note_probe(tile, started);
             }
         }
-        let found = join_all(tiles.iter().map(|&tile| async move {
-            let (state, waited) = self.tile_by(tile, purpose, started).await;
-            (tile, state, waited)
-        }))
+        let found = join_all(
+            tiles
+                .iter()
+                .map(|&tile| async move { self.tile_by(tile, purpose, started).await }),
+        )
         .await;
         let now = Instant::now();
-        let mut out = FootprintRoads {
-            tiles: Vec::with_capacity(found.len()),
-            read_from: Vec::with_capacity(found.len()),
-            complete: true,
-            timed_out: false,
-        };
-        let mut waited = false;
-        for (_, state, tile_waited) in found {
-            waited |= tile_waited;
-            match state {
-                TileWait::Ready(ready) => {
-                    out.tiles.push(ready.roads);
-                    out.read_from.push(ready.read_from);
-                }
-                TileWait::Failed => out.complete = false,
-                TileWait::TimedOut => {
-                    out.complete = false;
-                    out.timed_out = true;
-                }
-            }
-        }
+        let (out, waited) = FootprintRoads::from_waits(found);
         self.waits(purpose).record(waited, out.timed_out);
         if waited || out.timed_out {
             debug!(
@@ -686,20 +876,10 @@ impl RoadService {
     pub async fn tiles_now(&self, tiles: &[Tile]) -> Vec<TileNow> {
         let mut out = Vec::with_capacity(tiles.len());
         for &tile in tiles {
-            let now = if let Some(ready) = self.tiles.get(&tile).await {
-                TileNow::Ready(ready)
-            } else if let Some(build) = self.pending.get(&tile).map(|b| b.roads.clone()) {
-                match settled(&build) {
-                    TileWait::Ready(ready) => TileNow::Ready(ready),
-                    TileWait::Failed => TileNow::Failed,
-                    TileWait::TimedOut => TileNow::Building,
-                }
-            } else if self.failed.contains(&tile) {
-                TileNow::Failed
-            } else {
-                TileNow::Absent
-            };
-            out.push(now);
+            let cached = self.tiles.get(&tile).await;
+            let building = self.builds.pending.get(&tile).map(|b| b.roads.clone());
+            let failed = self.builds.failed.contains(&tile);
+            out.push(tile_now(cached, building.as_ref(), failed));
         }
         out
     }
@@ -731,38 +911,11 @@ impl RoadService {
         }
     }
 
-    /// A probe asked for `tile` at `at`. The tile's first probe notes its
-    /// lead time: at once when the tile has been ready, else when its build
-    /// makes it ready ([`Self::note_ready`]), so a negative lead is how long
-    /// after the probe the roads came, whoever waited for them. A tile that
-    /// never becomes ready notes none.
+    /// A probe asked for `tile` at `at`: notes the tile's lead time when
+    /// this is its first probe and the tile has been ready (see
+    /// [`LeadTimes`]).
     fn note_probe(&self, tile: Tile, at: Instant) {
-        // The entry's lock is held while `ready_at` is read: a build that
-        // makes the tile ready meanwhile sets `ready_at` first, then waits
-        // for this lock in `note_ready`, so the lead is noted exactly once.
-        let Entry::Vacant(e) = self.probed.entry(tile) else {
-            return;
-        };
-        let ready = self.ready_at.get(&tile).map(|r| *r);
-        match ready {
-            Some(ready) => {
-                e.insert(None);
-                self.note_lead(tile, at, ready);
-            }
-            None => {
-                e.insert(Some(at));
-            }
-        }
-    }
-
-    /// The tile was ready at `ready` (its first time): notes the lead time
-    /// of a probe that asked before.
-    fn note_ready(&self, tile: Tile, ready: Instant) {
-        let probed = match self.probed.get_mut(&tile) {
-            Some(mut first) => first.take(),
-            None => None,
-        };
-        if let Some(first_probe) = probed {
+        if let Some((first_probe, ready)) = self.leads.probe(tile, at) {
             self.note_lead(tile, first_probe, ready);
         }
     }
@@ -796,7 +949,7 @@ impl RoadService {
         let Some(build) = self.start(tile, purpose.trigger()) else {
             return (TileWait::Failed, false);
         };
-        let first = *self.first_asked.entry((tile, purpose)).or_insert(asked);
+        let first = self.builds.first_asked(tile, purpose, asked);
         let mut permitted = build.permitted.clone();
         // False once the build has dropped its side: it has ended.
         let mut watching = true;
@@ -809,7 +962,7 @@ impl RoadService {
             };
             waited = true;
             #[cfg(test)]
-            self.test.note_wait(until);
+            self.test.note_wait();
             tokio::select! {
                 biased;
                 roads = build.roads.clone() => {
@@ -833,8 +986,12 @@ impl RoadService {
     /// has asked for it.
     #[cfg(test)]
     fn deadline(&self, tile: Tile, purpose: Purpose) -> Option<Instant> {
-        let first = *self.first_asked.get(&(tile, purpose))?;
-        let at = self.pending.get(&tile).and_then(|b| *b.permitted.borrow());
+        let first = *self.builds.first_asked.get(&(tile, purpose))?;
+        let at = self
+            .builds
+            .pending
+            .get(&tile)
+            .and_then(|b| *b.permitted.borrow());
         Some(self.config.deadline(purpose, first, at))
     }
 
@@ -843,48 +1000,30 @@ impl RoadService {
     /// future never cancels it. A new build clears the tile's deadlines,
     /// so its first caller sets fresh ones.
     fn start(self: &Arc<Self>, tile: Tile, trigger: Trigger) -> Option<Build> {
-        if self.failed.contains(&tile) {
-            return None;
-        }
-        self.start_summary();
-        #[cfg(test)]
-        if self.test.fail_between_checks.load(Ordering::SeqCst) {
-            self.failed.insert(tile);
-        }
-        match self.pending.entry(tile) {
-            Entry::Occupied(e) => Some(e.get().clone()),
-            Entry::Vacant(e) => {
-                // A build that failed after the check above marked the tile
-                // before its guard removed the entry this lock now guards.
-                if self.failed.contains(&tile) {
-                    return None;
-                }
-                for purpose in [Purpose::Probe, Purpose::Generate] {
-                    self.first_asked.remove(&(tile, purpose));
-                }
-                let (permitted_tx, permitted) = watch::channel(None);
-                let svc = Arc::clone(self);
-                let build = tokio::spawn(async move {
-                    let mut guard = PendingGuard {
-                        svc,
-                        tile,
-                        answered: false,
-                    };
-                    let builder = Arc::clone(&guard.svc);
-                    let roads = guard
-                        .svc
-                        .tiles
-                        .optionally_get_with(tile, async move {
-                            builder.build_tile(tile, trigger, permitted_tx).await
-                        })
-                        .await;
-                    guard.answered = true;
-                    roads
-                });
-                let roads = async move { build.await.ok().flatten() }.boxed().shared();
-                Some(e.insert(Build { roads, permitted }).clone())
-            }
-        }
+        self.builds.start(tile, || {
+            self.start_summary();
+            let (permitted_tx, permitted) = watch::channel(None);
+            let svc = Arc::clone(self);
+            let build = tokio::spawn(async move {
+                let mut guard = PendingGuard {
+                    svc,
+                    tile,
+                    answered: false,
+                };
+                let builder = Arc::clone(&guard.svc);
+                let roads = guard
+                    .svc
+                    .tiles
+                    .optionally_get_with(tile, async move {
+                        builder.build_tile(tile, trigger, permitted_tx).await
+                    })
+                    .await;
+                guard.answered = true;
+                roads
+            });
+            let roads = async move { build.await.ok().flatten() }.boxed().shared();
+            Build { roads, permitted }
+        })
     }
 
     /// Reads and merges the tile's sources under one extract permit, and
@@ -931,17 +1070,8 @@ impl RoadService {
         match merged {
             Ok(m) => {
                 let now = Instant::now();
-                // `ready_at` before `probed` (see `note_probe`); its guard
-                // is dropped first.
-                let first = match self.ready_at.entry(tile) {
-                    Entry::Vacant(e) => {
-                        e.insert(now);
-                        true
-                    }
-                    Entry::Occupied(_) => false,
-                };
-                if first {
-                    self.note_ready(tile, now);
+                if let Some((first_probe, ready)) = self.leads.ready(tile, now) {
+                    self.note_lead(tile, first_probe, ready);
                 }
                 debug!(
                     lat = tile.0,
@@ -965,7 +1095,7 @@ impl RoadService {
                 })
             }
             Err(u) => {
-                if self.failed.insert(tile) {
+                if self.builds.failed.insert(tile) {
                     warn!(
                         lat = tile.0,
                         lon = tile.1,
@@ -995,44 +1125,33 @@ impl RoadService {
     ) -> Result<Merged, Unreadable> {
         let mut merger = Merger::new(tile);
         let mut writes = vec![];
-        let mut read = Vec::with_capacity(sources.len());
-        let (mut dsfs, mut reached, mut overlays_read, mut base_skipped) = (0, 0, 0, 0);
+        let mut progress = MergeProgress::default();
         for path in sources {
-            reached += 1;
+            progress.reach();
             let Some(stated) = self.identity_of(path, record).await? else {
                 continue;
             };
-            dsfs += 1;
             let (absorbed, id);
             (merger, absorbed, id) = self
                 .take(merger, tile, path, &stated, record, &mut writes)
                 .await?;
-            read.push(id.clone());
-            match absorbed {
-                Absorbed::Merged => {
-                    overlays_read += 1;
-                    if merger.covered() {
-                        break;
-                    }
-                }
-                Absorbed::Base => base_skipped += 1,
-                Absorbed::Mismatch(at) => note_mismatch(tile, &id, at),
+            if let Absorbed::Mismatch(at) = absorbed {
+                note_mismatch(tile, &id, at);
+            }
+            if progress.absorbed(id, absorbed, merger.covered()) {
+                break;
             }
         }
         let (roads, cpu) = on_blocking_pool("merge", move || timed(|| merger.finish())).await?;
         record.cpu_us += cpu;
         Ok(Merged {
             roads,
-            read_from: ReadFrom {
-                tile,
-                dsfs: read,
-                whole: reached == sources.len(),
-            },
+            read_from: progress.read_from(tile, sources.len()),
             writes,
-            dsfs,
-            overlays_read,
-            base_skipped,
-            skipped: sources.len() - reached,
+            dsfs: progress.dsfs,
+            overlays_read: progress.overlays_read,
+            base_skipped: progress.base_skipped,
+            skipped: progress.skipped(sources.len()),
         })
     }
 
@@ -1049,14 +1168,7 @@ impl RoadService {
         })
         .await?;
         record.cpu_us += cpu;
-        match id {
-            Ok(id) => Ok(Some(id)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(Unreadable {
-                path: path.to_string_lossy().into_owned(),
-                error: e.to_string(),
-            }),
-        }
+        source_identity(id, path)
     }
 
     /// Offers one source to `merger`: from its stored extraction when the
@@ -1092,10 +1204,7 @@ impl RoadService {
         if let Some(payload) = stored {
             let (m, hit, decode_us) = on_blocking_pool(&id.path, move || {
                 let t = Instant::now();
-                let hit = decode_roads(&payload).map(|r| {
-                    let absorbed = absorb(&mut merger, tile, &r);
-                    (absorbed, r.chains.len())
-                });
+                let (merger, hit) = absorb_stored(merger, tile, payload);
                 (merger, hit, micros(t.elapsed()))
             })
             .await?;
@@ -1116,40 +1225,8 @@ impl RoadService {
 
         let cache = self.disk.is_some();
         let p = path.to_path_buf();
-        let (m, read, read_us, cpu) = on_blocking_pool(&id.path, move || {
-            let t = Instant::now();
-            let read = open_source(&p)
-                .map_err(|e| DsfError::Io(e.to_string()))
-                .and_then(|(file, read_id)| {
-                    read_dsf_open(file, is_lit_subtype, ReadMode::OverlaysOnly)
-                        .map(|read| (read, read_id))
-                });
-            let read_us = micros(t.elapsed());
-            let read = read.map(|((roads, stats), read_id)| {
-                let head_only = !roads.overlay;
-                let (payload, mut encode_us) = timed(|| {
-                    (cache && stats.compressed && !head_only).then(|| encode_roads(&roads))
-                });
-                let absorbed = absorb(&mut merger, tile, &roads);
-                let (segments_kept, exclusions) = (roads.chains.len(), roads.exclusions.len());
-                drop(roads);
-                let (entry, us) =
-                    timed(|| payload.map(|p| encode_entry(&entry_fingerprint(&read_id), &p)));
-                encode_us += us;
-                Extracted {
-                    read_id,
-                    stats,
-                    absorbed,
-                    head_only,
-                    segments_kept,
-                    exclusions,
-                    entry,
-                    encode_us,
-                }
-            });
-            (merger, read, read_us, micros(t.elapsed()))
-        })
-        .await?;
+        let (m, read, read_us, cpu) =
+            on_blocking_pool(&id.path, move || extract(merger, tile, &p, cache)).await?;
         merger = m;
         record.cpu_us += cpu;
         record.extract_us.push(read_us);
@@ -1157,7 +1234,9 @@ impl RoadService {
             path: id.path.clone(),
             error: e.to_string(),
         })?;
-        if cache && x.stats.compressed && !x.head_only {
+        // An entry is made exactly for a source the cache would have kept:
+        // a miss.
+        if x.entry.is_some() {
             record.cache_misses += 1;
         }
         debug!(
@@ -1233,49 +1312,26 @@ impl RoadService {
         let Some(disk) = self.disk.clone().filter(|_| !entries.is_empty()) else {
             return;
         };
-        let backlog = self.config.write_backlog;
-        let admitted = self
-            .writes_pending
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < backlog).then_some(n + 1)
-            });
-        if admitted.is_err() {
+        let Some(slot) = self.writes.try_admit() else {
             self.stats.record_writes_dropped(entries.len() as u64);
             debug!(
                 lat = tile.0,
                 lon = tile.1,
                 entries = entries.len(),
-                backlog,
+                backlog = self.writes.bound,
                 "Night roads: road cache writes dropped; too many waiting"
             );
             return;
-        }
-        #[cfg(test)]
-        if let Ok(before) = admitted {
-            self.test
-                .writes_peak
-                .fetch_max(before + 1, Ordering::SeqCst);
-        }
-        // Counted until the task ends, however it ends.
-        let slot = WriteSlot(Arc::clone(&self.writes_pending));
+        };
         let disk_io = self.disk_io.clone();
         #[cfg(test)]
         let test = Arc::clone(&self.test);
         tokio::spawn(async move {
+            // The tile's place, counted until the task ends, however it ends.
             let _slot = slot;
-            for (key, entry) in entries {
-                #[cfg(test)]
-                test.writes_awaiting_permit.fetch_add(1, Ordering::SeqCst);
-                let permit = disk_io.acquire().await;
-                #[cfg(test)]
-                test.writes_awaiting_permit.fetch_sub(1, Ordering::SeqCst);
-                let Some(_permit) = permit else {
-                    return;
-                };
-                if let Err(e) = disk.set(&key, entry).await {
-                    debug!(error = %e, key, "Night roads: road cache write failed");
-                }
-            }
+            #[cfg(test)]
+            test.write_tasks_started.fetch_add(1, Ordering::SeqCst);
+            write_entries(&*disk, &disk_io, entries).await;
         });
     }
 
@@ -1306,7 +1362,7 @@ impl RoadService {
     #[cfg(test)]
     pub(crate) fn asked_ago(&self, tile: Tile, purpose: Purpose, ago: Duration) {
         let asked = Instant::now().checked_sub(ago).unwrap();
-        self.first_asked.insert((tile, purpose), asked);
+        self.builds.first_asked.insert((tile, purpose), asked);
     }
 
     /// Makes the deadline of `tile`'s build for `purpose` already past, as
@@ -1320,7 +1376,7 @@ impl RoadService {
     /// it is waiting for it, or has.
     #[cfg(test)]
     pub(crate) fn is_asked(&self, tile: Tile, purpose: Purpose) -> bool {
-        self.first_asked.contains_key(&(tile, purpose))
+        self.builds.first_asked.contains_key(&(tile, purpose))
     }
 
     /// Times a caller started waiting for a build.
@@ -1329,16 +1385,26 @@ impl RoadService {
         self.test.waits_entered.load(Ordering::SeqCst)
     }
 
-    /// The instant the latest caller to wait for a build waited until.
+    /// Puts a build of `tile` in flight whose answer is `answer()`'s, made
+    /// when a caller first waits for it: a test reads there what the
+    /// caller holds while it asks for its roads.
     #[cfg(test)]
-    fn last_wait_until(&self) -> Option<Instant> {
-        *self.test.last_wait_until.lock().unwrap()
+    pub(crate) fn build_answering(
+        &self,
+        tile: Tile,
+        answer: impl FnOnce() -> Option<ReadyTile> + Send + 'static,
+    ) {
+        let build = Build {
+            roads: futures::future::lazy(move |_| answer()).boxed().shared(),
+            permitted: watch::channel(None).1,
+        };
+        self.builds.pending.insert(tile, build);
     }
 
     /// Builds in flight.
     #[cfg(test)]
     pub(crate) fn builds_pending(&self) -> usize {
-        self.pending.len()
+        self.builds.pending.len()
     }
 
     /// Drops a ready tile from the tile cache, as the LRU would.
@@ -1355,9 +1421,57 @@ impl RoadService {
 
     #[cfg(test)]
     async fn writes_settled(&self) {
-        while self.writes_pending.load(Ordering::SeqCst) > 0 {
+        while self.writes.pending() > 0 {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+    }
+}
+
+/// Tiles whose cache entries wait for their write or are being written:
+/// at most `bound`, so a burst of built tiles never holds more entries in
+/// memory than that.
+struct WriteBacklog {
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+    bound: usize,
+    /// The most tiles ever admitted at once.
+    #[cfg(test)]
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+impl WriteBacklog {
+    fn new(bound: usize) -> Self {
+        Self {
+            pending: Arc::default(),
+            bound,
+            #[cfg(test)]
+            peak: Default::default(),
+        }
+    }
+
+    /// A tile's place, held until its writes end; `None` while `bound`
+    /// tiles hold one.
+    fn try_admit(&self) -> Option<WriteSlot> {
+        let admitted = 1 + self
+            .pending
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < self.bound).then_some(n + 1)
+            })
+            .ok()?;
+        debug_assert!(admitted <= self.bound);
+        #[cfg(test)]
+        self.peak.fetch_max(admitted, Ordering::SeqCst);
+        Some(WriteSlot(Arc::clone(&self.pending)))
+    }
+
+    /// Tiles admitted whose slot has not dropped.
+    #[cfg(test)]
+    fn pending(&self) -> usize {
+        self.pending.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn peak(&self) -> usize {
+        self.peak.load(Ordering::SeqCst)
     }
 }
 
@@ -1368,6 +1482,96 @@ impl Drop for WriteSlot {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// How a tile is now: ready from the tile cache (`cached`), else as its
+/// build in flight (`building`) has settled or not, else failed or absent.
+fn tile_now(cached: Option<ReadyTile>, building: Option<&Pending>, failed: bool) -> TileNow {
+    if let Some(ready) = cached {
+        TileNow::Ready(ready)
+    } else if let Some(build) = building {
+        match settled(build) {
+            TileWait::Ready(ready) => TileNow::Ready(ready),
+            TileWait::Failed => TileNow::Failed,
+            TileWait::TimedOut => TileNow::Building,
+        }
+    } else if failed {
+        TileNow::Failed
+    } else {
+        TileNow::Absent
+    }
+}
+
+/// Writes a tile's cache `entries` to `disk`, each under a lit disk permit
+/// of its own given back before the next, so a lit disk lookup queued
+/// meanwhile waits for one entry's write, never for the rest of the
+/// tile's. A failed write is logged and the next entry written.
+async fn write_entries(disk: &dyn Cache, disk_io: &LitDiskPermits, entries: Vec<(String, Bytes)>) {
+    for (key, entry) in entries {
+        let Some(_permit) = disk_io.acquire().await else {
+            return;
+        };
+        if let Err(e) = disk.set(&key, entry).await {
+            debug!(error = %e, key, "Night roads: road cache write failed");
+        }
+    }
+}
+
+/// Offers a stored extraction of a source of `tile` to `merger`: what it
+/// gave and its segments, or `None` when `payload` is not an extraction
+/// (the source is then read from its file).
+fn absorb_stored(
+    mut merger: Merger,
+    tile: Tile,
+    payload: Bytes,
+) -> (Merger, Option<(Absorbed, usize)>) {
+    let hit = decode_roads(&payload).map(|r| {
+        let absorbed = absorb(&mut merger, tile, &r);
+        (absorbed, r.chains.len())
+    });
+    (merger, hit)
+}
+
+/// Reads the source of `tile` at `path` from its file and offers it to
+/// `merger`, the identity taken from the handle it was read through. Its
+/// disk cache entry is made only for a compressed overlay with a `cache`
+/// to keep it in: a raw DSF is parsed again more cheaply than an entry is
+/// read, and a base mesh gives nothing. Also gives the time to open and
+/// read the file and the time of the whole, in microseconds. Blocking.
+fn extract(
+    mut merger: Merger,
+    tile: Tile,
+    path: &Path,
+    cache: bool,
+) -> (Merger, Result<Extracted, DsfError>, u64, u64) {
+    let t = Instant::now();
+    let read = open_source(path)
+        .map_err(|e| DsfError::Io(e.to_string()))
+        .and_then(|(file, read_id)| {
+            read_dsf_open(file, is_lit_subtype, ReadMode::OverlaysOnly).map(|read| (read, read_id))
+        });
+    let read_us = micros(t.elapsed());
+    let read = read.map(|((roads, stats), read_id)| {
+        let head_only = !roads.overlay;
+        let (payload, mut encode_us) =
+            timed(|| (cache && stats.compressed && !head_only).then(|| encode_roads(&roads)));
+        let absorbed = absorb(&mut merger, tile, &roads);
+        let (segments_kept, exclusions) = (roads.chains.len(), roads.exclusions.len());
+        drop(roads);
+        let (entry, us) = timed(|| payload.map(|p| encode_entry(&entry_fingerprint(&read_id), &p)));
+        encode_us += us;
+        Extracted {
+            read_id,
+            stats,
+            absorbed,
+            head_only,
+            segments_kept,
+            exclusions,
+            entry,
+            encode_us,
+        }
+    });
+    (merger, read, read_us, micros(t.elapsed()))
 }
 
 /// Runs `f` on the blocking pool; a panic there stops the build as an
@@ -1391,6 +1595,22 @@ fn settled(pending: &Pending) -> TileWait {
         Some(Some(roads)) => TileWait::Ready(roads),
         Some(None) => TileWait::Failed,
         None => TileWait::TimedOut,
+    }
+}
+
+/// The identity of the source at `path` as its `stat` found it: `None` when
+/// it is gone; any other failure makes it unreadable, which fails the tile.
+fn source_identity(
+    stated: std::io::Result<DsfIdentity>,
+    path: &Path,
+) -> Result<Option<DsfIdentity>, Unreadable> {
+    match stated {
+        Ok(id) => Ok(Some(id)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Unreadable {
+            path: path.to_string_lossy().into_owned(),
+            error: e.to_string(),
+        }),
     }
 }
 
@@ -1842,9 +2062,484 @@ pub(crate) mod tests {
         assert!(d.gate.is_none() && d.hold.is_none());
     }
 
+    /// One lit road of two points in `tile`, an overlay's or not.
+    fn roads_of(tile: Tile, overlay: bool) -> DsfRoads {
+        let mut chains = crate::night::roads::dsf::Chains::new();
+        chains.push(100, &[(0.1, 0.1), (0.2, 0.2)]);
+        DsfRoads {
+            tile,
+            overlay,
+            exclusions: vec![],
+            chains,
+        }
+    }
+
+    #[test]
+    fn absorb_merges_only_an_overlay_of_its_own_tile() {
+        let mut m = Merger::new(TILE);
+        assert_eq!(
+            absorb(&mut m, TILE, &roads_of(TILE, true)),
+            Absorbed::Merged
+        );
+        assert_eq!(absorb(&mut m, TILE, &roads_of(TILE, false)), Absorbed::Base);
+        assert_eq!(
+            absorb(&mut m, TILE, &roads_of((9, 9), true)),
+            Absorbed::Mismatch((9, 9))
+        );
+        assert_eq!(m.finish().len(), 1, "the overlay's road only");
+    }
+
+    #[test]
+    fn stat_all_keeps_order_leaves_out_a_gone_file_and_fails_on_another_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.dsf"), dir.path().join("b.dsf"));
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"bb").unwrap();
+        let gone = dir.path().join("gone.dsf");
+        let paths_of = |ids: Vec<DsfIdentity>| ids.into_iter().map(|i| i.path).collect::<Vec<_>>();
+        let name = |p: &PathBuf| p.to_string_lossy().into_owned();
+        assert_eq!(
+            paths_of(stat_all(&[a.clone(), gone, b.clone()]).unwrap()),
+            vec![name(&a), name(&b)],
+            "in order, the gone file left out"
+        );
+        let before = stat_all(std::slice::from_ref(&a)).unwrap();
+        std::fs::write(&a, b"a longer file").unwrap();
+        assert_ne!(
+            stat_all(std::slice::from_ref(&a)).unwrap(),
+            before,
+            "the identity moves with the file"
+        );
+        // A path through a file: `stat` fails with ENOTDIR, not NotFound.
+        let unstatable = a.join("x.dsf");
+        assert!(stat_all(&[b, unstatable]).is_err());
+    }
+
+    #[test]
+    fn waits_are_recorded_on_their_purposes_counter() {
+        let t = tempfile::tempdir().unwrap();
+        let svc = patient(t.path(), None);
+        svc.waits(Purpose::Generate).record(true, true);
+        let s = svc.stats_snapshot();
+        assert_eq!((s.generate_waits, s.generate_timeouts), (1, 1));
+        assert_eq!((s.probe_waits, s.probe_timeouts), (0, 0));
+        svc.waits(Purpose::Probe).record(true, false);
+        let s = svc.stats_snapshot();
+        assert_eq!((s.probe_waits, s.probe_timeouts), (1, 0));
+    }
+
+    #[test]
+    fn a_dsf_hint_is_ignored_at_the_backlog_unless_its_tile_is_pending() {
+        assert!(!hint_admitted(Trigger::DsfOpen, false, ROAD_HINT_BACKLOG));
+        assert!(hint_admitted(Trigger::DsfOpen, true, ROAD_HINT_BACKLOG));
+        assert!(hint_admitted(Trigger::Probe, false, ROAD_HINT_BACKLOG + 5));
+        assert!(hint_admitted(
+            Trigger::Generate,
+            false,
+            ROAD_HINT_BACKLOG + 5
+        ));
+        assert!(hint_admitted(
+            Trigger::DsfOpen,
+            false,
+            ROAD_HINT_BACKLOG - 1
+        ));
+    }
+
+    // The build table (RN3, RN4, RN5).
+
+    #[test]
+    fn a_failed_tile_starts_no_build() {
+        let t = BuildTable::default();
+        t.failed.insert(TILE);
+        assert!(t.start(TILE, || panic!("not made")).is_none());
+        assert!(t.pending.is_empty());
+    }
+
+    #[test]
+    fn a_pending_build_is_shared_and_made_once() {
+        let t = BuildTable::default();
+        let mut made = 0;
+        let a = t.start(TILE, || {
+            made += 1;
+            Build::pending()
+        });
+        let b = t.start(TILE, || {
+            made += 1;
+            Build::pending()
+        });
+        assert_eq!(made, 1);
+        assert!(a.unwrap().roads.ptr_eq(&b.unwrap().roads));
+        assert_eq!(t.pending.len(), 1);
+    }
+
+    #[test]
+    fn a_failure_between_the_checks_starts_none() {
+        let t = BuildTable::default();
+        t.fail_between_checks.store(true, Ordering::SeqCst);
+        assert!(t.start(TILE, || panic!("not made")).is_none());
+        assert!(t.pending.is_empty());
+    }
+
+    #[test]
+    fn a_new_build_clears_both_first_asked() {
+        let t = BuildTable::default();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        t.first_asked(TILE, Purpose::Probe, t0);
+        t.first_asked(TILE, Purpose::Generate, t0);
+        t.start(TILE, Build::pending);
+        assert_eq!(t.first_asked(TILE, Purpose::Probe, t1), t1);
+        assert_eq!(t.first_asked(TILE, Purpose::Generate, t1), t1);
+    }
+
+    #[test]
+    fn a_shared_build_keeps_its_first_asked() {
+        let t = BuildTable::default();
+        let t0 = Instant::now();
+        t.start(TILE, Build::pending);
+        t.first_asked(TILE, Purpose::Probe, t0);
+        t.start(TILE, || panic!("not made"));
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(t.first_asked(TILE, Purpose::Probe, t1), t0);
+    }
+
+    #[test]
+    fn the_first_caller_sets_the_builds_first_asked_per_purpose() {
+        let t = BuildTable::default();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(t.first_asked(TILE, Purpose::Probe, t0), t0);
+        assert_eq!(t.first_asked(TILE, Purpose::Probe, t1), t0);
+        assert_eq!(t.first_asked(TILE, Purpose::Generate, t1), t1);
+        assert_eq!(t.first_asked((2, 2), Purpose::Probe, t1), t1);
+    }
+
+    #[test]
+    fn a_build_ending_without_an_answer_fails_its_tile_once() {
+        let t = BuildTable::default();
+        t.pending.insert(TILE, Build::pending());
+        assert!(t.end(TILE, false));
+        assert!(!t.end(TILE, false), "already failed");
+        assert!(!t.pending.contains_key(&TILE));
+        assert!(t.failed.contains(&TILE));
+        t.pending.insert((2, 2), Build::pending());
+        assert!(!t.end((2, 2), true));
+        assert!(!t.pending.contains_key(&(2, 2)));
+        assert!(
+            !t.failed.contains(&(2, 2)),
+            "an answered build fails nothing"
+        );
+    }
+
+    /// A ready tile with no roads, read from no DSF.
+    fn ready(tile: Tile) -> ReadyTile {
+        ReadyTile::unread(Arc::new(MergedRoads::empty(tile)))
+    }
+
+    #[test]
+    fn a_footprint_keeps_its_ready_tiles_and_says_how_the_rest_ended() {
+        let (r, waited) = FootprintRoads::from_waits([
+            (TileWait::Ready(ready(TILE)), true),
+            (TileWait::Failed, false),
+        ]);
+        assert_eq!(
+            (r.tiles.len(), r.complete, r.timed_out, waited),
+            (1, false, false, true),
+            "a failed tile is no timeout"
+        );
+        let (r, waited) = FootprintRoads::from_waits([
+            (TileWait::TimedOut, true),
+            (TileWait::Ready(ready((1, 1))), false),
+            (TileWait::Ready(ready((2, 2))), false),
+        ]);
+        assert!(!r.complete && r.timed_out && waited);
+        let tiles: Vec<Tile> = r.tiles.iter().map(|t| t.tile).collect();
+        assert_eq!(tiles, [(1, 1), (2, 2)], "in the order asked");
+        let read: Vec<Tile> = r.read_from.iter().map(|f| f.tile).collect();
+        assert_eq!(read, tiles, "each with what it was read from");
+    }
+
+    #[test]
+    fn a_footprint_of_ready_tiles_is_complete_and_unwaited() {
+        let (r, waited) = FootprintRoads::from_waits([(TileWait::Ready(ready(TILE)), false)]);
+        assert!(r.complete && !r.timed_out && !waited);
+        let (r, waited) = FootprintRoads::from_waits([]);
+        assert!(r.complete && !r.timed_out && !waited && r.tiles.is_empty());
+    }
+
+    #[test]
+    fn how_a_tile_is_now_from_cache_build_and_failures() {
+        let running = Build::pending().roads;
+        let answered = Build::finished(Some(ready(TILE))).roads;
+        let failed = Build::finished(None).roads;
+        assert!(matches!(
+            tile_now(Some(ready(TILE)), Some(&running), true),
+            TileNow::Ready(_)
+        ));
+        assert!(matches!(
+            tile_now(None, Some(&running), false),
+            TileNow::Building
+        ));
+        assert!(matches!(
+            tile_now(None, Some(&answered), false),
+            TileNow::Ready(_)
+        ));
+        assert!(matches!(
+            tile_now(None, Some(&failed), false),
+            TileNow::Failed
+        ));
+        assert!(matches!(tile_now(None, None, true), TileNow::Failed));
+        assert!(matches!(tile_now(None, None, false), TileNow::Absent));
+    }
+
+    // Lead times (RN8).
+
+    #[test]
+    fn a_tile_ready_before_its_first_probe_notes_its_lead_at_the_probe() {
+        let l = LeadTimes::default();
+        let t0 = Instant::now();
+        let (t1, t2) = (t0 + Duration::from_secs(1), t0 + Duration::from_secs(2));
+        assert_eq!(l.ready(TILE, t0), None, "no probe yet");
+        assert_eq!(l.probe(TILE, t1), Some((t1, t0)));
+        assert_eq!(l.probe(TILE, t2), None, "once per tile");
+        assert_eq!(l.ready(TILE, t2), None);
+    }
+
+    #[test]
+    fn a_probe_before_the_tile_is_ready_notes_its_lead_once_ready() {
+        let l = LeadTimes::default();
+        let t0 = Instant::now();
+        let (t1, t2) = (t0 + Duration::from_secs(1), t0 + Duration::from_secs(2));
+        assert_eq!(l.probe(TILE, t0), None, "not ready yet");
+        assert_eq!(l.probe(TILE, t1), None, "a later probe is not the first");
+        assert_eq!(l.ready(TILE, t1), Some((t0, t1)));
+        assert_eq!(l.ready(TILE, t2), None, "ready once");
+        assert_eq!(l.probe(TILE, t2), None);
+    }
+
+    #[test]
+    fn each_tile_notes_its_own_lead() {
+        let l = LeadTimes::default();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let other = (2, 2);
+        assert_eq!(l.probe(TILE, t0), None);
+        assert_eq!(l.probe(other, t0), None);
+        assert_eq!(l.ready(TILE, t1), Some((t0, t1)));
+        assert_eq!(l.ready(other, t1), Some((t0, t1)));
+        assert_eq!(l.ready((3, 3), t1), None, "never probed");
+    }
+
+    // Cache writes (RN9, RN10).
+
+    #[test]
+    fn road_writes_past_the_backlog_are_refused_until_a_slot_frees() {
+        let b = WriteBacklog::new(2);
+        let s1 = b.try_admit().unwrap();
+        let _s2 = b.try_admit().unwrap();
+        assert!(b.try_admit().is_none(), "past the backlog");
+        assert_eq!(b.pending(), 2);
+        drop(s1);
+        assert_eq!(b.pending(), 1);
+        assert!(b.try_admit().is_some(), "a freed slot");
+        assert_eq!(b.peak(), 2);
+    }
+
+    #[tokio::test]
+    async fn each_road_entry_takes_a_lit_disk_permit_and_gives_it_back_before_the_next() {
+        let gate = Arc::new(Semaphore::new(0));
+        let d = Loads::with_set_gate(disk(), Arc::clone(&gate));
+        let permits = LitDiskPermits::new();
+        let free = || permits.semaphore().available_permits();
+        // Other lit disk work holds every permit but one.
+        let _others = permits
+            .semaphore()
+            .acquire_many(crate::night::service::LIT_DISK_PERMITS as u32 - 1)
+            .await
+            .unwrap();
+        let entries = vec![
+            ("a".to_owned(), Bytes::from_static(b"1")),
+            ("b".to_owned(), Bytes::from_static(b"2")),
+        ];
+        let mut w = std::pin::pin!(write_entries(&d, &permits, entries));
+        assert!(futures::poll!(&mut w).is_pending());
+        assert_eq!(d.sets_waiting(), 1, "the first entry is being written");
+        assert_eq!(free(), 0, "under the last permit");
+        // A lit disk lookup queues behind the first entry's write.
+        let mut lookup = std::pin::pin!(permits.acquire());
+        assert!(futures::poll!(&mut lookup).is_pending());
+        gate.add_permits(1);
+        assert!(futures::poll!(&mut w).is_pending());
+        assert_eq!(
+            (d.sets_done(), d.sets_waiting()),
+            (1, 0),
+            "the second entry waits for a permit"
+        );
+        let std::task::Poll::Ready(Some(permit)) = futures::poll!(&mut lookup) else {
+            panic!("the lookup waits for one entry's write, not the tile's");
+        };
+        drop(permit);
+        gate.add_permits(1);
+        assert!(futures::poll!(&mut w).is_ready());
+        assert_eq!(d.sets_done(), 2);
+        assert_eq!(free(), 1, "given back after the last entry");
+        assert!(d.contains_sync("a") && d.contains_sync("b"));
+    }
+
+    // A merge's progress over its sources (RN11).
+
+    fn id(path: &str) -> DsfIdentity {
+        DsfIdentity {
+            path: path.into(),
+            len: 1,
+            mtime_nanos: 1,
+        }
+    }
+
+    #[test]
+    fn reading_stops_once_an_overlay_covers_the_tile_and_the_read_is_not_whole() {
+        let mut p = MergeProgress::default();
+        p.reach();
+        assert!(!p.absorbed(id("/a"), Absorbed::Merged, false));
+        p.reach();
+        assert!(p.absorbed(id("/b"), Absorbed::Merged, true));
+        assert_eq!(
+            p.read_from(TILE, 3),
+            ReadFrom {
+                tile: TILE,
+                dsfs: vec![id("/a"), id("/b")],
+                whole: false,
+            }
+        );
+        assert_eq!((p.dsfs, p.overlays_read, p.base_skipped), (2, 2, 0));
+        assert_eq!(p.skipped(3), 1, "the source never reached");
+    }
+
+    #[test]
+    fn a_base_mesh_or_misfiled_source_never_stops_reading() {
+        let mut p = MergeProgress::default();
+        p.reach();
+        assert!(!p.absorbed(id("/a"), Absorbed::Base, true));
+        p.reach();
+        assert!(!p.absorbed(id("/b"), Absorbed::Mismatch((9, 9)), true));
+        assert_eq!((p.dsfs, p.overlays_read, p.base_skipped), (2, 0, 1));
+        assert_eq!(p.read_from(TILE, 2).dsfs, [id("/a"), id("/b")]);
+    }
+
+    #[test]
+    fn a_gone_source_is_reached_but_not_read() {
+        let mut p = MergeProgress::default();
+        p.reach();
+        p.reach();
+        assert!(!p.absorbed(id("/b"), Absorbed::Merged, false));
+        let read = p.read_from(TILE, 2);
+        assert!(read.whole, "every source reached");
+        assert_eq!(read.dsfs, [id("/b")]);
+        assert_eq!((p.dsfs, p.skipped(2)), (1, 0));
+    }
+
+    #[test]
+    fn a_tile_with_no_sources_is_read_whole() {
+        let p = MergeProgress::default();
+        let read = p.read_from(TILE, 0);
+        assert!(read.whole && read.dsfs.is_empty());
+    }
+
+    #[test]
+    fn a_gone_source_is_skipped_and_any_other_stat_failure_fails_the_tile() {
+        let p = Path::new("/x/+46+006.dsf");
+        let gone = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(source_identity(Err(gone), p), Ok(None));
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let Err(u) = source_identity(Err(denied), p) else {
+            panic!("an unreadable source fails the tile");
+        };
+        assert_eq!(u.path, "/x/+46+006.dsf");
+        assert!(source_identity(Err(std::io::Error::other("x")), p).is_err());
+        assert_eq!(source_identity(Ok(id("/a")), p), Ok(Some(id("/a"))));
+    }
+
+    // Taking one source (RN13).
+
+    /// `bytes` written as a DSF in a fresh directory.
+    fn dsf_file(dir: &tempfile::TempDir, name: &str, bytes: Vec<u8>) -> PathBuf {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_compressed_overlay_with_a_cache_gives_an_entry_and_nothing_else_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let sevenz_overlay = dsf_file(&dir, "a.dsf", sevenz(&high(None).bytes()));
+        let raw_overlay = dsf_file(&dir, "b.dsf", high(None).bytes());
+        let sevenz_base_mesh = dsf_file(&dir, "c.dsf", sevenz(&base_mesh(6.8).bytes()));
+        let entry = |path: &PathBuf, cache| {
+            let (_, x, _, _) = extract(Merger::new(TILE), TILE, path, cache);
+            x.unwrap().entry.is_some()
+        };
+        assert!(entry(&sevenz_overlay, true));
+        assert!(!entry(&raw_overlay, true), "a raw DSF is parsed again");
+        assert!(!entry(&sevenz_base_mesh, true), "a base mesh read to HEAD");
+        assert!(!entry(&sevenz_overlay, false), "no cache");
+        let (_, x, _, _) = extract(Merger::new(TILE), TILE, &sevenz_overlay, true);
+        let x = x.unwrap();
+        assert_eq!(x.absorbed, Absorbed::Merged);
+        assert_eq!(x.read_id, DsfIdentity::of(&sevenz_overlay).unwrap());
+        let (_, x, _, _) = extract(Merger::new(TILE), TILE, &sevenz_base_mesh, true);
+        let x = x.unwrap();
+        assert!(x.head_only);
+        assert_eq!(x.absorbed, Absorbed::Base);
+    }
+
+    #[test]
+    fn an_unreadable_source_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let garbage = dsf_file(&dir, "a.dsf", b"garbage".to_vec());
+        assert!(extract(Merger::new(TILE), TILE, &garbage, true).1.is_err());
+        let gone = dir.path().join("gone.dsf");
+        assert!(extract(Merger::new(TILE), TILE, &gone, true).1.is_err());
+    }
+
+    #[test]
+    fn a_stored_entry_merges_as_its_extraction_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let sevenz_overlay = dsf_file(&dir, "a.dsf", sevenz(&high(None).bytes()));
+        let (m1, x, _, _) = extract(Merger::new(TILE), TILE, &sevenz_overlay, true);
+        let x = x.unwrap();
+        let fp = entry_fingerprint(&x.read_id);
+        let payload = decode_entry_unsized(x.entry.unwrap(), &fp).unwrap();
+        let (m2, hit) = absorb_stored(Merger::new(TILE), TILE, payload);
+        assert_eq!(hit, Some((Absorbed::Merged, 1)));
+        assert_eq!(m1.finish(), m2.finish());
+        let (m3, hit) = absorb_stored(Merger::new(TILE), TILE, Bytes::from_static(b"garbage"));
+        assert_eq!(hit, None, "not an extraction: read from the file instead");
+        assert!(m3.finish().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_tile_just_built_is_kept_over_a_popular_older_one_within_the_weight() {
+        let (old, new) = ((1, 1), (2, 2));
+        let one_tile = MergedRoads::empty(old).bytes() as u64;
+        let c = tile_cache(one_tile);
+        c.insert(old, ready(old)).await;
+        for _ in 0..5 {
+            assert!(c.get(&old).await.is_some());
+        }
+        c.insert(new, ready(new)).await;
+        c.run_pending_tasks().await;
+        assert!(c.contains_key(&new), "the new tile is kept");
+        assert!(!c.contains_key(&old), "the least recently used goes");
+        assert!(c.weighted_size() <= one_tile);
+    }
+
     // Merging.
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn merges_both_packs_without_exclusions() {
         let t = install(None);
         let svc = patient(t.path(), Some(disk()));
@@ -1855,6 +2550,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_whole_tile_exclusion_hides_and_skips_lower_packs() {
         let t = install(Some("6/46/7/47"));
         // Corrupt the low DSF: if it were read, the tile would fail.
@@ -1866,6 +2565,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_tile_with_no_sources_is_complete_and_empty() {
         let t = install(None);
         let svc = patient(t.path(), None);
@@ -1875,6 +2578,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_source_removed_since_the_index_was_built_is_skipped() {
         let t = install(None);
         let svc = patient(t.path(), None);
@@ -1888,6 +2595,10 @@ pub(crate) mod tests {
     // Overlays and base meshes.
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn overlays_give_the_roads_and_a_base_mesh_is_read_only_to_its_header() {
         // Past its HEAD the base mesh is garbage: reading on fails the tile.
         let t = tempfile::tempdir().unwrap();
@@ -1908,6 +2619,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_tile_whose_only_network_is_in_a_base_mesh_has_no_roads() {
         // Past their HEAD the base meshes are garbage, raw and 7z: reading
         // either further fails the tile.
@@ -1939,6 +2654,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_base_mesh_above_the_overlays_is_read_only_to_its_header() {
         let base = past_head_garbage(base_mesh(6.8).bytes());
         let t = tempfile::tempdir().unwrap();
@@ -1954,6 +2673,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_base_mesh_skipped_at_its_header_writes_no_entry() {
         let t = tempfile::tempdir().unwrap();
         write_install(
@@ -1981,6 +2704,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_base_mesh_entry_from_an_earlier_session_is_never_loaded() {
         let t = tempfile::tempdir().unwrap();
         write_install(
@@ -2014,6 +2741,10 @@ pub(crate) mod tests {
         );
     }
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_dsf_filed_under_another_tile_is_skipped() {
         let t = tempfile::tempdir().unwrap();
         let mut misnamed = overlay(47, 6);
@@ -2039,6 +2770,10 @@ pub(crate) mod tests {
     // Hints.
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn dsf_hints_are_ignored_past_the_backlog_but_probes_are_not() {
         let t = install(None);
         let (c, gate) = gated(LONG, LONG);
@@ -2048,15 +2783,15 @@ pub(crate) mod tests {
         for &tile in &tiles {
             svc.ensure(tile, Trigger::DsfOpen);
         }
-        assert_eq!(svc.pending.len(), ROAD_HINT_BACKLOG);
+        assert_eq!(svc.builds.pending.len(), ROAD_HINT_BACKLOG);
         let last = *tiles.last().unwrap();
         assert!(
-            !svc.pending.contains_key(&last),
+            !svc.builds.pending.contains_key(&last),
             "the hint past the backlog"
         );
         svc.ensure(tiles[0], Trigger::DsfOpen);
         assert_eq!(
-            svc.pending.len(),
+            svc.builds.pending.len(),
             ROAD_HINT_BACKLOG,
             "a pending tile is no new build"
         );
@@ -2064,7 +2799,7 @@ pub(crate) mod tests {
         let probe = tokio::spawn(async move { s.footprint(&[last], Purpose::Probe).await });
         until("the probe waits for the tile", || svc.waits_entered() == 1).await;
         assert!(
-            svc.pending.contains_key(&last),
+            svc.builds.pending.contains_key(&last),
             "the probe started its build"
         );
         gate.add_permits(tiles.len());
@@ -2078,6 +2813,10 @@ pub(crate) mod tests {
     // Failure.
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn an_unreadable_dsf_fails_the_whole_tile_and_writes_no_entry() {
         // The high DSF is a valid 7z, so it would be cached if the tile succeeded.
         let t = install_with(sevenz(&high(None).bytes()), b"garbage".to_vec());
@@ -2092,6 +2831,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_failed_tile_answers_at_once_and_incomplete_later() {
         let t = install_with(high(None).bytes(), b"garbage".to_vec());
         let svc = patient(t.path(), None);
@@ -2105,6 +2848,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_failed_tile_keeps_the_other_tiles_of_a_footprint() {
         let t = install_with(high(None).bytes(), b"garbage".to_vec());
         let svc = patient(t.path(), None);
@@ -2117,6 +2864,10 @@ pub(crate) mod tests {
     // Disk cache.
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_raw_dsf_is_never_written_to_the_disk_cache() {
         let t = install(None);
         let d = disk();
@@ -2128,6 +2879,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_second_service_reads_a_compressed_extraction_from_the_disk_cache() {
         let t = install_with(sevenz(&high(None).bytes()), low().bytes());
         let d = disk();
@@ -2147,6 +2902,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_cache_entry_for_another_version_of_the_file_is_ignored() {
         let t = install_with(sevenz(&high(None).bytes()), low().bytes());
         let d = disk();
@@ -2167,6 +2926,10 @@ pub(crate) mod tests {
     // Identities.
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn identities_are_ordered_cached_and_change_with_the_file() {
         let t = install(None);
         let svc = patient(t.path(), None);
@@ -2188,6 +2951,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_source_gone_since_the_index_was_built_is_left_out_of_the_identities() {
         let t = install(None);
         let svc = patient(t.path(), None);
@@ -2200,6 +2967,10 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn identities_fail_when_a_source_cannot_be_stated() {
         use std::os::unix::fs::PermissionsExt;
         let t = install(None);
@@ -2279,6 +3050,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_build_records_what_it_read() {
         let t = install(None);
         let svc = patient(t.path(), None);
@@ -2303,6 +3078,10 @@ pub(crate) mod tests {
     // Coalescing, readiness and the cache.
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn concurrent_footprints_build_a_tile_once() {
         let t = install(None);
         let (c, gate) = gated(LONG, LONG);
@@ -2319,6 +3098,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn callers_that_stop_waiting_share_one_build_and_never_cancel_it() {
         let t = install(None);
         let (c, gate) = gated(LONG, LONG);
@@ -2335,7 +3118,7 @@ pub(crate) mod tests {
         assert!(a
             .roads
             .ptr_eq(&svc.start(TILE, Trigger::Generate).unwrap().roads));
-        assert_eq!(svc.pending.len(), 1, "one build in flight");
+        assert_eq!(svc.builds.pending.len(), 1, "one build in flight");
         gate.add_permits(1);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !svc.is_ready(TILE) && Instant::now() < deadline {
@@ -2344,10 +3127,14 @@ pub(crate) mod tests {
         assert!(svc.is_ready(TILE), "the build outlived its callers");
         assert_eq!(svc.stats_snapshot().tiles_ready, 1);
         tokio::task::yield_now().await;
-        assert!(svc.pending.is_empty());
+        assert!(svc.builds.pending.is_empty());
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn pending_cache_writes_never_exceed_the_backlog() {
         // A burst of 7z tiles queues on one permit while no write can end:
         // the backlog's tiles wait to be written, the rest are dropped
@@ -2373,10 +3160,7 @@ pub(crate) mod tests {
         let r = svc.footprint(&tiles, Purpose::Generate).await;
         assert!(r.complete);
         let dropped = tiles.len() - ROAD_WRITE_BACKLOG;
-        assert_eq!(
-            svc.test.writes_peak.load(Ordering::SeqCst),
-            ROAD_WRITE_BACKLOG
-        );
+        assert_eq!(svc.writes.peak(), ROAD_WRITE_BACKLOG);
         assert_eq!(svc.stats_snapshot().road_writes_dropped, dropped as u64);
         gate.add_permits(tiles.len());
         assert_eq!(
@@ -2399,7 +3183,47 @@ pub(crate) mod tests {
         t
     }
 
+    /// #429: a build's cache entries are written by a detached task, so the
+    /// build ends (its extract permit given back) with its write admitted
+    /// and not yet done: a build queued on the permit never waits for
+    /// another tile's write.
+    #[tokio::test]
+    async fn a_builds_cache_write_is_detached_from_its_extract_permit() {
+        let u = (46, 6);
+        let t = sevenz_install(&[u]);
+        let d = Arc::new(Loads::new(disk()));
+        let c = RoadServiceConfig {
+            extract_permits: 1,
+            ..config(LONG, LONG)
+        };
+        let svc = RoadService::with_config(
+            t.path().into(),
+            vec![],
+            Some(d.clone() as _),
+            LitDiskPermits::new(),
+            c,
+        );
+        let (permitted, _) = watch::channel(None);
+
+        let built = Arc::clone(&svc)
+            .build_tile(u, Trigger::DsfOpen, permitted)
+            .await;
+
+        assert!(built.is_some(), "the tile is built");
+        assert_eq!(svc.extract_permits_free(), 1, "its permit is given back");
+        assert_eq!(svc.writes.pending(), 1, "its write is admitted");
+        assert_eq!(
+            d.sets_done(),
+            0,
+            "and not done: the build did not wait for it"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_tiles_cache_write_never_holds_a_build() {
         // #429: a build released its extract permit only once its entries
         // were written, so a build queued on that permit waited for
@@ -2443,10 +3267,14 @@ pub(crate) mod tests {
         );
         gate.add_permits(1);
         assert_eq!(entries(&svc, &(d.clone() as _)).await, 1, "U's entry");
-        assert_eq!(svc.test.writes_peak.load(Ordering::SeqCst), 1);
+        assert_eq!(svc.writes.peak(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn road_cache_writes_take_the_lit_disk_permits() {
         let tiles = [(46, 6), (47, 6)];
         let t = sevenz_install(&tiles);
@@ -2465,8 +3293,8 @@ pub(crate) mod tests {
         assert_eq!(all as usize, crate::night::service::LIT_DISK_PERMITS);
         let held = disk_io.acquire_many(all).await.unwrap();
         assert!(svc.footprint(&tiles, Purpose::Generate).await.complete);
-        until("both tiles' writes wait for a disk permit", || {
-            svc.test.writes_awaiting_permit.load(Ordering::SeqCst) == 2
+        until("both tiles' writes have started", || {
+            svc.test.write_tasks_started.load(Ordering::SeqCst) == 2
         })
         .await;
         assert_eq!(d.sets_waiting() + d.sets_done(), 0, "no write without one");
@@ -2476,6 +3304,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_lit_disk_lookup_waits_for_one_road_entry_not_a_whole_tile() {
         // Three 7z overlays: the tile's write has three entries.
         let t = tempfile::tempdir().unwrap();
@@ -2532,6 +3364,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn ensure_alone_makes_the_tile_ready() {
         let t = install(None);
         let svc = patient(t.path(), None);
@@ -2546,6 +3382,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn the_tile_cache_evicts_by_weight_and_rebuilds() {
         let t = install(None);
         let other = (47, 6);
@@ -2585,6 +3425,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_tile_just_built_is_kept_over_a_popular_older_one() {
         // Admission by popularity would drop a new tile at once when the
         // cache is full and rebuild it on every request.
@@ -2618,6 +3462,10 @@ pub(crate) mod tests {
     // Per-build deadlines.
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_probe_after_the_first_probes_deadline_does_not_wait() {
         let t = install(None);
         let (c, _gate) = gated(LONG, LONG);
@@ -2646,32 +3494,30 @@ pub(crate) mod tests {
         assert_eq!(svc.stats_snapshot().probe_timeouts, 1);
     }
 
-    #[tokio::test]
-    async fn a_probe_during_the_build_waits_only_the_remaining_time() {
-        let t = install(None);
-        let (c, gate) = gated(LONG, LONG);
-        let svc = RoadService::with_config(t.path().into(), vec![], None, LitDiskPermits::new(), c);
-        // The build's first probe asked half a wait ago.
-        svc.ensure(TILE, Trigger::DsfOpen);
-        svc.asked_ago(TILE, Purpose::Probe, Duration::from_millis(LONG / 2));
-        let deadline = svc.deadline(TILE, Purpose::Probe).unwrap();
-        let s = Arc::clone(&svc);
-        let second = tokio::spawn(async move { s.footprint(&[TILE], Purpose::Probe).await });
-        until("the second probe waits", || svc.waits_entered() == 1).await;
+    #[test]
+    fn a_probe_during_the_build_waits_only_the_remaining_time() {
+        // The build's first probe asked at `t0`; a second asks half a wait
+        // later, while the build has no permit yet.
+        let c = config(LONG, LONG);
+        let t = BuildTable::default();
+        t.start(TILE, Build::pending);
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_millis(LONG / 2);
+        assert_eq!(t.first_asked(TILE, Purpose::Probe, t0), t0);
+        let first = t.first_asked(TILE, Purpose::Probe, later);
+        let deadline = c.deadline(Purpose::Probe, first, None);
         assert_eq!(
-            svc.last_wait_until(),
-            Some(deadline),
+            wait_until(deadline, later),
+            Some(t0 + Duration::from_millis(LONG)),
             "until the build's deadline, half a wait away, not a wait of its own"
         );
-        gate.add_permits(1);
-        let second = tokio::time::timeout(Duration::from_secs(5), second)
-            .await
-            .expect("the build ends its wait")
-            .unwrap();
-        assert!(second.complete && !second.timed_out);
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn probe_and_generate_deadlines_are_independent() {
         let t = install(None);
         let (c, gate) = gated(LONG, LONG);
@@ -2692,6 +3538,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn an_evicted_tile_asked_for_after_its_first_deadline_is_waited_for() {
         let t = install(None);
         let (c, gate) = gated(LONG, LONG);
@@ -2716,6 +3566,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_build_that_resolved_as_the_deadline_passed_is_not_a_timeout() {
         let t = install(None);
         let svc = patient(t.path(), None);
@@ -2724,7 +3578,7 @@ pub(crate) mod tests {
         let done = Some(ReadyTile::unread(Arc::clone(&roads)));
         // A finished build whose tile is not (or no longer) in the cache,
         // its deadline already past.
-        svc.pending.insert(tile, Build::finished(done));
+        svc.builds.pending.insert(tile, Build::finished(done));
         svc.deadline_passed(tile, Purpose::Probe);
         let r = svc.footprint(&[tile], Purpose::Probe).await;
         assert!(r.complete && !r.timed_out);
@@ -2733,6 +3587,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_look_at_the_tiles_now_never_waits_and_starts_nothing() {
         let t = install_with(high(None).bytes(), low().bytes());
         let failing = (47, 6);
@@ -2788,6 +3646,10 @@ pub(crate) mod tests {
     // Instrumentation.
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_footprint_past_a_building_tiles_deadline_times_out() {
         let t = install(None);
         let (c, _gate) = gated(LONG, LONG);
@@ -2804,6 +3666,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn generate_waits_and_timeouts_are_counted_apart() {
         let t = install(None);
         let (c, _gate) = gated(LONG, LONG);
@@ -2818,6 +3684,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_wait_that_ends_ready_is_a_wait_and_no_timeout() {
         let t = install(None);
         let (c, gate) = gated(LONG, LONG);
@@ -2836,6 +3706,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_failed_tile_is_incomplete_but_not_timed_out() {
         let t = install_with(high(None).bytes(), b"garbage".to_vec());
         let svc = patient(t.path(), None);
@@ -2862,6 +3736,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn lead_time_is_noted_for_the_first_probe_of_each_tile() {
         let t = install(None);
         let svc = patient(t.path(), None);
@@ -2894,6 +3772,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_probe_that_only_starts_a_build_notes_the_lead_once_the_tile_is_ready() {
         // #428: a probe the recipe answers starts its tiles' builds and
         // waits for none; its tiles' lead times are still noted.
@@ -2922,6 +3804,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_cancelled_first_caller_does_not_restart_the_pack_index() {
         let t = install(None);
         let svc = patient(t.path(), None);
@@ -2931,6 +3817,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn concurrent_identity_calls_share_one_stat_pass() {
         let t = install(None);
         let svc = patient(t.path(), None);
@@ -2944,40 +3834,50 @@ pub(crate) mod tests {
         let t = install(None);
         let svc = patient(t.path(), None);
         for (answered, tile) in [(true, (1, 1)), (false, (2, 2))] {
-            svc.pending.insert(tile, Build::finished(None));
+            svc.builds.pending.insert(tile, Build::finished(None));
             drop(PendingGuard {
                 svc: Arc::clone(&svc),
                 tile,
                 answered,
             });
-            assert!(!svc.pending.contains_key(&tile));
-            assert_eq!(svc.failed.contains(&tile), !answered);
+            assert!(!svc.builds.pending.contains_key(&tile));
+            assert_eq!(svc.builds.failed.contains(&tile), !answered);
         }
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn a_tile_that_fails_while_a_build_is_being_started_starts_none() {
         // The build failed after `start` found the tile not failed, and its
         // guard removed the pending entry: the re-check under the entry's
         // lock must answer failed rather than start a doomed build.
         let t = install(None);
         let svc = patient(t.path(), None);
-        svc.test.fail_between_checks.store(true, Ordering::SeqCst);
+        svc.builds.fail_between_checks.store(true, Ordering::SeqCst);
         assert!(svc.start(TILE, Trigger::Probe).is_none());
-        assert!(svc.pending.is_empty(), "no build started");
+        assert!(svc.builds.pending.is_empty(), "no build started");
         let r = svc.footprint(&[TILE], Purpose::Probe).await;
         assert!(!r.complete && !r.timed_out, "failed, at once");
     }
 
-    /// Waits until no build is in flight.
+    /// Waits until no build is in flight, failing the test if one still
+    /// is after a generous bound.
     async fn builds_settled(svc: &RoadService) {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !svc.pending.is_empty() && Instant::now() < deadline {
+        while !svc.builds.pending.is_empty() && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+        assert!(svc.builds.pending.is_empty(), "builds never settled");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn many_concurrent_callers_build_a_tile_once() {
         let t = install(None);
         let svc = patient(t.path(), None);
@@ -2995,10 +3895,14 @@ pub(crate) mod tests {
         }
         builds_settled(&svc).await;
         assert_eq!(svc.stats_snapshot().tiles_ready, 1);
-        assert!(svc.pending.is_empty());
+        assert!(svc.builds.pending.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn many_concurrent_callers_fail_a_tile_once() {
         let t = install_with(high(None).bytes(), b"garbage".to_vec());
         let svc = patient(t.path(), None);
@@ -3016,10 +3920,14 @@ pub(crate) mod tests {
         }
         builds_settled(&svc).await;
         assert_eq!(svc.stats_snapshot().tiles_failed, 1);
-        assert!(svc.pending.is_empty());
+        assert!(svc.builds.pending.is_empty());
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn the_summary_task_does_not_keep_the_service_alive() {
         let t = install(None);
         let svc = patient(t.path(), None);

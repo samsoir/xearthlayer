@@ -101,30 +101,33 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+    use futures::poll;
+    use std::sync::Mutex;
+    use tokio::sync::oneshot;
 
-    /// A connector that counts the connects in progress and takes `delay`.
-    #[derive(Clone)]
-    struct Counting {
-        current: Arc<AtomicUsize>,
-        peak: Arc<AtomicUsize>,
-        delay: Duration,
-        fail: bool,
+    type Ends = Arc<Mutex<Vec<Option<oneshot::Sender<Result<(), BoxError>>>>>>;
+
+    /// A connector whose connects end when the test says: each call is
+    /// counted at once, and its future waits on an end the test holds.
+    #[derive(Clone, Default)]
+    struct Controlled {
+        ends: Ends,
     }
 
-    impl Counting {
-        fn new(delay: Duration) -> Self {
-            Self {
-                current: Arc::new(AtomicUsize::new(0)),
-                peak: Arc::new(AtomicUsize::new(0)),
-                delay,
-                fail: false,
-            }
+    impl Controlled {
+        /// Connects the layer let start.
+        fn calls(&self) -> usize {
+            self.ends.lock().unwrap().len()
+        }
+
+        /// Ends connect `n` with `result`.
+        fn end(&self, n: usize, result: Result<(), BoxError>) {
+            let end = self.ends.lock().unwrap()[n].take().expect("ended once");
+            let _ = end.send(result);
         }
     }
 
-    impl Service<()> for Counting {
+    impl Service<()> for Controlled {
         type Response = ();
         type Error = BoxError;
         type Future = Pin<Box<dyn Future<Output = Result<(), BoxError>> + Send>>;
@@ -134,70 +137,134 @@ mod tests {
         }
 
         fn call(&mut self, _: ()) -> Self::Future {
-            let this = self.clone();
+            let (end, ended) = oneshot::channel();
+            self.ends.lock().unwrap().push(Some(end));
+            Box::pin(async move { ended.await.unwrap_or_else(|_| Err("never ended".into())) })
+        }
+    }
+
+    /// A connector whose connect never ends, and which records how many
+    /// permits were free when its connect (its socket) was dropped.
+    #[derive(Clone)]
+    struct RecordsItsDrop {
+        layer: ConnectLimitLayer,
+        free_at_drop: Arc<Mutex<Option<usize>>>,
+    }
+
+    struct Socket(RecordsItsDrop);
+
+    impl Drop for Socket {
+        fn drop(&mut self) {
+            *self.0.free_at_drop.lock().unwrap() = Some(self.0.layer.available());
+        }
+    }
+
+    impl Service<()> for RecordsItsDrop {
+        type Response = ();
+        type Error = BoxError;
+        type Future = Pin<Box<dyn Future<Output = Result<(), BoxError>> + Send>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: ()) -> Self::Future {
+            let socket = Socket(self.clone());
             Box::pin(async move {
-                let now = this.current.fetch_add(1, Ordering::SeqCst) + 1;
-                this.peak.fetch_max(now, Ordering::SeqCst);
-                tokio::time::sleep(this.delay).await;
-                this.current.fetch_sub(1, Ordering::SeqCst);
-                if this.fail {
-                    Err("refused".into())
-                } else {
-                    Ok(())
-                }
+                let _socket = socket;
+                std::future::pending::<()>().await;
+                Ok(())
             })
         }
     }
 
     #[tokio::test]
-    async fn no_more_than_the_limit_connect_at_once() {
-        let inner = Counting::new(Duration::from_millis(20));
-        let layer = ConnectLimitLayer::new(3);
-        let calls: Vec<_> = (0..10)
-            .map(|_| {
-                let mut service = layer.layer(inner.clone());
-                tokio::spawn(async move { service.call(()).await })
-            })
-            .collect();
-        for call in calls {
-            assert!(call.await.unwrap().is_ok());
-        }
-        assert_eq!(inner.peak.load(Ordering::SeqCst), 3);
-        assert_eq!(layer.available(), 3, "every permit is back");
+    async fn a_connect_past_the_limit_is_not_started_until_a_permit_frees() {
+        let inner = Controlled::default();
+        let layer = ConnectLimitLayer::new(2);
+        let mut a = layer.layer(inner.clone()).call(());
+        let mut b = layer.layer(inner.clone()).call(());
+        let mut c = layer.layer(inner.clone()).call(());
+        assert!(poll!(&mut a).is_pending());
+        assert!(poll!(&mut b).is_pending());
+        assert!(poll!(&mut c).is_pending());
+        assert_eq!(inner.calls(), 2, "the third connect waits for a permit");
+
+        inner.end(0, Ok(()));
+        assert!(matches!(poll!(&mut a), Poll::Ready(Ok(()))));
+        assert!(poll!(&mut c).is_pending(), "c's connect is in progress");
+        assert_eq!(inner.calls(), 3, "a's permit started c's connect");
+        assert_eq!(layer.available(), 0);
+
+        inner.end(1, Ok(()));
+        inner.end(2, Ok(()));
+        assert!(matches!(poll!(&mut b), Poll::Ready(Ok(()))));
+        assert!(matches!(poll!(&mut c), Poll::Ready(Ok(()))));
+        assert_eq!(layer.available(), 2, "every permit is back");
     }
 
     #[tokio::test]
-    async fn the_wait_for_a_permit_is_inside_the_call() {
+    async fn poll_ready_never_waits_and_the_permit_wait_is_inside_the_call() {
         // A timeout around the call, as reqwest's connect_timeout is, must
         // cover a connect queued behind others.
+        let inner = Controlled::default();
         let layer = ConnectLimitLayer::new(1);
-        let mut busy = layer.layer(Counting::new(Duration::from_secs(60)));
-        let holder = tokio::spawn(async move { busy.call(()).await });
-        tokio::task::yield_now().await;
-        while layer.available() > 0 {
-            tokio::task::yield_now().await;
-        }
+        let mut holder = layer.layer(inner.clone()).call(());
+        assert!(poll!(&mut holder).is_pending());
+        assert_eq!(layer.available(), 0);
 
-        let mut queued = layer.layer(Counting::new(Duration::ZERO));
-        let ready = std::future::poll_fn(|cx| queued.poll_ready(cx)).await;
-        assert!(ready.is_ok(), "poll_ready never waits for a permit");
-        let waited = tokio::time::timeout(Duration::from_millis(50), queued.call(())).await;
-        assert!(waited.is_err(), "the queued connect timed out waiting");
-        holder.abort();
+        let mut queued = layer.layer(inner.clone());
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(
+            matches!(queued.poll_ready(&mut cx), Poll::Ready(Ok(()))),
+            "poll_ready never waits for a permit"
+        );
+        let mut call = queued.call(());
+        assert!(
+            poll!(&mut call).is_pending(),
+            "the call waits for the permit"
+        );
+        assert_eq!(inner.calls(), 1, "and starts no connect while it waits");
+        drop(call); // what a connect timeout does to it
+        assert_eq!(layer.available(), 0, "the holder still holds its permit");
     }
 
     #[tokio::test]
-    async fn a_failed_or_dropped_connect_returns_its_permit() {
+    async fn a_failed_or_dropped_connect_returns_its_permit_after_its_socket() {
+        let inner = Controlled::default();
         let layer = ConnectLimitLayer::new(2);
-        let mut refused = Counting::new(Duration::ZERO);
-        refused.fail = true;
-        assert!(layer.layer(refused).call(()).await.is_err());
-        assert_eq!(layer.available(), 2);
+        let mut refused = layer.layer(inner.clone()).call(());
+        assert!(poll!(&mut refused).is_pending());
+        inner.end(0, Err("refused".into()));
+        assert!(refused.await.is_err());
+        assert_eq!(layer.available(), 2, "a failed connect returns its permit");
 
-        let mut slow = layer.layer(Counting::new(Duration::from_secs(60)));
-        let dropped = tokio::time::timeout(Duration::from_millis(10), slow.call(())).await;
-        assert!(dropped.is_err());
+        let free_at_drop = Arc::new(Mutex::new(None));
+        let mut slow = layer
+            .layer(RecordsItsDrop {
+                layer: layer.clone(),
+                free_at_drop: Arc::clone(&free_at_drop),
+            })
+            .call(());
+        assert!(poll!(&mut slow).is_pending());
+        drop(slow); // given up on: the connect timeout or a dropped request
+        assert_eq!(
+            *free_at_drop.lock().unwrap(),
+            Some(1),
+            "the socket is closed while its permit is still held"
+        );
+        assert_eq!(layer.available(), 2, "a dropped connect returns its permit");
+    }
+
+    #[tokio::test]
+    async fn clones_of_a_layer_share_one_set_of_permits() {
+        // The factory hands every kind of connection a clone of its layer.
+        let inner = Controlled::default();
+        let layer = ConnectLimitLayer::new(3);
+        let mut held = layer.clone().layer(inner.clone()).call(());
+        assert!(poll!(&mut held).is_pending());
         assert_eq!(layer.available(), 2);
+        assert_eq!(layer.clone().available(), 2);
     }
 
     #[test]

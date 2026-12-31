@@ -313,27 +313,83 @@ pub(crate) struct TaskCompletion {
 mod tests {
     use super::*;
 
-    // Helper to create a mock SubmittedJob for testing
-    fn create_test_submitted_job() -> SubmittedJob {
-        struct TestJob;
-        impl Job for TestJob {
-            fn id(&self) -> JobId {
-                JobId::new("test-job")
-            }
-            fn name(&self) -> &str {
-                "TestJob"
-            }
-            fn create_tasks(&self) -> Vec<Box<dyn Task>> {
-                vec![]
+    /// A job under `policy` whose completion hook counts its calls into
+    /// `hook_calls`, and panics after counting when `hook_panics`.
+    struct TestJob {
+        policy: ErrorPolicy,
+        hook_calls: Arc<std::sync::atomic::AtomicUsize>,
+        hook_panics: bool,
+    }
+
+    impl Job for TestJob {
+        fn id(&self) -> JobId {
+            JobId::new("test-job")
+        }
+        fn name(&self) -> &str {
+            "TestJob"
+        }
+        fn error_policy(&self) -> ErrorPolicy {
+            self.policy.clone()
+        }
+        fn create_tasks(&self) -> Vec<Box<dyn Task>> {
+            vec![]
+        }
+        fn on_complete(&self, _result: &JobResult, _status: JobStatus) {
+            self.hook_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.hook_panics {
+                panic!("a completion hook that panics");
             }
         }
+    }
 
+    /// A task that is never run: it fills `pending_tasks`.
+    struct IdleTask;
+
+    impl Task for IdleTask {
+        fn name(&self) -> &str {
+            "IdleTask"
+        }
+        fn resource_type(&self) -> super::super::ResourceType {
+            super::super::ResourceType::CPU
+        }
+        fn execute<'a>(
+            &'a self,
+            _ctx: &'a mut super::super::TaskContext,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = TaskResult> + Send + 'a>> {
+            Box::pin(async { TaskResult::Success })
+        }
+    }
+
+    // Helper to create a mock SubmittedJob for testing
+    fn create_test_submitted_job() -> SubmittedJob {
+        submitted_job(TestJob {
+            policy: ErrorPolicy::FailFast,
+            hook_calls: Arc::default(),
+            hook_panics: false,
+        })
+    }
+
+    /// An active job under `policy` with `succeeded` and `failed` task
+    /// results recorded.
+    fn job_under(policy: ErrorPolicy, succeeded: usize, failed: usize) -> ActiveJob {
+        let mut job = ActiveJob::new(submitted_job(TestJob {
+            policy,
+            hook_calls: Arc::default(),
+            hook_panics: false,
+        }));
+        job.succeeded_tasks = (0..succeeded).map(|i| format!("ok-{i}")).collect();
+        job.failed_tasks = (0..failed).map(|i| format!("failed-{i}")).collect();
+        job
+    }
+
+    fn submitted_job(job: TestJob) -> SubmittedJob {
         let (status_tx, _status_rx) = watch::channel(JobStatus::Pending);
         let (_signal_tx, signal_rx) = mpsc::channel(16);
         let result_holder = Arc::new(tokio::sync::Mutex::new(None));
 
         SubmittedJob {
-            job: Box::new(TestJob),
+            job: Box::new(job),
             job_id: JobId::new("test-job"),
             name: "TestJob".to_string(),
             priority: Priority::PREFETCH,
@@ -444,5 +500,94 @@ mod tests {
         let active = ActiveJob::new(create_test_submitted_job());
 
         assert!(!active.build_result().output_missing_imagery);
+    }
+
+    /// FailFast ends the job at its first failure: the job is Failed, its
+    /// token cancelled, and its next task is not enqueued. With no failure
+    /// it succeeds.
+    #[test]
+    fn fail_fast_ends_the_job_at_its_first_failure() {
+        let mut job = job_under(ErrorPolicy::FailFast, 1, 1);
+
+        assert!(!job.apply_error_policy(), "no next task");
+        assert_eq!(job.status, JobStatus::Failed);
+        assert!(job.cancellation.is_cancelled());
+
+        let clean = job_under(ErrorPolicy::FailFast, 2, 0);
+        assert_eq!(clean.check_error_policy(), None);
+        assert_eq!(clean.compute_final_status(), JobStatus::Succeeded);
+    }
+
+    /// ContinueOnError never ends a job early: after a failure the next task
+    /// is enqueued and the job stays running, and at the end a job with a
+    /// failure fails and one without succeeds.
+    #[test]
+    fn continue_on_error_never_ends_a_job_early_and_fails_it_at_the_end() {
+        let mut job = job_under(ErrorPolicy::ContinueOnError, 1, 1);
+
+        assert!(job.apply_error_policy(), "the next task is enqueued");
+        assert!(!job.status.is_terminal());
+        assert!(!job.cancellation.is_cancelled());
+        assert_eq!(job.compute_final_status(), JobStatus::Failed);
+
+        let clean = job_under(ErrorPolicy::ContinueOnError, 2, 0);
+        assert_eq!(clean.compute_final_status(), JobStatus::Succeeded);
+    }
+
+    /// PartialSuccess decides by its threshold, at the end and early: a job
+    /// at or above it succeeds, one below it fails, and it is never ended
+    /// early while tasks are still pending.
+    #[test]
+    fn partial_success_decides_by_its_threshold() {
+        let policy = ErrorPolicy::partial_success(0.5);
+
+        let above = job_under(policy.clone(), 2, 1);
+        assert_eq!(above.compute_final_status(), JobStatus::Succeeded);
+        assert_eq!(above.check_error_policy(), None);
+
+        let mut below = job_under(policy.clone(), 1, 2);
+        assert_eq!(below.compute_final_status(), JobStatus::Failed);
+        below.pending_tasks.push(Box::new(IdleTask));
+        assert_eq!(below.check_error_policy(), None, "tasks still pending");
+        assert!(below.apply_error_policy(), "the next task is enqueued");
+
+        below.pending_tasks.clear();
+        assert_eq!(below.check_error_policy(), Some(JobStatus::Failed));
+        assert!(!below.apply_error_policy(), "nothing left to run");
+        assert_eq!(below.status, JobStatus::Failed);
+    }
+
+    /// A job with no task, so no result, succeeds under every policy.
+    #[test]
+    fn a_job_with_no_task_succeeds_under_every_policy() {
+        for policy in [
+            ErrorPolicy::FailFast,
+            ErrorPolicy::ContinueOnError,
+            ErrorPolicy::partial_success(0.5),
+        ] {
+            let job = job_under(policy.clone(), 0, 0);
+            assert_eq!(job.check_error_policy(), None, "{policy:?}");
+            assert_eq!(
+                job.compute_final_status(),
+                JobStatus::Succeeded,
+                "{policy:?}"
+            );
+        }
+    }
+
+    /// A completion hook that panics is caught: telling the job returns, and
+    /// the hook ran once.
+    #[test]
+    fn a_panicking_completion_hook_is_caught() {
+        let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let job = ActiveJob::new(submitted_job(TestJob {
+            policy: ErrorPolicy::FailFast,
+            hook_calls: Arc::clone(&hook_calls),
+            hook_panics: true,
+        }));
+
+        job.tell_completion(&job.build_result(), JobStatus::Succeeded);
+
+        assert_eq!(hook_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }

@@ -1142,10 +1142,13 @@ mod tests {
         assert_eq!(stats.parsed, 2);
     }
 
-    /// Integration test with real scenery package.
-    /// Run with: cargo test scenery_index --features integration -- --ignored
+    /// Builds the index from a real installed package.
+    /// Run with: cargo test -p xearthlayer --features external-tests --lib test_build_from_real_package -- --nocapture
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs an X-Plane installation: make test-external"
+    )]
     fn test_build_from_real_package() {
         // This test requires a real scenery package at a known location
         let package_path = "/run/media/sdefreyssinet/FlightSim/XEarthLayer Packages/zzXEL_na_ortho";

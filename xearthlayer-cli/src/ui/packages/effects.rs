@@ -163,11 +163,38 @@ where
         tx: Sender<Msg>,
     ) -> Self {
         let settings = Arc::new(RwLock::new(settings));
+        let worker = Worker::start(Arc::clone(&manager), Arc::clone(&settings), tx.clone());
+        Self::assemble(start_queue, manager, settings, active, tx, worker)
+    }
+
+    /// Effects with `worker` as given: a test passes one whose thread never
+    /// started, so every decision runs on the caller's thread.
+    #[cfg(test)]
+    fn with_worker(
+        start_queue: F,
+        manager: Arc<dyn PackageManagerService>,
+        settings: Settings,
+        active: ActiveQueue,
+        tx: Sender<Msg>,
+        worker: Worker,
+    ) -> Self {
+        let settings = Arc::new(RwLock::new(settings));
+        Self::assemble(start_queue, manager, settings, active, tx, worker)
+    }
+
+    fn assemble(
+        start_queue: F,
+        manager: Arc<dyn PackageManagerService>,
+        settings: SharedSettings,
+        active: ActiveQueue,
+        tx: Sender<Msg>,
+        worker: Worker,
+    ) -> Self {
         Self {
             start_queue,
             queue: None,
             active,
-            worker: Worker::start(Arc::clone(&manager), Arc::clone(&settings), tx.clone()),
+            worker,
             manager,
             tx,
             removing: HashMap::new(),
@@ -253,8 +280,8 @@ where
         let tx = self.tx.clone();
         let run = move || match stop {
             Stop::Job(id) => {
-                if canceller.cancel(id) == CancelResult::TooLate {
-                    let _ = tx.send(Msg::Status("too late: finishing".to_string()));
+                if let Some(msg) = cancel_reply(canceller.cancel(id)) {
+                    let _ = tx.send(msg);
                 }
             }
             Stop::All => canceller.cancel_all(),
@@ -344,14 +371,7 @@ where
                 }
             };
             let left_out: Vec<PackageMetadata>;
-            (left_out, metadata) = metadata.into_iter().partition(|m| {
-                replacing
-                    .iter()
-                    .chain(&installed)
-                    .any(|(region, package_type)| {
-                        region.eq_ignore_ascii_case(&m.title) && *package_type == m.package_type
-                    })
-            });
+            (metadata, left_out) = leave_out_while_running(metadata, replacing, &installed);
             if !left_out.is_empty() {
                 let names: Vec<String> = left_out
                     .iter()
@@ -453,6 +473,31 @@ enum Stop {
     Job(JobId),
     All,
     Abandon,
+}
+
+/// What a cancel says to the user, if anything: a job in its swap cannot be
+/// cancelled.
+fn cancel_reply(result: CancelResult) -> Option<Msg> {
+    (result == CancelResult::TooLate).then(|| Msg::Status("too late: finishing".to_string()))
+}
+
+/// Split `metadata` while `run` is serving into the packages to submit and
+/// those left out: a package in `replacing` or installed on disk (`installed`)
+/// is a replacement, matched by title ignoring case and by package type.
+fn leave_out_while_running(
+    metadata: Vec<PackageMetadata>,
+    replacing: &[PackageKey],
+    installed: &[PackageKey],
+) -> (Vec<PackageMetadata>, Vec<PackageMetadata>) {
+    let (left_out, to_submit): (Vec<_>, Vec<_>) = metadata.into_iter().partition(|m| {
+        replacing
+            .iter()
+            .chain(installed)
+            .any(|(region, package_type)| {
+                region.eq_ignore_ascii_case(&m.title) && *package_type == m.package_type
+            })
+    });
+    (to_submit, left_out)
 }
 
 /// "NA-CANADA ortho"
@@ -1211,6 +1256,10 @@ mod tests {
     // ------------------------------------------------------------------------
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn submit_starts_a_queue_and_reports_queued_first_then_progress_in_order() {
         let dir = TempDir::new().unwrap();
         let (mut effects, rx) = effects_on(FakeStages::in_dir(dir.path()));
@@ -1243,6 +1292,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn submitted_comes_after_every_queued_of_its_batch_with_the_refusals() {
         let dir = TempDir::new().unwrap();
         let gate = Arc::new(Gate::default());
@@ -1280,6 +1333,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn remove_queues_each_target_and_answers_submitted() {
         let dir = TempDir::new().unwrap();
         let (mut effects, rx) = effects_on(FakeStages::in_dir(dir.path()));
@@ -1301,6 +1358,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn release_queue_frees_the_lock_for_the_next_queue() {
         let dir = TempDir::new().unwrap();
         let stages = FakeStages::in_dir(dir.path());
@@ -1318,6 +1379,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn a_queue_started_after_a_release_gives_new_ids() {
         let dir = TempDir::new().unwrap();
         let (mut effects, rx) = effects_on(FakeStages::in_dir(dir.path()));
@@ -1374,6 +1439,10 @@ mod tests {
     /// The state keeps its job rows after the queue is released, so a job
     /// in the next queue must not be mistaken for a finished one.
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn a_job_queued_after_the_queue_was_released_finishes_and_releases_it_again() {
         let dir = TempDir::new().unwrap();
         let manager = FakeManager::default().with_installed(PackageType::Ortho, &["EU-WEST"]);
@@ -1399,182 +1468,11 @@ mod tests {
         assert_eq!(state.summary(), "Package manager: 2 removed");
     }
 
-    /// The state's view of `run` may be stale, so acting checks again.
     #[test]
-    fn a_remove_while_run_is_active_queues_nothing_and_is_refused() {
-        let dir = TempDir::new().unwrap();
-        let stages = FakeStages::in_dir(dir.path());
-        let manager = FakeManager::default().with_running_instance(4242);
-        let (mut effects, rx) = effects_with(stages.clone(), manager, settings());
-
-        let _ = effects.apply(Effect::Remove(vec![
-            ("EU-WEST".to_string(), PackageType::Ortho),
-            ("NA-EAST".to_string(), PackageType::Ortho),
-        ]));
-
-        assert!(matches!(next(&rx), Msg::RunActive(Some(run)) if run.pid == 4242));
-        let refused = next(&rx);
-        assert!(
-            matches!(&refused, Msg::QueueRefused(why) if *why == run_active(4242).short_message()),
-            "{refused:?}"
-        );
-        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
-        assert!(
-            InstallQueue::start(stages, Arc::new(Quiet)).is_ok(),
-            "no queue was started"
-        );
-    }
-
-    #[test]
-    fn a_submit_while_run_is_active_queues_only_the_new_packages() {
-        let dir = TempDir::new().unwrap();
-        let manager = FakeManager::default().with_running_instance(4242);
-        let (mut effects, rx) = effects_with(FakeStages::in_dir(dir.path()), manager, settings());
-
-        let _ = effects.apply(Effect::Submit {
-            packages: vec![metadata("EU-WEST"), metadata("NA-EAST")],
-            replacing: vec![("eu-west".to_string(), PackageType::Ortho)],
-        });
-
-        let seen = until(&rx, |msg| matches!(msg, Msg::Submitted { .. }));
-        assert!(
-            matches!(&seen[0], Msg::RunActive(Some(run)) if run.pid == 4242),
-            "{seen:?}"
-        );
-        let queued: Vec<&str> = seen
-            .iter()
-            .filter_map(|msg| match msg {
-                Msg::Queued(_, summary) => Some(summary.region.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(queued, ["NA-EAST"]);
-        let Some(Msg::Submitted { refused }) = seen.last() else {
-            panic!("{seen:?}");
-        };
-        assert_eq!(
-            refused,
-            &[format!(
-                "EU-WEST ortho left out. {}",
-                run_active(4242).short_message()
-            )]
-        );
-        until(&rx, finished);
-    }
-
-    #[test]
-    fn a_submit_of_only_replacements_while_run_is_active_is_refused() {
-        let dir = TempDir::new().unwrap();
-        let manager = FakeManager::default().with_running_instance(4242);
-        let (mut effects, rx) = effects_with(FakeStages::in_dir(dir.path()), manager, settings());
-
-        let _ = effects.apply(Effect::Submit {
-            packages: vec![metadata("EU-WEST")],
-            replacing: vec![("EU-WEST".to_string(), PackageType::Ortho)],
-        });
-
-        assert!(matches!(next(&rx), Msg::RunActive(Some(run)) if run.pid == 4242));
-        let refused = next(&rx);
-        assert!(
-            matches!(&refused, Msg::QueueRefused(why)
-                if *why == format!("EU-WEST ortho left out. {}", run_active(4242).short_message())),
-            "{refused:?}"
-        );
-        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
-    }
-
-    /// The state's rows may be stale: a package installed on disk is a
-    /// replacement whatever its library row says.
-    #[test]
-    fn a_submit_while_run_is_active_leaves_out_what_is_installed_on_disk() {
-        let dir = TempDir::new().unwrap();
-        let manager = FakeManager::default()
-            .with_running_instance(4242)
-            .with_installed(PackageType::Ortho, &["eu-west"]);
-        let (mut effects, rx) = effects_with(FakeStages::in_dir(dir.path()), manager, settings());
-
-        let _ = effects.apply(Effect::Submit {
-            packages: vec![metadata("EU-WEST"), metadata("NA-EAST")],
-            replacing: Vec::new(),
-        });
-
-        let seen = until(&rx, |msg| matches!(msg, Msg::Submitted { .. }));
-        let queued: Vec<&str> = seen
-            .iter()
-            .filter_map(|msg| match msg {
-                Msg::Queued(_, summary) => Some(summary.region.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(queued, ["NA-EAST"]);
-        let Some(Msg::Submitted { refused }) = seen.last() else {
-            panic!("{seen:?}");
-        };
-        assert_eq!(
-            refused,
-            &[format!(
-                "EU-WEST ortho left out. {}",
-                run_active(4242).short_message()
-            )]
-        );
-        until(&rx, finished);
-    }
-
-    /// The runner thread reads the installed keys, so the size of every
-    /// package tree is not walked there.
-    #[test]
-    fn a_submit_while_run_is_active_lists_the_installed_keys_without_sizes() {
-        let dir = TempDir::new().unwrap();
-        let manager = FakeManager::default()
-            .with_running_instance(4242)
-            .with_installed(PackageType::Ortho, &["eu-west"])
-            .panicking_on_list();
-        let (mut effects, rx) = effects_with(FakeStages::in_dir(dir.path()), manager, settings());
-
-        let _ = effects.apply(Effect::Submit {
-            packages: vec![metadata("EU-WEST"), metadata("NA-EAST")],
-            replacing: Vec::new(),
-        });
-
-        let seen = until(&rx, |msg| matches!(msg, Msg::Submitted { .. }));
-        let queued: Vec<&str> = seen
-            .iter()
-            .filter_map(|msg| match msg {
-                Msg::Queued(_, summary) => Some(summary.region.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(queued, ["NA-EAST"]);
-        until(&rx, finished);
-    }
-
-    #[test]
-    fn a_queue_that_will_not_start_keeps_the_left_out_note() {
-        let dir = TempDir::new().unwrap();
-        let stages = FakeStages::in_dir(dir.path());
-        let _holder = InstallQueue::start(stages.clone(), Arc::new(Quiet)).unwrap();
-        let manager = FakeManager::default().with_running_instance(4242);
-        let (mut effects, rx) = effects_with(stages, manager, settings());
-
-        let _ = effects.apply(Effect::Submit {
-            packages: vec![metadata("EU-WEST"), metadata("NA-EAST")],
-            replacing: vec![("EU-WEST".to_string(), PackageType::Ortho)],
-        });
-
-        assert!(matches!(next(&rx), Msg::RunActive(Some(run)) if run.pid == 4242));
-        let refused = next(&rx);
-        let left_out = format!(
-            "EU-WEST ortho left out. {}; ",
-            run_active(4242).short_message()
-        );
-        assert!(
-            matches!(&refused, Msg::QueueRefused(why)
-                if why.starts_with(&left_out) && why.contains("another package operation")),
-            "{refused:?}"
-        );
-    }
-
-    #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn a_submit_while_run_is_active_still_installs_new_packages() {
         let dir = TempDir::new().unwrap();
         let manager = FakeManager::default().with_running_instance(4242);
@@ -1590,34 +1488,10 @@ mod tests {
     }
 
     #[test]
-    fn a_held_lock_refuses_the_queue_and_names_the_other_operation() {
-        let dir = TempDir::new().unwrap();
-        let stages = FakeStages::in_dir(dir.path());
-        let _holder = InstallQueue::start(stages.clone(), Arc::new(Quiet)).unwrap();
-        let (mut effects, rx) = effects_on(stages);
-
-        let _ = effects.apply(Effect::Submit {
-            packages: vec![metadata("EU-WEST")],
-            replacing: Vec::new(),
-        });
-        let refused = next(&rx);
-        assert!(
-            matches!(&refused, Msg::QueueRefused(why) if why.contains("another package operation")),
-            "{refused:?}"
-        );
-
-        let _ = effects.apply(Effect::Remove(vec![(
-            "EU-WEST".to_string(),
-            PackageType::Ortho,
-        )]));
-        assert!(matches!(next(&rx), Msg::QueueRefused(_)));
-
-        // Nothing to release: the queue never started.
-        let _ = effects.apply(Effect::ReleaseQueue);
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn cancelling_a_job_in_its_swap_is_too_late() {
         let dir = TempDir::new().unwrap();
         let gate = Arc::new(Gate::default());
@@ -1650,24 +1524,10 @@ mod tests {
     }
 
     #[test]
-    fn queue_effects_with_no_queue_do_nothing() {
-        let dir = TempDir::new().unwrap();
-        let (mut effects, rx) = effects_on(FakeStages::in_dir(dir.path()));
-
-        for effect in [
-            Effect::CancelJob(JobId(1)),
-            Effect::CancelAll,
-            Effect::Abandon,
-            Effect::ReleaseQueue,
-        ] {
-            assert!(effects.apply(effect).is_continue());
-        }
-
-        assert!(rx.try_recv().is_err());
-        assert!(effects.apply(Effect::Exit).is_break());
-    }
-
-    #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn cancel_all_cancels_the_queued_jobs() {
         let dir = TempDir::new().unwrap();
         let gate = Arc::new(Gate::default());
@@ -1740,6 +1600,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn cancel_all_returns_at_once_while_a_download_is_being_deleted() {
         let dir = TempDir::new().unwrap();
         let (mut effects, rx, swap, delete, [eu, na]) =
@@ -1780,6 +1644,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn exit_after_abandon_waits_for_the_swap_and_nothing_else() {
         let dir = TempDir::new().unwrap();
         let (mut effects, _rx, swap, delete, _) = swapping_with_a_held_download_behind(dir.path());
@@ -1807,6 +1675,10 @@ mod tests {
     /// The queue holds its lock until the overlay rebuild is done, on the
     /// way out too.
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn exit_finishes_the_overlay_rebuild_before_releasing_the_queue() {
         let dir = TempDir::new().unwrap();
         let scenery = dir.path().join("Custom Scenery");
@@ -1859,179 +1731,6 @@ mod tests {
     // ------------------------------------------------------------------------
 
     #[test]
-    fn load_library_with_no_url_says_not_configured() {
-        let dir = TempDir::new().unwrap();
-        let (mut effects, rx) = effects_with(
-            FakeStages::in_dir(dir.path()),
-            FakeManager::default(),
-            Settings {
-                library_url: None,
-                ..settings()
-            },
-        );
-
-        let _ = effects.apply(Effect::LoadLibrary);
-
-        assert!(matches!(next(&rx), Msg::LibraryNotConfigured));
-    }
-
-    #[test]
-    fn load_library_reports_a_failed_update_check_as_an_error() {
-        let dir = TempDir::new().unwrap();
-        let manager = FakeManager::default()
-            .with_library(PackageType::Ortho, &["EU-WEST"])
-            .with_failing_update_check();
-        let (mut effects, rx) = effects_with(FakeStages::in_dir(dir.path()), manager, settings());
-
-        let _ = effects.apply(Effect::LoadLibrary);
-
-        assert!(matches!(next(&rx), Msg::Library(Err(_))));
-    }
-
-    #[test]
-    fn the_installed_rows_carry_the_library_update_once_the_library_is_loaded() {
-        let dir = TempDir::new().unwrap();
-        let manager = FakeManager::default()
-            .with_installed(PackageType::Ortho, &["EU-WEST", "NA-EAST"])
-            .with_library(PackageType::Ortho, &["EU-WEST", "NA-EAST"])
-            .with_status(
-                PackageType::Ortho,
-                "EU-WEST",
-                PackageStatus::UpdateAvailable {
-                    installed: Version::new(0, 9, 0),
-                    available: Version::new(1, 0, 0),
-                },
-            )
-            .with_status(PackageType::Ortho, "NA-EAST", PackageStatus::UpToDate);
-        let (mut effects, rx) = effects_with(FakeStages::in_dir(dir.path()), manager, settings());
-
-        let _ = effects.apply(Effect::LoadInstalled);
-        let _ = effects.apply(Effect::LoadLibrary);
-
-        let Msg::Installed(Ok(first)) = next(&rx) else {
-            panic!("installed rows first");
-        };
-        assert!(
-            first.iter().all(|row| row.update.is_none()),
-            "no library yet"
-        );
-        let Msg::Library(Ok(library)) = next(&rx) else {
-            panic!("then the library");
-        };
-        assert_eq!(library.len(), 2);
-        let Msg::Installed(Ok(rows)) = next(&rx) else {
-            panic!("then the installed rows again, with updates");
-        };
-        let updates: Vec<(&str, Option<Version>)> = rows
-            .iter()
-            .map(|row| (row.region.as_str(), row.update.clone()))
-            .collect();
-        assert_eq!(
-            updates,
-            [("EU-WEST", Some(Version::new(1, 0, 0))), ("NA-EAST", None)]
-        );
-    }
-
-    #[test]
-    fn check_run_reports_the_running_instance() {
-        let dir = TempDir::new().unwrap();
-        let manager = FakeManager::default().with_running_instance(4242);
-        let (mut effects, rx) = effects_with(FakeStages::in_dir(dir.path()), manager, settings());
-
-        let _ = effects.apply(Effect::CheckRun);
-
-        assert!(matches!(next(&rx), Msg::RunActive(Some(run)) if run.pid == 4242));
-    }
-
-    #[test]
-    fn install_fetches_each_entry_metadata_in_order() {
-        let dir = TempDir::new().unwrap();
-        let manager = FakeManager::default().with_library(PackageType::Ortho, &["AF", "EU"]);
-        let entries: Vec<LibraryEntry> = manager.fetch_library("").unwrap().entries;
-        let (mut effects, rx) = effects_with(FakeStages::in_dir(dir.path()), manager, settings());
-
-        let _ = effects.apply(Effect::Install(entries));
-
-        let Msg::MetadataReady(results) = next(&rx) else {
-            panic!("metadata expected");
-        };
-        let titles: Vec<String> = results.into_iter().map(|r| r.unwrap().title).collect();
-        assert_eq!(titles, ["AF", "EU"]);
-    }
-
-    #[test]
-    fn rebuild_overlays_answers_once_with_its_outcome() {
-        let dir = TempDir::new().unwrap();
-        let (mut effects, rx) = effects_with(
-            FakeStages::in_dir(dir.path()),
-            FakeManager::default(),
-            Settings {
-                disable_overlays: true,
-                ..settings()
-            },
-        );
-
-        let _ = effects.apply(Effect::RebuildOverlays);
-
-        let msg = next(&rx);
-        assert!(
-            matches!(&msg, Msg::OverlaysRebuilt(Some(text)) if text.contains("disable_overlays")),
-            "{msg:?}"
-        );
-        drop(effects);
-        assert!(rx.try_recv().is_err(), "answered once");
-    }
-
-    #[test]
-    fn a_removed_overlay_loses_its_custom_scenery_symlink() {
-        let dir = TempDir::new().unwrap();
-        let scenery = dir.path().join("Custom Scenery");
-        std::fs::create_dir_all(&scenery).unwrap();
-        let link = scenery.join(xearthlayer_package::package_mountpoint(
-            "EU-WEST",
-            PackageType::Overlay,
-        ));
-        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
-        let (mut effects, rx) = effects_with(
-            FakeStages::in_dir(dir.path()),
-            FakeManager::default(),
-            Settings {
-                custom_scenery_path: Some(scenery),
-                ..settings()
-            },
-        );
-        let _ = effects.apply(Effect::Remove(vec![(
-            "EU-WEST".to_string(),
-            PackageType::Overlay,
-        )]));
-
-        for msg in until(&rx, finished) {
-            effects.observe(&msg);
-        }
-
-        assert!(link.symlink_metadata().is_err(), "the symlink is gone");
-    }
-
-    #[test]
-    fn a_read_that_panics_is_answered_with_an_error_and_the_worker_goes_on() {
-        let dir = TempDir::new().unwrap();
-        let manager = FakeManager::default()
-            .panicking_on_list()
-            .with_running_instance(7);
-        let (mut effects, rx) = effects_with(FakeStages::in_dir(dir.path()), manager, settings());
-
-        let _ = effects.apply(Effect::LoadInstalled);
-        let _ = effects.apply(Effect::CheckRun);
-
-        let msg = next(&rx);
-        assert!(
-            matches!(&msg, Msg::Installed(Err(why)) if why.contains("panicked")),
-            "{msg:?}"
-        );
-        assert!(matches!(next(&rx), Msg::RunActive(Some(run)) if run.pid == 7));
-    }
-
-    #[test]
     fn with_no_worker_every_read_is_answered_with_an_error() {
         let (tx, rx) = mpsc::channel();
         let worker = Worker::unstarted(tx);
@@ -2070,18 +1769,6 @@ mod tests {
     // Settings (#336)
     // ------------------------------------------------------------------------
 
-    fn settings_saved(
-        rx: &Receiver<Msg>,
-    ) -> (
-        ConfigKey,
-        Result<Vec<crate::ui::packages::app::SettingRow>, String>,
-    ) {
-        match until(rx, |m| matches!(m, Msg::SettingSaved { .. })).pop() {
-            Some(Msg::SettingSaved { key, result }) => (key, result),
-            other => panic!("{other:?}"),
-        }
-    }
-
     #[test]
     fn queue_downloads_follow_the_network_level() {
         // #367: the queue downloads packages.concurrent_downloads parts at the
@@ -2096,6 +1783,444 @@ mod tests {
         assert_eq!(config.packages.concurrent_downloads, 10);
     }
 
+    // ------------------------------------------------------------------------
+    // Unit conditions: the worker never started, so every decision runs on
+    // the test's thread and every answer is already on the channel.
+    // ------------------------------------------------------------------------
+
+    fn no_queue() -> ManagerError {
+        ManagerError::DownloadFailed {
+            url: "test".into(),
+            reason: "no queue in this test".into(),
+        }
+    }
+
+    fn busy() -> ManagerError {
+        ManagerError::QueueBusy {
+            path: PathBuf::from("/tmp/xel-test"),
+        }
+    }
+
+    /// Effects whose queue starts as `start` says and whose worker never
+    /// started.
+    fn fx_starting(
+        manager: FakeManager,
+        settings: Settings,
+        start: impl Fn(&Settings) -> ManagerResult<InstallQueue<FakeStages>> + Send + 'static,
+    ) -> (TestEffects, Receiver<Msg>) {
+        let (tx, rx) = mpsc::channel();
+        let start: StartQueue = Box::new(start);
+        let effects = Effects::with_worker(
+            start,
+            Arc::new(manager),
+            settings,
+            ActiveQueue::default(),
+            tx.clone(),
+            Worker::unstarted(tx),
+        );
+        (effects, rx)
+    }
+
+    /// Effects whose queue never starts.
+    fn fx(manager: FakeManager, settings: Settings) -> (TestEffects, Receiver<Msg>) {
+        fx_starting(manager, settings, |_| Err(no_queue()))
+    }
+
+    fn titles(packages: &[PackageMetadata]) -> Vec<&str> {
+        packages.iter().map(|m| m.title.as_str()).collect()
+    }
+
+    fn ortho(title: &str) -> PackageKey {
+        (title.to_string(), PackageType::Ortho)
+    }
+
+    #[test]
+    fn a_submit_while_run_is_active_leaves_out_replacements_and_what_is_on_disk() {
+        let (go, out) = leave_out_while_running(
+            vec![metadata("EU-WEST"), metadata("NA-EAST")],
+            &[ortho("eu-west")],
+            &[],
+        );
+        assert_eq!(titles(&go), ["NA-EAST"]);
+        assert_eq!(titles(&out), ["EU-WEST"]);
+
+        let (go, out) = leave_out_while_running(
+            vec![metadata("EU-WEST"), metadata("NA-EAST")],
+            &[],
+            &[ortho("eu-west")],
+        );
+        assert_eq!(titles(&go), ["NA-EAST"]);
+        assert_eq!(titles(&out), ["EU-WEST"]);
+
+        // Another package type of the same region is a different package.
+        let (go, out) = leave_out_while_running(
+            vec![metadata("EU-WEST")],
+            &[("EU-WEST".to_string(), PackageType::Overlay)],
+            &[],
+        );
+        assert_eq!(titles(&go), ["EU-WEST"]);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_submit_of_only_replacements_while_run_is_active_is_refused() {
+        let manager = FakeManager::default().with_running_instance(4242);
+        let (mut effects, rx) = fx(manager, settings());
+
+        let _ = effects.apply(Effect::Submit {
+            packages: vec![metadata("EU-WEST")],
+            replacing: vec![ortho("EU-WEST")],
+        });
+
+        let got: Vec<Msg> = rx.try_iter().collect();
+        assert!(
+            matches!(&got[..], [Msg::RunActive(Some(run)), Msg::QueueRefused(why)]
+                if run.pid == 4242
+                    && *why == format!("EU-WEST ortho left out. {}", run_active(4242).short_message())),
+            "{got:?}"
+        );
+        assert!(effects.queue.is_none());
+    }
+
+    /// The runner thread reads the installed keys, so the size of every
+    /// package tree is not walked there; and the state's rows may be stale,
+    /// so a package installed on disk is a replacement.
+    #[test]
+    fn a_submit_while_run_is_active_lists_the_installed_keys_without_sizes() {
+        let manager = FakeManager::default()
+            .with_running_instance(4242)
+            .with_installed(PackageType::Ortho, &["eu-west"])
+            .panicking_on_list();
+        let (mut effects, rx) = fx(manager, settings());
+
+        let _ = effects.apply(Effect::Submit {
+            packages: vec![metadata("EU-WEST"), metadata("NA-EAST")],
+            replacing: Vec::new(),
+        });
+
+        let got: Vec<Msg> = rx.try_iter().collect();
+        let left_out = format!(
+            "EU-WEST ortho left out. {}; ",
+            run_active(4242).short_message()
+        );
+        assert!(
+            matches!(&got[..], [Msg::RunActive(Some(_)), Msg::QueueRefused(why)]
+                if why.starts_with(&left_out) && why.contains("no queue in this test")),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn a_queue_that_will_not_start_keeps_the_left_out_note() {
+        let manager = FakeManager::default().with_running_instance(4242);
+        let (mut effects, rx) = fx_starting(manager, settings(), |_| Err(busy()));
+
+        let _ = effects.apply(Effect::Submit {
+            packages: vec![metadata("EU-WEST"), metadata("NA-EAST")],
+            replacing: vec![ortho("EU-WEST")],
+        });
+
+        let got: Vec<Msg> = rx.try_iter().collect();
+        let left_out = format!(
+            "EU-WEST ortho left out. {}; ",
+            run_active(4242).short_message()
+        );
+        assert!(
+            matches!(&got[..], [Msg::RunActive(Some(run)), Msg::QueueRefused(why)]
+                if run.pid == 4242
+                    && why.starts_with(&left_out)
+                    && why.contains("another package operation")),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn a_held_lock_refuses_the_queue_and_names_the_other_operation() {
+        let (mut effects, rx) = fx_starting(FakeManager::default(), settings(), |_| Err(busy()));
+
+        let _ = effects.apply(Effect::Submit {
+            packages: vec![metadata("EU-WEST")],
+            replacing: Vec::new(),
+        });
+        let refused: Vec<Msg> = rx.try_iter().collect();
+        assert!(
+            matches!(&refused[..], [Msg::QueueRefused(why)] if why.contains("another package operation")),
+            "{refused:?}"
+        );
+
+        let _ = effects.apply(Effect::Remove(vec![ortho("EU-WEST")]));
+        let refused: Vec<Msg> = rx.try_iter().collect();
+        assert!(
+            matches!(&refused[..], [Msg::QueueRefused(why)] if why.contains("another package operation")),
+            "{refused:?}"
+        );
+
+        // Nothing to release: the queue never started.
+        let _ = effects.apply(Effect::ReleaseQueue);
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// The state's view of `run` may be stale, so acting checks again.
+    #[test]
+    fn a_remove_while_run_is_active_queues_nothing_and_is_refused() {
+        let manager = FakeManager::default().with_running_instance(4242);
+        let (mut effects, rx) = fx(manager, settings());
+
+        let _ = effects.apply(Effect::Remove(vec![ortho("EU-WEST"), ortho("NA-EAST")]));
+
+        let got: Vec<Msg> = rx.try_iter().collect();
+        assert!(
+            matches!(&got[..], [Msg::RunActive(Some(run)), Msg::QueueRefused(why)]
+                if run.pid == 4242 && *why == run_active(4242).short_message()),
+            "{got:?}"
+        );
+        assert!(effects.queue.is_none(), "no queue was started");
+    }
+
+    #[test]
+    fn a_duplicate_refusal_is_the_managers_own_message() {
+        let duplicate = ManagerError::AlreadyQueued {
+            region: "EU-WEST".to_string(),
+            package_type: PackageType::Ortho.to_string(),
+        };
+
+        assert_eq!(refusal("EU-WEST ortho", &duplicate), duplicate.to_string());
+        assert!(refusal("X", &no_queue()).starts_with("X: "));
+    }
+
+    #[test]
+    fn a_cancel_too_late_says_so() {
+        assert!(
+            matches!(cancel_reply(CancelResult::TooLate), Some(Msg::Status(t)) if t == "too late: finishing")
+        );
+        assert!(cancel_reply(CancelResult::Unknown).is_none());
+    }
+
+    #[test]
+    fn queue_effects_with_no_queue_do_nothing() {
+        let (mut effects, rx) = fx(FakeManager::default(), settings());
+
+        for effect in [
+            Effect::CancelJob(JobId(1)),
+            Effect::CancelAll,
+            Effect::Abandon,
+            Effect::ReleaseQueue,
+        ] {
+            assert!(effects.apply(effect).is_continue());
+        }
+
+        assert!(rx.try_recv().is_err());
+        assert!(effects.apply(Effect::Exit).is_break());
+    }
+
+    #[test]
+    fn a_removed_overlay_loses_its_custom_scenery_symlink() {
+        let dir = TempDir::new().unwrap();
+        let scenery = dir.path().join("Custom Scenery");
+        std::fs::create_dir_all(&scenery).unwrap();
+        let link = scenery.join(xearthlayer_package::package_mountpoint(
+            "EU-WEST",
+            PackageType::Overlay,
+        ));
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        let (mut effects, _rx) = fx(
+            FakeManager::default(),
+            Settings {
+                custom_scenery_path: Some(scenery),
+                ..settings()
+            },
+        );
+        effects
+            .removing
+            .insert(JobId(9), ("EU-WEST".to_string(), PackageType::Overlay));
+
+        effects.observe(&Msg::Job(JobId(9), JobMsg::Removed));
+
+        assert!(link.symlink_metadata().is_err(), "the symlink is gone");
+        assert!(effects.removing.is_empty());
+    }
+
+    // ------------------------------------------------------------------------
+    // The reads, run on the test's thread
+    // ------------------------------------------------------------------------
+
+    /// Run `reads` in order on one `Reads`, as the worker would, and the
+    /// messages they sent.
+    fn answers(manager: &FakeManager, settings: Settings, reads: Vec<Read>) -> Vec<Msg> {
+        let shared: SharedSettings = Arc::new(RwLock::new(settings));
+        let (out, rx) = mpsc::channel();
+        let mut worker_reads = Reads {
+            manager,
+            settings: &shared,
+            out: &out,
+            installed: None,
+            library: Vec::new(),
+        };
+        for read in reads {
+            worker_reads.run(read);
+        }
+        drop(out);
+        rx.try_iter().collect()
+    }
+
+    #[test]
+    fn load_library_with_no_url_says_not_configured() {
+        let got = answers(
+            &FakeManager::default(),
+            Settings {
+                library_url: None,
+                ..settings()
+            },
+            vec![Read::Load(Load::Library)],
+        );
+
+        assert!(matches!(&got[..], [Msg::LibraryNotConfigured]), "{got:?}");
+    }
+
+    #[test]
+    fn load_library_reports_a_failed_update_check_as_an_error() {
+        let manager = FakeManager::default()
+            .with_library(PackageType::Ortho, &["EU-WEST"])
+            .with_failing_update_check();
+
+        let got = answers(&manager, settings(), vec![Read::Load(Load::Library)]);
+
+        assert!(matches!(&got[..], [Msg::Library(Err(_))]), "{got:?}");
+    }
+
+    #[test]
+    fn the_installed_rows_carry_the_library_update_once_the_library_is_loaded() {
+        let manager = FakeManager::default()
+            .with_installed(PackageType::Ortho, &["EU-WEST", "NA-EAST"])
+            .with_library(PackageType::Ortho, &["EU-WEST", "NA-EAST"])
+            .with_status(
+                PackageType::Ortho,
+                "EU-WEST",
+                PackageStatus::UpdateAvailable {
+                    installed: Version::new(0, 9, 0),
+                    available: Version::new(1, 0, 0),
+                },
+            )
+            .with_status(PackageType::Ortho, "NA-EAST", PackageStatus::UpToDate);
+
+        let mut got = answers(
+            &manager,
+            settings(),
+            vec![Read::Load(Load::Installed), Read::Load(Load::Library)],
+        )
+        .into_iter();
+
+        let Some(Msg::Installed(Ok(first))) = got.next() else {
+            panic!("installed rows first");
+        };
+        assert!(
+            first.iter().all(|row| row.update.is_none()),
+            "no library yet"
+        );
+        let Some(Msg::Library(Ok(library))) = got.next() else {
+            panic!("then the library");
+        };
+        assert_eq!(library.len(), 2);
+        let Some(Msg::Installed(Ok(rows))) = got.next() else {
+            panic!("then the installed rows again, with updates");
+        };
+        let updates: Vec<(&str, Option<Version>)> = rows
+            .iter()
+            .map(|row| (row.region.as_str(), row.update.clone()))
+            .collect();
+        assert_eq!(
+            updates,
+            [("EU-WEST", Some(Version::new(1, 0, 0))), ("NA-EAST", None)]
+        );
+        assert!(got.next().is_none());
+    }
+
+    #[test]
+    fn check_run_reports_the_running_instance() {
+        let manager = FakeManager::default().with_running_instance(4242);
+
+        let got = answers(&manager, settings(), vec![Read::Load(Load::Run)]);
+
+        assert!(
+            matches!(&got[..], [Msg::RunActive(Some(run))] if run.pid == 4242),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn install_fetches_each_entry_metadata_in_order() {
+        let manager = FakeManager::default().with_library(PackageType::Ortho, &["AF", "EU"]);
+        let entries: Vec<LibraryEntry> = manager.fetch_library("").unwrap().entries;
+
+        let mut got = answers(&manager, settings(), vec![Read::Metadata(entries)]);
+
+        let Some(Msg::MetadataReady(results)) = got.pop() else {
+            panic!("metadata expected");
+        };
+        let titles: Vec<String> = results.into_iter().map(|r| r.unwrap().title).collect();
+        assert_eq!(titles, ["AF", "EU"]);
+    }
+
+    #[test]
+    fn rebuild_overlays_answers_once_with_its_outcome() {
+        let got = answers(
+            &FakeManager::default(),
+            Settings {
+                disable_overlays: true,
+                ..settings()
+            },
+            vec![Read::RebuildOverlays],
+        );
+
+        assert!(
+            matches!(&got[..], [Msg::OverlaysRebuilt(Some(text))] if text.contains("disable_overlays")),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn a_read_that_panics_is_answered_with_an_error_and_the_worker_goes_on() {
+        let manager = FakeManager::default()
+            .panicking_on_list()
+            .with_running_instance(7);
+        let shared: SharedSettings = Arc::new(RwLock::new(settings()));
+        let (tx, rx) = mpsc::channel();
+        let (out, got) = mpsc::channel();
+        tx.send(Read::Load(Load::Installed)).unwrap();
+        tx.send(Read::Load(Load::Run)).unwrap();
+        drop(tx);
+
+        run_worker(rx, &WorkerFlags::default(), &manager, &shared, &out);
+
+        let got: Vec<Msg> = got.try_iter().collect();
+        assert!(
+            matches!(&got[0], Msg::Installed(Err(why)) if why.contains("panicked")),
+            "{got:?}"
+        );
+        assert!(
+            matches!(&got[1], Msg::RunActive(Some(run)) if run.pid == 7),
+            "{got:?}"
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Settings (#336)
+    // ------------------------------------------------------------------------
+
+    fn settings_saved(
+        rx: &Receiver<Msg>,
+    ) -> (
+        ConfigKey,
+        Result<Vec<crate::ui::packages::app::SettingRow>, String>,
+    ) {
+        rx.try_iter()
+            .find_map(|msg| match msg {
+                Msg::SettingSaved { key, result } => Some((key, result)),
+                _ => None,
+            })
+            .expect("a SettingSaved")
+    }
+
     #[test]
     fn settings_load_from_the_configuration_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -2103,12 +2228,12 @@ mod tests {
         let mut config = ConfigFile::default();
         config.packages.concurrent_downloads = 7;
         config.save_to(&path).unwrap();
-        let (effects, rx) = effects_on(FakeStages::in_dir(dir.path()));
+        let (effects, rx) = fx(FakeManager::default(), settings());
         let mut effects = effects.with_config_path(path);
 
         let _ = effects.apply(Effect::LoadSettings);
 
-        let Some(Msg::Settings(Ok(rows))) = until(&rx, |m| matches!(m, Msg::Settings(_))).pop()
+        let Some(Msg::Settings(Ok(rows))) = rx.try_iter().find(|m| matches!(m, Msg::Settings(_)))
         else {
             panic!("no settings");
         };
@@ -2124,24 +2249,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.ini");
         ConfigFile::default().save_to(&path).unwrap();
-        let (tx, rx) = mpsc::channel();
-        let seen: Arc<std::sync::Mutex<Vec<PathBuf>>> = Arc::default();
+        let seen: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
         let recorded = Arc::clone(&seen);
-        let start: StartQueue = Box::new(move |settings: &Settings| {
+        let (effects, rx) = fx_starting(FakeManager::default(), settings(), move |settings| {
             recorded.lock().unwrap().push(settings.temp_dir.clone());
-            Err(ManagerError::DownloadFailed {
-                url: "test".into(),
-                reason: "no queue in this test".into(),
-            })
+            Err(no_queue())
         });
-        let mut effects = Effects::new(
-            start,
-            Arc::new(FakeManager::default()),
-            settings(),
-            ActiveQueue::default(),
-            tx,
-        )
-        .with_config_path(path.clone());
+        let mut effects = effects.with_config_path(path.clone());
 
         let _ = effects.apply(Effect::SaveSetting {
             key: ConfigKey::PackagesTempDir,
@@ -2165,11 +2279,8 @@ mod tests {
         );
 
         // The next queue starts with the saved setting.
-        let _ = effects.apply(Effect::Remove(vec![(
-            "EU-WEST".to_string(),
-            PackageType::Ortho,
-        )]));
-        until(&rx, |m| matches!(m, Msg::QueueRefused(_)));
+        let _ = effects.apply(Effect::Remove(vec![ortho("EU-WEST")]));
+        assert!(rx.try_iter().any(|m| matches!(m, Msg::QueueRefused(_))));
         assert_eq!(
             *seen.lock().unwrap(),
             [PathBuf::from("/tmp/xel-saved-temp")]
@@ -2182,7 +2293,7 @@ mod tests {
         let path = dir.path().join("config.ini");
         ConfigFile::default().save_to(&path).unwrap();
         let before = std::fs::read_to_string(&path).unwrap();
-        let (effects, rx) = effects_on(FakeStages::in_dir(dir.path()));
+        let (effects, rx) = fx(FakeManager::default(), settings());
         let mut effects = effects.with_config_path(path.clone());
 
         let _ = effects.apply(Effect::SaveSetting {
@@ -2204,8 +2315,7 @@ mod tests {
         let path = dir.path().join("config.ini");
         ConfigFile::default().save_to(&path).unwrap();
         let before = std::fs::read_to_string(&path).unwrap();
-        let (effects, rx) = effects_with(
-            FakeStages::in_dir(dir.path()),
+        let (effects, rx) = fx(
             FakeManager::default().with_running_instance(4242),
             settings(),
         );

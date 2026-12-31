@@ -410,8 +410,10 @@ The mount is removed only as the process ends:
 
 - A panic on the main thread during `run` unwinds through it and drops `ServiceOrchestrator`,
   whose `MountManager` drops its ortho session first: `SpawnedMountHandle::unmount_sync`
-  signals the FUSE task, waits up to 5 s, then escalates through `system::unmount_fuse`
-  (`fusermount3 -u`, then `-uz`, on Linux; `umount -f` on macOS).
+  signals the FUSE task (`signal_unmount`), waits up to 5 s, then escalates through
+  `system::unmount_fuse` (`fusermount3 -u`, then `-uz`, on Linux; `umount -f` on macOS).
+  The signal on drop is unit-tested with a handle that has no task (`signal_only`, test
+  builds only), which signals and does nothing else.
 - Under the dashboard, startup (mount, overlays, scenery index, prefetch) runs on a scoped
   thread. `tui_app.rs` `wait_for_init` joins it and resumes its panic on the main thread,
   which then unwinds as above. Before, the wait never ended and the process could only be

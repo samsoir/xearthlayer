@@ -89,6 +89,15 @@ block_compression = { version = "0.10", default-features = false, features = ["b
 [features]
 profiling = ["tracing-chrome"]
 debug-map = ["dep:axum"]
+# Test tiers beyond the unit conditions (docs/dev/design-principles.md "Testing
+# Strategy"). Each feature turns its tier on; without it the tier is ignored.
+# Never enable one in a build that ships.
+# System tests: threads, tasks, sockets, child processes, real waits.
+system-tests = []
+# External tests: need a GPU, the internet, an X-Plane installation or macFUSE.
+external-tests = []
+# Measurements: timing and exhaustive runs, meant for a release build.
+measurement-tests = []
 
 [dev-dependencies]
 # The FUSE passthrough test builds a 7z DSF fixture itself rather than
