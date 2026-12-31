@@ -604,6 +604,7 @@ See `docs/configuration.md` for full reference.
 
 ```bash
 make test           # Run all tests
+make system-tests   # Unit and system tests (spawns, sockets, waits); not run by CI
 make test-scripts   # Release script tests (scripts/macos/tests, part of make verify)
 make verify         # Format + lint + test
 cargo test          # Direct cargo test

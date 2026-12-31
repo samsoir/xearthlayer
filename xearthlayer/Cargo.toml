@@ -89,6 +89,8 @@ block_compression = { version = "0.10", default-features = false, features = ["b
 [features]
 profiling = ["tracing-chrome"]
 debug-map = ["dep:axum"]
+# Runs the system tests (spawns, sockets, waits), ignored otherwise: `make system-tests`
+system-tests = []
 
 [dev-dependencies]
 # The FUSE passthrough test builds a 7z DSF fixture itself rather than

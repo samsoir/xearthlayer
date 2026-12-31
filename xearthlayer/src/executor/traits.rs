@@ -744,6 +744,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn test_tokio_executor_timeout_expires() {
         let executor = TokioExecutor::new();
 

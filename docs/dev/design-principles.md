@@ -534,6 +534,15 @@ Run the test: `cargo test` - **It should STILL PASS**
 #### 1. Unit Tests
 Test individual components in complete isolation using mocks.
 
+**The rule:** Tests should not be testing across durations. The test should only be testing unit conditions, i.e. given x state, expect y outcome.
+
+Time as input is state: a clock the test sets or advances itself (`FakeClock`, `MovedClock`, `with_clock`, explicit `Instant`s passed to `_at` functions) is allowed. Not a unit condition, and so not allowed in the default suite:
+
+- real sleeps;
+- waits on a timeout, guard, poll loop, `recv_timeout` or yield loop;
+- tokio's paused clock advancing on its own while tasks run (`start_paused` with timers inside the code under test; `start_paused` with an explicit `tokio::time::advance` on a future the test polls itself is allowed);
+- a verdict that depends on how much real time passed.
+
 ```rust
 #[cfg(test)]
 mod tests {
@@ -554,22 +563,18 @@ mod tests {
 }
 ```
 
-#### 2. Integration Tests
-Test interactions between components.
+#### 2. System Tests
+Test what runs alongside the test: a `tokio::spawn`, a `spawn_blocking` the test does not simply await, a `std::thread::spawn`, a daemon, executor or worker loop, a socket server or client, or anything that sleeps or waits as above. A test that awaits one operation it started (`tokio::fs`, `spawn_blocking(..).await`, one `Command::output`) and asserts on its result is still a unit condition.
+
+Every system test carries this attribute after its test attribute:
 
 ```rust
 #[test]
-fn test_fuse_to_cache_integration() {
-    let provider = BingProvider::new();
-    let encoder = DdsEncoder::new(DdsFormat::BC1); // ISPC by default
-    let cache = TileCache::new(provider, encoder);
-    let fuse = FuseFilesystem::new(cache);
-
-    // Test that FUSE operations correctly use cache
-    let result = fuse.read_file("+40-120_BI16.dds");
-    assert!(result.is_ok());
-}
+#[cfg_attr(not(feature = "system-tests"), ignore = "system test: make system-tests")]
+fn test_worker_answers_every_request() { /* ... */ }
 ```
+
+System tests compile in every build and run only on demand: `make system-tests` runs the unit and the system tests. CI does not run them. Every decision a system test covers also has a unit test.
 
 #### 3. Property-Based Tests
 Use `proptest` for testing mathematical properties.

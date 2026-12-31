@@ -135,6 +135,11 @@ test-unit: ## Run unit tests only
 	@echo "$(BLUE)Running unit tests...$(NC)"
 	RUST_BACKTRACE=$(RUST_BACKTRACE) $(CARGO) test $(CARGO_FLAGS) --lib -- --nocapture
 
+.PHONY: system-tests
+system-tests: ## Run unit and system tests (spawns, sockets, waits)
+	@echo "$(BLUE)Running unit and system tests...$(NC)"
+	RUST_BACKTRACE=$(RUST_BACKTRACE) $(CARGO) test $(CARGO_FLAGS) --workspace --features xearthlayer/system-tests,xearthlayer-cli/system-tests -- --nocapture
+
 .PHONY: integration-tests
 integration-tests: build ## Run integration tests only (requires built binary)
 	@echo "$(BLUE)Running integration tests...$(NC)"
