@@ -236,6 +236,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     fn requests_concluding_together_switch_once() {
         let selection = Selection::new();
         let now = Instant::now();
@@ -327,6 +331,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     fn concurrent_unreachable_answers_switch_once() {
         let selection = Selection::new();
         let now = Instant::now();

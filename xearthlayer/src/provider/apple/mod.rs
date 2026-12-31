@@ -49,7 +49,9 @@ use crate::provider::{
     AsyncHttpClient, AsyncProvider, HostProtocols, HttpClient, Protocol, ProtocolReader,
     ProtocolSource, Provider, ProviderError,
 };
-use credentials::{fetch_credentials_async, fetch_credentials_sync, Ahead, AppleTokenManager};
+use credentials::{
+    fetch_credentials_async, fetch_credentials_sync, Ahead, AppleCredentials, AppleTokenManager,
+};
 use selection::{Route, Selection, RETEST_LADDER, UNREACHABLE_BEFORE_FALLBACK};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
@@ -266,6 +268,15 @@ pub struct AsyncAppleMapsProvider<C: AsyncHttpClient + HostProtocols + 'static> 
     shared: Arc<Shared<C>>,
 }
 
+/// The shell's reading of the time. Production reads the runtime's clock
+/// ([`real_clock`]); a test sets its own.
+type Clock = Arc<dyn Fn() -> tokio::time::Instant + Send + Sync>;
+
+/// The runtime's clock: what the shell read before the clock was injected.
+fn real_clock() -> Clock {
+    Arc::new(tokio::time::Instant::now)
+}
+
 struct Shared<C> {
     http_client: C,
     tokens: AppleTokenManager,
@@ -275,6 +286,7 @@ struct Shared<C> {
     gspe11: AppleTileClient,
     sat_cdn: AppleTileClient,
     selection: Selection,
+    clock: Clock,
 }
 
 impl<C: AsyncHttpClient + HostProtocols + 'static> AsyncAppleMapsProvider<C> {
@@ -299,18 +311,33 @@ impl<C: AsyncHttpClient + HostProtocols + 'static> AsyncAppleMapsProvider<C> {
         info!("Initializing Apple Maps provider - fetching access token");
         let credentials = fetch_credentials_async(&http_client).await?;
         info!("Apple Maps token acquired successfully");
+        let provider = Self::from_parts(http_client, credentials, selection, real_clock());
+        tokio::spawn(refresh_ahead(Arc::downgrade(&provider.shared)));
+        Ok(provider)
+    }
+
+    /// The shell over credentials already fetched. Spawns nothing: `start`
+    /// adds the refresher.
+    fn from_parts(
+        http_client: C,
+        credentials: AppleCredentials,
+        selection: Selection,
+        clock: Clock,
+    ) -> Self {
         let sat_cdn = AppleTileClient::new(credentials.sat_cdn_base.clone());
-        let shared = Arc::new(Shared {
-            http_client,
-            tokens: AppleTokenManager::with_credentials(credentials),
-            status: AppleTokenStatus::new_valid(),
-            refresh_lock: AsyncMutex::new(()),
-            gspe11: AppleTileClient::new(GSPE11_TILE_URL),
-            sat_cdn,
-            selection,
-        });
-        tokio::spawn(refresh_ahead(Arc::downgrade(&shared)));
-        Ok(Self { shared })
+        let tokens = AppleTokenManager::with_credentials_at(credentials, clock());
+        Self {
+            shared: Arc::new(Shared {
+                http_client,
+                tokens,
+                status: AppleTokenStatus::new_valid(),
+                refresh_lock: AsyncMutex::new(()),
+                gspe11: AppleTileClient::new(GSPE11_TILE_URL),
+                sat_cdn,
+                selection,
+                clock,
+            }),
+        }
     }
 
     /// Get the shared token status for UI display.
@@ -365,7 +392,7 @@ impl<C: AsyncHttpClient + HostProtocols + 'static> Shared<C> {
         info!("Refreshing Apple Maps access key");
         match fetch_credentials_async(&self.http_client).await {
             Ok(credentials) => {
-                self.tokens.set_credentials(credentials);
+                self.tokens.set_credentials_at(credentials, (self.clock)());
                 self.status.record_success();
                 info!("Apple Maps token refreshed successfully");
                 Ok(())
@@ -448,10 +475,7 @@ impl<C: AsyncHttpClient + HostProtocols + 'static> Shared<C> {
                     .tile_from_sat_cdn(row, col, zoom)
                     .await
                     .map_err(|_| e)?;
-                if self
-                    .selection
-                    .gspe11_unreachable(tokio::time::Instant::now())
-                {
+                if self.selection.gspe11_unreachable((self.clock)()) {
                     warn!(
                         retest_in_secs = RETEST_LADDER[0].as_secs(),
                         "Apple Maps: gspe11 unreachable {} times in a row while sat-cdn answers; using sat-cdn and re-testing gspe11",
@@ -472,7 +496,7 @@ impl<C: AsyncHttpClient + HostProtocols + 'static> Shared<C> {
                     .await
                 {
                     TileAnswer::Tile(body) => {
-                        if self.selection.fall_back(tokio::time::Instant::now()) {
+                        if self.selection.fall_back((self.clock)()) {
                             warn!(
                                 retest_in_secs = RETEST_LADDER[0].as_secs(),
                                 "Apple Maps: gspe11 refuses the access key sat-cdn accepts; using sat-cdn and re-testing gspe11"
@@ -506,49 +530,66 @@ impl<C: AsyncHttpClient + HostProtocols + 'static> Shared<C> {
     /// The due re-test of gspe11; its tile comes from sat-cdn unless gspe11 answers.
     async fn retest(&self, row: u32, col: u32, zoom: u8) -> Result<Vec<u8>, ProviderError> {
         let creds = self.tokens.get_credentials();
-        let pending = PendingRetest::arm(&self.selection);
+        let pending = PendingRetest::arm(&self.selection, &self.clock);
         let answer = self
             .gspe11
             .fetch(&self.http_client, &creds, row, col, zoom)
             .await;
         pending.disarm();
-        match answer {
-            TileAnswer::Tile(body) => {
+        let now = (self.clock)();
+        match (retest_verdict(&answer), answer) {
+            (RetestVerdict::Succeeded, TileAnswer::Tile(body)) => {
                 self.selection.retest_succeeded();
                 info!("Apple Maps: gspe11 accepts the access key again; back on gspe11");
                 Ok(body)
             }
-            TileAnswer::Refused(_) => {
-                let next = self.selection.retest_refused(tokio::time::Instant::now());
-                debug!(
-                    next_retest_secs = next.as_secs(),
-                    "Apple Maps: gspe11 still refuses the access key; staying on sat-cdn"
-                );
+            (RetestVerdict::Refused, answer) => {
+                let next = self.selection.retest_refused(now);
+                match &answer {
+                    TileAnswer::Unreachable(e) => debug!(
+                        error = %e,
+                        next_retest_secs = next.as_secs(),
+                        "Apple Maps: gspe11 re-test could not connect; staying on sat-cdn"
+                    ),
+                    _ => debug!(
+                        next_retest_secs = next.as_secs(),
+                        "Apple Maps: gspe11 still refuses the access key; staying on sat-cdn"
+                    ),
+                }
                 self.tile_from_sat_cdn(row, col, zoom).await
             }
-            TileAnswer::Unreachable(e) => {
-                // A host that cannot be reached is no better than one that
-                // refuses: the next rung.
-                let next = self.selection.retest_refused(tokio::time::Instant::now());
-                debug!(
-                    error = %e,
-                    next_retest_secs = next.as_secs(),
-                    "Apple Maps: gspe11 re-test could not connect; staying on sat-cdn"
-                );
-                self.tile_from_sat_cdn(row, col, zoom).await
-            }
-            TileAnswer::Failed(e) => {
-                let next = self
-                    .selection
-                    .retest_inconclusive(tokio::time::Instant::now());
-                debug!(
-                    error = %e,
-                    next_retest_secs = next.as_secs(),
-                    "Apple Maps: gspe11 re-test inconclusive"
-                );
+            (_, answer) => {
+                let next = self.selection.retest_inconclusive(now);
+                if let TileAnswer::Failed(e) = &answer {
+                    debug!(
+                        error = %e,
+                        next_retest_secs = next.as_secs(),
+                        "Apple Maps: gspe11 re-test inconclusive"
+                    );
+                }
                 self.tile_from_sat_cdn(row, col, zoom).await
             }
         }
+    }
+}
+
+/// What a re-test of gspe11 concluded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetestVerdict {
+    /// A tile: back on gspe11.
+    Succeeded,
+    /// Refused, or not reachable (no better than refusing): the next rung.
+    Refused,
+    /// Failed some other way: the same rung again.
+    Inconclusive,
+}
+
+/// The verdict of a re-test answer.
+fn retest_verdict(answer: &TileAnswer) -> RetestVerdict {
+    match answer {
+        TileAnswer::Tile(_) => RetestVerdict::Succeeded,
+        TileAnswer::Refused(_) | TileAnswer::Unreachable(_) => RetestVerdict::Refused,
+        TileAnswer::Failed(_) => RetestVerdict::Inconclusive,
     }
 }
 
@@ -558,12 +599,14 @@ impl<C: AsyncHttpClient + HostProtocols + 'static> Shared<C> {
 /// rescheduled and the shell stays on sat-cdn for the session.
 struct PendingRetest<'a> {
     selection: Option<&'a Selection>,
+    clock: &'a Clock,
 }
 
 impl<'a> PendingRetest<'a> {
-    fn arm(selection: &'a Selection) -> Self {
+    fn arm(selection: &'a Selection, clock: &'a Clock) -> Self {
         Self {
             selection: Some(selection),
+            clock,
         }
     }
 
@@ -576,7 +619,7 @@ impl<'a> PendingRetest<'a> {
 impl Drop for PendingRetest<'_> {
     fn drop(&mut self) {
         if let Some(selection) = self.selection {
-            let next = selection.retest_inconclusive(tokio::time::Instant::now());
+            let next = selection.retest_inconclusive((self.clock)());
             debug!(
                 next_retest_secs = next.as_secs(),
                 "Apple Maps: gspe11 re-test dropped before an answer"
@@ -627,10 +670,7 @@ async fn refresh_ahead<C: AsyncHttpClient + HostProtocols + 'static>(shared: Wea
     loop {
         let (ahead, generation) = {
             let Some(s) = shared.upgrade() else { return };
-            (
-                s.tokens.ahead(tokio::time::Instant::now()),
-                s.tokens.get_generation(),
-            )
+            (s.tokens.ahead((s.clock)()), s.tokens.get_generation())
         };
         match refresh_step(ahead) {
             RefreshStep::Stop => {
@@ -675,7 +715,7 @@ impl<C: AsyncHttpClient + HostProtocols + 'static> AsyncProvider for AsyncAppleM
             return Err(ProviderError::UnsupportedZoom(zoom));
         }
         let shared = &self.shared;
-        match shared.selection.route(tokio::time::Instant::now()) {
+        match shared.selection.route((shared.clock)()) {
             Route::Gspe11 => shared.tile_from_gspe11(row, col, zoom).await,
             Route::SatCdn => shared.tile_from_sat_cdn(row, col, zoom).await,
             Route::Retest => shared.retest(row, col, zoom).await,
@@ -969,8 +1009,50 @@ mod tests {
         }
     }
 
+    /// The shell's time, set by the test: a base instant and what has been
+    /// advanced since.
+    #[derive(Clone)]
+    struct TestClock {
+        base: tokio::time::Instant,
+        advanced: Arc<Mutex<Duration>>,
+    }
+
+    impl TestClock {
+        fn new() -> Self {
+            Self {
+                base: tokio::time::Instant::now(),
+                advanced: Arc::new(Mutex::new(Duration::ZERO)),
+            }
+        }
+        fn advance(&self, by: Duration) {
+            *self.advanced.lock().unwrap() += by;
+        }
+        fn reader(&self) -> Clock {
+            let clock = self.clone();
+            Arc::new(move || clock.base + *clock.advanced.lock().unwrap())
+        }
+    }
+
+    /// The shell on `selection`, built without a refresher.
+    async fn shell_on(
+        fake: &FakeApple,
+        selection: Selection,
+        clock: &TestClock,
+    ) -> AsyncAppleMapsProvider<FakeApple> {
+        let credentials = fetch_credentials_async(fake).await.unwrap();
+        AsyncAppleMapsProvider::from_parts(fake.clone(), credentials, selection, clock.reader())
+    }
+
+    async fn shell_at(fake: &FakeApple, clock: &TestClock) -> AsyncAppleMapsProvider<FakeApple> {
+        shell_on(fake, Selection::new(), clock).await
+    }
+
     async fn shell(fake: &FakeApple) -> AsyncAppleMapsProvider<FakeApple> {
-        AsyncAppleMapsProvider::new(fake.clone()).await.unwrap()
+        shell_at(fake, &TestClock::new()).await
+    }
+
+    async fn pinned(fake: &FakeApple, host: AppleHost) -> AsyncAppleMapsProvider<FakeApple> {
+        shell_on(fake, Selection::pinned(host), &TestClock::new()).await
     }
 
     #[tokio::test]
@@ -1053,15 +1135,16 @@ mod tests {
         assert_eq!(fake.calls(), (1, 0));
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_retest_that_gets_a_tile_moves_back_to_gspe11() {
         let fake = FakeApple::new(Answer::Refuse, Answer::Accept, None);
-        let provider = shell(&fake).await;
+        let clock = TestClock::new();
+        let provider = shell_at(&fake, &clock).await;
         provider.download_chunk(1, 2, 16).await.unwrap();
         fake.set_gspe11(Answer::Accept);
         provider.download_chunk(1, 3, 16).await.unwrap();
         assert_eq!(fake.calls(), (2, 2), "no re-test before a minute");
-        tokio::time::sleep(Duration::from_secs(61)).await;
+        clock.advance(Duration::from_secs(61));
         provider.download_chunk(1, 4, 16).await.unwrap();
         assert_eq!(fake.calls(), (3, 2), "the re-test went to gspe11");
         assert_eq!(provider.protocol_reader().current(), Some(Protocol::Http2));
@@ -1069,27 +1152,32 @@ mod tests {
         assert_eq!(fake.calls(), (4, 2), "back on gspe11");
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_refused_retest_serves_the_tile_from_sat_cdn_and_waits_longer() {
         let fake = FakeApple::new(Answer::Refuse, Answer::Accept, None);
-        let provider = shell(&fake).await;
+        let clock = TestClock::new();
+        let provider = shell_at(&fake, &clock).await;
         provider.download_chunk(1, 2, 16).await.unwrap();
         assert_eq!(fake.calls(), (2, 1));
-        tokio::time::sleep(Duration::from_secs(61)).await;
+        clock.advance(Duration::from_secs(61));
         assert_eq!(provider.download_chunk(1, 3, 16).await.unwrap(), b"jpeg");
         assert_eq!(fake.calls(), (3, 2), "re-test refused, tile from sat-cdn");
-        tokio::time::sleep(Duration::from_secs(61)).await;
+        clock.advance(Duration::from_secs(61));
         provider.download_chunk(1, 4, 16).await.unwrap();
         assert_eq!(fake.calls(), (3, 3), "next re-test is 2 minutes out");
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        clock.advance(Duration::from_secs(60));
         provider.download_chunk(1, 5, 16).await.unwrap();
         assert_eq!(fake.calls(), (4, 4), "re-tested at 2 minutes");
     }
 
     #[tokio::test(start_paused = true)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn the_key_is_refreshed_ahead_of_expiry() {
         let fake = FakeApple::new(Answer::Accept, Answer::Accept, Some(1800));
-        let _provider = shell(&fake).await;
+        let _provider = AsyncAppleMapsProvider::new(fake.clone()).await.unwrap();
         assert_eq!(fake.bootstraps(), 1);
         tokio::time::sleep(Duration::from_secs(23 * 60)).await;
         assert_eq!(fake.bootstraps(), 1, "not before 24 minutes");
@@ -1100,9 +1188,13 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn without_a_lifetime_the_key_is_refreshed_only_when_refused() {
         let fake = FakeApple::new(Answer::Accept, Answer::Accept, None);
-        let _provider = shell(&fake).await;
+        let _provider = AsyncAppleMapsProvider::new(fake.clone()).await.unwrap();
         tokio::time::sleep(Duration::from_secs(2 * 60 * 60)).await;
         assert_eq!(fake.bootstraps(), 1);
     }
@@ -1110,14 +1202,10 @@ mod tests {
     #[tokio::test]
     async fn a_provider_pinned_to_a_host_never_asks_the_other() {
         let fake = FakeApple::new(Answer::Refuse, Answer::Accept, None);
-        let sat_cdn = AsyncAppleMapsProvider::pinned(fake.clone(), AppleHost::SatCdn)
-            .await
-            .unwrap();
+        let sat_cdn = pinned(&fake, AppleHost::SatCdn).await;
         sat_cdn.download_chunk(1, 2, 16).await.unwrap();
         assert_eq!(fake.calls(), (0, 1));
-        let gspe11 = AsyncAppleMapsProvider::pinned(fake.clone(), AppleHost::Gspe11)
-            .await
-            .unwrap();
+        let gspe11 = pinned(&fake, AppleHost::Gspe11).await;
         assert!(gspe11.download_chunk(1, 2, 16).await.is_err());
         assert_eq!(
             fake.calls(),
@@ -1126,22 +1214,26 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_dropped_retest_is_rescheduled_on_the_same_rung() {
         let fake = FakeApple::new(Answer::Refuse, Answer::Accept, None);
-        let provider = shell(&fake).await;
+        let clock = TestClock::new();
+        let provider = shell_at(&fake, &clock).await;
         provider.download_chunk(1, 2, 16).await.unwrap();
         assert_eq!(fake.calls(), (2, 1), "fell back to sat-cdn");
         fake.set_gspe11(Answer::Stall);
-        tokio::time::sleep(Duration::from_secs(61)).await;
-        let dropped =
-            tokio::time::timeout(Duration::from_secs(10), provider.download_chunk(1, 3, 16)).await;
-        assert!(dropped.is_err(), "the stalled re-test was dropped");
+        clock.advance(Duration::from_secs(61));
+        let mut stalled = Box::pin(provider.download_chunk(1, 3, 16));
+        assert!(
+            futures::poll!(&mut stalled).is_pending(),
+            "the re-test is out on a stalled gspe11"
+        );
+        drop(stalled);
         assert_eq!(fake.calls(), (3, 1), "the re-test went to gspe11");
         provider.download_chunk(1, 4, 16).await.unwrap();
         assert_eq!(fake.calls(), (3, 2), "no new re-test before the rung");
         fake.set_gspe11(Answer::Accept);
-        tokio::time::sleep(Duration::from_secs(61)).await;
+        clock.advance(Duration::from_secs(61));
         provider.download_chunk(1, 5, 16).await.unwrap();
         assert_eq!(
             fake.calls(),
@@ -1151,14 +1243,112 @@ mod tests {
         assert_eq!(provider.protocol_reader().current(), Some(Protocol::Http2));
     }
 
-    #[tokio::test(start_paused = true)]
+    #[test]
+    fn a_dropped_pending_retest_waits_the_same_rung_from_the_drop() {
+        let clock = TestClock::new();
+        let read = clock.reader();
+        let selection = Selection::new();
+        let t0 = read();
+        assert!(selection.fall_back(t0));
+        clock.advance(Duration::from_secs(60));
+        assert_eq!(selection.route(read()), Route::Retest);
+        drop(PendingRetest::arm(&selection, &read));
+        let dropped_at = read();
+        clock.advance(Duration::from_secs(59));
+        assert_eq!(selection.route(read()), Route::SatCdn);
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(
+            selection.route(read()),
+            Route::Retest,
+            "a minute after {dropped_at:?}"
+        );
+    }
+
+    #[test]
+    fn an_answered_pending_retest_does_not_reschedule() {
+        let clock = TestClock::new();
+        let read = clock.reader();
+        let selection = Selection::new();
+        assert!(selection.fall_back(read()));
+        clock.advance(Duration::from_secs(60));
+        assert_eq!(selection.route(read()), Route::Retest);
+        PendingRetest::arm(&selection, &read).disarm();
+        clock.advance(Duration::from_secs(3600));
+        assert_eq!(
+            selection.route(read()),
+            Route::SatCdn,
+            "the caller records the verdict, not the guard"
+        );
+    }
+
+    #[test]
+    fn a_retest_answer_is_a_success_a_refusal_or_inconclusive() {
+        let connect = || ProviderError::Connect("refused".to_string());
+        let status = |status| ProviderError::HttpStatus {
+            status,
+            url: "https://h/tile".to_string(),
+        };
+        assert_eq!(
+            retest_verdict(&TileAnswer::Tile(b"jpeg".to_vec())),
+            RetestVerdict::Succeeded
+        );
+        assert_eq!(
+            retest_verdict(&TileAnswer::Refused(status(403))),
+            RetestVerdict::Refused
+        );
+        assert_eq!(
+            retest_verdict(&TileAnswer::Unreachable(connect())),
+            RetestVerdict::Refused,
+            "a host that cannot be reached is no better than one that refuses"
+        );
+        assert_eq!(
+            retest_verdict(&TileAnswer::Failed(ProviderError::HttpError(
+                "connection reset".to_string()
+            ))),
+            RetestVerdict::Inconclusive
+        );
+    }
+
+    #[test]
+    fn the_real_clock_reads_the_time() {
+        let clock = real_clock();
+        let before = tokio::time::Instant::now();
+        let read = clock();
+        let after = tokio::time::Instant::now();
+        assert!(
+            before <= read && read <= after,
+            "read when asked, not when the clock was made"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
+    async fn start_builds_with_the_real_clock() {
+        // `new` is `start`: it spawns the refresher, so this one is a system
+        // test; it shows production is wired to the real clock.
+        let fake = FakeApple::new(Answer::Accept, Answer::Accept, None);
+        let before = tokio::time::Instant::now();
+        let provider = AsyncAppleMapsProvider::new(fake).await.unwrap();
+        let read = (provider.shared.clock)();
+        let after = tokio::time::Instant::now();
+        assert!(
+            before <= read && read <= after,
+            "a test clock would not follow the real time"
+        );
+    }
+
+    #[tokio::test]
     async fn a_retest_that_fails_in_transport_keeps_its_rung() {
         let fake = FakeApple::new(Answer::Refuse, Answer::Accept, None);
-        let provider = shell(&fake).await;
+        let clock = TestClock::new();
+        let provider = shell_at(&fake, &clock).await;
         provider.download_chunk(1, 2, 16).await.unwrap();
         let bootstraps = fake.bootstraps();
         fake.set_gspe11(Answer::Reset);
-        tokio::time::sleep(Duration::from_secs(61)).await;
+        clock.advance(Duration::from_secs(61));
         assert_eq!(provider.download_chunk(1, 3, 16).await.unwrap(), b"jpeg");
         assert_eq!(fake.calls(), (3, 2), "re-test failed, tile from sat-cdn");
         assert_eq!(
@@ -1168,7 +1358,7 @@ mod tests {
         );
         provider.download_chunk(1, 4, 16).await.unwrap();
         assert_eq!(fake.calls(), (3, 3), "no new re-test before the rung");
-        tokio::time::sleep(Duration::from_secs(61)).await;
+        clock.advance(Duration::from_secs(61));
         provider.download_chunk(1, 5, 16).await.unwrap();
         assert_eq!(
             fake.calls(),
@@ -1245,9 +1435,7 @@ mod tests {
     #[tokio::test]
     async fn a_pinned_gspe11_unreachable_never_asks_sat_cdn() {
         let fake = FakeApple::new(Answer::Unreachable, Answer::Accept, None);
-        let provider = AsyncAppleMapsProvider::pinned(fake.clone(), AppleHost::Gspe11)
-            .await
-            .unwrap();
+        let provider = pinned(&fake, AppleHost::Gspe11).await;
         for col in 0..4 {
             let result = provider.download_chunk(1, col, 16).await;
             assert!(
@@ -1258,24 +1446,25 @@ mod tests {
         assert_eq!(fake.calls(), (4, 0));
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn an_unreachable_retest_counts_as_a_refusal() {
         let fake = FakeApple::new(Answer::Refuse, Answer::Accept, None);
-        let provider = shell(&fake).await;
+        let clock = TestClock::new();
+        let provider = shell_at(&fake, &clock).await;
         provider.download_chunk(1, 2, 16).await.unwrap();
         assert_eq!(fake.calls(), (2, 1), "fell back to sat-cdn");
         fake.set_gspe11(Answer::Unreachable);
-        tokio::time::sleep(Duration::from_secs(61)).await;
+        clock.advance(Duration::from_secs(61));
         assert_eq!(provider.download_chunk(1, 3, 16).await.unwrap(), b"jpeg");
         assert_eq!(
             fake.calls(),
             (3, 2),
             "re-test unreachable, tile from sat-cdn"
         );
-        tokio::time::sleep(Duration::from_secs(61)).await;
+        clock.advance(Duration::from_secs(61));
         provider.download_chunk(1, 4, 16).await.unwrap();
         assert_eq!(fake.calls(), (3, 3), "next re-test is 2 minutes out");
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        clock.advance(Duration::from_secs(60));
         provider.download_chunk(1, 5, 16).await.unwrap();
         assert_eq!(fake.calls(), (4, 4), "re-tested at 2 minutes");
     }
