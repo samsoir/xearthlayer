@@ -863,7 +863,7 @@ async fn a_kill_cancels_the_dispatched_task_but_not_the_executor() {
 /// already cancelled, because the kill cancelled the job's token at once
 /// (the job's token is shared with its handle), and the job ends Cancelled
 /// once the tail reads the kill. The arm dispatching before the signals
-/// are read is the open #407 hazard: a task that never reads its token
+/// are read is the open hazard of #554: a task that never reads its token
 /// would run.
 #[tokio::test]
 async fn a_job_killed_while_held_is_dispatched_on_admission_with_its_context_cancelled() {

@@ -673,7 +673,7 @@ by the catch-up at the top of a turn has its first task dispatched by that
 turn's `work_notify` arm before its kill is read. The task's context is
 already cancelled (the kill cancels the job's token at once, #407), so a task
 that reads its token ends at once; one that never reads it would run. This is
-open (#407).
+open (#554).
 
 Dispatch is two steps (`executor/dispatch.rs`). `next_dispatch` is the
 decision: the first queued task, in priority order, whose resource pool has a
@@ -843,7 +843,7 @@ A job's token is made at submission and shared with its `JobHandle`, so
 whatever the executor is doing, and a job killed before admission starts its
 tasks with that token already cancelled (#407). Its first task can still be
 dispatched: the `work_notify` arm dispatches before any tail reads the kill
-(see the run loop above; open). The `Kill` signal it also sends sets the job's status to `Cancelled`
+(see the run loop above; open, #554). The `Kill` signal it also sends sets the job's status to `Cancelled`
 when the executor next runs `process_signals`, which the cancelled tasks'
 completions bring about.
 
