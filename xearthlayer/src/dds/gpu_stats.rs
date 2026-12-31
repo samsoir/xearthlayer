@@ -436,12 +436,33 @@ fn sample_log_every(
                 _ = shutdown.cancelled() => break,
                 _ = tick.tick() => {}
             }
-            let Some(stats) = stats.upgrade() else {
-                break;
-            };
-            stats.log_sample(lane, &health);
+            match next_sample(&stats, &shutdown) {
+                SampleStep::Stop => break,
+                SampleStep::Log(stats) => stats.log_sample(lane, &health),
+            }
         }
     })
+}
+
+/// What the sample log does at a tick.
+enum SampleStep {
+    /// End: the shutdown is cancelled, or the stats were dropped with their
+    /// channel.
+    Stop,
+    /// Log a sample of these stats.
+    Log(Arc<GpuEncodeStats>),
+}
+
+/// The sample log's step at a tick: it stops once `shutdown` is cancelled
+/// or `stats` are gone, and otherwise logs a sample of them.
+fn next_sample(stats: &Weak<GpuEncodeStats>, shutdown: &CancellationToken) -> SampleStep {
+    if shutdown.is_cancelled() {
+        return SampleStep::Stop;
+    }
+    match stats.upgrade() {
+        Some(stats) => SampleStep::Log(stats),
+        None => SampleStep::Stop,
+    }
 }
 
 #[cfg(test)]
@@ -833,7 +854,50 @@ mod tests {
         );
     }
 
+    /// A cancelled shutdown stops the sample log at its tick, live stats
+    /// or not. Catches: the shutdown read after the stats, or not at all.
+    #[test]
+    fn a_cancelled_shutdown_stops_the_sample_log() {
+        let stats = Arc::new(GpuEncodeStats::default());
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        assert!(matches!(
+            next_sample(&Arc::downgrade(&stats), &shutdown),
+            SampleStep::Stop
+        ));
+    }
+
+    /// Stats dropped with their channel stop the sample log at its next
+    /// tick. Catches: a log that outlives its channel.
+    #[test]
+    fn dropped_stats_stop_the_sample_log() {
+        let stats = Arc::new(GpuEncodeStats::default());
+        let weak = Arc::downgrade(&stats);
+        drop(stats);
+        assert!(matches!(
+            next_sample(&weak, &CancellationToken::new()),
+            SampleStep::Stop
+        ));
+    }
+
+    /// While its stats live and the shutdown is not cancelled, each tick
+    /// logs a sample of those stats. Catches: a log that stops early, or
+    /// samples anything but its own lane's stats.
+    #[test]
+    fn live_stats_are_logged() {
+        let stats = Arc::new(GpuEncodeStats::default());
+        let step = next_sample(&Arc::downgrade(&stats), &CancellationToken::new());
+        let SampleStep::Log(logged) = step else {
+            panic!("live stats are logged");
+        };
+        assert!(Arc::ptr_eq(&logged, &stats));
+    }
+
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn the_sample_log_ends_at_shutdown() {
         let stats = Arc::new(GpuEncodeStats::default());
         let shutdown = CancellationToken::new();
@@ -851,6 +915,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn the_sample_log_ends_at_the_tick_after_its_stats_are_dropped() {
         let stats = Arc::new(GpuEncodeStats::default());
         let period = Duration::from_millis(10);
