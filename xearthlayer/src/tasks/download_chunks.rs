@@ -771,7 +771,12 @@ mod tests {
 
     #[test]
     fn test_task_name() {
-        assert_eq!("DownloadChunks", "DownloadChunks");
+        let task = DownloadChunksTask::new(
+            TILE,
+            Arc::new(PanickingProvider),
+            Arc::new(PanickingDiskCache),
+        );
+        assert_eq!(task.name(), "DownloadChunks");
     }
 
     struct PanickingProvider;
@@ -845,6 +850,28 @@ mod tests {
         ctx.add_task_output(crate::tasks::CACHED_TILE_PROBE_TASK.to_string(), probe);
 
         assert!(matches!(task.execute(&mut ctx).await, TaskResult::Success));
+    }
+
+    /// A job cancelled before its downloads start reports Cancelled and
+    /// neither calls the provider nor reads the chunk cache.
+    #[tokio::test]
+    async fn a_job_cancelled_before_its_downloads_downloads_nothing() {
+        use crate::executor::JobId;
+        use tokio_util::sync::CancellationToken;
+
+        let task = DownloadChunksTask::new(
+            TILE,
+            Arc::new(PanickingProvider),
+            Arc::new(PanickingDiskCache),
+        );
+        let token = CancellationToken::new();
+        token.cancel();
+        let mut ctx = TaskContext::new(JobId::new("test-job"), token);
+
+        assert!(matches!(
+            task.execute(&mut ctx).await,
+            TaskResult::Cancelled
+        ));
     }
 
     /// A chunk cache with nothing in it that accepts every write.
@@ -1344,6 +1371,10 @@ mod tests {
     /// The tile's results say which failures had no imagery, so a tile over
     /// open water has all the imagery there is.
     #[tokio::test(start_paused = true)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_tile_of_no_imagery_chunks_has_all_available_imagery() {
         let provider =
             FailingProvider::new(crate::executor::ChunkDownloadError::no_imagery("HTTP 404"));
@@ -1422,6 +1453,10 @@ mod tests {
     /// token while chunk downloads are in flight must end the task promptly
     /// and drop every download, not wait for the last one to finish.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn cancellation_aborts_in_flight_chunk_downloads() {
         use crate::executor::JobId;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1743,6 +1778,10 @@ mod tests {
     /// #300 holds with hedges in flight: a killed job drops both requests of
     /// every chunk and returns every HTTP permit.
     #[tokio::test(start_paused = true)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn cancellation_aborts_hedges_too() {
         use crate::executor::JobId;
         use tokio_util::sync::CancellationToken;
