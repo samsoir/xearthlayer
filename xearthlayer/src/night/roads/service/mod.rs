@@ -466,6 +466,14 @@ fn absorb(merger: &mut Merger, tile: Tile, roads: &DsfRoads) -> Absorbed {
     }
 }
 
+/// Whether `ensure` starts a build for its `trigger`: a DSF-open hint is
+/// ignored while [`ROAD_HINT_BACKLOG`] builds are `pending`, unless its own
+/// tile is one of them (no new build then); what a probe or a generation
+/// asks for is never refused.
+fn hint_admitted(trigger: Trigger, tile_pending: bool, pending: usize) -> bool {
+    trigger != Trigger::DsfOpen || tile_pending || pending < ROAD_HINT_BACKLOG
+}
+
 /// Ends a build's `pending` entry however its task ends. A task that ends
 /// without an answer (a panic in the build's async part) fails the tile for
 /// the session, so later callers get `None` at once instead of waiting on a
@@ -571,17 +579,15 @@ impl RoadService {
         if self.tiles.contains_key(&tile) {
             return;
         }
-        if trigger == Trigger::DsfOpen && !self.pending.contains_key(&tile) {
-            let pending = self.pending.len();
-            if pending >= ROAD_HINT_BACKLOG {
-                debug!(
-                    lat = tile.0,
-                    lon = tile.1,
-                    pending,
-                    "Night roads: hint ignored"
-                );
-                return;
-            }
+        let pending = self.pending.len();
+        if !hint_admitted(trigger, self.pending.contains_key(&tile), pending) {
+            debug!(
+                lat = tile.0,
+                lon = tile.1,
+                pending,
+                "Night roads: hint ignored"
+            );
+            return;
         }
         let _ = self.start(tile, trigger);
     }
@@ -1906,6 +1912,23 @@ pub(crate) mod tests {
         svc.waits(Purpose::Probe).record(true, false);
         let s = svc.stats_snapshot();
         assert_eq!((s.probe_waits, s.probe_timeouts), (1, 0));
+    }
+
+    #[test]
+    fn a_dsf_hint_is_ignored_at_the_backlog_unless_its_tile_is_pending() {
+        assert!(!hint_admitted(Trigger::DsfOpen, false, ROAD_HINT_BACKLOG));
+        assert!(hint_admitted(Trigger::DsfOpen, true, ROAD_HINT_BACKLOG));
+        assert!(hint_admitted(Trigger::Probe, false, ROAD_HINT_BACKLOG + 5));
+        assert!(hint_admitted(
+            Trigger::Generate,
+            false,
+            ROAD_HINT_BACKLOG + 5
+        ));
+        assert!(hint_admitted(
+            Trigger::DsfOpen,
+            false,
+            ROAD_HINT_BACKLOG - 1
+        ));
     }
 
     // Merging.
