@@ -127,11 +127,11 @@ mod tests {
 
     #[test]
     fn a_failed_fetch_never_shows_a_credential() {
-        let url = format!("{}?key=secret", crate::provider::refused_url());
-        let text = HttpLibraryClient::new()
-            .fetch_text(&url)
-            .unwrap_err()
-            .to_string();
+        // reqwest refuses an `ftp` URL before it connects, naming the URL.
+        let error = HttpLibraryClient::new()
+            .fetch_text("ftp://127.0.0.1/library?key=secret")
+            .unwrap_err();
+        let text = format!("{error} {error:?}");
         assert!(!text.contains("secret"), "{text}");
     }
 

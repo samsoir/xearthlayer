@@ -87,10 +87,20 @@ pub(crate) fn status_error(status: reqwest::StatusCode, url: &str) -> Option<Pro
 /// redacted first ([`redact_error`]): its text names the URL.
 pub(crate) fn request_error(context: &str, e: reqwest::Error) -> ProviderError {
     let e = redact_error(e);
-    if e.is_connect() {
-        ProviderError::Connect(format!("{context}: {e}"))
+    classify(context, &e, e.is_connect())
+}
+
+/// A failure to reach the host (`is_connect`) is `Connect`, anything else
+/// `HttpError`, each with `context` and the error's text.
+pub(crate) fn classify(
+    context: &str,
+    error: impl std::fmt::Display,
+    is_connect: bool,
+) -> ProviderError {
+    if is_connect {
+        ProviderError::Connect(format!("{context}: {error}"))
     } else {
-        ProviderError::HttpError(format!("{context}: {e}"))
+        ProviderError::HttpError(format!("{context}: {error}"))
     }
 }
 
@@ -619,40 +629,62 @@ pub mod tests {
         format!("http://127.0.0.1:{port}/x")
     }
 
-    #[tokio::test]
-    async fn a_request_error_never_shows_a_credential_in_its_url() {
-        let url = format!("{}?z=1&key=secret", refused_url());
-        let e = reqwest::Client::new().get(&url).send().await.unwrap_err();
-        let text = request_error("Request failed", e).to_string();
+    #[test]
+    fn a_connect_failure_is_connect_and_anything_else_http_error() {
+        assert!(matches!(
+            classify("Request failed", "refused", true),
+            ProviderError::Connect(m) if m == "Request failed: refused"
+        ));
+        assert!(matches!(
+            classify("Failed to read response", "reset", false),
+            ProviderError::HttpError(m) if m == "Failed to read response: reset"
+        ));
+    }
+
+    /// reqwest refuses an `ftp` URL before it connects, and its error names
+    /// the URL: an error with a credential in it, and no socket.
+    const UNSENDABLE: &str = "ftp://127.0.0.1/x?z=1&key=secret&accessKey=secret";
+
+    /// Neither the error's `Display` nor its `Debug` shows "secret".
+    fn assert_no_secret(error: &impl std::fmt::Debug, text: String) {
+        let debug = format!("{error:?}");
         assert!(!text.contains("secret"), "{text}");
+        assert!(!debug.contains("secret"), "{debug}");
+    }
+
+    #[tokio::test]
+    async fn request_error_redacts_before_it_classifies() {
+        let e = reqwest::Client::new()
+            .get(UNSENDABLE)
+            .send()
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("secret"), "precondition: {e}");
+        let error = request_error("Request failed", e);
+        assert_no_secret(&error, error.to_string());
+        assert!(matches!(error, ProviderError::HttpError(_)), "{error:?}");
     }
 
     #[test]
     fn the_sync_client_never_shows_a_credential_in_its_errors() {
-        let url = format!("{}?z=1&key=secret", refused_url());
-        let text = ReqwestClient::new()
-            .unwrap()
-            .get(&url)
-            .unwrap_err()
-            .to_string();
-        assert!(!text.contains("secret"), "{text}");
+        let error = ReqwestClient::new().unwrap().get(UNSENDABLE).unwrap_err();
+        assert_no_secret(&error, error.to_string());
     }
 
     #[tokio::test]
     async fn the_async_client_never_shows_a_credential_in_its_errors() {
-        let url = format!("{}?z=1&accessKey=secret", refused_url());
         let client = AsyncReqwestClient::new().unwrap();
-        let text = client.get(&url).await.unwrap_err().to_string();
-        assert!(!text.contains("secret"), "{text}");
-        let text = client
-            .get_with_headers(&url, &[])
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(!text.contains("secret"), "{text}");
+        let error = client.get(UNSENDABLE).await.unwrap_err();
+        assert_no_secret(&error, error.to_string());
+        let error = client.get_with_headers(UNSENDABLE, &[]).await.unwrap_err();
+        assert_no_secret(&error, error.to_string());
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     fn the_sync_client_reports_a_refused_connection_as_connect() {
         let result = ReqwestClient::new().unwrap().get(&refused_url());
         assert!(
@@ -662,6 +694,10 @@ pub mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn the_async_client_reports_a_refused_connection_as_connect() {
         let client = AsyncReqwestClient::new().unwrap();
         let result = client.get(&refused_url()).await;

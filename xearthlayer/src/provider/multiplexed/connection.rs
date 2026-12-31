@@ -451,6 +451,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn the_imagery_client_reports_a_refused_connection_as_connect() {
         use crate::provider::AsyncHttpClient;
         let client =
@@ -471,17 +475,13 @@ mod tests {
         let client =
             crate::provider::multiplexed::MultiplexedClient::for_imagery(NetworkLevel::High, 64)
                 .unwrap();
-        let url = format!(
-            "{}?z=1&accessKey=secret",
-            crate::provider::http::tests::refused_url()
-        );
-        let text = client.get(&url).await.unwrap_err().to_string();
+        // reqwest refuses an `ftp` URL before it connects, naming the URL.
+        let url = "ftp://127.0.0.1/x?z=1&accessKey=secret";
+        let error = client.get(url).await.unwrap_err();
+        let text = format!("{error} {error:?}");
         assert!(!text.contains("secret"), "{text}");
-        let text = client
-            .get_with_headers(&url, &[])
-            .await
-            .unwrap_err()
-            .to_string();
+        let error = client.get_with_headers(url, &[]).await.unwrap_err();
+        let text = format!("{error} {error:?}");
         assert!(!text.contains("secret"), "{text}");
     }
 }
