@@ -193,11 +193,12 @@ impl MetricsDaemon {
 
     /// Processes a single event, updating the aggregated state.
     fn process_event(&mut self, event: MetricEvent) {
-        self.process_event_at(event, Instant::now());
+        self.process_event_at(event, Instant::now);
     }
 
-    /// [`Self::process_event`] at `now`; only the pause tracking reads it.
-    fn process_event_at(&mut self, event: MetricEvent, now: Instant) {
+    /// [`Self::process_event`] with the clock given; only the pause tracking
+    /// calls it, so every other event costs no clock read.
+    fn process_event_at(&mut self, event: MetricEvent, now: impl FnOnce() -> Instant) {
         match event {
             // Download events
             MetricEvent::DownloadStarted => {
@@ -442,6 +443,7 @@ impl MetricsDaemon {
                 self.state.demand_in_flight = count;
             }
             MetricEvent::PrefetchPaused { paused } => {
+                let now = now();
                 match (paused, self.state.prefetch_paused_since.take()) {
                     (true, Some(since)) => self.state.prefetch_paused_since = Some(since),
                     (true, None) => self.state.prefetch_paused_since = Some(now),
@@ -2023,13 +2025,15 @@ mod tests {
         let (mut daemon, _tx) = create_daemon();
         let t0 = Instant::now();
         let ms = Duration::from_millis;
-        daemon.process_event_at(MetricEvent::PrefetchPaused { paused: true }, t0);
-        daemon.process_event_at(MetricEvent::PrefetchPaused { paused: false }, t0 + ms(20));
+        daemon.process_event_at(MetricEvent::PrefetchPaused { paused: true }, || t0);
+        daemon.process_event_at(MetricEvent::PrefetchPaused { paused: false }, || {
+            t0 + ms(20)
+        });
         assert_eq!(daemon.state.prefetch_paused_accum, ms(20));
 
         // Still paused at sample time: the open interval counts and restarts.
         let t1 = t0 + ms(100);
-        daemon.process_event_at(MetricEvent::PrefetchPaused { paused: true }, t1);
+        daemon.process_event_at(MetricEvent::PrefetchPaused { paused: true }, || t1);
         let events = capture_events(|| daemon.log_prefetch_sample_at(t1 + ms(20)));
         let secs: f64 = sample_field(&events, "prefetch_paused_secs")
             .unwrap()
@@ -2170,6 +2174,15 @@ mod tests {
             sample.get("dds_budget_exhausted").map(String::as_str),
             Some("9")
         );
+    }
+
+    #[test]
+    fn only_a_pause_event_reads_the_clock() {
+        let (mut daemon, _tx) = create_daemon();
+        let no_clock = || -> Instant { panic!("the clock was read") };
+        daemon.process_event_at(MetricEvent::DownloadStarted, no_clock);
+        daemon.process_event_at(MetricEvent::DemandInFlight { count: 2 }, no_clock);
+        assert_eq!(daemon.state.downloads_active, 1);
     }
 
     #[test]

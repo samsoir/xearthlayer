@@ -371,10 +371,7 @@ mod tests {
         provider.set("key2", vec![0u8; 1000].into()).await.unwrap();
         provider.set("key3", vec![0u8; 1000].into()).await.unwrap();
 
-        // Run GC to trigger eviction
-        provider.gc().await.unwrap();
-
-        // A second pass runs whatever maintenance the first one scheduled.
+        // GC runs the pending maintenance tasks, which evicts inline.
         provider.gc().await.unwrap();
 
         // Cache should be under limit

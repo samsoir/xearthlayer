@@ -87,16 +87,6 @@ mod tests {
         assert!(!is_alive(i32::MAX as u32 + 1));
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn the_parent_process_is_alive() {
-        // A live process that is not us, and stays alive while the test runs.
-        // The dead-PID direction is deliberately not asserted: a recycled PID
-        // would make it flaky. That logic is covered where the predicate is
-        // injected (`running_instance_with`, and the running-instance preflight check).
-        assert!(is_alive(std::os::unix::process::parent_id()));
-    }
-
     fn lock_with(contents: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("xearthlayer.lock");

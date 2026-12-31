@@ -68,7 +68,10 @@ mod tests {
         let minute = Duration::from_secs(60);
         assert_eq!(
             system_time_to_instant_at(s0 - minute, s0, i0),
-            Some(i0 - minute)
+            Some(
+                i0.checked_sub(minute)
+                    .expect("instant clock has a minute of history")
+            )
         );
     }
 
