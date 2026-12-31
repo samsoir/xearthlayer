@@ -166,7 +166,7 @@ impl Connection for ReqwestConnection {
 
 /// The protocol a response came back on: HTTP/2, or HTTP/1.1 for anything
 /// else.
-pub(crate) fn protocol_of(version: reqwest::Version) -> Protocol {
+fn protocol_of(version: reqwest::Version) -> Protocol {
     if version == reqwest::Version::HTTP_2 {
         Protocol::Http2
     } else {
@@ -175,7 +175,7 @@ pub(crate) fn protocol_of(version: reqwest::Version) -> Protocol {
 }
 
 /// What a response's body read comes to.
-pub(crate) enum BodyOutcome<E> {
+enum BodyOutcome<E> {
     /// The whole body.
     Body(bytes::Bytes),
     /// An error status whose body could not be read: still an answer, with
@@ -188,7 +188,7 @@ pub(crate) enum BodyOutcome<E> {
 /// The status is the answer (#301: a 404 is permanent, never retried); an
 /// error status's body is not read by anyone, so losing it does not make the
 /// request a transport failure. A success's body is the tile: losing it does.
-pub(crate) fn settle_body<E>(status: u16, read: Result<bytes::Bytes, E>) -> BodyOutcome<E> {
+fn settle_body<E>(status: u16, read: Result<bytes::Bytes, E>) -> BodyOutcome<E> {
     match read {
         Ok(body) => BodyOutcome::Body(body),
         Err(e) if !(200..300).contains(&status) => BodyOutcome::Unread(e),
