@@ -71,6 +71,19 @@ impl ComputeUnits {
         }
     }
 
+    /// Tests only: the same registry, its scheduler reading `clock`
+    /// ([`Scheduler::with_clock`]).
+    #[cfg(test)]
+    pub(crate) fn with_clock(
+        mut self,
+        clock: impl Fn() -> Instant + Send + Sync + 'static,
+    ) -> Self {
+        let scheduler = Arc::try_unwrap(self.scheduler)
+            .unwrap_or_else(|_| panic!("a registry's own scheduler, not yet shared"));
+        self.scheduler = Arc::new(scheduler.with_clock(clock));
+        self
+    }
+
     /// The CPU alone: `ispc` and `software`, and `auto` with no GPU.
     pub fn cpu_only() -> Self {
         Self::new(RouteMode::Auto, Vec::new())
@@ -135,9 +148,9 @@ mod tests {
         Duration::from_millis(n)
     }
 
-    /// A ready unit with `L` and `P`, on channels no worker reads (the
-    /// queues are returned to keep them open).
-    fn unit(index: usize, latency: u64, period: u64) -> (GpuUnit, WorkerQueues) {
+    /// A ready unit with `L` and `P`, sampled at `t0`, on channels no
+    /// worker reads (the queues are returned to keep them open).
+    fn unit(t0: Instant, index: usize, latency: u64, period: u64) -> (GpuUnit, WorkerQueues) {
         let (channels, queues) = gpu_lanes(4, 4, SharedGpuHealth::new(), CancellationToken::new());
         let unit = GpuUnit {
             adapter: GpuAdapter {
@@ -149,15 +162,17 @@ mod tests {
             channels,
             load: Arc::new(GpuUnitLoad::new()),
         };
-        unit.load.latency.record(ms(latency));
-        unit.load.period.record(ms(period));
+        unit.load.latency.record_at(ms(latency), t0);
+        unit.load.period.record_at(ms(period), t0);
         unit.load.mark_ready();
         (unit, queues)
     }
 
-    fn auto(units: Vec<GpuUnit>, cpu: u64) -> ComputeUnits {
-        let units = ComputeUnits::new(RouteMode::Auto, units);
-        units.scheduler().record_cpu_compress(ms(cpu));
+    /// `auto` over `units` beside a CPU whose `C` is `cpu`, its scheduler's
+    /// clock standing at `t0`, when every figure was sampled.
+    fn auto(t0: Instant, units: Vec<GpuUnit>, cpu: u64) -> ComputeUnits {
+        let units = ComputeUnits::new(RouteMode::Auto, units).with_clock(move || t0);
+        units.scheduler().cpu().compress.record_at(ms(cpu), t0);
         units
     }
 
@@ -165,15 +180,16 @@ mod tests {
     /// adapters (final review: not every tick).
     #[test]
     fn the_snapshot_names_each_gpu_as_the_pane_shows_it() {
-        let (mut first, _q1) = unit(0, 10, 10);
-        let (mut second, _q2) = unit(1, 10, 10);
+        let t0 = Instant::now();
+        let (mut first, _q1) = unit(t0, 0, 10, 10);
+        let (mut second, _q2) = unit(t0, 1, 10, 10);
         first.adapter.name = "NVIDIA GeForce RTX 4090".to_string();
         first.adapter.pci_bus = "0000:01:00.0".to_string();
         second.adapter.name = "NVIDIA GeForce RTX 4090".to_string();
         second.adapter.pci_bus = "0000:02:00.0".to_string();
-        let units = auto(vec![first, second], 30);
+        let units = auto(t0, vec![first, second], 30);
         let names: Vec<String> = units
-            .snapshot(Instant::now())
+            .snapshot(t0)
             .gpus
             .into_iter()
             .map(|g| g.name)
@@ -186,7 +202,8 @@ mod tests {
     /// Catches: the names told apart among the units alone.
     #[test]
     fn a_unit_beside_x_planes_twin_is_named_with_its_address() {
-        let (mut unit, _queues) = unit(0, 10, 10);
+        let t0 = Instant::now();
+        let (mut unit, _queues) = unit(t0, 0, 10, 10);
         unit.adapter.name = "NVIDIA GeForce RTX 4090".to_string();
         unit.adapter.pci_bus = "0000:02:00.0".to_string();
         let xplane = GpuAdapter {
@@ -195,19 +212,17 @@ mod tests {
         };
         let machine = [xplane, unit.adapter.clone()];
         let units = ComputeUnits::with_adapters(RouteMode::Auto, vec![unit], &machine);
-        assert_eq!(
-            units.snapshot(Instant::now()).gpus[0].name,
-            "RTX 4090 02:00"
-        );
+        assert_eq!(units.snapshot(t0).gpus[0].name, "RTX 4090 02:00");
     }
 
     /// A ticket's channel is its GPU's channel of its lane.
     #[test]
     fn a_tickets_channel_is_its_gpus_of_its_lane() {
-        let (first, _q1) = unit(0, 10, 10);
-        let (second, _q2) = unit(1, 10, 10);
+        let t0 = Instant::now();
+        let (first, _q1) = unit(t0, 0, 10, 10);
+        let (second, _q2) = unit(t0, 1, 10, 10);
         first.health().fail("test: device lost");
-        let units = auto(vec![first, second], 25);
+        let units = auto(t0, vec![first, second], 25);
         for lane in GpuLane::ALL {
             let Decision::Gpu(ticket) = units.scheduler().decide(lane) else {
                 panic!("the healthy GPU takes the tile");
@@ -234,9 +249,10 @@ mod tests {
     /// Catches: the scheduler given copies, or the units in another order.
     #[test]
     fn the_scheduler_decides_among_the_registrys_units_in_their_order() {
-        let (first, _q1) = unit(0, 10, 10);
-        let (second, _q2) = unit(1, 10, 10);
-        let units = auto(vec![first, second], 30);
+        let t0 = Instant::now();
+        let (first, _q1) = unit(t0, 0, 10, 10);
+        let (second, _q2) = unit(t0, 1, 10, 10);
+        let units = auto(t0, vec![first, second], 30);
         let scheduled = units.scheduler().gpus();
         assert_eq!(scheduled.len(), units.gpus().len());
         for (seen, unit) in scheduled.iter().zip(units.gpus()) {
@@ -246,21 +262,42 @@ mod tests {
         assert!(scheduled[1].health.is_failed());
         assert!(!scheduled[0].health.is_failed());
         let _waiting = units.gpus()[0].load.reserve(GpuLane::Prefetch);
-        let snapshot = units.snapshot(Instant::now());
+        let snapshot = units.snapshot(t0);
         assert_eq!(snapshot.gpus[0].name, "Test GPU 0");
         assert_eq!(snapshot.gpus[0].waiting, 1);
         assert_eq!(snapshot.failed_gpus(), 1);
-        assert!(ComputeUnits::cpu_only()
-            .snapshot(Instant::now())
-            .gpus
-            .is_empty());
+        assert!(ComputeUnits::cpu_only().snapshot(t0).gpus.is_empty());
+    }
+
+    /// A demand tile routed to a GPU has no turn to wait for: it is
+    /// assembled at once, with no place in the queue depth taken by a
+    /// wait, and takes none of the places prefetch tiles wait for.
+    /// Catches: demand made to wait its turn, or counted among the tiles
+    /// assembled ahead.
+    #[test]
+    fn a_demand_ticket_has_no_turn_to_wait_for() {
+        let t0 = Instant::now();
+        let (gpu, _queues) = unit(t0, 0, 10, 10);
+        let units = ComputeUnits::new(RouteMode::Forced, vec![gpu]).with_clock(move || t0);
+        let Decision::Gpu(mut ticket) = units.scheduler().decide(GpuLane::Demand) else {
+            panic!("forced to the GPU");
+        };
+        let turn = futures::FutureExt::now_or_never(
+            units.wait_to_assemble(&mut ticket, &CancellationToken::new()),
+        );
+        assert!(
+            matches!(turn, Some(Ok(AssemblyTurn::Assemble(None)))),
+            "{turn:?}"
+        );
+        assert_eq!(units.gpus()[0].load.assembled_ahead(), 0);
     }
 
     /// A prefetch tile waits its turn through its GPU's channel, and a
     /// ticket whose reservation was taken has no turn to wait for.
     #[tokio::test]
     async fn a_ticket_waits_its_turn_on_its_gpus_channel() {
-        let (gpu, _queues) = unit(0, 10, 10);
+        let t0 = Instant::now();
+        let (gpu, _queues) = unit(t0, 0, 10, 10);
         let units = ComputeUnits::new(RouteMode::Forced, vec![gpu]);
         let cancel = CancellationToken::new();
         let Decision::Gpu(mut prefetch) = units.scheduler().decide(GpuLane::Prefetch) else {

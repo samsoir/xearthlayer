@@ -35,6 +35,19 @@ pub struct Scheduler {
     counts: Vec<Counts>,
     /// Held by a decision and by a check at the send.
     turn: Mutex<()>,
+    /// Read once by each decision and each check at the send: the time the
+    /// ages of each GPU's `L` and `H` are read against.
+    clock: SchedulerClock,
+}
+
+/// The clock a scheduler reads its decisions on: [`Instant::now`] unless a
+/// test gives one it moves ([`Scheduler::with_clock`]).
+struct SchedulerClock(Box<dyn Fn() -> Instant + Send + Sync>);
+
+impl Default for SchedulerClock {
+    fn default() -> Self {
+        Self(Box::new(Instant::now))
+    }
 }
 
 impl Scheduler {
@@ -47,7 +60,21 @@ impl Scheduler {
             gpus,
             counts,
             turn: Mutex::new(()),
+            clock: SchedulerClock::default(),
         }
+    }
+
+    /// The same scheduler reading `clock` where [`new`](Self::new)'s reads
+    /// [`Instant::now`]: once per decision and once per check at the send.
+    /// For tests, which move it.
+    pub fn with_clock(mut self, clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        self.clock = SchedulerClock(Box::new(clock));
+        self
+    }
+
+    /// The time on the scheduler's clock.
+    fn now(&self) -> Instant {
+        (self.clock.0)()
     }
 
     pub fn mode(&self) -> RouteMode {
@@ -111,7 +138,7 @@ impl Scheduler {
     /// decision holds the tile's place in that GPU's waiting count until the
     /// worker takes the tile or the tile goes elsewhere.
     pub fn decide(self: &Arc<Self>, lane: GpuLane) -> Decision {
-        self.decide_at(lane, Instant::now())
+        self.decide_at(lane, self.now())
     }
 
     /// [`decide`](Self::decide) at `now`, which only the ages of each GPU's
@@ -242,7 +269,7 @@ impl GpuTicket {
     /// counting the tiles decided before this one and still waiting, and the
     /// tiles in flight. Tiles decided after it are not ahead of it.
     pub fn still_sooner(&self) -> bool {
-        self.still_sooner_at(Instant::now())
+        self.still_sooner_at(self.scheduler.now())
     }
 
     /// [`still_sooner`](Self::still_sooner) at `now`, which only the ages
@@ -292,21 +319,23 @@ mod tests {
         Duration::from_millis(n)
     }
 
-    /// A ready, healthy GPU with `L` and `P`.
-    fn unit(latency: u64, period: u64) -> ScheduledGpu {
+    /// A ready, healthy GPU with `L` and `P`, both sampled at `t0`.
+    fn unit(t0: Instant, latency: u64, period: u64) -> ScheduledGpu {
         let unit = ScheduledGpu {
             health: SharedGpuHealth::new(),
             load: Arc::new(GpuUnitLoad::new()),
         };
-        unit.load.latency.record(ms(latency));
-        unit.load.period.record(ms(period));
+        unit.load.latency.record_at(ms(latency), t0);
+        unit.load.period.record_at(ms(period), t0);
         unit.load.mark_ready();
         unit
     }
 
-    fn auto(units: Vec<ScheduledGpu>, cpu: u64) -> Arc<Scheduler> {
+    /// `auto` over `units` beside a CPU whose `C` is `cpu`, sampled at
+    /// `t0`.
+    fn auto(t0: Instant, units: Vec<ScheduledGpu>, cpu: u64) -> Arc<Scheduler> {
         let scheduler = Scheduler::new(RouteMode::Auto, units);
-        scheduler.record_cpu_compress(ms(cpu));
+        scheduler.cpu().compress.record_at(ms(cpu), t0);
         Arc::new(scheduler)
     }
 
@@ -315,23 +344,24 @@ mod tests {
     /// Catches: a decision that does not reserve.
     #[test]
     fn decisions_reserve_their_place_and_see_the_ones_before() {
-        let gpu = unit(10, 10);
-        let scheduler = auto(vec![gpu], 35);
+        let t0 = Instant::now();
+        let gpu = unit(t0, 10, 10);
+        let scheduler = auto(t0, vec![gpu], 35);
         let tickets: Vec<GpuTicket> = (0..3)
-            .map(|_| match scheduler.decide(GpuLane::Demand) {
+            .map(|_| match scheduler.decide_at(GpuLane::Demand, t0) {
                 Decision::Gpu(ticket) => ticket,
                 other => panic!("expected the GPU, got {other:?}"),
             })
             .collect();
         assert!(matches!(
-            scheduler.decide(GpuLane::Demand),
+            scheduler.decide_at(GpuLane::Demand, t0),
             Decision::Cpu(Outcome::CpuSooner)
         ));
         assert_eq!(scheduler.gpus()[0].load.waiting(GpuLane::Demand), 3);
         drop(tickets);
         assert_eq!(scheduler.gpus()[0].load.waiting(GpuLane::Demand), 0);
         assert!(matches!(
-            scheduler.decide(GpuLane::Demand),
+            scheduler.decide_at(GpuLane::Demand, t0),
             Decision::Gpu(_)
         ));
     }
@@ -339,16 +369,21 @@ mod tests {
     /// Eight threads deciding at once still give the GPU three tiles: each
     /// decision sees the reservations made before it.
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     fn concurrent_decisions_see_one_another() {
-        let gpu = unit(10, 10);
-        let scheduler = auto(vec![gpu], 35);
+        let t0 = Instant::now();
+        let gpu = unit(t0, 10, 10);
+        let scheduler = auto(t0, vec![gpu], 35);
         let start = std::sync::Barrier::new(8);
         let decisions: Vec<Decision> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..8)
                 .map(|_| {
                     scope.spawn(|| {
                         start.wait();
-                        scheduler.decide(GpuLane::Demand)
+                        scheduler.decide_at(GpuLane::Demand, t0)
                     })
                 })
                 .collect();
@@ -367,19 +402,20 @@ mod tests {
     /// Catches: `H` recorded and never read.
     #[test]
     fn the_recorded_hand_off_reaches_the_decision() {
-        let gpu = unit(17, 17);
-        let scheduler = auto(vec![gpu], 22);
+        let t0 = Instant::now();
+        let gpu = unit(t0, 17, 17);
+        let scheduler = auto(t0, vec![gpu], 22);
         assert!(matches!(
-            scheduler.decide(GpuLane::Demand),
+            scheduler.decide_at(GpuLane::Demand, t0),
             Decision::Gpu(_)
         ));
-        scheduler.gpus()[0].load.record_handoff(ms(7));
+        scheduler.gpus()[0].load.handoff.record_at(ms(7), t0);
         assert!(matches!(
-            scheduler.decide(GpuLane::Demand),
+            scheduler.decide_at(GpuLane::Demand, t0),
             Decision::Cpu(Outcome::CpuSooner)
         ));
         assert!(
-            matches!(scheduler.decide(GpuLane::Prefetch), Decision::Gpu(_)),
+            matches!(scheduler.decide_at(GpuLane::Prefetch, t0), Decision::Gpu(_)),
             "prefetch is the GPU's whatever the figures"
         );
     }
@@ -392,9 +428,10 @@ mod tests {
     /// about ten more samples, 30 s apart.
     #[test]
     fn one_late_sample_brings_demand_back_after_an_outlier() {
-        let gpu = unit(10, 10);
-        let scheduler = auto(vec![gpu], 33);
-        let sampled = Instant::now();
+        let t0 = Instant::now();
+        let gpu = unit(t0, 10, 10);
+        let scheduler = auto(t0, vec![gpu], 33);
+        let sampled = t0;
         let latency = &scheduler.gpus()[0].load.latency;
         latency.record_at(ms(1000), sampled);
         assert_eq!(latency.get(), Some(ms(208)));
@@ -425,10 +462,11 @@ mod tests {
     /// decision.
     #[test]
     fn a_stale_hand_off_is_sampled_and_demand_comes_back() {
-        let gpu = unit(17, 17);
-        let scheduler = auto(vec![gpu], 33);
+        let t0 = Instant::now();
+        let gpu = unit(t0, 17, 17);
+        let scheduler = auto(t0, vec![gpu], 33);
         let load = &scheduler.gpus()[0].load;
-        let sampled = Instant::now();
+        let sampled = t0;
         let after = |secs: u64| sampled + Duration::from_secs(secs);
         load.handoff.record_at(ms(6), sampled);
         load.handoff.record_at(ms(300), sampled);
@@ -478,9 +516,10 @@ mod tests {
     /// Catches: the age of `L` not reaching the decision or the send.
     #[test]
     fn a_stale_latency_is_sampled_by_one_demand_tile() {
-        let gpu = unit(50, 50);
-        let scheduler = auto(vec![gpu], 40);
-        let sampled = Instant::now();
+        let t0 = Instant::now();
+        let gpu = unit(t0, 50, 50);
+        let scheduler = auto(t0, vec![gpu], 40);
+        let sampled = t0;
         scheduler.gpus()[0].load.latency.record_at(ms(50), sampled);
         let after = |secs: u64| sampled + Duration::from_secs(secs);
         assert!(matches!(
@@ -517,13 +556,60 @@ mod tests {
         ));
     }
 
+    /// A decision and a check at the send each read the scheduler's clock
+    /// once, and judge the ages of `L` and `H` against what it reads: an
+    /// `L` of 50 ms against a 40 ms CPU keeps demand off the GPU until the
+    /// clock reads 30 s past its sample; then one demand tile goes there to
+    /// sample it, and is kept there at the send.
+    /// Catches: `Instant::now()` read instead of the clock (no read, and
+    /// the stale `L` never seen), or the clock read twice per decision.
+    #[test]
+    fn each_decision_reads_the_schedulers_clock_once() {
+        let t0 = Instant::now();
+        let (reads, offset) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let clock = {
+            let (reads, offset) = (Arc::clone(&reads), Arc::clone(&offset));
+            move || {
+                reads.fetch_add(1, Ordering::SeqCst);
+                t0 + Duration::from_secs(offset.load(Ordering::SeqCst))
+            }
+        };
+        let scheduler = Scheduler::new(RouteMode::Auto, vec![unit(t0, 50, 50)]).with_clock(clock);
+        scheduler.cpu().compress.record_at(ms(40), t0);
+        let scheduler = Arc::new(scheduler);
+
+        assert!(matches!(
+            scheduler.decide(GpuLane::Demand),
+            Decision::Cpu(Outcome::CpuSooner)
+        ));
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "one read per decision");
+
+        offset.store(30, Ordering::SeqCst);
+        let Decision::Gpu(ticket) = scheduler.decide(GpuLane::Demand) else {
+            panic!("L is 30 s old on the scheduler's clock and nothing is ahead");
+        };
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+
+        offset.store(31, Ordering::SeqCst);
+        assert!(
+            ticket.still_sooner(),
+            "L still stale on the clock at the send"
+        );
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            3,
+            "one read per check at the send"
+        );
+    }
+
     #[test]
     fn a_failed_gpu_leaves_the_schedule() {
-        let first = unit(10, 10);
-        let second = unit(10, 10);
+        let t0 = Instant::now();
+        let first = unit(t0, 10, 10);
+        let second = unit(t0, 10, 10);
         first.health.fail("test: device lost");
-        let scheduler = auto(vec![first, second], 35);
-        match scheduler.decide(GpuLane::Demand) {
+        let scheduler = auto(t0, vec![first, second], 35);
+        match scheduler.decide_at(GpuLane::Demand, t0) {
             Decision::Gpu(ticket) => assert_eq!(ticket.gpu(), 1),
             other => panic!("expected GPU 1, got {other:?}"),
         }
@@ -549,18 +635,18 @@ mod tests {
             })),
         };
         gpu.load.mark_ready();
-        gpu.load.latency.record(ms(10));
+        gpu.load.latency.record_at(ms(10), t0);
         let scheduler = Arc::new(Scheduler::new(RouteMode::Forced, vec![gpu]));
         scheduler.gpus()[0].load.set_in_flight(1, t0);
         offset.store(STUCK_AFTER.as_millis() as u64 - 1, Ordering::SeqCst);
         assert!(matches!(
-            scheduler.decide(GpuLane::Demand),
+            scheduler.decide_at(GpuLane::Demand, t0),
             Decision::Gpu(_)
         ));
 
         offset.store(STUCK_AFTER.as_millis() as u64, Ordering::SeqCst);
         assert!(matches!(
-            scheduler.decide(GpuLane::Demand),
+            scheduler.decide_at(GpuLane::Demand, t0),
             Decision::Cpu(Outcome::CpuFallback)
         ));
         let health = &scheduler.gpus()[0].health;
@@ -573,20 +659,21 @@ mod tests {
     /// waiting, and the tiles in flight.
     #[test]
     fn the_check_at_the_send_reads_the_units_again() {
-        let gpu = unit(10, 10);
-        let scheduler = auto(vec![gpu], 25);
+        let t0 = Instant::now();
+        let gpu = unit(t0, 10, 10);
+        let scheduler = auto(t0, vec![gpu], 25);
         let earlier = scheduler.gpus()[0].load.reserve(GpuLane::Demand);
-        let Decision::Gpu(ticket) = scheduler.decide(GpuLane::Demand) else {
+        let Decision::Gpu(ticket) = scheduler.decide_at(GpuLane::Demand, t0) else {
             panic!("10 + 10 x 1 beats 25");
         };
-        assert!(ticket.still_sooner());
-        scheduler.gpus()[0].load.set_in_flight(1, Instant::now());
+        assert!(ticket.still_sooner_at(t0));
+        scheduler.gpus()[0].load.set_in_flight(1, t0);
         assert!(
-            !ticket.still_sooner(),
+            !ticket.still_sooner_at(t0),
             "one waiting before it and one in flight: 10 + 10 x 2 is past 25"
         );
         drop(earlier);
-        assert!(ticket.still_sooner(), "the tile before it has gone");
+        assert!(ticket.still_sooner_at(t0), "the tile before it has gone");
     }
 
     /// B7: tiles decided after this one are not ahead of it. Each of them
@@ -598,29 +685,31 @@ mod tests {
     /// Catches: the check at the send leaving out only the tile's own place.
     #[test]
     fn tiles_decided_later_do_not_turn_a_routed_tile_back_at_the_send() {
-        let gpu = unit(10, 10);
-        let scheduler = auto(vec![gpu], 25);
-        let Decision::Gpu(ticket) = scheduler.decide(GpuLane::Demand) else {
+        let t0 = Instant::now();
+        let gpu = unit(t0, 10, 10);
+        let scheduler = auto(t0, vec![gpu], 25);
+        let Decision::Gpu(ticket) = scheduler.decide_at(GpuLane::Demand, t0) else {
             panic!("the GPU is sooner");
         };
         let later: Vec<_> = (0..3)
             .map(|_| scheduler.gpus()[0].load.reserve(GpuLane::Demand))
             .collect();
         assert!(
-            ticket.still_sooner(),
+            ticket.still_sooner_at(t0),
             "three tiles routed after it wait behind it, not ahead"
         );
         assert_eq!(scheduler.gpus()[0].load.waiting(GpuLane::Demand), 4);
         drop(later);
-        assert!(ticket.still_sooner());
+        assert!(ticket.still_sooner_at(t0));
     }
 
     /// Records count by unit, lane and outcome; the CPU's tiles are every
     /// tile that ended on it.
     #[test]
     fn records_count_the_tiles_each_unit_encoded() {
-        let gpu = unit(10, 10);
-        let scheduler = auto(vec![gpu], 35);
+        let t0 = Instant::now();
+        let gpu = unit(t0, 10, 10);
+        let scheduler = auto(t0, vec![gpu], 35);
         let record = |unit, lane, outcome| {
             scheduler.record(RoutingRecord {
                 unit,
@@ -648,15 +737,16 @@ mod tests {
 
     #[test]
     fn the_snapshot_shows_each_units_state() {
-        let ready = unit(10, 12);
-        let starting = unit(10, 10);
-        let failed = unit(10, 10);
+        let t0 = Instant::now();
+        let ready = unit(t0, 10, 12);
+        let starting = unit(t0, 10, 10);
+        let failed = unit(t0, 10, 10);
         let starting = ScheduledGpu {
             load: Arc::new(GpuUnitLoad::new()),
             ..starting
         };
         failed.health.fail("GPU device lost: test");
-        let scheduler = auto(vec![ready, starting, failed], 30);
+        let scheduler = auto(t0, vec![ready, starting, failed], 30);
         let _waiting = scheduler.gpus()[0].load.reserve(GpuLane::Prefetch);
         scheduler.record(RoutingRecord {
             unit: Unit::Gpu(0),
@@ -664,7 +754,7 @@ mod tests {
             outcome: Outcome::Gpu,
         });
         let names = ["Test GPU 0", "Test GPU 1", "Test GPU 2"].map(String::from);
-        let snapshot = ComputeSnapshot::of(&scheduler, &names, Instant::now());
+        let snapshot = ComputeSnapshot::of(&scheduler, &names, t0);
         assert_eq!(snapshot.cpu.compress, Some(ms(30)));
         let states: Vec<_> = snapshot.gpus.iter().map(|g| g.state.clone()).collect();
         assert_eq!(
@@ -684,16 +774,15 @@ mod tests {
 
     #[test]
     fn with_no_gpu_every_tile_is_the_cpus() {
+        let t0 = Instant::now();
         // As `ComputeUnits::cpu_only` makes it.
         let scheduler = Arc::new(Scheduler::new(RouteMode::Auto, Vec::new()));
         for lane in GpuLane::ALL {
             assert!(matches!(
-                scheduler.decide(lane),
+                scheduler.decide_at(lane, t0),
                 Decision::Cpu(Outcome::CpuSooner)
             ));
         }
-        assert!(ComputeSnapshot::of(&scheduler, &[], Instant::now())
-            .gpus
-            .is_empty());
+        assert!(ComputeSnapshot::of(&scheduler, &[], t0).gpus.is_empty());
     }
 }
