@@ -128,9 +128,11 @@ mod tests {
     #[test]
     fn a_failed_fetch_never_shows_a_credential() {
         // reqwest refuses an `ftp` URL before it connects, naming the URL.
-        let error = HttpLibraryClient::new()
-            .fetch_text("ftp://127.0.0.1/library?key=secret")
-            .unwrap_err();
+        const URL: &str = "ftp://127.0.0.1/library?key=secret";
+        let client = HttpLibraryClient::new();
+        let raw = client.client.get(URL).send().unwrap_err();
+        assert!(raw.to_string().contains("secret"), "precondition: {raw}");
+        let error = client.fetch_text(URL).unwrap_err();
         let text = format!("{error} {error:?}");
         assert!(!text.contains("secret"), "{text}");
     }

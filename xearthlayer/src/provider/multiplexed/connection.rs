@@ -477,6 +477,8 @@ mod tests {
                 .unwrap();
         // reqwest refuses an `ftp` URL before it connects, naming the URL.
         let url = "ftp://127.0.0.1/x?z=1&accessKey=secret";
+        let raw = reqwest::Client::new().get(url).send().await.unwrap_err();
+        assert!(raw.to_string().contains("secret"), "precondition: {raw}");
         let error = client.get(url).await.unwrap_err();
         let text = format!("{error} {error:?}");
         assert!(!text.contains("secret"), "{text}");
