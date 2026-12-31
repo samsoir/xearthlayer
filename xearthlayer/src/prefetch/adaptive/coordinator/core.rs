@@ -432,17 +432,7 @@ impl AdaptivePrefetchCoordinator {
         }
         self.status.enabled = true;
 
-        // Update phase detector and notify transition throttle on phase change
-        let previous_phase = self.phase_detector.current_phase();
-        let phase_changed = self.phase_detector.update(ground_speed_kt, msl_ft);
-        let phase = self.phase_detector.current_phase();
-        self.status.phase = phase;
-
-        if phase_changed {
-            self.transition_throttle
-                .on_phase_change(previous_phase, phase);
-        }
-        self.refresh_throttle_status();
+        let phase = self.update_phase(ground_speed_kt, msl_ft);
 
         let calibration = PerformanceCalibration::default_opportunistic();
 
@@ -855,8 +845,9 @@ impl AdaptivePrefetchCoordinator {
             // cached here will never be submitted, but it is accounted for.
             let pending_unfiltered = pending.clone();
 
-            // Still need to update phase detector for correct state tracking
-            self.phase_detector.update(state.ground_speed, msl_ft);
+            // This path returns before `update`, so the phase is followed
+            // here: a change the throttle never hears of leaves it held.
+            self.update_phase(state.ground_speed, msl_ft);
 
             let (filtered_pending, filter_counts) = super::filtering::run_filter_pipeline(
                 pending,
@@ -1305,14 +1296,38 @@ impl AdaptivePrefetchCoordinator {
     /// Called when telemetry resumes after a stale period. Uses the on_ground
     /// flag from the first new telemetry packet to correctly initialise the
     /// phase detector without waiting for hysteresis to accumulate.
+    ///
+    /// The throttle is told like any other phase change: a reset to Cruise
+    /// during the takeoff hold starts the ramp, a reset to Ground ends it.
     pub fn reset_phase_from_on_ground(&mut self, on_ground: bool) {
+        let previous_phase = self.phase_detector.current_phase();
         if on_ground {
             self.phase_detector.reset_to_ground();
-            self.status.phase = FlightPhase::Ground;
         } else {
             self.phase_detector.reset_to_cruise();
-            self.status.phase = FlightPhase::Cruise;
         }
+        self.sync_phase(previous_phase);
+    }
+
+    /// Advance the phase detector and pass a change on. Every cycle that
+    /// reads telemetry goes through here, whichever path it then takes.
+    fn update_phase(&mut self, ground_speed_kt: f32, msl_ft: f32) -> FlightPhase {
+        let previous_phase = self.phase_detector.current_phase();
+        self.phase_detector.update(ground_speed_kt, msl_ft);
+        self.sync_phase(previous_phase)
+    }
+
+    /// The one place the detector's phase reaches the status and the
+    /// throttle, so the two cannot disagree with it.
+    fn sync_phase(&mut self, previous_phase: FlightPhase) -> FlightPhase {
+        let phase = self.phase_detector.current_phase();
+        self.status.phase = phase;
+        if phase != previous_phase {
+            self.transition_throttle
+                .on_phase_change(previous_phase, phase);
+        }
+        self.refresh_throttle_status();
+        phase
     }
 }
 
@@ -3768,6 +3783,86 @@ mod tests {
         coord.reset_phase_from_on_ground(false);
         assert_eq!(coord.status.phase, FlightPhase::Cruise);
         assert_eq!(coord.phase_detector.current_phase(), FlightPhase::Cruise);
+    }
+
+    /// A telemetry gap while the takeoff hold is on used to leave the throttle
+    /// held for the rest of the session: the phase detector was reset to
+    /// Cruise, the throttle was never told, and every plan went to pending.
+    #[test]
+    fn test_reset_to_cruise_releases_the_takeoff_hold() {
+        let mut coord = AdaptivePrefetchCoordinator::with_defaults();
+        coord.phase_detector.set_phase(FlightPhase::Transition);
+        coord
+            .transition_throttle
+            .on_phase_change(FlightPhase::Ground, FlightPhase::Transition);
+        assert_eq!(coord.transition_throttle.fraction(), 0.0);
+
+        coord.reset_phase_from_on_ground(false);
+
+        assert!(
+            coord.transition_throttle.fraction() > 0.0,
+            "a reset to Cruise must release the hold, as the detector's own \
+             Transition to Cruise does"
+        );
+        assert!(
+            matches!(coord.status.throttle_fraction, Some(f) if f > 0.0),
+            "the dashboard must stop showing the hold"
+        );
+    }
+
+    #[test]
+    fn test_reset_to_ground_ends_the_takeoff_hold() {
+        let mut coord = AdaptivePrefetchCoordinator::with_defaults();
+        coord.phase_detector.set_phase(FlightPhase::Transition);
+        coord
+            .transition_throttle
+            .on_phase_change(FlightPhase::Ground, FlightPhase::Transition);
+
+        coord.reset_phase_from_on_ground(true);
+
+        assert!(!coord.transition_throttle.is_active());
+        assert_eq!(coord.status.throttle_fraction, None);
+    }
+
+    /// A cycle that drains pending tiles returns before the plan path, so it
+    /// has to pass a phase change to the throttle itself: a throttle that
+    /// missed one stayed held while pending tiles kept every later cycle on
+    /// this path, the landing included.
+    #[tokio::test]
+    async fn test_pending_drain_tells_the_throttle_of_a_phase_change() {
+        let client = Arc::new(CapLimitedLane::new(1000));
+        let config = AdaptivePrefetchConfig {
+            ramp_duration: std::time::Duration::from_secs(0),
+            ..Default::default()
+        };
+        let mut coord = AdaptivePrefetchCoordinator::new(config)
+            .with_prefetch_lane(Arc::clone(&client) as Arc<dyn PrefetchLane>);
+
+        // Held in Transition, the detector about to release to Cruise.
+        coord.phase_detector.takeoff_timeout = std::time::Duration::from_millis(1);
+        coord.phase_detector.set_phase(FlightPhase::Transition);
+        coord
+            .transition_throttle
+            .on_phase_change(FlightPhase::Ground, FlightPhase::Transition);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        coord.pending_tiles = (0..20)
+            .map(|i| TileCoord {
+                row: 1000 + i,
+                col: 2000,
+                zoom: 14,
+            })
+            .collect();
+
+        let state = AircraftState::new(55.5, 10.0, 0.0, 200.0, 35000.0, false);
+        let submitted = coord.process_telemetry(&state).await.unwrap_or(0);
+
+        assert_eq!(coord.phase_detector.current_phase(), FlightPhase::Cruise);
+        assert_eq!(coord.status.phase, FlightPhase::Cruise);
+        assert_eq!(
+            submitted, 20,
+            "the hold ended with the phase change, so the pending tiles go out"
+        );
     }
 
     // ─────────────────────────────────────────────────────────────────────────
