@@ -1143,7 +1143,9 @@ async fn a_job_reports_its_start_at_admission_and_its_finish_at_completion() {
 }
 
 /// Every admission decision reads the executor's clock once: a submission
-/// decided at once and a pass over the waiting jobs read it twice.
+/// decided at once reads it, a submission that queues behind the waiting
+/// tiles reads nothing, and a pass over two waiting jobs reads it once, not
+/// once a job.
 #[tokio::test]
 async fn two_admission_decisions_read_the_clock_twice() {
     let (_rate_tx, rate_rx) = watch::channel(Some(1.0));
@@ -1159,10 +1161,19 @@ async fn two_admission_decisions_read_the_clock_twice() {
     });
     reads.store(0, Ordering::Relaxed);
 
-    let _tile = submitter.submit(TileJob(0));
-    let submitted = executor.job_receiver.try_recv().unwrap();
-    executor.handle_job_submission(submitted).await;
-    executor.start_waiting_jobs().await;
+    for i in 0..2 {
+        let _tile = submitter.submit(TileJob(i));
+        let submitted = executor.job_receiver.try_recv().unwrap();
+        executor.handle_job_submission(submitted).await;
+    }
+    assert_eq!(executor.waiting_for_permit.len(), 2, "both held");
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        1,
+        "the first decided, the second queued behind it"
+    );
 
-    assert_eq!(reads.load(Ordering::Relaxed), 2);
+    executor.start_waiting_jobs().await;
+    assert_eq!(executor.waiting_for_permit.len(), 2, "no token yet");
+    assert_eq!(reads.load(Ordering::Relaxed), 2, "one read for the pass");
 }
