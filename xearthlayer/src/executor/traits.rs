@@ -495,8 +495,6 @@ pub trait BlockingExecutor: Send + Sync + 'static {
 pub enum ExecutorError {
     /// A spawned task panicked
     TaskPanicked(String),
-    /// Operation timed out
-    Timeout,
     /// Executor was shut down
     Shutdown,
 }
@@ -505,7 +503,6 @@ impl std::fmt::Display for ExecutorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ExecutorError::TaskPanicked(msg) => write!(f, "task panicked: {}", msg),
-            ExecutorError::Timeout => write!(f, "operation timed out"),
             ExecutorError::Shutdown => write!(f, "executor shut down"),
         }
     }
@@ -605,7 +602,6 @@ mod tests {
             format!("{}", ExecutorError::TaskPanicked("oops".to_string())),
             "task panicked: oops"
         );
-        assert_eq!(format!("{}", ExecutorError::Timeout), "operation timed out");
         assert_eq!(format!("{}", ExecutorError::Shutdown), "executor shut down");
     }
 
