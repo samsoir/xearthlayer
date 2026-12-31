@@ -3583,14 +3583,15 @@ mod tests {
 
         let geo_index = Arc::new(GeoIndex::new());
 
-        let config = AdaptivePrefetchConfig {
-            ..Default::default()
-        };
-        let mut coord = AdaptivePrefetchCoordinator::new(config).with_geo_index(geo_index);
+        // Post-#176 a plan needs tiles from the scenery index.
+        let mut coord = AdaptivePrefetchCoordinator::new(AdaptivePrefetchConfig::default())
+            .with_geo_index(geo_index)
+            .with_scenery_index(wide_scenery_index_at_48_15());
 
         let clock = TestClock::new();
         coord = coord.with_clock(clock.reader());
         coord.phase_detector.hysteresis_duration = std::time::Duration::from_millis(1);
+        coord.phase_detector.takeoff_timeout = std::time::Duration::from_millis(1);
 
         // Enter cruise — no scene tracker or boundary monitors needed
         coord.update((48.0, 15.0), 270.0, 200.0, 35000.0);
@@ -3601,51 +3602,53 @@ mod tests {
         // First cruise tick should generate a plan from the sliding box
         let plan = coord.update((48.0, 15.0), 270.0, 200.0, 35000.0);
 
-        if coord.status.phase == FlightPhase::Cruise {
-            assert!(
-                plan.is_some(),
-                "Sliding box should generate plan on first cruise tick"
-            );
-            let plan = plan.unwrap();
-            assert!(!plan.tiles.is_empty(), "Plan should have tiles");
-            assert_eq!(coord.status.active_strategy, "sliding_box");
-        }
+        assert_eq!(coord.status.phase, FlightPhase::Cruise);
+        let plan = plan.expect("Sliding box should generate plan on first cruise tick");
+        assert!(!plan.tiles.is_empty(), "Plan should have tiles");
+        assert_eq!(coord.status.active_strategy, "sliding_box");
     }
 
-    #[test]
-    fn test_sliding_box_deduplicates_across_ticks() {
+    #[tokio::test]
+    async fn test_sliding_box_deduplicates_across_ticks() {
         use crate::geo_index::GeoIndex;
 
         let geo_index = Arc::new(GeoIndex::new());
+        // Regions become InProgress when every one of their tiles was
+        // accepted by the lane, so the lane must accept them all.
+        let lane = Arc::new(CapLimitedLane::new(100_000));
 
         let config = AdaptivePrefetchConfig {
+            ramp_duration: std::time::Duration::from_secs(0),
             ..Default::default()
         };
-        let mut coord = AdaptivePrefetchCoordinator::new(config).with_geo_index(geo_index);
+        let mut coord = AdaptivePrefetchCoordinator::new(config)
+            .with_geo_index(Arc::clone(&geo_index))
+            .with_prefetch_lane(Arc::clone(&lane) as Arc<dyn PrefetchLane>)
+            .with_scenery_index(wide_scenery_index_at_50_10());
 
         let clock = TestClock::new();
         coord = coord.with_clock(clock.reader());
-        coord.phase_detector.hysteresis_duration = std::time::Duration::from_millis(1);
+        fast_forward_to_cruise(&mut coord, &clock);
+        assert_eq!(coord.phase_detector.current_phase(), FlightPhase::Cruise);
 
-        // Enter cruise
-        coord.update((48.0, 15.0), 270.0, 200.0, 35000.0);
-        clock.advance(std::time::Duration::from_millis(5));
-        coord.update((48.0, 15.0), 270.0, 200.0, 35000.0);
-        clock.advance(std::time::Duration::from_millis(5));
+        let state = AircraftState::new(50.0, 10.0, 0.0, 200.0, 35000.0, false);
 
-        // First tick — generates plan, marks regions InProgress
-        let plan1 = coord.update((48.0, 15.0), 270.0, 200.0, 35000.0);
+        // First tick — generates a plan, submits it, marks regions InProgress
+        let first = coord.process_telemetry(&state).await;
+        assert!(
+            first.is_some_and(|n| n > 0),
+            "First tick should generate and submit a plan"
+        );
+        assert!(count_in_progress_regions(&geo_index) > 0);
+        let submitted_after_first = lane.submitted_count();
 
         // Second tick at same position — all regions already tracked
-        let plan2 = coord.update((48.0, 15.0), 270.0, 200.0, 35000.0);
-
-        if coord.status.phase == FlightPhase::Cruise {
-            assert!(plan1.is_some(), "First tick should generate plan");
-            assert!(
-                plan2.is_none(),
-                "Second tick at same position should generate no plan (all regions tracked)"
-            );
-        }
+        let second = coord.process_telemetry(&state).await;
+        assert!(
+            second.is_none_or(|n| n == 0),
+            "Second tick at same position should plan nothing (all regions tracked)"
+        );
+        assert_eq!(lane.submitted_count(), submitted_after_first);
     }
 
     #[test]
