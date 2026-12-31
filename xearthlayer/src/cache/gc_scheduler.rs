@@ -212,7 +212,7 @@ impl GcSchedulerDaemon {
 
     /// One check: submits a GC job when the cache is over the trigger
     /// threshold. Returns true when a job was submitted.
-    pub fn on_tick(&self) -> bool {
+    fn on_tick(&self) -> bool {
         if self.needs_gc() {
             self.submit_gc_job()
         } else {

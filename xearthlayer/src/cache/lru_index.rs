@@ -155,7 +155,7 @@ impl LruIndex {
     }
 
     /// [`record`](Self::record) with the access time given: the clock read is the caller's.
-    pub fn record_at(&self, key: &str, size: u64, now: Instant) {
+    pub(crate) fn record_at(&self, key: &str, size: u64, now: Instant) {
         let metadata = CacheEntryMetadata {
             size_bytes: size,
             last_accessed: now,
@@ -190,7 +190,7 @@ impl LruIndex {
     }
 
     /// [`touch`](Self::touch) with the access time given.
-    pub fn touch_at(&self, key: &str, now: Instant) {
+    fn touch_at(&self, key: &str, now: Instant) {
         if let Some(mut entry) = self.entries.get_mut(key) {
             entry.last_accessed = now;
         }
@@ -243,7 +243,7 @@ impl LruIndex {
 
     /// [`get_eviction_candidates`](Self::get_eviction_candidates) as of `now`: an
     /// entry is a candidate only when its last access is strictly before `now - min_age`.
-    pub fn get_eviction_candidates_at(
+    pub(crate) fn get_eviction_candidates_at(
         &self,
         min_age: std::time::Duration,
         limit: usize,

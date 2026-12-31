@@ -168,7 +168,7 @@ impl CacheGcJob {
 
     /// The batch tasks for the entries that are candidates as of `now`
     /// (`create_tasks` with the clock given).
-    pub fn tasks_at(&self, now: Instant) -> Vec<Box<dyn Task>> {
+    fn tasks_at(&self, now: Instant) -> Vec<Box<dyn Task>> {
         let current_size = self.lru_index.total_size();
 
         // Skip if already under target

@@ -524,14 +524,16 @@ where
     }
 
     /// Whether this daemon counts its submitted jobs as FUSE demand.
-    pub fn counts_demand(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn counts_demand(&self) -> bool {
         self.demand.is_some()
     }
 
     /// The admission gate this daemon's executor reads, if it has one (the
     /// prefetch lane's is the demand tracker's receiver). A daemon with none
-    /// reads as open.
-    pub fn admission_gate(&self) -> tokio::sync::watch::Receiver<bool> {
+    /// reads as not paused.
+    #[cfg(test)]
+    pub(crate) fn admission_gate(&self) -> tokio::sync::watch::Receiver<bool> {
         match &self.executor.config.admission_gate {
             Some(gate) => gate.clone(),
             None => tokio::sync::watch::channel(false).1,

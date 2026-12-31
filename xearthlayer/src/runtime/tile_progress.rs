@@ -108,7 +108,7 @@ impl TileProgressTracker {
 
     /// [`tile_started`](Self::tile_started) with the start time given: a
     /// region's start time is that of the first tile seen in it.
-    pub fn tile_started_at(&self, tile: TileCoord, at: Instant) {
+    fn tile_started_at(&self, tile: TileCoord, at: Instant) {
         let (lat, lon) = tile.to_lat_lon();
         let region = DsfRegion::from_lat_lon(lat, lon);
 

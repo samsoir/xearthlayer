@@ -67,7 +67,8 @@ impl Scheduler {
     /// The same scheduler reading `clock` where [`new`](Self::new)'s reads
     /// [`Instant::now`]: once per decision and once per check at the send.
     /// For tests, which move it.
-    pub fn with_clock(mut self, clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
         self.clock = SchedulerClock(Box::new(clock));
         self
     }

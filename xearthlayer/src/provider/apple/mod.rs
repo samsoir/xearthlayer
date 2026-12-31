@@ -270,10 +270,10 @@ pub struct AsyncAppleMapsProvider<C: AsyncHttpClient + HostProtocols + 'static> 
 
 /// The shell's reading of the time. Production reads the runtime's clock
 /// ([`real_clock`]); a test sets its own.
-type Clock = Arc<dyn Fn() -> tokio::time::Instant + Send + Sync>;
+type NowFn = Arc<dyn Fn() -> tokio::time::Instant + Send + Sync>;
 
 /// The runtime's clock: what the shell read before the clock was injected.
-fn real_clock() -> Clock {
+fn real_clock() -> NowFn {
     Arc::new(tokio::time::Instant::now)
 }
 
@@ -286,7 +286,7 @@ struct Shared<C> {
     gspe11: AppleTileClient,
     sat_cdn: AppleTileClient,
     selection: Selection,
-    clock: Clock,
+    clock: NowFn,
 }
 
 impl<C: AsyncHttpClient + HostProtocols + 'static> AsyncAppleMapsProvider<C> {
@@ -322,7 +322,7 @@ impl<C: AsyncHttpClient + HostProtocols + 'static> AsyncAppleMapsProvider<C> {
         http_client: C,
         credentials: AppleCredentials,
         selection: Selection,
-        clock: Clock,
+        clock: NowFn,
     ) -> Self {
         let sat_cdn = AppleTileClient::new(credentials.sat_cdn_base.clone());
         let tokens = AppleTokenManager::with_credentials_at(credentials, clock());
@@ -602,11 +602,11 @@ fn retest_verdict(answer: &TileAnswer) -> RetestVerdict {
 /// rescheduled and the shell stays on sat-cdn for the session.
 struct PendingRetest<'a> {
     selection: Option<&'a Selection>,
-    clock: &'a Clock,
+    clock: &'a NowFn,
 }
 
 impl<'a> PendingRetest<'a> {
-    fn arm(selection: &'a Selection, clock: &'a Clock) -> Self {
+    fn arm(selection: &'a Selection, clock: &'a NowFn) -> Self {
         Self {
             selection: Some(selection),
             clock,
@@ -1028,7 +1028,7 @@ mod tests {
         fn advance(&self, by: Duration) {
             *self.advanced.lock().unwrap() += by;
         }
-        fn reader(&self) -> Clock {
+        fn reader(&self) -> NowFn {
             let clock = self.clone();
             Arc::new(move || clock.base + *clock.advanced.lock().unwrap())
         }

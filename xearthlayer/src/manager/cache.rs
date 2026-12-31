@@ -75,7 +75,8 @@ impl<C: LibraryClient> CachedLibraryClient<C> {
     }
 
     /// Read "now" from `clock` instead of the system's (the default).
-    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> Instant + Send + Sync>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, clock: Arc<dyn Fn() -> Instant + Send + Sync>) -> Self {
         self.clock = clock;
         self
     }
