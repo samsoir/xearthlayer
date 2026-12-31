@@ -2151,7 +2151,15 @@ fn waiting_for_finished_jobs_claims_their_outcomes_in_order() {
         queue.shared.finish(&mut st, a, JobOutcome::Removed);
     }
 
-    let outcomes = queue.wait_for(&[JobId(u64::MAX), a]);
+    let ids = [JobId(u64::MAX), a];
+    // Checked first, so a wrong answer fails here instead of blocking in
+    // `wait_for`.
+    assert!(
+        !queue.shared.lock().still_waiting_for(&ids),
+        "every id is finished or unknown"
+    );
+
+    let outcomes = queue.wait_for(&ids);
 
     assert!(matches!(
         outcomes[..],

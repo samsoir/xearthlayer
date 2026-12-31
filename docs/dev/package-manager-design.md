@@ -130,10 +130,9 @@ User is notified of available updates on first run of XEarthLayer (not repeatedl
 
 ### Features
 
-- **Retry with resume**: Track progress, and resume an interrupted part via HTTP Range headers within the same run; nothing survives a restart, since each run clears the temp folder
 - **Parallel parts**: Sliding-window concurrency with semaphore-gated execution
 - **Configurable concurrency**: `packages.concurrent_downloads` (1-10, default 5)
-- **Per-part retry**: 3 attempts per part, the retries after a backoff of 2 s and then 4 s (`orchestrator.rs` `after_attempt`, `retry_delay`), each retry on a client of its own (`uses_fresh_client`, `HttpDownloader::for_retry`); a stop is not a failed attempt and is never retried
+- **Per-part retry**: 3 attempts per part, the retries after a backoff of 2 s and then 4 s, each from the first byte on a client of its own (see Retry Policy); nothing survives a restart, since each run clears the temp folder
 - **Per-part progress**: `DownloadProgress` snapshot with per-part `PartState` (Queued, Downloading, Done, Failed, Retrying)
 - **Verification**: SHA-256 checksum each part before proceeding
 - **Progress UI**: `indicatif::MultiProgress` bars in CLI (library layer is UI-agnostic)
@@ -172,12 +171,12 @@ Most CDNs support this. Fall back to full re-download if not supported.
 
 ### Sliding Window Execution
 
-`ParallelStrategy` uses a semaphore-based sliding window instead of batch-based parallelism. All download threads are spawned immediately; each acquires a semaphore permit before downloading. When a fast part completes, the next queued part starts immediately -- no waiting for the slowest part in a batch.
+`MultiPartDownloader` (`orchestrator.rs`) uses a semaphore-based sliding window instead of batch-based parallelism. All download threads are spawned immediately; each acquires a semaphore permit before downloading. When a fast part completes, the next queued part starts immediately -- no waiting for the slowest part in a batch.
 
 ### Per-Part Progress Architecture
 
 ```
-ParallelStrategy (semaphore-gated threads)
+MultiPartDownloader (semaphore-gated threads)
   --> ProgressCounters (atomic per-part bytes + state)
       --> ProgressReporter (100ms poll interval)
           --> DownloadProgressCallback(&DownloadProgress)
@@ -188,13 +187,14 @@ ParallelStrategy (semaphore-gated threads)
 
 ### Retry Policy
 
-Per-part retry via `RetryDownloader` decorator wrapping `HttpDownloader`:
-- **Max retries:** 3 (hardcoded)
-- **Backoff:** Exponential -- 2s, 4s, 8s
-- **Resume on retry:** Existing `download_with_resume()` handles Range-based resume
-- **HTTP 416:** Delete partial file before retrying to avoid infinite loop
-- **Checksum mismatch:** Delete partial file and retry from scratch
-- **Scope:** Per-part only. A failing part does not affect other downloads
+Each part's worker (`orchestrator.rs` `run_part_worker`) retries its own part; `after_attempt` decides what follows each attempt:
+- **Attempts:** 3 per part (`MAX_RETRIES`, hardcoded): one attempt and two retries
+- **Backoff:** 2 s before the second attempt, 4 s before the third (`retry_delay`). The backoff is interruptible: `interruptible_sleep` wakes every 100 ms to check the abort flag
+- **Failed attempt:** the part's file is removed, so a retry starts from the first byte
+- **Fresh client:** every retry gets a client, and so a connection, of its own (`uses_fresh_client`, `HttpDownloader::for_retry`); the first attempt shares the downloader's client
+- **A stop is not a failed attempt:** a download that returns `Cancelled` ends the part `Aborted`, its file removed, with no retry, no Failed state and no error
+- **Giving up:** after the third failed attempt the part is Failed with its last error
+- **Abort:** the first part to give up raises the shared abort flag (`Tally::record`). The other parts stop at their next check: once they hold their permit, before an attempt, during a backoff, or between read buffers. `download_all` reports that first failure, naming its file and how many other parts also failed (`Tally::result`), unless the caller cancelled, which wins as `Cancelled`
 
 ## Installation Process
 
