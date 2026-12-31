@@ -248,6 +248,10 @@ mod tests {
     /// Catches: rejects listed in fill order, a row decoded twice, a
     /// failed chunk's magenta lost.
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     fn a_canvas_assembled_with_helpers_matches_the_reference_and_its_rejects() {
         use crate::dds::chunk_row::test_sources::canvas_with_helpers;
         use std::sync::Arc;
@@ -397,6 +401,24 @@ mod tests {
             ((0, 0), Some(true)),
             ((15, 15), Some(true)),
         ])));
+    }
+
+    /// A tile over open water: every chunk a 404. It has all the imagery
+    /// there is, all magenta, and nothing in it was rejected (#541).
+    #[test]
+    fn a_tile_of_only_no_imagery_chunks_is_whole() {
+        let mut water = ChunkResults::new();
+        for row in 0..16u8 {
+            for col in 0..16u8 {
+                water.add_no_imagery(row, col, 1, "HTTP 404".into());
+            }
+        }
+        let tile = TileChunks::new(water);
+
+        assemble_canvas(&tile);
+
+        assert!(tile.is_whole());
+        assert!(tile.rejected().is_empty());
     }
 
     #[test]
