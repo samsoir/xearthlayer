@@ -656,6 +656,61 @@ impl JobExecutor {
 }
 ```
 
+The sketch above is the original design. As built (`executor/core.rs` `run`),
+each turn of the loop starts with `begin_turn` (marks the activity, catches up
+with an admission rate or gate change, `catch_up_admission`, and gives the
+instant a token is due), waits in a biased `select!` on shutdown, a submission
+(`on_submission`: catch up, then `handle_job_submission`), a task completion
+(`handle_task_completion`), `work_notify` (dispatch), a gate or rate change and
+the token timer, then runs the tail: `process_signals`, `collect_child_jobs`,
+`dispatch_tasks`, `complete_finished_jobs`, `update_pending_work_count`.
+
+Dispatch is two steps (`executor/dispatch.rs`). `next_dispatch` is the
+decision: the first queued task, in priority order, whose resource pool has a
+permit (`find_dispatchable_task`, `try_acquire`, never waiting), with its
+`TaskContext`, counted as dispatched (`mark_dispatched`: one more task of its
+job in flight, one fewer queued, `TaskStarted` emitted); a task of a job that
+is cancelled or has failed is discarded on the way; `None` when nothing can run
+now. It returns a `Dispatched` (the task, its job, its context and its
+permit). `Dispatched::run` runs the task to its `TaskCompletion`, a panic
+included (`run_task`), releasing the permit as it ends. `dispatch_tasks` is the
+only caller in production: it takes `next_dispatch` up to
+`max_concurrent_tasks` and spawns each `Dispatched::run`, sending the
+completion on `completion_tx` and waking the loop through `work_notify`.
+
+Admission decisions read the executor's admission clock (`JobExecutor::now`),
+tokio's `Instant::now` in production, once per decision; tests set their own
+with `with_clock` (test builds only), which also starts the admission bucket
+again at the clock's time.
+
+#### The step harness
+
+The executor's rules are tested without its loop running
+(`executor/harness_tests.rs`). The `Harness` holds a `JobExecutor` and its
+`JobSubmitter` on a `TestClock` the test moves (`advance`), and calls the
+loop's steps in the loop's order, with nothing running alongside:
+
+- `submit` sends a job and takes it from `job_receiver` with `try_recv` into
+  `on_submission`, as the select arm does; `submit_undecided_change` calls
+  `handle_job_submission` with no catch-up, a decision taken before a change
+  was seen.
+- `tail` is the loop's tail with dispatch left to the test.
+- `dispatch` is `next_dispatch`; a task the test has dispatched and not yet
+  finished is a running task.
+- `finish` runs a `Dispatched` in one poll (`now_or_never`, so a task that
+  would wait fails the test rather than hanging it) and hands its completion to
+  `handle_task_completion`; `run_ready` turns until nothing is left to
+  dispatch.
+
+So a test states the executor's state (jobs submitted, tasks dispatched and
+not finished, the clock), takes one step and asserts the outcome: admission,
+the rate's tokens, concurrency group permits, task order and error policies,
+kills, shutdown, child jobs and the completion hook. The tests that run the
+real loop on a runtime (`tests/executor_integration.rs`,
+`tests/job_completion_hook.rs`, `tests/task_panic.rs`) are system tests behind
+the `system-tests` feature (`make system-tests`); see
+`docs/dev/design-principles.md`.
+
 ### JobHandle
 
 ```rust
@@ -1452,7 +1507,9 @@ xearthlayer/src/
 │   ├── context.rs              # TaskContext for task execution (get_output, take_output)
 │   ├── traits.rs               # The ports: ChunkProvider, TextureEncoderAsync, caches, BlockingExecutor
 │   ├── adapters/               # The ports' implementations (dds_encoder.rs: TextureEncoderAsync on DdsEncoder)
-│   ├── core.rs                 # JobExecutor
+│   ├── core.rs                 # JobExecutor, its run loop and admission clock
+│   ├── dispatch.rs             # next_dispatch, Dispatched::run, run_task
+│   ├── harness_tests.rs        # The step harness: the executor driven one step at a time
 │   ├── submitter.rs            # JobSubmitter
 │   ├── handle.rs               # JobHandle and JobStatus
 │   ├── policy.rs               # ErrorPolicy, RetryPolicy, Priority
