@@ -75,7 +75,9 @@ touching the filesystem.
 Each tier has its own completeness rule.
 
 **Chunk disk.** `DownloadChunksTask` writes a chunk after a successful HTTP
-download, in a spawned task (`spawn_cache_write`), and only when the body's
+download, in a spawned task (`spawn_cache_write`, started by the per-chunk
+download in `download_all_chunks` for a chunk `download_chunk_with_cache` marks
+`downloaded`, never for one read from the chunk cache), and only when the body's
 header is that of a 256×256 image (`tasks/chunk_image.rs` `check_header`, #388;
 JPEG or PNG, the only decoders the `image` crate is built with (#443), and no
 pixels are decoded).

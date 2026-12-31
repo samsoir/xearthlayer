@@ -1369,19 +1369,22 @@ impl Task for BuildAndCacheDdsTask<..> {
         // The executor's shutdown stops the build between rows; a job's
         // cancel does not (#385).
         let build = TileBuild { source, helpers, stop: ctx.shutdown_token().clone() };
-        let dds = encoder.encode_tile(build, ctx.cancellation_token(), executor).await??;
+        let answer = encoder.encode_tile(build, ctx.cancellation_token(), executor).await;
 
         // Whole: every chunk the provider has imagery for downloaded (a 404
         // has none, #301) and decoded to 256x256 (#180, #388, #523, #541)
         let whole = source.is_whole();
         spawn_chunk_discards(source.rejected()); // off the chunk disk tier
 
-        // Memory and DDS disk cache writes only for whole tiles
-        if whole {
-            spawn_cache_writes(dds.clone());
+        // `build_end` decides the rest from the answer, `whole`, the job's
+        // cancel and the shutdown (read in that order): memory and DDS disk
+        // cache writes only for whole tiles, not under a shutdown that
+        // reached the job (#385); `missing_imagery` (#523) is `!whole`.
+        match build_end(&answer, BuildState { whole, cancelled, shutting_down }) {
+            Served { cache, missing_imagery } => { if cache { spawn_cache_writes(dds) } ... }
+            Cancelled { cache } => { if cache { spawn_cache_writes(dds) } TaskResult::Cancelled }
+            Failed(message) => TaskResult::Failed(message),
         }
-        // `missing_imagery` (#523) is `!whole`: one rule for both
-        TaskResult::SuccessWithOutput(dds)
     }
 }
 ```
