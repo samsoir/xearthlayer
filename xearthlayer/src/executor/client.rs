@@ -438,8 +438,8 @@ mod tests {
         let request = JobRequest::prefetch(test_tile());
         assert!(client.submit(request).is_ok());
 
-        // Verify request was received
-        let received = rx.recv().await.unwrap();
+        // The request is on the channel when submit returns.
+        let received = rx.try_recv().unwrap();
         assert_eq!(received.tile, test_tile());
         assert_eq!(received.origin, RequestOrigin::Prefetch);
     }
@@ -478,8 +478,8 @@ mod tests {
         let deadline = soon();
         let response_rx = client.request_dds(test_tile(), CancellationToken::new(), deadline);
 
-        // Verify request was received
-        let received = rx.recv().await.unwrap();
+        // The request is on the channel when request_dds returns.
+        let received = rx.try_recv().unwrap();
         assert_eq!(received.tile, test_tile());
         assert_eq!(
             received.deadline,
@@ -512,7 +512,7 @@ mod tests {
             CancellationToken::new(),
         );
 
-        let received = rx.recv().await.unwrap();
+        let received = rx.try_recv().unwrap();
         assert_eq!(received.priority, Priority::PREFETCH);
         assert_eq!(received.origin, RequestOrigin::Prewarm);
     }

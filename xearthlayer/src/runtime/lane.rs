@@ -165,7 +165,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let lane = lane_with(tx);
         lane.submit(tile()).unwrap();
-        let req = rx.recv().await.unwrap();
+        let req = rx.try_recv().unwrap();
         assert_eq!(req.origin, RequestOrigin::Prefetch);
         assert!(req.response_tx.is_none());
     }
