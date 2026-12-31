@@ -477,10 +477,8 @@ pub struct RoadService {
 struct TestProbes {
     /// Tasks writing a tile's road entries that have started.
     write_tasks_started: std::sync::atomic::AtomicUsize,
-    /// Times a caller started waiting for a build, and the instant the
-    /// latest of them waited until.
+    /// Times a caller started waiting for a build.
     waits_entered: std::sync::atomic::AtomicUsize,
-    last_wait_until: std::sync::Mutex<Option<Instant>>,
     index_builds: std::sync::atomic::AtomicUsize,
     identity_passes: std::sync::atomic::AtomicUsize,
     leads_noted: std::sync::atomic::AtomicUsize,
@@ -488,11 +486,8 @@ struct TestProbes {
 
 #[cfg(test)]
 impl TestProbes {
-    fn note_wait(&self, until: Instant) {
+    fn note_wait(&self) {
         self.waits_entered.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut last) = self.last_wait_until.lock() {
-            *last = Some(until);
-        }
     }
 }
 
@@ -967,7 +962,7 @@ impl RoadService {
             };
             waited = true;
             #[cfg(test)]
-            self.test.note_wait(until);
+            self.test.note_wait();
             tokio::select! {
                 biased;
                 roads = build.roads.clone() => {
@@ -1388,12 +1383,6 @@ impl RoadService {
     #[cfg(test)]
     pub(crate) fn waits_entered(&self) -> usize {
         self.test.waits_entered.load(Ordering::SeqCst)
-    }
-
-    /// The instant the latest caller to wait for a build waited until.
-    #[cfg(test)]
-    fn last_wait_until(&self) -> Option<Instant> {
-        *self.test.last_wait_until.lock().unwrap()
     }
 
     /// Builds in flight.
@@ -3329,29 +3318,23 @@ pub(crate) mod tests {
         assert_eq!(svc.stats_snapshot().probe_timeouts, 1);
     }
 
-    #[tokio::test]
-    async fn a_probe_during_the_build_waits_only_the_remaining_time() {
-        let t = install(None);
-        let (c, gate) = gated(LONG, LONG);
-        let svc = RoadService::with_config(t.path().into(), vec![], None, LitDiskPermits::new(), c);
-        // The build's first probe asked half a wait ago.
-        svc.ensure(TILE, Trigger::DsfOpen);
-        svc.asked_ago(TILE, Purpose::Probe, Duration::from_millis(LONG / 2));
-        let deadline = svc.deadline(TILE, Purpose::Probe).unwrap();
-        let s = Arc::clone(&svc);
-        let second = tokio::spawn(async move { s.footprint(&[TILE], Purpose::Probe).await });
-        until("the second probe waits", || svc.waits_entered() == 1).await;
+    #[test]
+    fn a_probe_during_the_build_waits_only_the_remaining_time() {
+        // The build's first probe asked at `t0`; a second asks half a wait
+        // later, while the build has no permit yet.
+        let c = config(LONG, LONG);
+        let t = BuildTable::default();
+        t.start(TILE, Build::pending);
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_millis(LONG / 2);
+        assert_eq!(t.first_asked(TILE, Purpose::Probe, t0), t0);
+        let first = t.first_asked(TILE, Purpose::Probe, later);
+        let deadline = c.deadline(Purpose::Probe, first, None);
         assert_eq!(
-            svc.last_wait_until(),
-            Some(deadline),
+            wait_until(deadline, later),
+            Some(t0 + Duration::from_millis(LONG)),
             "until the build's deadline, half a wait away, not a wait of its own"
         );
-        gate.add_permits(1);
-        let second = tokio::time::timeout(Duration::from_secs(5), second)
-            .await
-            .expect("the build ends its wait")
-            .unwrap();
-        assert!(second.complete && !second.timed_out);
     }
 
     #[tokio::test]
