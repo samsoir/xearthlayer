@@ -329,8 +329,8 @@ mod tests {
         assert!(second.is_new_request());
     }
 
-    #[tokio::test]
-    async fn test_coalesced_request_receives_result() {
+    #[test]
+    fn test_coalesced_request_receives_result() {
         let coalescer = Arc::new(RequestCoalescer::new());
         let tile = test_tile(100, 200);
 
@@ -344,9 +344,10 @@ mod tests {
         let result = test_result();
         coalescer.complete(tile, result.clone());
 
-        // Second request should receive the result
+        // Second request has the result already: complete broadcasts before it
+        // returns, so a missing send fails here instead of waiting
         if let CoalesceResult::Coalesced(mut rx) = second {
-            let result = rx.recv().await.unwrap();
+            let result = rx.try_recv().expect("complete broadcast the result");
             assert_eq!(result.data.as_ref(), &vec![0xDD, 0x53, 0x20]);
             assert!(!result.cache_hit);
         } else {
