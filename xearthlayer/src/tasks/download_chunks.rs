@@ -244,8 +244,14 @@ struct AttemptPolicy {
 impl AttemptPolicy {
     /// [`hedge_delay`] for an attempt starting now.
     fn hedge_delay_now(&self) -> Option<Duration> {
+        self.hedge_delay_at(Instant::now())
+    }
+
+    /// [`hedge_delay`] for an attempt starting at `now`: none without a
+    /// deadline.
+    fn hedge_delay_at(&self, now: Instant) -> Option<Duration> {
         let deadline = self.deadline?;
-        hedge_delay(deadline.saturating_duration_since(Instant::now()))
+        hedge_delay(deadline.saturating_duration_since(now))
     }
 }
 
@@ -1420,6 +1426,26 @@ mod tests {
         ] {
             assert_eq!(hedge_delay(remaining), expected, "remaining {remaining:?}");
         }
+    }
+
+    #[test]
+    fn a_hedge_needs_a_deadline_far_enough_away() {
+        let t0 = Instant::now();
+        assert_eq!(policy(3, None, 1).hedge_delay_at(t0), None, "no deadline");
+        assert_eq!(
+            policy(3, Some(t0 + ms(10_000)), 1).hedge_delay_at(t0),
+            Some(ms(10_000) / 3)
+        );
+        assert_eq!(
+            policy(3, Some(t0 + ms(1_400)), 1).hedge_delay_at(t0),
+            None,
+            "too close to the deadline"
+        );
+        assert_eq!(
+            policy(3, Some(t0), 1).hedge_delay_at(t0 + ms(1_000)),
+            None,
+            "past the deadline"
+        );
     }
 
     /// One step of a [`PlannedProvider`]'s plan.
