@@ -506,6 +506,28 @@ fn road_sources_changed(
         .map(|(tile, _)| *tile)
 }
 
+/// The payload the lit disk tier holds for a footprint, or why it serves
+/// none: without a fingerprint (`fp`) nothing is looked up; else the entry
+/// `get` reads, served when it carries `fp` and `payload_len` bytes
+/// ([`check_entry`]).
+async fn disk_lookup<E, F>(
+    fp: Option<&LitFingerprint>,
+    get: impl FnOnce() -> F,
+    payload_len: u64,
+) -> Result<Bytes, DiskMiss>
+where
+    F: std::future::Future<Output = Result<Option<Bytes>, E>>,
+{
+    let Some(fp) = fp else {
+        return Err(DiskMiss::NoFingerprint);
+    };
+    match get().await {
+        Ok(Some(entry)) => check_entry(entry, fp, payload_len).map_err(Into::into),
+        Ok(None) => Err(DiskMiss::Absent),
+        Err(_) => Err(DiskMiss::ReadError),
+    }
+}
+
 /// What a payload generated after a disk miss becomes.
 #[derive(Debug)]
 enum WriteBack {
@@ -816,14 +838,7 @@ impl NightLitSource {
             Some((fp, road_dsfs)) => (Some(fp), road_dsfs),
             None => (None, Vec::new()),
         };
-        let stored = match &fp {
-            Some(fp) => match disk.get(&key).await {
-                Ok(Some(entry)) => check_entry(entry, fp, layout.payload_len()).map_err(Into::into),
-                Ok(None) => Err(DiskMiss::Absent),
-                Err(_) => Err(DiskMiss::ReadError),
-            },
-            None => Err(DiskMiss::NoFingerprint),
-        };
+        let stored = disk_lookup(fp.as_ref(), || disk.get(&key), layout.payload_len()).await;
         drop(permit);
         self.stats
             .record_disk_lookup(permit_wait, stored.as_ref().err().copied());
@@ -5084,6 +5099,49 @@ mod tests {
                 (Some(WriteBackSkip::RoadSourcesChanged), Some(TILE))
             );
             assert_eq!(planned(plan.payload), (false, Ok(Bytes::from_static(b"p"))));
+        }
+
+        #[tokio::test]
+        async fn a_disk_lookup_says_why_it_missed() {
+            use crate::night::encode_entry;
+            const LEN: usize = 64;
+            let (fp, other) = (LitFingerprint([1; 32]), LitFingerprint([2; 32]));
+            let payload = vec![7; LEN];
+            let lookup = |got: Result<Option<Bytes>, std::io::Error>| {
+                disk_lookup(Some(&fp), || async { got }, LEN as u64)
+            };
+            assert_eq!(
+                disk_lookup(
+                    None,
+                    || -> std::future::Ready<Result<Option<Bytes>, ()>> {
+                        unreachable!("no lookup without a fingerprint")
+                    },
+                    LEN as u64
+                )
+                .await,
+                Err(DiskMiss::NoFingerprint)
+            );
+            assert_eq!(lookup(Ok(None)).await, Err(DiskMiss::Absent));
+            assert_eq!(
+                lookup(Err(std::io::Error::other("down"))).await,
+                Err(DiskMiss::ReadError)
+            );
+            assert_eq!(
+                lookup(Ok(Some(Bytes::from_static(b"torn")))).await,
+                Err(DiskMiss::Corrupt)
+            );
+            assert_eq!(
+                lookup(Ok(Some(encode_entry(&other, &payload)))).await,
+                Err(DiskMiss::Fingerprint)
+            );
+            assert_eq!(
+                lookup(Ok(Some(encode_entry(&fp, &payload[..LEN - 8])))).await,
+                Err(DiskMiss::Length)
+            );
+            assert_eq!(
+                lookup(Ok(Some(encode_entry(&fp, &payload)))).await,
+                Ok(Bytes::from(payload))
+            );
         }
 
         #[test]
