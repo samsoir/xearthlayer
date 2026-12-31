@@ -220,6 +220,19 @@ const MOUNT_TABLE_POLL: Duration = Duration::from_millis(25);
 /// the mount table (#349). `None` on other platforms, or when no macFUSE
 /// volume appears there in time.
 pub fn wait_for_macfuse_mount(mountpoint: &Path, deadline: Duration) -> Option<MacfuseMount> {
+    wait_for_macfuse_mount_with(mountpoint, deadline, macos_mount_table, std::thread::sleep)
+}
+
+/// [`wait_for_macfuse_mount`] with the mount table and the pause between reads given.
+///
+/// `read_table` answers the table as `mount(8)` prints it; `sleep` is called
+/// with [`MOUNT_TABLE_POLL`] between reads. The deadline is still the real clock's.
+pub fn wait_for_macfuse_mount_with(
+    mountpoint: &Path,
+    deadline: Duration,
+    mut read_table: impl FnMut() -> Option<String>,
+    mut sleep: impl FnMut(Duration),
+) -> Option<MacfuseMount> {
     if !cfg!(target_os = "macos") {
         return None;
     }
@@ -228,11 +241,11 @@ pub fn wait_for_macfuse_mount(mountpoint: &Path, deadline: Duration) -> Option<M
     let path = path.to_string_lossy();
     let give_up = Instant::now() + deadline;
     loop {
-        let found = macos_mount_table().and_then(|table| macfuse_mount_in(&table, &path));
+        let found = read_table().and_then(|table| macfuse_mount_in(&table, &path));
         if found.is_some() || Instant::now() >= give_up {
             return found;
         }
-        std::thread::sleep(MOUNT_TABLE_POLL);
+        sleep(MOUNT_TABLE_POLL);
     }
 }
 
@@ -504,18 +517,51 @@ map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)
         );
     }
 
-    /// Off macOS there is no macFUSE mount table, so the wait answers at once.
+    /// Off macOS there is no macFUSE mount table, so the wait answers at once:
+    /// it reads no table and never waits.
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn wait_for_macfuse_mount_answers_none_at_once_off_macos() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let started = Instant::now();
         assert_eq!(
-            wait_for_macfuse_mount(dir.path(), Duration::from_secs(5)),
+            wait_for_macfuse_mount_with(
+                dir.path(),
+                Duration::from_secs(5),
+                || panic!("read the table"),
+                |_| panic!("waited"),
+            ),
             None
         );
-        assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(macos_mount_table(), None);
+    }
+
+    /// On macOS the wait reads the table again after each sleep until the volume is listed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wait_for_macfuse_mount_reads_again_until_the_volume_is_listed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().canonicalize().unwrap();
+        let listed = format!(
+            "xearthlayer@macfuse0 on {} (macfuse, nodev, nosuid, synchronous, mounted by me)\n",
+            path.display()
+        );
+        let mut reads = 0;
+        let mut sleeps = 0;
+        let found = wait_for_macfuse_mount_with(
+            dir.path(),
+            Duration::from_secs(5),
+            || {
+                reads += 1;
+                Some(if reads < 3 {
+                    "/dev/disk1s1 on / (apfs, local, journaled)\n".to_string()
+                } else {
+                    listed.clone()
+                })
+            },
+            |_| sleeps += 1,
+        );
+        assert!(found.is_some());
+        assert_eq!((reads, sleeps), (3, 2));
     }
 
     #[cfg(target_os = "macos")]
