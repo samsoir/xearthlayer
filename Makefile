@@ -141,9 +141,11 @@ system-tests: ## Run unit and system tests (spawns, sockets, waits)
 	RUST_BACKTRACE=$(RUST_BACKTRACE) $(CARGO) test $(CARGO_FLAGS) --workspace --features xearthlayer/system-tests,xearthlayer-cli/system-tests -- --nocapture
 
 .PHONY: integration-tests
-integration-tests: build ## Run integration tests only (requires built binary)
+integration-tests: build ## Run the #[ignore]d integration tests (built binary, GPU, real network)
 	@echo "$(BLUE)Running integration tests...$(NC)"
-	RUST_BACKTRACE=$(RUST_BACKTRACE) $(CARGO) test $(CARGO_FLAGS) --test '*' -- --ignored --nocapture
+	@# With the system-tests feature on, system tests are not ignored, so
+	@# --ignored leaves them to make system-tests and runs only plain #[ignore]s.
+	RUST_BACKTRACE=$(RUST_BACKTRACE) $(CARGO) test $(CARGO_FLAGS) --test '*' --features xearthlayer/system-tests,xearthlayer-cli/system-tests -- --ignored --nocapture
 	@echo "$(GREEN)Integration tests complete!$(NC)"
 
 .PHONY: test-doc
