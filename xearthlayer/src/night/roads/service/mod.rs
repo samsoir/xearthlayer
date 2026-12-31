@@ -1204,10 +1204,7 @@ impl RoadService {
         if let Some(payload) = stored {
             let (m, hit, decode_us) = on_blocking_pool(&id.path, move || {
                 let t = Instant::now();
-                let hit = decode_roads(&payload).map(|r| {
-                    let absorbed = absorb(&mut merger, tile, &r);
-                    (absorbed, r.chains.len())
-                });
+                let (merger, hit) = absorb_stored(merger, tile, payload);
                 (merger, hit, micros(t.elapsed()))
             })
             .await?;
@@ -1228,40 +1225,8 @@ impl RoadService {
 
         let cache = self.disk.is_some();
         let p = path.to_path_buf();
-        let (m, read, read_us, cpu) = on_blocking_pool(&id.path, move || {
-            let t = Instant::now();
-            let read = open_source(&p)
-                .map_err(|e| DsfError::Io(e.to_string()))
-                .and_then(|(file, read_id)| {
-                    read_dsf_open(file, is_lit_subtype, ReadMode::OverlaysOnly)
-                        .map(|read| (read, read_id))
-                });
-            let read_us = micros(t.elapsed());
-            let read = read.map(|((roads, stats), read_id)| {
-                let head_only = !roads.overlay;
-                let (payload, mut encode_us) = timed(|| {
-                    (cache && stats.compressed && !head_only).then(|| encode_roads(&roads))
-                });
-                let absorbed = absorb(&mut merger, tile, &roads);
-                let (segments_kept, exclusions) = (roads.chains.len(), roads.exclusions.len());
-                drop(roads);
-                let (entry, us) =
-                    timed(|| payload.map(|p| encode_entry(&entry_fingerprint(&read_id), &p)));
-                encode_us += us;
-                Extracted {
-                    read_id,
-                    stats,
-                    absorbed,
-                    head_only,
-                    segments_kept,
-                    exclusions,
-                    entry,
-                    encode_us,
-                }
-            });
-            (merger, read, read_us, micros(t.elapsed()))
-        })
-        .await?;
+        let (m, read, read_us, cpu) =
+            on_blocking_pool(&id.path, move || extract(merger, tile, &p, cache)).await?;
         merger = m;
         record.cpu_us += cpu;
         record.extract_us.push(read_us);
@@ -1269,7 +1234,9 @@ impl RoadService {
             path: id.path.clone(),
             error: e.to_string(),
         })?;
-        if cache && x.stats.compressed && !x.head_only {
+        // An entry is made exactly for a source the cache would have kept:
+        // a miss.
+        if x.entry.is_some() {
             record.cache_misses += 1;
         }
         debug!(
@@ -1538,6 +1505,63 @@ async fn write_entries(disk: &dyn Cache, disk_io: &LitDiskPermits, entries: Vec<
             debug!(error = %e, key, "Night roads: road cache write failed");
         }
     }
+}
+
+/// Offers a stored extraction of a source of `tile` to `merger`: what it
+/// gave and its segments, or `None` when `payload` is not an extraction
+/// (the source is then read from its file).
+fn absorb_stored(
+    mut merger: Merger,
+    tile: Tile,
+    payload: Bytes,
+) -> (Merger, Option<(Absorbed, usize)>) {
+    let hit = decode_roads(&payload).map(|r| {
+        let absorbed = absorb(&mut merger, tile, &r);
+        (absorbed, r.chains.len())
+    });
+    (merger, hit)
+}
+
+/// Reads the source of `tile` at `path` from its file and offers it to
+/// `merger`, the identity taken from the handle it was read through. Its
+/// disk cache entry is made only for a compressed overlay with a `cache`
+/// to keep it in: a raw DSF is parsed again more cheaply than an entry is
+/// read, and a base mesh gives nothing. Also gives the time to open and
+/// read the file and the time of the whole, in microseconds. Blocking.
+fn extract(
+    mut merger: Merger,
+    tile: Tile,
+    path: &Path,
+    cache: bool,
+) -> (Merger, Result<Extracted, DsfError>, u64, u64) {
+    let t = Instant::now();
+    let read = open_source(path)
+        .map_err(|e| DsfError::Io(e.to_string()))
+        .and_then(|(file, read_id)| {
+            read_dsf_open(file, is_lit_subtype, ReadMode::OverlaysOnly).map(|read| (read, read_id))
+        });
+    let read_us = micros(t.elapsed());
+    let read = read.map(|((roads, stats), read_id)| {
+        let head_only = !roads.overlay;
+        let (payload, mut encode_us) =
+            timed(|| (cache && stats.compressed && !head_only).then(|| encode_roads(&roads)));
+        let absorbed = absorb(&mut merger, tile, &roads);
+        let (segments_kept, exclusions) = (roads.chains.len(), roads.exclusions.len());
+        drop(roads);
+        let (entry, us) = timed(|| payload.map(|p| encode_entry(&entry_fingerprint(&read_id), &p)));
+        encode_us += us;
+        Extracted {
+            read_id,
+            stats,
+            absorbed,
+            head_only,
+            segments_kept,
+            exclusions,
+            entry,
+            encode_us,
+        }
+    });
+    (merger, read, read_us, micros(t.elapsed()))
 }
 
 /// Runs `f` on the blocking pool; a panic there stops the build as an
@@ -2423,6 +2447,64 @@ pub(crate) mod tests {
         assert_eq!(u.path, "/x/+46+006.dsf");
         assert!(source_identity(Err(std::io::Error::other("x")), p).is_err());
         assert_eq!(source_identity(Ok(id("/a")), p), Ok(Some(id("/a"))));
+    }
+
+    // Taking one source (RN13).
+
+    /// `bytes` written as a DSF in a fresh directory.
+    fn dsf_file(dir: &tempfile::TempDir, name: &str, bytes: Vec<u8>) -> PathBuf {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_compressed_overlay_with_a_cache_gives_an_entry_and_nothing_else_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let sevenz_overlay = dsf_file(&dir, "a.dsf", sevenz(&high(None).bytes()));
+        let raw_overlay = dsf_file(&dir, "b.dsf", high(None).bytes());
+        let sevenz_base_mesh = dsf_file(&dir, "c.dsf", sevenz(&base_mesh(6.8).bytes()));
+        let entry = |path: &PathBuf, cache| {
+            let (_, x, _, _) = extract(Merger::new(TILE), TILE, path, cache);
+            x.unwrap().entry.is_some()
+        };
+        assert!(entry(&sevenz_overlay, true));
+        assert!(!entry(&raw_overlay, true), "a raw DSF is parsed again");
+        assert!(!entry(&sevenz_base_mesh, true), "a base mesh read to HEAD");
+        assert!(!entry(&sevenz_overlay, false), "no cache");
+        let (_, x, _, _) = extract(Merger::new(TILE), TILE, &sevenz_overlay, true);
+        let x = x.unwrap();
+        assert_eq!(x.absorbed, Absorbed::Merged);
+        assert_eq!(x.read_id, DsfIdentity::of(&sevenz_overlay).unwrap());
+        let (_, x, _, _) = extract(Merger::new(TILE), TILE, &sevenz_base_mesh, true);
+        let x = x.unwrap();
+        assert!(x.head_only);
+        assert_eq!(x.absorbed, Absorbed::Base);
+    }
+
+    #[test]
+    fn an_unreadable_source_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let garbage = dsf_file(&dir, "a.dsf", b"garbage".to_vec());
+        assert!(extract(Merger::new(TILE), TILE, &garbage, true).1.is_err());
+        let gone = dir.path().join("gone.dsf");
+        assert!(extract(Merger::new(TILE), TILE, &gone, true).1.is_err());
+    }
+
+    #[test]
+    fn a_stored_entry_merges_as_its_extraction_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let sevenz_overlay = dsf_file(&dir, "a.dsf", sevenz(&high(None).bytes()));
+        let (m1, x, _, _) = extract(Merger::new(TILE), TILE, &sevenz_overlay, true);
+        let x = x.unwrap();
+        let fp = entry_fingerprint(&x.read_id);
+        let payload = decode_entry_unsized(x.entry.unwrap(), &fp).unwrap();
+        let (m2, hit) = absorb_stored(Merger::new(TILE), TILE, payload);
+        assert_eq!(hit, Some((Absorbed::Merged, 1)));
+        assert_eq!(m1.finish(), m2.finish());
+        let (m3, hit) = absorb_stored(Merger::new(TILE), TILE, Bytes::from_static(b"garbage"));
+        assert_eq!(hit, None, "not an extraction: read from the file instead");
+        assert!(m3.finish().is_empty());
     }
 
     // Merging.
