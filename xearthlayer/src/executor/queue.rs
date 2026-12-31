@@ -89,11 +89,6 @@ impl QueuedTask {
         }
     }
 
-    /// Returns how long this task has been waiting in the queue.
-    pub fn wait_time(&self) -> std::time::Duration {
-        self.enqueued_at.elapsed()
-    }
-
     /// Returns the task name.
     pub fn task_name(&self) -> &str {
         self.task.name()
@@ -454,13 +449,6 @@ mod tests {
         assert_eq!(counts.get(&ResourceType::Network), Some(&2));
         assert_eq!(counts.get(&ResourceType::CPU), Some(&1));
         assert_eq!(counts.get(&ResourceType::DiskIO), None);
-    }
-
-    #[test]
-    fn test_queued_task_wait_time() {
-        let task = make_task("test", Priority::PREFETCH);
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        assert!(task.wait_time() >= std::time::Duration::from_millis(10));
     }
 
     #[test]

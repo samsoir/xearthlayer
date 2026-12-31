@@ -500,6 +500,10 @@ mod tests {
     /// Catches: GC held by the rate, a token taken early, a new rate not
     /// waking the loop, the count not kept.
     #[tokio::test(start_paused = true)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn the_admission_rate_holds_tile_jobs_and_lets_gc_pass() {
         let (rate_tx, rate_rx) = tokio::sync::watch::channel(Some(2.0));
         let (executor, submitter) = rated_executor(rate_rx);
@@ -536,6 +540,10 @@ mod tests {
     /// submitted in the same turn: the new job joins the queue behind it.
     /// Catches: a submission taking the token ahead of the heap.
     #[tokio::test(start_paused = true)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_token_goes_to_the_oldest_waiting_tile_job() {
         let (_rate_tx, rate_rx) = tokio::sync::watch::channel(Some(1.0));
         let (executor, submitter) = rated_executor(rate_rx);
@@ -566,6 +574,10 @@ mod tests {
     /// for the rate. Catches: the gate burning tokens, GC held by the rate
     /// from the waiting heap.
     #[tokio::test(start_paused = true)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_paused_gate_burns_no_token_and_gc_passes_the_rate() {
         let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);
         let (_rate_tx, rate_rx) = tokio::sync::watch::channel(Some(1.0));
@@ -618,6 +630,10 @@ mod tests {
     /// none). Catches: a consumed change leaving the lane idle with tiles
     /// waiting.
     #[tokio::test(start_paused = true)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_rate_change_with_a_submission_is_caught_up_before_it() {
         let (rate_tx, rate_rx) = tokio::sync::watch::channel(Some(0.001));
         let (executor, submitter) = rated_executor(rate_rx);
@@ -666,6 +682,10 @@ mod tests {
     /// starved by a stream of completions, the tail admitting under the old
     /// rate meanwhile.
     #[tokio::test(start_paused = true)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_rate_change_is_caught_up_when_a_completion_wins_the_turn() {
         let (rate_tx, rate_rx) = tokio::sync::watch::channel(Some(0.001));
         let order = Arc::new(JobOrder::default());
@@ -736,6 +756,10 @@ mod tests {
     /// decided on a live opening no pass has run for, taking a permit ahead
     /// of the jobs the gate held.
     #[tokio::test(start_paused = true)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_job_decided_before_the_opening_is_seen_is_held() {
         let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);
         let (mut executor, submitter) = JobExecutor::new(
@@ -810,6 +834,10 @@ mod tests {
     /// permit is free, with no time passing. Catches: a token taken before
     /// the permit is known, and lost when there is none.
     #[tokio::test(start_paused = true)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_tile_job_held_for_its_permit_spends_no_token() {
         let (_rate_tx, rate_rx) = tokio::sync::watch::channel(Some(1.0));
         let (executor, submitter) = JobExecutor::new(
@@ -863,6 +891,10 @@ mod tests {
     /// Catches: a wait read from a fresh clock that finds the token there,
     /// arms nothing and leaves the job waiting for an unrelated event.
     #[tokio::test(start_paused = true)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_token_due_before_the_loop_waits_still_wakes_it() {
         let (_rate_tx, rate_rx) = tokio::sync::watch::channel(Some(1.0));
         let (mut executor, submitter) = rated_executor(rate_rx);
@@ -921,6 +953,10 @@ mod tests {
     /// biased select takes the submission first. Catches: a newcomer
     /// decided before the held jobs it competes with.
     #[tokio::test(start_paused = true)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_job_submitted_as_the_gate_opens_waits_behind_the_held_ones() {
         let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);
         let (executor, submitter) = JobExecutor::new(
@@ -966,6 +1002,10 @@ mod tests {
     /// at once, while a job of a full configured group waits. Catches: an
     /// unconfigured group read as a full one, which held its jobs forever.
     #[tokio::test(start_paused = true)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_job_of_an_unconfigured_group_starts_at_once() {
         let (executor, submitter) = JobExecutor::new(ExecutorConfig {
             job_concurrency_limits: crate::executor::JobConcurrencyLimits::empty()
@@ -999,6 +1039,10 @@ mod tests {
 
     /// Without a rate every tile job is admitted at once and counted.
     #[tokio::test(start_paused = true)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn without_a_rate_tiles_are_admitted_and_counted() {
         let (executor, submitter) = JobExecutor::new(ExecutorConfig {
             job_concurrency_limits: crate::executor::JobConcurrencyLimits::empty()
@@ -1015,6 +1059,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn job_counts_see_jobs_held_by_the_gate_but_the_watchdog_figure_does_not() {
         let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);
         let config = ExecutorConfig::default().with_admission_gate(gate_rx);
@@ -1088,6 +1136,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn admitted_jobs_count_as_running_until_they_finish() {
         let (executor, submitter) = JobExecutor::new(ExecutorConfig::default());
         let counts = executor.job_counts.clone();
@@ -1158,6 +1210,10 @@ mod tests {
     /// its context reports the shutdown by the time its job's token is
     /// cancelled, and not before.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn tasks_see_the_executor_shutting_down_when_shutdown_cancels_their_job() {
         let (executor, submitter) = JobExecutor::new(ExecutorConfig::default());
         let shutdown = CancellationToken::new();
@@ -1223,6 +1279,10 @@ mod tests {
     /// A dispatched task borrows from its lane's CPU pool (#450): every
     /// idle permit, which is all but its own on an idle executor.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_dispatched_task_borrows_from_its_lanes_cpu_pool() {
         let (executor, submitter) = JobExecutor::new(ExecutorConfig::default());
         let pools = Arc::clone(&executor.resource_pools);
@@ -1247,6 +1307,10 @@ mod tests {
     /// A job killed through its handle (the FUSE timeout's path) is
     /// cancelled while the executor keeps running.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_killed_job_is_cancelled_without_the_executor_shutting_down() {
         let (executor, submitter) = JobExecutor::new(ExecutorConfig::default());
         let shutdown = CancellationToken::new();
@@ -1273,6 +1337,10 @@ mod tests {
     /// task ever running (#407 keeps this): its handle's kill lands before
     /// the job's first dispatch.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_job_killed_while_waiting_never_runs() {
         let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);
         let config = ExecutorConfig::default().with_admission_gate(gate_rx);

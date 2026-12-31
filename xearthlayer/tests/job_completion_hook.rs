@@ -236,6 +236,10 @@ async fn hook_calls(job: RecordingJob) -> (JobStatus, Vec<(JobStatus, usize, usi
 // =============================================================================
 
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 async fn fail_fast_hook_hears_success_once() {
     let job = RecordingJob::new(
         "ff-ok",
@@ -248,6 +252,10 @@ async fn fail_fast_hook_hears_success_once() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 async fn fail_fast_hook_hears_the_failure_once() {
     let job = RecordingJob::new(
         "ff-fail",
@@ -260,6 +268,10 @@ async fn fail_fast_hook_hears_the_failure_once() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 async fn continue_on_error_hook_hears_the_status_once() {
     let job = RecordingJob::new(
         "coe",
@@ -275,6 +287,10 @@ async fn continue_on_error_hook_hears_the_status_once() {
 /// the job then fails. A failure used to stop the sequence and leave the
 /// job running for good, so its hook never ran.
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 async fn continue_on_error_runs_every_task_and_the_hook_hears_the_failure() {
     let job = RecordingJob::new(
         "coe-fail",
@@ -287,6 +303,10 @@ async fn continue_on_error_runs_every_task_and_the_hook_hears_the_failure() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 async fn partial_success_hook_hears_success_above_the_threshold() {
     let job = RecordingJob::new(
         "ps-ok",
@@ -299,6 +319,10 @@ async fn partial_success_hook_hears_success_above_the_threshold() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 async fn partial_success_hook_hears_failure_below_the_threshold() {
     let job = RecordingJob::new(
         "ps-fail",
@@ -311,6 +335,10 @@ async fn partial_success_hook_hears_failure_below_the_threshold() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 async fn a_job_with_no_task_is_told_it_succeeded() {
     let job = RecordingJob::new("empty", ErrorPolicy::ContinueOnError, &[]);
     let (status, calls) = hook_calls(job).await;
@@ -324,6 +352,10 @@ async fn a_job_with_no_task_is_told_it_succeeded() {
 
 /// The FUSE timeout's path: a running job killed through its handle.
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 async fn a_killed_job_is_told_it_was_cancelled_once() {
     let (tx, mut started) = mpsc::unbounded_channel();
     let job = RecordingJob::new(
@@ -349,6 +381,10 @@ async fn a_killed_job_is_told_it_was_cancelled_once() {
 /// #407: a job killed while it waits for admission never runs a task, and
 /// is still told it was cancelled.
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 async fn a_job_killed_before_admission_is_told_it_was_cancelled() {
     let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);
     let running = start(ExecutorConfig::default().with_admission_gate(gate_rx));
@@ -371,6 +407,10 @@ async fn a_job_killed_before_admission_is_told_it_was_cancelled() {
 
 /// A job running when the executor shuts down is told it was cancelled.
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 async fn a_job_running_at_shutdown_is_told_it_was_cancelled() {
     let (tx, mut started) = mpsc::unbounded_channel();
     let job = RecordingJob::new("at-shutdown", ErrorPolicy::FailFast, &[Step::WaitForCancel])
@@ -390,6 +430,10 @@ async fn a_job_running_at_shutdown_is_told_it_was_cancelled() {
 /// A job still waiting for admission at shutdown never started and has no
 /// final status: its hook is not called.
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 async fn a_job_never_admitted_before_shutdown_is_not_told() {
     let (_gate_tx, gate_rx) = tokio::sync::watch::channel(true);
     let running = start(ExecutorConfig::default().with_admission_gate(gate_rx));
@@ -409,6 +453,10 @@ async fn a_job_never_admitted_before_shutdown_is_not_told() {
 
 /// A child job spawned by a task is a job like any other: told once.
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 async fn a_child_job_is_told_its_status_too() {
     let parent = RecordingJob::new("parent", ErrorPolicy::FailFast, &[Step::SpawnChild]);
     let child_calls = Arc::clone(&parent.child_calls);
@@ -424,6 +472,10 @@ async fn a_child_job_is_told_its_status_too() {
 /// A job whose only task waits for a pool permit is not done: it is told
 /// its status once the task has run, not at admission.
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 async fn a_one_task_job_waiting_for_a_permit_is_told_after_its_task_ran() {
     let config = ExecutorConfig {
         resource_pools: ResourcePoolConfig {
@@ -465,6 +517,10 @@ async fn a_one_task_job_waiting_for_a_permit_is_told_after_its_task_ran() {
 /// A hook that panics ends neither the executor nor its job: the job keeps
 /// its status and the lane keeps running jobs.
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 async fn a_panicking_hook_leaves_the_executor_running() {
     let running = start(ExecutorConfig::default());
     let job = RecordingJob::new("panics", ErrorPolicy::FailFast, &[Step::Succeed]).panicking();
@@ -488,6 +544,10 @@ async fn a_panicking_hook_leaves_the_executor_running() {
 /// goes to the next job, and before the handle reports the end: a waiter
 /// woken by the status finds the hook's work done.
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 async fn the_hook_has_run_when_the_handle_reports_the_end() {
     const GROUP: &str = "one-at-a-time";
     let config = ExecutorConfig {

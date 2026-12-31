@@ -549,50 +549,6 @@ impl BlockingExecutor for TokioExecutor {
 }
 
 // ============================================================================
-// Concurrent Runner Trait
-// ============================================================================
-
-/// Type alias for concurrent execution results to reduce type complexity.
-pub type ConcurrentResults<R> = Pin<Box<dyn Future<Output = Vec<Result<R, ExecutorError>>> + Send>>;
-
-/// Trait for running multiple futures concurrently and collecting results.
-///
-/// This abstracts over `tokio::task::JoinSet` and similar patterns.
-pub trait ConcurrentRunner: Send + Sync + 'static {
-    /// Runs multiple futures concurrently and collects their results.
-    ///
-    /// Results are returned as they complete (not in submission order).
-    /// If a task panics, its result is an error.
-    fn run_concurrent<F, R>(&self, futures: Vec<F>) -> ConcurrentResults<R>
-    where
-        F: Future<Output = R> + Send + 'static,
-        R: Send + 'static;
-}
-
-impl ConcurrentRunner for TokioExecutor {
-    fn run_concurrent<F, R>(&self, futures: Vec<F>) -> ConcurrentResults<R>
-    where
-        F: Future<Output = R> + Send + 'static,
-        R: Send + 'static,
-    {
-        Box::pin(async move {
-            use tokio::task::JoinSet;
-
-            let mut set = JoinSet::new();
-            for fut in futures {
-                set.spawn(fut);
-            }
-
-            let mut results = Vec::with_capacity(set.len());
-            while let Some(result) = set.join_next().await {
-                results.push(result.map_err(|e| ExecutorError::TaskPanicked(e.to_string())));
-            }
-            results
-        })
-    }
-}
-
-// ============================================================================
 // Timer Trait
 // ============================================================================
 
@@ -705,31 +661,6 @@ mod tests {
         let executor = TokioExecutor::new();
         let result = executor.execute_blocking(|| 42).await;
         assert_eq!(result.unwrap(), 42);
-    }
-
-    #[tokio::test]
-    async fn test_tokio_executor_concurrent() {
-        let executor = TokioExecutor::new();
-
-        // Use Pin<Box<...>> to give all futures the same type
-        let futures: Vec<Pin<Box<dyn Future<Output = i32> + Send>>> = vec![
-            Box::pin(async { 1 }),
-            Box::pin(async { 2 }),
-            Box::pin(async { 3 }),
-        ];
-
-        let results: Vec<_> = executor
-            .run_concurrent(futures)
-            .await
-            .into_iter()
-            .map(|r| r.unwrap())
-            .collect();
-
-        // Results may be in any order
-        assert_eq!(results.len(), 3);
-        assert!(results.contains(&1));
-        assert!(results.contains(&2));
-        assert!(results.contains(&3));
     }
 
     #[tokio::test]
