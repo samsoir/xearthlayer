@@ -506,6 +506,65 @@ fn road_sources_changed(
         .map(|(tile, _)| *tile)
 }
 
+/// What a payload generated after a disk miss becomes.
+#[derive(Debug)]
+enum WriteBack {
+    /// Written back to the lit disk tier (unless [`MAX_PENDING_WRITE_BACKS`]
+    /// are pending already) and kept in memory.
+    Write(Bytes),
+    /// Not written back: kept by [`memory_only`]'s rule.
+    Kept(Result<Bytes, Uncached>),
+}
+
+/// [`write_back_plan`]'s answer: the payload's fate, the reason it is not
+/// written back, if any ([`write_back_skip`]), the first road tile whose
+/// DSFs changed since the fingerprint named them ([`road_sources_changed`]),
+/// and the generation's art doubt, which the skip's debug line names.
+struct WriteBackPlan {
+    payload: WriteBack,
+    skip: Option<WriteBackSkip>,
+    changed: Option<(i32, i32)>,
+    art_doubt: Option<ArtDoubt>,
+}
+
+/// What a generation's payload becomes, a lit disk tier present: written
+/// back under its fingerprint (`fingerprinted`, whose road tiles were read
+/// from `fingerprint_dsfs`) when [`write_back_skip`] gives no reason not
+/// to, else kept by [`memory_only`]'s rule. A black generation (`None`) is
+/// kept nowhere and is not a skip.
+fn write_back_plan(
+    generated: Option<Generated>,
+    fingerprinted: bool,
+    fingerprint_dsfs: &[TileDsfs],
+) -> WriteBackPlan {
+    let Some(mut generated) = generated else {
+        return WriteBackPlan {
+            payload: WriteBack::Kept(memory_only(None)),
+            skip: None,
+            changed: None,
+            art_doubt: None,
+        };
+    };
+    let changed = road_sources_changed(fingerprint_dsfs, &generated.read_from);
+    let skip = write_back_skip(
+        generated.roads,
+        fingerprinted,
+        changed.is_none(),
+        generated.art_doubt.is_some(),
+    );
+    let art_doubt = generated.art_doubt.take();
+    let payload = match skip {
+        None => WriteBack::Write(generated.bytes),
+        Some(_) => WriteBack::Kept(memory_only(Some(generated))),
+    };
+    WriteBackPlan {
+        payload,
+        skip,
+        changed,
+        art_doubt,
+    }
+}
+
 impl NightLitSource {
     /// A source whose lit disk tier work takes `disk_permits`, the
     /// session's one set, which a road service attached with
@@ -780,17 +839,12 @@ impl NightLitSource {
         }
         let (row, col, zoom) = (name.row, name.col, name.zoom);
         let generated = self.generate(name, &layout, &priority).await;
-        let changed = generated
-            .as_ref()
-            .and_then(|g| road_sources_changed(&road_dsfs, &g.read_from));
-        let skip = generated.as_ref().and_then(|g| {
-            write_back_skip(
-                g.roads,
-                fp.is_some(),
-                changed.is_none(),
-                g.art_doubt.is_some(),
-            )
-        });
+        let WriteBackPlan {
+            payload,
+            skip,
+            changed,
+            art_doubt,
+        } = write_back_plan(generated, fp.is_some(), &road_dsfs);
         if let Some(skip) = skip {
             self.stats.record_write_back_skipped(skip);
         }
@@ -808,14 +862,7 @@ impl NightLitSource {
                 );
             }
         }
-        if let (
-            Some(WriteBackSkip::ArtFailed),
-            Some(Generated {
-                art_doubt: Some(doubt),
-                ..
-            }),
-        ) = (skip, &generated)
-        {
+        if let (Some(WriteBackSkip::ArtFailed), Some(doubt)) = (skip, &art_doubt) {
             debug!(
                 row,
                 col,
@@ -825,18 +872,19 @@ impl NightLitSource {
                 "Night lighting: lit texture kept off disk; an art file it uses may differ next session"
             );
         }
-        let (Some(fp), None, Some(Generated { bytes: payload, .. })) = (&fp, skip, &generated)
-        else {
-            return memory_only(generated);
+        let (payload, fp) = match (payload, &fp) {
+            (WriteBack::Write(payload), Some(fp)) => (payload, fp),
+            (WriteBack::Kept(kept), _) => return kept,
+            // Never: a payload is written only under a fingerprint.
+            (WriteBack::Write(payload), None) => return Ok(payload),
         };
         // Pending from here, so a write-back spawned but not yet run counts.
         let Some(pending) = self.stats.write_back(MAX_PENDING_WRITE_BACKS) else {
-            return Ok(payload.clone());
+            return Ok(payload);
         };
         // The header and the payload are written as two slices: the payload
         // is not copied into the entry.
         let entry = vec![entry_header(fp, payload.len()), payload.clone()];
-        let payload = payload.clone();
         let disk_io = self.disk_io.clone();
         tokio::spawn(async move {
             let Some(_permit) = disk_io.acquire().await else {
@@ -4953,6 +5001,96 @@ mod tests {
                 "served, kept nowhere"
             );
             assert_eq!(kept(memory_only(None)), Err(None), "black");
+        }
+
+        /// Whether a plan writes its payload, and the payload it serves
+        /// (`Ok`: kept in memory; `Err`: served, kept nowhere).
+        fn planned(write_back: WriteBack) -> (bool, Result<Bytes, Option<Bytes>>) {
+            match write_back {
+                WriteBack::Write(payload) => (true, Ok(payload)),
+                WriteBack::Kept(result) => (false, kept(result)),
+            }
+        }
+
+        fn dsf_id(path: &str) -> crate::night::roads::service::DsfIdentity {
+            crate::night::roads::service::DsfIdentity {
+                path: path.into(),
+                len: 1,
+                mtime_nanos: 1,
+            }
+        }
+
+        /// The fixture tile fingerprinted with `/a.dsf`.
+        fn fingerprinted_a() -> Vec<TileDsfs> {
+            vec![(TILE, Arc::from(vec![dsf_id("/a.dsf")]))]
+        }
+
+        /// A complete generation whose fixture tile was read from `path`.
+        fn read_from(path: &str) -> Generated {
+            Generated {
+                read_from: vec![Arc::new(ReadFrom {
+                    tile: TILE,
+                    dsfs: vec![dsf_id(path)],
+                    whole: true,
+                })],
+                ..generation(RoadsState::Complete)
+            }
+        }
+
+        #[test]
+        fn a_payload_with_complete_roads_and_a_fingerprint_is_written() {
+            let plan = write_back_plan(Some(read_from("/a.dsf")), true, &fingerprinted_a());
+            assert_eq!(planned(plan.payload), (true, Ok(Bytes::from_static(b"p"))));
+            assert_eq!((plan.skip, plan.changed), (None, None));
+            let plan = write_back_plan(Some(generation(RoadsState::Complete)), true, &[]);
+            assert_eq!(planned(plan.payload).0, true, "no road tile fingerprinted");
+        }
+
+        #[test]
+        fn a_skipped_payload_is_kept_by_memory_only() {
+            let p = Bytes::from_static(b"p");
+            let plan = write_back_plan(Some(generation(RoadsState::Failed)), true, &[]);
+            assert_eq!(plan.skip, Some(WriteBackSkip::RoadFailed));
+            assert_eq!(planned(plan.payload), (false, Ok(p.clone())));
+            let plan = write_back_plan(Some(generation(RoadsState::TimedOut)), true, &[]);
+            assert_eq!(plan.skip, Some(WriteBackSkip::RoadsLate));
+            assert_eq!(planned(plan.payload), (false, Err(Some(p.clone()))));
+            let doubt = ArtDoubt {
+                file: Arc::from(std::path::Path::new("/art/x_LIT.dds")),
+                kind: crate::night::laminar::art::ArtDoubtKind::GivenUp,
+            };
+            let doubted = Generated {
+                art_doubt: Some(doubt.clone()),
+                ..generation(RoadsState::Complete)
+            };
+            let plan = write_back_plan(Some(doubted), true, &[]);
+            assert_eq!(plan.skip, Some(WriteBackSkip::ArtFailed));
+            assert_eq!(plan.art_doubt, Some(doubt), "for the skip's debug line");
+            assert_eq!(planned(plan.payload), (false, Ok(p)));
+        }
+
+        #[test]
+        fn a_black_generation_is_kept_nowhere_and_is_not_a_skip() {
+            let plan = write_back_plan(None, true, &fingerprinted_a());
+            assert_eq!(planned(plan.payload), (false, Err(None)));
+            assert_eq!((plan.skip, plan.changed), (None, None));
+        }
+
+        #[test]
+        fn roads_from_changed_dsfs_name_their_tile() {
+            let plan = write_back_plan(Some(read_from("/old.dsf")), true, &fingerprinted_a());
+            assert_eq!(
+                (plan.skip, plan.changed),
+                (Some(WriteBackSkip::RoadSourcesChanged), Some(TILE))
+            );
+            assert_eq!(planned(plan.payload), (false, Ok(Bytes::from_static(b"p"))));
+        }
+
+        #[test]
+        fn without_a_fingerprint_nothing_is_written() {
+            let plan = write_back_plan(Some(generation(RoadsState::Complete)), false, &[]);
+            assert_eq!(plan.skip, Some(WriteBackSkip::NoFingerprint));
+            assert_eq!(planned(plan.payload), (false, Ok(Bytes::from_static(b"p"))));
         }
 
         #[tokio::test]
