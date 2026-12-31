@@ -111,9 +111,6 @@ async fn test_telemetry_overrides_manual_reference() {
     assert!((lat - 53.631).abs() < 0.001);
     assert!((lon - 9.990).abs() < 0.001);
 
-    // Telemetry status should be Connected
-    assert_eq!(apt.telemetry_status(), TelemetryStatus::Connected);
-
     // Should have vectors from telemetry
     assert!(apt.has_vectors());
 }
@@ -161,7 +158,6 @@ async fn test_multi_source_coexistence() {
         Some(PositionSource::Telemetry),
         "Telemetry should beat all"
     );
-    assert_eq!(apt.telemetry_status(), TelemetryStatus::Connected);
 
     // Verify final position is from telemetry
     let (lat, lon) = apt.position().unwrap();

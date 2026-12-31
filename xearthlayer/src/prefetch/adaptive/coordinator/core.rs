@@ -3038,7 +3038,8 @@ mod tests {
                 t0
             });
 
-        // Ground, then a phase change the throttle hears of: one read each.
+        // A ground update, then a faster one that only starts a pending
+        // transition (hysteresis not elapsed): one clock read each.
         coord.update((47.5, 10.5), 270.0, 10.0, 0.0);
         assert_eq!(reads.swap(0, Ordering::SeqCst), 1);
 

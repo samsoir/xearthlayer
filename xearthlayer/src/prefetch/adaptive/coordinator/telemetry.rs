@@ -68,7 +68,6 @@ pub fn is_telemetry_stale(last_telemetry: Option<Instant>, stale_threshold: Dura
 ///
 /// Never-received telemetry is stale here. The runner's staleness tick has its
 /// own rule (nothing received yet is not stale) and does not call this.
-#[allow(dead_code)] // Public utility function for external use
 pub fn is_telemetry_stale_at(
     last_telemetry: Option<Instant>,
     stale_threshold: Duration,
