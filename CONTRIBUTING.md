@@ -17,8 +17,10 @@ git clone https://github.com/samsoir/xearthlayer.git
 cd xearthlayer
 make init    # Installs rustfmt + clippy + git hooks
 make build   # Debug build
-make test    # Run all tests
+make test    # Run the unit tests
 ```
+
+The other test tiers (system, external, measurements) and their targets are described in [docs/dev/design-principles.md](docs/dev/design-principles.md) "Testing Strategy".
 
 `make init` automatically installs the pre-commit hook (via `make setup-hooks`) which runs `make pre-commit` before every commit. You can re-run `make setup-hooks` at any time to reinstall the hook.
 
@@ -88,7 +90,7 @@ merge-blocking and release-blocking currently differ per platform.
 
 XEarthLayer follows **SOLID principles** and **Test-Driven Development (TDD)**:
 
-- **Test unit conditions, not durations** — see the rule in `docs/dev/design-principles.md` (Testing Strategy); tests that spawn, wait or use sockets are system tests (`make system-tests`)
+- **Test unit conditions, not durations** — see the rule in `docs/dev/design-principles.md` (Testing Strategy); tests that spawn, wait or use sockets are system tests (`make test-system`)
 - **Write tests first** — new features and bug fixes should have tests before implementation
 - **Use traits for abstraction** — dependency injection over concrete types
 - **Keep it testable** — every component should work in isolation with mocks

@@ -5,7 +5,7 @@ This runbook documents the complete workflow for releasing new versions of XEart
 ## Overview
 
 Releases are automated via GitHub Actions when a version tag (`v*`) is pushed. The workflow:
-1. Runs `make verify` (format, lint, test)
+1. Runs `make verify-release` (format, lint, the unit tests, the script tests and the system tests) on Linux and macOS
 2. Builds the release binaries once (`xearthlayer` and `xearthlayer-publish`, which
    ships as its own artifact on every channel; see #284)
 3. Packages for multiple platforms (Linux tarball, macOS tarball, Debian, RPM, AUR) —

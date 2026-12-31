@@ -725,8 +725,8 @@ the rate's tokens, concurrency group permits, task order and error policies,
 kills, shutdown, child jobs and the completion hook. The tests that run the
 real loop on a runtime (`tests/executor_integration.rs`,
 `tests/job_completion_hook.rs`, `tests/task_panic.rs`) are system tests behind
-the `system-tests` feature (`make system-tests`); see
-`docs/dev/design-principles.md`.
+the `system-tests` feature (`make test-system`, run by release CI); see
+`docs/dev/design-principles.md` "Testing Strategy".
 
 ### JobHandle
 

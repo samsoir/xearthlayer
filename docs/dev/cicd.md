@@ -319,22 +319,26 @@ Some behaviour is structurally untestable on hosted runners. Know the gaps.
 turn on in System Settings (File System Extensions, "macFUSE (local)"). Hosted runners
 permit no such approval.
 
-`xearthlayer/tests/macfuse_smoke.rs` is `#[ignore]`d for exactly this reason: CI
+`xearthlayer/tests/macfuse_smoke.rs` is an external test for exactly this reason: CI
 **compiles** it, which catches API and type breakage under `-Dwarnings`, but never
 **runs** it. `make verify-macos` runs it on a maintainer's Mac, one test at a time.
 
-**Live FUSE mounts on Linux** are equally uncovered: `make verify` runs
-`cargo test` without `--ignored`, so `#[ignore]`d tests are skipped on both platforms.
+**Live FUSE mounts on Linux** are equally uncovered: `make verify` runs the unit
+tests only, so every test of another tier is skipped on both platforms. Release CI
+adds the system tests (`make verify-release`). The tiers and their targets are
+specified in `docs/dev/design-principles.md` "Testing Strategy".
 
 The human gates that close these holes:
 
 | Command | Covers | When |
 |---------|--------|------|
-| `make verify` | fmt, clippy, unit and integration tests | Every commit; both CI platforms |
+| `make verify` | fmt, clippy, the unit tests (library, `tests/`, doc tests), the release script tests | Every commit; both CI platforms |
+| `make verify-release` | `make verify` plus the system tests | Every release tag, pre-release and final; both CI platforms (`release.yml`) |
 | `make verify-macos` | `make verify` plus live macFUSE mount tests | Before promoting a release to stable, on real Apple Silicon |
 | `make check-casks` | The four Homebrew casks through `brew style` and `brew audit --strict` (CI runs it too) | After changing a cask template, on a Mac with Homebrew |
-| `make system-tests` | The unit tests and the system tests (spawned tasks and threads, daemons, sockets, waits), behind the `system-tests` feature | Manually; CI does not run them |
-| `make integration-tests` | Every plain `#[ignore]`d test, in library source and `tests/` (`cargo test --workspace --tests` with the `system-tests` feature on and `--ignored`, so no system test): the publisher's built-binary workflow, GPU hardware, real providers | Manually, on real hardware |
+| `make test-system` | The system tests alone (spawned tasks and threads, daemons, sockets, child processes, real waits) | Before tagging, to catch a failure before release CI does |
+| `make test-external` | The external tests alone: GPU hardware, real providers, an X-Plane installation, macFUSE | Manually, on a machine that has them |
+| `make test-measurements` | The measurements alone: timing and exhaustive runs, release build | Manually, on a quiet machine |
 
 ## Version Propagation
 
