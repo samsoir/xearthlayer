@@ -5690,7 +5690,7 @@ mod tests {
             assert_eq!(planned(plan.payload), (true, Ok(Bytes::from_static(b"p"))));
             assert_eq!((plan.skip, plan.changed), (None, None));
             let plan = write_back_plan(Some(generation(RoadsState::Complete)), true, &[]);
-            assert_eq!(planned(plan.payload).0, true, "no road tile fingerprinted");
+            assert!(planned(plan.payload).0, "no road tile fingerprinted");
         }
 
         #[test]
