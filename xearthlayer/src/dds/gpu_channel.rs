@@ -6432,6 +6432,10 @@ mod tests {
     /// request in a channel nobody reads, and `GpuEncoderChannel` keeps its
     /// sender for the session, so the caller waited forever.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn shutdown_answers_a_request_sent_while_the_queue_drains() {
         let clock = FakeClock::new();
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
@@ -6465,6 +6469,10 @@ mod tests {
     /// The same after a panic (#464): a request sent while the failed
     /// worker drains its queue comes back with its image (#420).
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_panic_answers_a_request_sent_while_the_queue_drains() {
         let clock = FakeClock::new();
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
@@ -6849,6 +6857,10 @@ mod tests {
     /// request sent while the drain runs (#464 over two channels): its
     /// sender reserved a slot before the drain began.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn shutdown_answers_both_lanes_and_a_prefetch_request_sent_while_draining() {
         let clock = FakeClock::new();
         let (demand_tx, prefetch_tx, queues) = lanes();
@@ -15810,5 +15822,124 @@ mod tests {
         );
         assert_eq!(states.lock().unwrap()[1], ["free", "free"]);
         encoded(answer(behind));
+    }
+
+    // -------------------------------------------------------------------------
+    // The drain and the slots' close
+    // -------------------------------------------------------------------------
+
+    /// The drain closes both lanes, then answers every request in either
+    /// until no sender holds a permit: those buffered, and those sent into
+    /// a permit reserved before the close, on either lane (#464); a send
+    /// without a permit is refused. Catches: a lane left open while the
+    /// other drains, a late request left in a channel nobody reads, its
+    /// caller waiting forever. (Whether the drain waits for a permit still
+    /// unused when its lane looks empty is a race between threads: the
+    /// system test `shutdown_answers_a_request_sent_while_the_queue_drains`
+    /// keeps it.)
+    #[test]
+    fn the_drain_answers_a_request_sent_into_a_permit_reserved_before_the_close() {
+        let clock = FakeClock::new();
+        let (demand_tx, prefetch_tx, mut queues) = lanes();
+        let _first = one(&demand_tx, &clock, 4);
+        let mut permits = Some((
+            demand_tx.clone().try_reserve_owned().expect("room"),
+            prefetch_tx.clone().try_reserve_owned().expect("room"),
+        ));
+        // A sender with no permit: its send after the close is refused.
+        let spare = prefetch_tx.clone();
+        let (refused, _r16) = request(&clock, 16);
+        let mut refused = Some(refused);
+        drop((demand_tx, prefetch_tx));
+        let (late_demand, _r12) = request(&clock, 12);
+        let (late_prefetch, _r8) = request(&clock, 8);
+        let mut late = Some((late_demand, late_prefetch));
+        let mut seen = Vec::new();
+
+        let answered = queues.drain(|request| {
+            seen.push(request.image.width());
+            // Sent after the close, into the permits reserved before it.
+            if let (Some((demand, prefetch)), Some((d, p))) = (permits.take(), late.take()) {
+                drop(demand.send(d));
+                drop(prefetch.send(p));
+                let closed = spare.try_send(refused.take().unwrap());
+                assert!(
+                    matches!(closed, Err(mpsc::error::TrySendError::Closed(_))),
+                    "both lanes are closed before the first answer"
+                );
+            }
+        });
+
+        assert_eq!((answered, seen), (3, vec![4, 12, 8]));
+    }
+
+    /// A worker that unwinds is gone without a shutdown: closing its slots
+    /// fails the GPU first, and every later claim is refused with that.
+    /// Catches: callers waiting for a slot from a worker that died.
+    #[test]
+    fn closing_the_slots_on_an_unwind_fails_the_gpu() {
+        use crate::dds::gpu_upload::ClaimRefused;
+        let clock = FakeClock::new();
+        let (slots, _) = slots_and_coming();
+        let health = SharedGpuHealth::new();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _closing = super::inner::CloseSlots {
+                slots: Some(Arc::clone(&slots)),
+                health: health.clone(),
+            };
+            panic!("test: the worker unwinds");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(health.failure(), Some("GPU worker stopped unexpectedly"));
+        assert!(matches!(
+            futures::FutureExt::now_or_never(slots.claim(GpuLane::Demand, clock.now())),
+            Some(Err(ClaimRefused::Closed(reason))) if reason == "GPU worker stopped unexpectedly"
+        ));
+    }
+
+    /// The loop's end closes its slots with the GPU's failure, or with the
+    /// shutdown when the GPU is healthy, answering a caller already waiting
+    /// and every later one; the health is left as it was. Catches: a waiter
+    /// never answered, a healthy GPU failed at its shutdown.
+    #[test]
+    fn closing_the_slots_answers_with_the_failure_or_the_shutdown() {
+        use crate::dds::gpu_upload::ClaimRefused;
+        for failure in [None, Some("lost")] {
+            let clock = FakeClock::new();
+            let (slots, _) = slots_and_coming();
+            let held = [
+                slot_now(&slots, GpuLane::Demand),
+                slot_now(&slots, GpuLane::Demand),
+            ];
+            let health = SharedGpuHealth::new();
+            if let Some(reason) = failure {
+                health.fail(reason);
+            }
+            let mut waiting = Box::pin(slots.claim(GpuLane::Demand, clock.now()));
+            assert!(futures::FutureExt::now_or_never(waiting.as_mut()).is_none());
+
+            drop(super::inner::CloseSlots {
+                slots: Some(Arc::clone(&slots)),
+                health: health.clone(),
+            });
+
+            let reason = failure.unwrap_or("GPU worker shut down");
+            assert!(
+                matches!(
+                    futures::FutureExt::now_or_never(waiting),
+                    Some(Err(ClaimRefused::Closed(r))) if r == reason
+                ),
+                "{failure:?}: the waiter"
+            );
+            assert!(
+                matches!(
+                    futures::FutureExt::now_or_never(slots.claim(GpuLane::Prefetch, clock.now())),
+                    Some(Err(ClaimRefused::Closed(r))) if r == reason
+                ),
+                "{failure:?}: a later claim"
+            );
+            assert_eq!(health.failure(), failure);
+            drop(held);
+        }
     }
 }
