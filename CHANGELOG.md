@@ -65,6 +65,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Prewarm covers everything X-Plane loads at startup** ([#508](https://github.com/samsoir/xearthlayer/issues/508)): `run --airport` now prepares X-Plane's scenery window centred on the airport, plus half a degree on every side, instead of a fixed 3 by 4 grid that missed a column at KSFO, where about 520 tiles were downloaded while the simulator waited. At KSFO that is 5 by 6 one-degree areas; ocean costs nothing.
 
+#### Prefetch
+
+- **Prefetch comes back after telemetry stops during takeoff** ([#552](https://github.com/samsoir/xearthlayer/issues/552)): prefetch is held for a while after takeoff. If telemetry stopped for more than 5 seconds during that hold (on the reported flight, a weather plugin froze the simulator for 13 seconds), prefetch submitted no tile for the rest of the session, 2 hours 24 minutes on that flight, landing included. Telemetry coming back moved the flight phase to cruise without telling the hold, and while tiles were waiting to be submitted no later phase change reached it either. Every phase change now reaches the hold, which then ends as it would have without the gap. Found, diagnosed and fixed by @mmaechtel.
+
 #### Tiles
 
 - **A tile whose work crashes no longer holds a place for the rest of the session** ([#540](https://github.com/samsoir/xearthlayer/issues/540)): when a step of a tile's work panicked, the tile never finished: it kept one of the places that limit how many tiles are generated at once until XEarthLayer stopped, and X-Plane got the magenta placeholder at the timeout. The panic now fails that tile like any other error, logged with the tile's job and step, and its place goes to the next tile.
