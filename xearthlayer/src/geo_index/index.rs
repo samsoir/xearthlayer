@@ -499,6 +499,10 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     fn test_concurrent_reads() {
         use std::sync::Arc;
         use std::thread;
@@ -533,6 +537,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     fn test_concurrent_reads_and_writes() {
         use std::sync::Arc;
         use std::thread;
