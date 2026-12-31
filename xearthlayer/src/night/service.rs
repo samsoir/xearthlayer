@@ -1013,62 +1013,26 @@ impl NightLitSource {
         let roads_ready_at_permit = roads_ready_at_permit(asked_roads, roads_state);
         let (road_tiles, read_from) = (found.tiles, found.read_from);
         let started = Instant::now();
-        let (recipes, art, generator, owned, size, brightness, road_model) = (
+        let (recipes, art, generator, owned, brightness, road_model) = (
             Arc::clone(&self.recipes),
             Arc::clone(&self.art),
             Arc::clone(&self.generator),
             name.clone(),
-            size,
             self.brightness,
             self.road_model,
         );
         let work = tokio::task::spawn_blocking(move || {
-            // All recipes first: a payload missing one would be cached and
-            // differ from its regeneration (R13).
-            let Ok(fetched) = recipes.for_footprint(&owned) else {
-                return None;
-            };
-            let lookup = |lat: i32, lon: i32| fetched.get(&(lat, lon)).and_then(|(r, _)| r.clone());
-            let regions = |lat: i32, lon: i32| {
-                fetched
-                    .get(&(lat, lon))
-                    .map_or(LedRegion::Unknown, |(_, g)| *g)
-            };
-            // The doubts this payload's art lookups meet decide whether it
-            // may be kept on disk.
-            let art_record = ArtRecord::default();
-            let patterns = |n: &str| art.pattern_recorded(n, &art_record);
-            // The tiles' handles are dropped once rastered: the road cache
-            // alone keeps merged roads. A texture capped below its density
-            // has its roads rastered at the density and averaged down (#431).
-            let roads = RoadField::raster_supersampled(
-                &owned,
-                size,
-                road_supersample,
-                &road_tiles,
-                &road_model,
-            );
-            drop(road_tiles);
-            let image = generator.generate(&LitRequest {
+            generate_payload(PayloadInputs {
+                recipes: &recipes,
+                art: &art,
+                generator: &*generator,
                 name: &owned,
                 size,
+                road_supersample,
                 brightness,
-                recipes: &lookup,
-                patterns: &patterns,
-                regions: &regions,
-                led: &LedModel::DEFAULT,
-                roads: &roads,
                 road_model: &road_model,
-            });
-            // Only its stats are wanted now: the field (4 MiB at 1024 px
-            // when a road is lit) is not held through the encode (#440).
-            let road_stats = roads.stats;
-            drop(roads);
-            Some((
-                super::generator::encode_visible(image),
-                road_stats,
-                art_record.into_doubt(),
-            ))
+                road_tiles,
+            })
         })
         .await
         .ok();
@@ -1387,6 +1351,82 @@ type GenerationWork = Option<(
     super::roads::field::RoadFieldStats,
     Option<ArtDoubt>,
 )>;
+
+/// What a footprint's payload is generated from: its recipes, the art its
+/// classes draw on, the generator, its name and first visible level's
+/// `size`, the road raster's supersample, `night.brightness`, the road
+/// model and the ready road tiles that can light it.
+struct PayloadInputs<'a> {
+    recipes: &'a SessionRecipes,
+    art: &'a LaminarArt,
+    generator: &'a dyn LitGenerator,
+    name: &'a DdsFilename,
+    size: u32,
+    road_supersample: u32,
+    brightness: f64,
+    road_model: &'a RoadModel,
+    road_tiles: Vec<Arc<MergedRoads>>,
+}
+
+/// A generation's blocking work: every recipe read first (`None` when one
+/// is unreadable, nothing generated), the road tiles rastered at the
+/// supersample, the generator handed each tile's package region and the
+/// default LED model, and the image encoded; with the road raster's
+/// figures and the first doubt the art lookups met. Blocking I/O and CPU.
+fn generate_payload(inputs: PayloadInputs<'_>) -> GenerationWork {
+    let PayloadInputs {
+        recipes,
+        art,
+        generator,
+        name,
+        size,
+        road_supersample,
+        brightness,
+        road_model,
+        road_tiles,
+    } = inputs;
+    // All recipes first: a payload missing one would be cached and
+    // differ from its regeneration (R13).
+    let Ok(fetched) = recipes.for_footprint(name) else {
+        return None;
+    };
+    let lookup = |lat: i32, lon: i32| fetched.get(&(lat, lon)).and_then(|(r, _)| r.clone());
+    let regions = |lat: i32, lon: i32| {
+        fetched
+            .get(&(lat, lon))
+            .map_or(LedRegion::Unknown, |(_, g)| *g)
+    };
+    // The doubts this payload's art lookups meet decide whether it
+    // may be kept on disk.
+    let art_record = ArtRecord::default();
+    let patterns = |n: &str| art.pattern_recorded(n, &art_record);
+    // The tiles' handles are dropped once rastered: the road cache
+    // alone keeps merged roads. A texture capped below its density
+    // has its roads rastered at the density and averaged down (#431).
+    let roads =
+        RoadField::raster_supersampled(name, size, road_supersample, &road_tiles, road_model);
+    drop(road_tiles);
+    let image = generator.generate(&LitRequest {
+        name,
+        size,
+        brightness,
+        recipes: &lookup,
+        patterns: &patterns,
+        regions: &regions,
+        led: &LedModel::DEFAULT,
+        roads: &roads,
+        road_model,
+    });
+    // Only its stats are wanted now: the field (4 MiB at 1024 px
+    // when a road is lit) is not held through the encode (#440).
+    let road_stats = roads.stats;
+    drop(roads);
+    Some((
+        super::generator::encode_visible(image),
+        road_stats,
+        art_record.into_doubt(),
+    ))
+}
 
 /// Whether the roads a generation's wait left out came while it waited for
 /// its permit: the wait timed out (`asked`) and the look at its permit
@@ -3678,6 +3718,133 @@ mod tests {
             };
             assert_ne!(field(2), field(1));
             assert_eq!(*seen.0.lock().unwrap(), [(2048, 2048, field(2))]);
+        }
+
+        /// The fixture tree's recipes, in region `Na`, retried at once.
+        fn recipes_in_na(temp: &TempDir) -> SessionRecipes {
+            let store = RecipeStore::with_regions(vec![(temp.path().join("pkg"), LedRegion::Na)]);
+            SessionRecipes::with_retry_delay(Arc::new(store), Duration::ZERO)
+        }
+
+        /// The inputs of `name`'s payload at the full setting, with no road.
+        fn inputs<'a>(
+            recipes: &'a SessionRecipes,
+            art: &'a LaminarArt,
+            generator: &'a dyn crate::night::LitGenerator,
+            name: &'a DdsFilename,
+        ) -> PayloadInputs<'a> {
+            let layout = LitLayout::new(name.zoom, 4);
+            PayloadInputs {
+                recipes,
+                art,
+                generator,
+                name,
+                size: layout.first_visible,
+                road_supersample: layout.road_supersample(),
+                brightness: DEFAULT_NIGHT_BRIGHTNESS,
+                road_model: &RoadModel::DEFAULT,
+                road_tiles: Vec::new(),
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_generation_reads_every_recipe_first_and_stops_at_an_unreadable_one() {
+            let temp = TempDir::new().unwrap();
+            write_tree(&temp);
+            let (recipes, art) = (
+                recipes_in_na(&temp),
+                LaminarArt::new(temp.path().join("art")),
+            );
+            let recording = Recording::default();
+            if !set_recipe_readable(&temp, false) {
+                return;
+            }
+            let name = lit_name();
+            assert!(generate_payload(inputs(&recipes, &art, &recording, &name)).is_none());
+            assert_eq!(*recording.0.lock().unwrap(), None, "nothing generated");
+        }
+
+        #[test]
+        fn a_generation_hands_the_generator_the_package_region_and_the_default_model() {
+            let temp = TempDir::new().unwrap();
+            write_tree(&temp);
+            let (recipes, art) = (
+                recipes_in_na(&temp),
+                LaminarArt::new(temp.path().join("art")),
+            );
+            let recording = Recording::default();
+            let name = lit_name();
+            let (payload, _, doubt) =
+                generate_payload(inputs(&recipes, &art, &recording, &name)).unwrap();
+            assert!(payload.is_ok());
+            assert_eq!(doubt, None);
+            assert_eq!(*recording.0.lock().unwrap(), Some((LedRegion::Na, true)));
+        }
+
+        #[test]
+        fn the_generator_gets_the_road_field_rastered_at_the_supersample() {
+            // ZL14 at the full setting: 2048 px, its roads at 4096 (#431).
+            let temp = TempDir::new().unwrap();
+            write_tree(&temp);
+            let (recipes, art) = (
+                recipes_in_na(&temp),
+                LaminarArt::new(temp.path().join("art")),
+            );
+            let name = name_at_zoom(37.20, -122.725, 14);
+            let f = Footprint::from_name(&name);
+            let road = road_past(TILE, &f, (f.west + f.east) / 2.0);
+            let seen = RoadDigests::default();
+            let mut asked = inputs(&recipes, &art, &seen, &name);
+            assert_eq!((asked.size, asked.road_supersample), (2048, 2));
+            asked.road_tiles = vec![Arc::clone(&road)];
+            let _ = generate_payload(asked);
+            let field = |s| {
+                let f = RoadField::raster_supersampled(
+                    &name,
+                    2048,
+                    s,
+                    std::slice::from_ref(&road),
+                    &RoadModel::DEFAULT,
+                );
+                assert!(!f.is_empty());
+                crate::night::roads::field::tests::field_digest(&f)
+            };
+            assert_ne!(field(2), field(1));
+            assert_eq!(*seen.0.lock().unwrap(), [(2048, 2048, field(2))]);
+        }
+
+        /// Looks up the urban class's pattern, as a generator over the
+        /// fixture's urban block does, and draws white.
+        struct LooksUpUrban;
+
+        impl crate::night::LitGenerator for LooksUpUrban {
+            fn generate(&self, r: &crate::night::generator::LitRequest<'_>) -> image::RgbaImage {
+                let _ = (r.patterns)("lib/g10/terrain10/urban_tmp_sdry3.ter");
+                image::RgbaImage::from_pixel(r.size, r.size, image::Rgba([255, 255, 255, 255]))
+            }
+        }
+
+        #[test]
+        fn an_art_doubt_met_during_generation_comes_back_with_the_payload() {
+            let temp = TempDir::new().unwrap();
+            write_tree(&temp);
+            let lit = fixture_lit_file(&temp);
+            let files = Arc::new(FlakyArtFiles::new(lit.clone(), usize::MAX));
+            let art = LaminarArt::with_files(temp.path().join("art"), files)
+                .with_retry_delay(Duration::ZERO);
+            let recipes = recipes_in_na(&temp);
+            let name = lit_name();
+            let (payload, _, doubt) =
+                generate_payload(inputs(&recipes, &art, &LooksUpUrban, &name)).unwrap();
+            assert!(payload.is_ok());
+            assert_eq!(
+                doubt,
+                Some(ArtDoubt {
+                    file: Arc::from(lit.as_path()),
+                    kind: crate::night::laminar::art::ArtDoubtKind::GivenUp,
+                })
+            );
         }
 
         #[tokio::test]
