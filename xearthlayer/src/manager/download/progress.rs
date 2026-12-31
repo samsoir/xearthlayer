@@ -257,6 +257,22 @@ impl ProgressCounters {
     }
 }
 
+/// Report a snapshot of `counters` to `callback`, calling `pause` after
+/// each, until the download is done; then one final snapshot, so the last
+/// one a caller sees is always taken after `done`.
+fn report_until_done(
+    counters: &ProgressCounters,
+    callback: &DownloadProgressCallback,
+    mut pause: impl FnMut(),
+) {
+    while !counters.is_done() {
+        callback(&counters.build_snapshot());
+        pause();
+    }
+    // Final snapshot
+    callback(&counters.build_snapshot());
+}
+
 /// Real-time progress reporter for parallel downloads.
 ///
 /// Spawns a background thread that periodically polls progress counters
@@ -275,14 +291,9 @@ impl ProgressReporter {
         let counters_clone = Arc::clone(&counters);
 
         let handle = thread::spawn(move || {
-            while !counters_clone.is_done() {
-                let snapshot = counters_clone.build_snapshot();
-                callback(&snapshot);
-                thread::sleep(Duration::from_millis(100));
-            }
-            // Final snapshot
-            let snapshot = counters_clone.build_snapshot();
-            callback(&snapshot);
+            report_until_done(&counters_clone, &callback, || {
+                thread::sleep(Duration::from_millis(100))
+            });
         });
 
         Self {
@@ -313,6 +324,7 @@ impl Drop for ProgressReporter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn test_progress_counters_new() {
@@ -459,10 +471,46 @@ mod tests {
         assert_eq!(progress.total_bytes_downloaded, 100);
     }
 
-    #[test]
-    fn test_progress_reporter_lifecycle() {
-        use std::sync::atomic::AtomicUsize;
+    fn counting_callback() -> (DownloadProgressCallback, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let callback: DownloadProgressCallback = Box::new(move |_: &DownloadProgress| {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        (callback, calls)
+    }
 
+    #[test]
+    fn a_final_snapshot_follows_done() {
+        let done_before = ProgressCounters::new(1);
+        done_before.signal_done();
+        let (callback, calls) = counting_callback();
+        let mut pauses = 0;
+
+        report_until_done(&done_before, &callback, || pauses += 1);
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pauses, 0);
+
+        let done_in_the_pause = ProgressCounters::new(1);
+        let (callback, calls) = counting_callback();
+        let mut pauses = 0;
+
+        report_until_done(&done_in_the_pause, &callback, || {
+            pauses += 1;
+            done_in_the_pause.signal_done();
+        });
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(pauses, 1);
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
+    fn test_progress_reporter_lifecycle() {
         let counters = Arc::new(ProgressCounters::new_extended(
             2,
             vec!["a.aa".into(), "a.ab".into()],

@@ -133,7 +133,7 @@ User is notified of available updates on first run of XEarthLayer (not repeatedl
 - **Retry with resume**: Track progress, and resume an interrupted part via HTTP Range headers within the same run; nothing survives a restart, since each run clears the temp folder
 - **Parallel parts**: Sliding-window concurrency with semaphore-gated execution
 - **Configurable concurrency**: `packages.concurrent_downloads` (1-10, default 5)
-- **Per-part retry**: 3 retries with exponential backoff (2s, 4s, 8s) via `RetryDownloader` decorator
+- **Per-part retry**: 3 attempts per part, the retries after a backoff of 2 s and then 4 s (`orchestrator.rs` `after_attempt`, `retry_delay`), each retry on a client of its own (`uses_fresh_client`, `HttpDownloader::for_retry`); a stop is not a failed attempt and is never retried
 - **Per-part progress**: `DownloadProgress` snapshot with per-part `PartState` (Queued, Downloading, Done, Failed, Retrying)
 - **Verification**: SHA-256 checksum each part before proceeding
 - **Progress UI**: `indicatif::MultiProgress` bars in CLI (library layer is UI-agnostic)

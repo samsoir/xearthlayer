@@ -367,38 +367,25 @@ impl HttpDownloader {
 
         // Stream to file
         let mut writer = BufWriter::new(file);
-        let mut buffer = vec![0u8; BUFFER_SIZE];
-        let mut downloaded = start_byte;
-
-        loop {
-            if should_stop() {
-                return Err(ManagerError::Cancelled);
-            }
-            let bytes_read =
-                response
-                    .read(&mut buffer)
-                    .map_err(|e| ManagerError::DownloadFailed {
-                        url: url.to_string(),
-                        reason: format!("Read error: {}", e),
-                    })?;
-
-            if bytes_read == 0 {
-                break;
-            }
-
-            writer
-                .write_all(&buffer[..bytes_read])
-                .map_err(|e| ManagerError::WriteFailed {
-                    path: dest.to_path_buf(),
-                    source: e,
-                })?;
-
-            downloaded += bytes_read as u64;
-
-            if let Some(ref cb) = progress {
-                cb(downloaded, total_size);
-            }
-        }
+        let downloaded = copy_until_stopped(
+            &mut response,
+            &mut writer,
+            start_byte,
+            total_size,
+            progress.as_ref(),
+            should_stop,
+        )
+        .map_err(|e| match e {
+            CopyError::Stopped => ManagerError::Cancelled,
+            CopyError::Read(e) => ManagerError::DownloadFailed {
+                url: url.to_string(),
+                reason: format!("Read error: {}", e),
+            },
+            CopyError::Write(e) => ManagerError::WriteFailed {
+                path: dest.to_path_buf(),
+                source: e,
+            },
+        })?;
 
         writer.flush().map_err(|e| ManagerError::WriteFailed {
             path: dest.to_path_buf(),
@@ -406,6 +393,54 @@ impl HttpDownloader {
         })?;
 
         Ok(downloaded)
+    }
+}
+
+/// Why a copy ended early.
+#[derive(Debug)]
+enum CopyError {
+    /// `should_stop` returned true before a buffer.
+    Stopped,
+    /// The source failed.
+    Read(std::io::Error),
+    /// The destination failed.
+    Write(std::io::Error),
+}
+
+/// Copy `reader` into `writer` one buffer at a time, asking `should_stop`
+/// before each read, and reporting the bytes so far (counted from `start`)
+/// and `total` to `progress` after each write. Returns the bytes so far
+/// once the reader is exhausted. Does not flush `writer`.
+fn copy_until_stopped(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    start: u64,
+    total: u64,
+    progress: Option<&ProgressCallback>,
+    should_stop: &dyn Fn() -> bool,
+) -> Result<u64, CopyError> {
+    let mut buffer = vec![0u8; BUFFER_SIZE];
+    let mut downloaded = start;
+
+    loop {
+        if should_stop() {
+            return Err(CopyError::Stopped);
+        }
+        let bytes_read = reader.read(&mut buffer).map_err(CopyError::Read)?;
+
+        if bytes_read == 0 {
+            return Ok(downloaded);
+        }
+
+        writer
+            .write_all(&buffer[..bytes_read])
+            .map_err(CopyError::Write)?;
+
+        downloaded += bytes_read as u64;
+
+        if let Some(cb) = progress {
+            cb(downloaded, total);
+        }
     }
 }
 
@@ -452,7 +487,105 @@ mod tests {
         assert_eq!(downloader.timeout.as_secs(), DEFAULT_TIMEOUT_SECS);
     }
 
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
     #[test]
+    fn a_stop_ends_the_copy_before_the_next_buffer() {
+        let mut source = Cursor::new(vec![7u8; 3 * BUFFER_SIZE]);
+        let mut sink = Vec::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let progress: ProgressCallback = Box::new(move |downloaded, _| {
+            if downloaded > 0 {
+                flag.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let result = copy_until_stopped(&mut source, &mut sink, 0, 0, Some(&progress), &|| {
+            stop.load(Ordering::SeqCst)
+        });
+
+        assert!(matches!(result, Err(CopyError::Stopped)), "{result:?}");
+        assert_eq!(sink.len(), BUFFER_SIZE);
+    }
+
+    #[test]
+    fn a_copy_without_a_stop_writes_everything_and_reports_from_the_start_byte() {
+        let mut source = Cursor::new(vec![7u8; BUFFER_SIZE + 10]);
+        let mut sink = Vec::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let progress: ProgressCallback = Box::new(move |downloaded, total| {
+            record.lock().unwrap().push((downloaded, total));
+        });
+
+        let result =
+            copy_until_stopped(&mut source, &mut sink, 100, 500, Some(&progress), &|| false);
+
+        assert_eq!(result.unwrap(), 100 + BUFFER_SIZE as u64 + 10);
+        assert_eq!(sink.len(), BUFFER_SIZE + 10);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (100 + BUFFER_SIZE as u64, 500),
+                (100 + BUFFER_SIZE as u64 + 10, 500)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stop_before_the_first_buffer_reads_nothing() {
+        let mut source = Cursor::new(vec![7u8; 10]);
+        let mut sink = Vec::new();
+
+        let result = copy_until_stopped(&mut source, &mut sink, 0, 0, None, &|| true);
+
+        assert!(matches!(result, Err(CopyError::Stopped)), "{result:?}");
+        assert!(sink.is_empty());
+        assert_eq!(source.position(), 0);
+    }
+
+    struct Failing;
+
+    impl Read for Failing {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("reset"))
+        }
+    }
+
+    impl Write for Failing {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("disk full"))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_read_or_write_says_which() {
+        let read = copy_until_stopped(&mut Failing, &mut Vec::new(), 0, 0, None, &|| false);
+        assert!(
+            matches!(&read, Err(CopyError::Read(e)) if e.to_string() == "reset"),
+            "{read:?}"
+        );
+
+        let mut source = Cursor::new(vec![7u8; 10]);
+        let write = copy_until_stopped(&mut source, &mut Failing, 0, 0, None, &|| false);
+        assert!(
+            matches!(&write, Err(CopyError::Write(e)) if e.to_string() == "disk full"),
+            "{write:?}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     fn a_stop_request_ends_a_download_within_one_buffer() {
         let url = format!(
             "{}/part.aa",
