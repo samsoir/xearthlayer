@@ -151,9 +151,14 @@ impl LruIndex {
     /// * `key` - Cache key (e.g., "tile:15:12754:5279")
     /// * `size` - Size of the cached data in bytes
     pub fn record(&self, key: &str, size: u64) {
+        self.record_at(key, size, Instant::now());
+    }
+
+    /// [`record`](Self::record) with the access time given: the clock read is the caller's.
+    pub fn record_at(&self, key: &str, size: u64, now: Instant) {
         let metadata = CacheEntryMetadata {
             size_bytes: size,
-            last_accessed: Instant::now(),
+            last_accessed: now,
         };
 
         if let Some(old) = self.entries.insert(key.to_string(), metadata) {
@@ -181,8 +186,13 @@ impl LruIndex {
     ///
     /// * `key` - Cache key to touch
     pub fn touch(&self, key: &str) {
+        self.touch_at(key, Instant::now());
+    }
+
+    /// [`touch`](Self::touch) with the access time given.
+    pub fn touch_at(&self, key: &str, now: Instant) {
         if let Some(mut entry) = self.entries.get_mut(key) {
-            entry.last_accessed = Instant::now();
+            entry.last_accessed = now;
         }
     }
 
@@ -228,7 +238,18 @@ impl LruIndex {
         min_age: std::time::Duration,
         limit: usize,
     ) -> Vec<EvictionCandidate> {
-        let threshold = Instant::now() - min_age;
+        self.get_eviction_candidates_at(min_age, limit, Instant::now())
+    }
+
+    /// [`get_eviction_candidates`](Self::get_eviction_candidates) as of `now`: an
+    /// entry is a candidate only when its last access is strictly before `now - min_age`.
+    pub fn get_eviction_candidates_at(
+        &self,
+        min_age: std::time::Duration,
+        limit: usize,
+        now: Instant,
+    ) -> Vec<EvictionCandidate> {
+        let threshold = now - min_age;
 
         // Collect candidates older than threshold
         let mut candidates: Vec<_> = self
@@ -540,19 +561,14 @@ mod tests {
     fn lru_index_touch_updates_last_accessed() {
         let temp_dir = TempDir::new().unwrap();
         let index = LruIndex::new(temp_dir.path().to_path_buf());
+        let t0 = Instant::now();
 
-        index.record("tile:15:100:200", 1000);
-
-        let before = index.entries.get("tile:15:100:200").unwrap().last_accessed;
-
-        // Wait a bit to ensure time difference
-        std::thread::sleep(Duration::from_millis(10));
-
-        index.touch("tile:15:100:200");
+        index.record_at("tile:15:100:200", 1000, t0);
+        index.touch_at("tile:15:100:200", t0 + Duration::from_secs(1));
 
         let after = index.entries.get("tile:15:100:200").unwrap().last_accessed;
 
-        assert!(after > before, "touch() should update last_accessed");
+        assert_eq!(after, t0 + Duration::from_secs(1));
     }
 
     #[test]
@@ -618,36 +634,33 @@ mod tests {
     fn lru_index_eviction_candidates_returns_oldest_first() {
         let temp_dir = TempDir::new().unwrap();
         let index = LruIndex::new(temp_dir.path().to_path_buf());
+        let t0 = Instant::now();
 
-        // Add entries with different ages
-        index.record("old", 100);
-        std::thread::sleep(Duration::from_millis(20));
+        // Recorded out of age order
+        index.record_at("medium", 200, t0 + Duration::from_secs(1));
+        index.record_at("new", 300, t0 + Duration::from_secs(2));
+        index.record_at("old", 100, t0);
 
-        index.record("medium", 200);
-        std::thread::sleep(Duration::from_millis(20));
+        // min_age = 0 means all entries
+        let candidates =
+            index.get_eviction_candidates_at(Duration::ZERO, 10, t0 + Duration::from_secs(3));
 
-        index.record("new", 300);
-
-        // Get all candidates (min_age = 0 means all entries)
-        let candidates = index.get_eviction_candidates(Duration::ZERO, 10);
-
-        assert_eq!(candidates.len(), 3);
-        // Oldest should be first
-        assert_eq!(candidates[0].key, "old");
-        assert_eq!(candidates[1].key, "medium");
-        assert_eq!(candidates[2].key, "new");
+        let keys: Vec<_> = candidates.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(keys, ["old", "medium", "new"]);
     }
 
     #[test]
     fn lru_index_eviction_candidates_respects_limit() {
         let temp_dir = TempDir::new().unwrap();
         let index = LruIndex::new(temp_dir.path().to_path_buf());
+        let t0 = Instant::now();
 
         for i in 0..10 {
-            index.record(&format!("key:{}", i), 100);
+            index.record_at(&format!("key:{}", i), 100, t0);
         }
 
-        let candidates = index.get_eviction_candidates(Duration::ZERO, 3);
+        let candidates =
+            index.get_eviction_candidates_at(Duration::ZERO, 3, t0 + Duration::from_secs(1));
 
         assert_eq!(candidates.len(), 3);
     }
@@ -656,17 +669,42 @@ mod tests {
     fn lru_index_eviction_candidates_respects_min_age() {
         let temp_dir = TempDir::new().unwrap();
         let index = LruIndex::new(temp_dir.path().to_path_buf());
+        let t0 = Instant::now();
 
-        index.record("old", 100);
-        std::thread::sleep(Duration::from_millis(50));
+        index.record_at("old", 100, t0);
+        index.record_at("new", 200, t0 + Duration::from_millis(50));
 
-        index.record("new", 200);
+        let candidates = index.get_eviction_candidates_at(
+            Duration::from_millis(30),
+            10,
+            t0 + Duration::from_millis(60),
+        );
 
-        // Only entries older than 30ms
-        let candidates = index.get_eviction_candidates(Duration::from_millis(30), 10);
+        let keys: Vec<_> = candidates.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(keys, ["old"]);
+    }
 
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].key, "old");
+    #[test]
+    fn lru_index_entry_exactly_min_age_old_is_not_a_candidate() {
+        let temp_dir = TempDir::new().unwrap();
+        let index = LruIndex::new(temp_dir.path().to_path_buf());
+        let t0 = Instant::now();
+
+        index.record_at("k", 100, t0);
+
+        let at_min_age = index.get_eviction_candidates_at(
+            Duration::from_millis(30),
+            10,
+            t0 + Duration::from_millis(30),
+        );
+        let past_min_age = index.get_eviction_candidates_at(
+            Duration::from_millis(30),
+            10,
+            t0 + Duration::from_millis(31),
+        );
+
+        assert!(at_min_age.is_empty());
+        assert_eq!(past_min_age.len(), 1);
     }
 
     // ─────────────────────────────────────────────────────────────────────────

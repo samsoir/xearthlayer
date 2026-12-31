@@ -778,6 +778,16 @@ mod tests {
     }
 
     #[test]
+    fn a_gc_eviction_adds_its_bytes_to_disk_bytes_evicted() {
+        let (mut daemon, _tx) = create_daemon();
+
+        daemon.process_event(MetricEvent::DiskCacheEvicted { bytes_freed: 3000 });
+        daemon.process_event(MetricEvent::DiskCacheEvicted { bytes_freed: 4000 });
+
+        assert_eq!(daemon.state.disk_bytes_evicted, 7000);
+    }
+
+    #[test]
     fn test_daemon_creation() {
         let (daemon, _tx) = create_daemon();
         assert_eq!(daemon.state.chunks_downloaded, 0);
