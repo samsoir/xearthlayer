@@ -386,7 +386,7 @@ idempotence check above exist to keep it from recurring.
 
 macOS users install with `brew install --cask xearthlayer/tap/xearthlayer`, which
 resolves to the repository named by `HOMEBREW_TAP_REPO` at the top of `release.yml`
-(`xearthlayer/homebrew-tap`). It is a cask, not a formula, for one deciding reason: a
+(`XEarthLayer/homebrew-tap`). It is a cask, not a formula, for one deciding reason: a
 formula cannot depend on a cask, and macFUSE is a cask. A cask can also refuse an
 Intel Mac (`depends_on arch: :arm64`) with a clear message. Homebrew applies the
 download quarantine to every cask artifact, unconditionally since Homebrew 7 removed

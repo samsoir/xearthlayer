@@ -21,7 +21,7 @@ env:
   RUSTFLAGS: -Dwarnings
   # The Homebrew tap that `publish` bumps after a release (docs/dev/cicd.md,
   # "Homebrew tap"). `brew tap xearthlayer/tap` is this repository.
-  HOMEBREW_TAP_REPO: xearthlayer/homebrew-tap
+  HOMEBREW_TAP_REPO: XEarthLayer/homebrew-tap
 
 jobs:
   # First: Run make verify to gate all builds
