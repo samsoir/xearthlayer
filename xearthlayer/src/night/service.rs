@@ -1984,22 +1984,19 @@ mod tests {
             assert_eq!(source_in(&temp).recipes.retry_delay, READ_RETRY_DELAY);
         }
 
-        #[cfg(unix)]
         #[test]
         fn a_tile_given_up_on_fails_at_once_and_warns_once() {
             let temp = TempDir::new().unwrap();
             write_tree(&temp);
             let store = Arc::new(RecipeStore::new(vec![temp.path().join("pkg")]));
-            let recipes = SessionRecipes::with_retry_delay(store, Duration::ZERO);
-            if !set_recipe_readable(&temp, false) {
-                return;
-            }
+            let recipes = SessionRecipes::with_retry_delay(Arc::clone(&store), Duration::ZERO);
+            store.set_readable(37, -123, false);
             let log = crate::night::test_log::logged(|| {
                 assert_eq!(recipes.get(37, -123).unwrap_err(), Unreadable);
                 assert_eq!(recipes.get(37, -123).unwrap_err(), Unreadable);
             });
             assert_eq!(log.matches("unreadable after retries").count(), 1, "{log}");
-            assert!(set_recipe_readable(&temp, true));
+            store.set_readable(37, -123, true);
             assert_eq!(
                 recipes.get(37, -123).unwrap_err(),
                 Unreadable,
@@ -4048,7 +4045,6 @@ mod tests {
             }
         }
 
-        #[cfg(unix)]
         #[test]
         fn a_generation_reads_every_recipe_first_and_stops_at_an_unreadable_one() {
             let temp = TempDir::new().unwrap();
@@ -4058,9 +4054,7 @@ mod tests {
                 LaminarArt::new(temp.path().join("art")),
             );
             let recording = Recording::default();
-            if !set_recipe_readable(&temp, false) {
-                return;
-            }
+            recipes.store.set_readable(37, -123, false);
             let name = lit_name();
             assert!(generate_payload(inputs(&recipes, &art, &recording, &name)).is_none());
             assert_eq!(*recording.0.lock().unwrap(), None, "nothing generated");

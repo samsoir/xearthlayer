@@ -91,6 +91,11 @@ pub struct RecipeStore {
     roots: Vec<(PathBuf, LedRegion)>,
     cache: Cache<(i32, i32), Loaded>,
     warned: DashSet<PathBuf>,
+    /// Tests only: tiles whose recipe file, present, fails to read, as a
+    /// file the process may not read does, for a test run by any user,
+    /// root included.
+    #[cfg(test)]
+    unreadable: DashSet<(i32, i32)>,
 }
 
 impl RecipeStore {
@@ -124,6 +129,19 @@ impl RecipeStore {
             roots,
             cache,
             warned: DashSet::new(),
+            #[cfg(test)]
+            unreadable: DashSet::new(),
+        }
+    }
+
+    /// Tests only: makes the recipe file of (`lat`, `lon`) fail to read
+    /// (`false`), or read again (`true`).
+    #[cfg(test)]
+    pub(crate) fn set_readable(&self, lat: i32, lon: i32, readable: bool) {
+        if readable {
+            self.unreadable.remove(&(lat, lon));
+        } else {
+            self.unreadable.insert((lat, lon));
         }
     }
 
@@ -220,7 +238,15 @@ impl RecipeStore {
                 region: LedRegion::Unknown,
             });
         };
-        let (identity, read) = match identified_read(&path) {
+        #[cfg(test)]
+        let read = if self.unreadable.contains(&(lat, lon)) {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        } else {
+            identified_read(&path)
+        };
+        #[cfg(not(test))]
+        let read = identified_read(&path);
+        let (identity, read) = match read {
             Ok(read) => read,
             Err(e) => {
                 self.warn_once(&path, &e.to_string());
