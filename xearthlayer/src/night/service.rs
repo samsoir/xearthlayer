@@ -1010,8 +1010,7 @@ impl NightLitSource {
             _ => found,
         };
         let roads_state = RoadsState::of(&found);
-        let roads_ready_at_permit =
-            asked_roads == RoadsState::TimedOut && roads_state == RoadsState::Complete;
+        let roads_ready_at_permit = roads_ready_at_permit(asked_roads, roads_state);
         let (road_tiles, read_from) = (found.tiles, found.read_from);
         let started = Instant::now();
         let (recipes, art, generator, owned, size, brightness, road_model) = (
@@ -1023,7 +1022,7 @@ impl NightLitSource {
             self.brightness,
             self.road_model,
         );
-        let generated = tokio::task::spawn_blocking(move || {
+        let work = tokio::task::spawn_blocking(move || {
             // All recipes first: a payload missing one would be cached and
             // differ from its regeneration (R13).
             let Ok(fetched) = recipes.for_footprint(&owned) else {
@@ -1071,9 +1070,10 @@ impl NightLitSource {
                 art_record.into_doubt(),
             ))
         })
-        .await;
-        let result = match generated {
-            Ok(None) => {
+        .await
+        .ok();
+        match &work {
+            Some(None) => {
                 // Warned once, when the tile was given up on.
                 debug!(
                     row = name.row,
@@ -1081,9 +1081,8 @@ impl NightLitSource {
                     zoom = name.zoom,
                     "Night lighting: a recipe is unreadable; texture served black"
                 );
-                None
             }
-            Ok(Some((Ok(bytes), road, art_doubt))) => {
+            Some(Some((Ok(_), road, _))) => {
                 debug!(
                     row = name.row,
                     col = name.col,
@@ -1100,22 +1099,15 @@ impl NightLitSource {
                     roads_ready_at_permit,
                     "Night lighting: lit texture generated"
                 );
-                Some(Generated {
-                    bytes,
-                    roads: roads_state,
-                    read_from,
-                    art_doubt,
-                })
             }
-            Ok(Some((Err(e), _, _))) => {
+            Some(Some((Err(e), _, _))) => {
                 warn!(error = %e, "Night lighting: lit encode failed; texture served black");
-                None
             }
-            Err(_) => {
+            None => {
                 warn!("Night lighting: lit generation failed; texture served black");
-                None
             }
-        };
+        }
+        let result = generation_result(work, roads_state, read_from);
         drop(permit);
         self.stats.record_generation(&GenerationRecord {
             class,
@@ -1387,6 +1379,42 @@ fn pregen_outcome(
     }
 }
 
+/// A generation's blocking work, done: the encoded payload, the road
+/// raster's figures and the first doubt its art lookups met; `None` when a
+/// recipe was unreadable.
+type GenerationWork = Option<(
+    Result<Bytes, crate::dds::DdsError>,
+    super::roads::field::RoadFieldStats,
+    Option<ArtDoubt>,
+)>;
+
+/// Whether the roads a generation's wait left out came while it waited for
+/// its permit: the wait timed out (`asked`) and the look at its permit
+/// found them all (`now`).
+fn roads_ready_at_permit(asked: RoadsState, now: RoadsState) -> bool {
+    asked == RoadsState::TimedOut && now == RoadsState::Complete
+}
+
+/// The generated part of a generation whose blocking work came to `work`
+/// (`None`: it panicked), drawn with `roads` read from `read_from`; `None`
+/// (black) when a recipe was unreadable, the encode failed or the work
+/// panicked.
+fn generation_result(
+    work: Option<GenerationWork>,
+    roads: RoadsState,
+    read_from: Vec<Arc<ReadFrom>>,
+) -> Option<Generated> {
+    let (Ok(bytes), _, art_doubt) = work.flatten()? else {
+        return None;
+    };
+    Some(Generated {
+        bytes,
+        roads,
+        read_from,
+        art_doubt,
+    })
+}
+
 /// Where a lit read's visible levels came from: black when it has no part
 /// (`parts_empty`), else as its parts were found (`lookup`), a load of its
 /// own being a disk hit when it read them from the disk tier (`from_disk`).
@@ -1570,6 +1598,43 @@ mod tests {
         assert_eq!(read_outcome(false, Joined, true), ReadOutcome::Joined);
         assert_eq!(read_outcome(false, Loaded, true), ReadOutcome::DiskHit);
         assert_eq!(read_outcome(false, Loaded, false), ReadOutcome::Generated);
+    }
+
+    #[test]
+    fn roads_are_ready_at_the_permit_only_when_the_wait_timed_out_and_the_recheck_completed() {
+        use RoadsState::{Complete, Failed, TimedOut};
+        assert!(roads_ready_at_permit(TimedOut, Complete));
+        assert!(!roads_ready_at_permit(Complete, Complete));
+        assert!(!roads_ready_at_permit(TimedOut, TimedOut));
+        assert!(!roads_ready_at_permit(TimedOut, Failed));
+        assert!(!roads_ready_at_permit(Failed, Complete));
+    }
+
+    #[test]
+    fn a_generation_without_a_payload_is_black() {
+        use crate::night::roads::field::RoadFieldStats;
+        let stats = RoadFieldStats::default();
+        let p = Bytes::from_static(b"p");
+        let unreadable = None;
+        assert!(generation_result(Some(unreadable), RoadsState::Complete, vec![]).is_none());
+        let unencodable = Err(crate::dds::DdsError::CompressionFailed("x".into()));
+        assert!(generation_result(
+            Some(Some((unencodable, stats, None))),
+            RoadsState::Complete,
+            vec![]
+        )
+        .is_none());
+        assert!(
+            generation_result(None, RoadsState::Complete, vec![]).is_none(),
+            "panicked"
+        );
+        let generated = generation_result(
+            Some(Some((Ok(p.clone()), stats, None))),
+            RoadsState::Failed,
+            vec![],
+        )
+        .unwrap();
+        assert_eq!((generated.bytes, generated.roads), (p, RoadsState::Failed));
     }
 
     #[test]
