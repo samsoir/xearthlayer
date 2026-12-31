@@ -295,6 +295,36 @@ pub struct FootprintRoads {
     pub timed_out: bool,
 }
 
+impl FootprintRoads {
+    /// The footprint of its tiles' ends, in the order asked, each with
+    /// whether its caller waited for it; and whether any did.
+    fn from_waits(found: impl IntoIterator<Item = (TileWait, bool)>) -> (Self, bool) {
+        let found = found.into_iter();
+        let mut out = FootprintRoads {
+            tiles: Vec::with_capacity(found.size_hint().0),
+            read_from: Vec::with_capacity(found.size_hint().0),
+            complete: true,
+            timed_out: false,
+        };
+        let mut waited = false;
+        for (state, tile_waited) in found {
+            waited |= tile_waited;
+            match state {
+                TileWait::Ready(ready) => {
+                    out.tiles.push(ready.roads);
+                    out.read_from.push(ready.read_from);
+                }
+                TileWait::Failed => out.complete = false,
+                TileWait::TimedOut => {
+                    out.complete = false;
+                    out.timed_out = true;
+                }
+            }
+        }
+        (out, waited)
+    }
+}
+
 /// Where a tile is at one instant, as [`RoadService::tiles_now`] finds it.
 #[derive(Debug, Clone)]
 pub enum TileNow {
@@ -662,33 +692,14 @@ impl RoadService {
                 self.note_probe(tile, started);
             }
         }
-        let found = join_all(tiles.iter().map(|&tile| async move {
-            let (state, waited) = self.tile_by(tile, purpose, started).await;
-            (tile, state, waited)
-        }))
+        let found = join_all(
+            tiles
+                .iter()
+                .map(|&tile| async move { self.tile_by(tile, purpose, started).await }),
+        )
         .await;
         let now = Instant::now();
-        let mut out = FootprintRoads {
-            tiles: Vec::with_capacity(found.len()),
-            read_from: Vec::with_capacity(found.len()),
-            complete: true,
-            timed_out: false,
-        };
-        let mut waited = false;
-        for (_, state, tile_waited) in found {
-            waited |= tile_waited;
-            match state {
-                TileWait::Ready(ready) => {
-                    out.tiles.push(ready.roads);
-                    out.read_from.push(ready.read_from);
-                }
-                TileWait::Failed => out.complete = false,
-                TileWait::TimedOut => {
-                    out.complete = false;
-                    out.timed_out = true;
-                }
-            }
-        }
+        let (out, waited) = FootprintRoads::from_waits(found);
         self.waits(purpose).record(waited, out.timed_out);
         if waited || out.timed_out {
             debug!(
@@ -2060,6 +2071,42 @@ pub(crate) mod tests {
             !t.failed.contains(&(2, 2)),
             "an answered build fails nothing"
         );
+    }
+
+    /// A ready tile with no roads, read from no DSF.
+    fn ready(tile: Tile) -> ReadyTile {
+        ReadyTile::unread(Arc::new(MergedRoads::empty(tile)))
+    }
+
+    #[test]
+    fn a_footprint_keeps_its_ready_tiles_and_says_how_the_rest_ended() {
+        let (r, waited) = FootprintRoads::from_waits([
+            (TileWait::Ready(ready(TILE)), true),
+            (TileWait::Failed, false),
+        ]);
+        assert_eq!(
+            (r.tiles.len(), r.complete, r.timed_out, waited),
+            (1, false, false, true),
+            "a failed tile is no timeout"
+        );
+        let (r, waited) = FootprintRoads::from_waits([
+            (TileWait::TimedOut, true),
+            (TileWait::Ready(ready((1, 1))), false),
+            (TileWait::Ready(ready((2, 2))), false),
+        ]);
+        assert!(!r.complete && r.timed_out && waited);
+        let tiles: Vec<Tile> = r.tiles.iter().map(|t| t.tile).collect();
+        assert_eq!(tiles, [(1, 1), (2, 2)], "in the order asked");
+        let read: Vec<Tile> = r.read_from.iter().map(|f| f.tile).collect();
+        assert_eq!(read, tiles, "each with what it was read from");
+    }
+
+    #[test]
+    fn a_footprint_of_ready_tiles_is_complete_and_unwaited() {
+        let (r, waited) = FootprintRoads::from_waits([(TileWait::Ready(ready(TILE)), false)]);
+        assert!(r.complete && !r.timed_out && !waited);
+        let (r, waited) = FootprintRoads::from_waits([]);
+        assert!(r.complete && !r.timed_out && !waited && r.tiles.is_empty());
     }
 
     // Merging.
