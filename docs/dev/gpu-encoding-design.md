@@ -238,16 +238,19 @@ struct GpuEncodeRequest {
 ```
 
 **The loop and the tile work are apart (#419).** The worker loop
-(`try_spawn_unit_worker`, private to the module; tests start it through
-`spawn_tile_worker_with_clock`) runs the loop (receive, shutdown, `catch_unwind`, drain, reply, timing) around any
-`TileProcessor`, whose one method encodes one tile and fills the tile's
-stage times. `WgpuTileProcessor` (device, queue, the mip and BC1 pipelines) is the
-production processor; the service starts the loop with it for each GPU unit
-through `start_gpu_unit`, which gives the loop the unit's load, its upload
-slots and its start trial. Tests
-drive the real loop with processors that panic, sleep, fail or record their
-order, so the loop's failure handling, shutdown and drain are tested without
-a GPU.
+(`run_worker_loop`, started on its own thread by `try_spawn_unit_worker`,
+private to the module) runs the loop (receive, shutdown, `catch_unwind`, drain,
+reply, timing) around any `TileProcessor`, whose one method encodes one tile
+and fills the tile's stage times. `WgpuTileProcessor` (device, queue, the mip
+and BC1 pipelines) is the production processor; the service starts the loop
+with it for each GPU unit through `start_gpu_unit`, which gives the loop the
+unit's load, its upload slots and its start trial. Default tests run
+`run_worker_loop` on the test's own thread over queues they fill
+beforehand, with processors that panic, fail or record their order on a clock
+the test moves, so the loop's failure handling, shutdown and drain are tested
+without a GPU and without a thread. Tests that start a worker on its own
+thread (`spawn_tile_worker_with_clock`) and wait for it are system tests
+(`make system-tests`).
 
 **One tile, one submission (#424).** The worker no longer builds mip levels on
 the CPU or uploads them. For each tile it:

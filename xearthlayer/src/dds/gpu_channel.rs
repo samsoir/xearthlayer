@@ -393,7 +393,7 @@ mod inner {
         }
     }
 
-    /// Not test-only: the loop's integration test
+    /// Not test-only: the loop's system test
     /// (`tests/gpu_hand_back_order.rs`) builds its worker this way, and it
     /// cannot see `#[cfg(test)]` items. Production builds both lanes
     /// ([`gpu_lanes`]).
@@ -4667,7 +4667,9 @@ mod inner {
     /// What the worker does with a judged tile, in order: the one place
     /// this is decided. On a miss the queue is handed back before the tile
     /// is answered, so it is the queue that waited behind that tile, never
-    /// a request its caller sent after the reply (pinned by
+    /// a request its caller sent after the reply (pinned in the default
+    /// suite by `a_late_tile_hands_the_queue_back_before_it_is_answered`,
+    /// and on a spawned worker by the system test
     /// `tests/gpu_hand_back_order.rs`).
     ///
     /// - In time, or a miss in time: the answer.
