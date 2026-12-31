@@ -464,7 +464,7 @@ pub struct RoadService {
     /// the lit source; held by the write of a build's entries.
     disk_io: LitDiskPermits,
     /// Tiles whose entries are waiting for their write or being written.
-    writes_pending: Arc<std::sync::atomic::AtomicUsize>,
+    writes: WriteBacklog,
     stats: Stats,
     summary_started: AtomicBool,
     #[cfg(test)]
@@ -475,7 +475,6 @@ pub struct RoadService {
 #[cfg(test)]
 #[derive(Default)]
 struct TestProbes {
-    writes_peak: std::sync::atomic::AtomicUsize,
     /// Road entry writes waiting for a lit disk permit.
     writes_awaiting_permit: std::sync::atomic::AtomicUsize,
     /// Times a caller started waiting for a build, and the instant the
@@ -692,6 +691,7 @@ impl RoadService {
             })
             .build();
         let permits = config.extract_permits.clamp(1, ROAD_EXTRACT_PERMITS);
+        let writes = WriteBacklog::new(config.write_backlog);
         Arc::new(Self {
             install,
             skip,
@@ -704,7 +704,7 @@ impl RoadService {
             identities: DashMap::new(),
             extract: Arc::new(Semaphore::new(permits)),
             disk_io: disk_permits,
-            writes_pending: Arc::default(),
+            writes,
             stats: Stats::default(),
             summary_started: AtomicBool::new(false),
             #[cfg(test)]
@@ -1305,35 +1305,22 @@ impl RoadService {
         let Some(disk) = self.disk.clone().filter(|_| !entries.is_empty()) else {
             return;
         };
-        let backlog = self.config.write_backlog;
-        let admitted = self
-            .writes_pending
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < backlog).then_some(n + 1)
-            });
-        if admitted.is_err() {
+        let Some(slot) = self.writes.try_admit() else {
             self.stats.record_writes_dropped(entries.len() as u64);
             debug!(
                 lat = tile.0,
                 lon = tile.1,
                 entries = entries.len(),
-                backlog,
+                backlog = self.writes.bound,
                 "Night roads: road cache writes dropped; too many waiting"
             );
             return;
-        }
-        #[cfg(test)]
-        if let Ok(before) = admitted {
-            self.test
-                .writes_peak
-                .fetch_max(before + 1, Ordering::SeqCst);
-        }
-        // Counted until the task ends, however it ends.
-        let slot = WriteSlot(Arc::clone(&self.writes_pending));
+        };
         let disk_io = self.disk_io.clone();
         #[cfg(test)]
         let test = Arc::clone(&self.test);
         tokio::spawn(async move {
+            // The tile's place, counted until the task ends, however it ends.
             let _slot = slot;
             for (key, entry) in entries {
                 #[cfg(test)]
@@ -1427,9 +1414,57 @@ impl RoadService {
 
     #[cfg(test)]
     async fn writes_settled(&self) {
-        while self.writes_pending.load(Ordering::SeqCst) > 0 {
+        while self.writes.pending() > 0 {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+    }
+}
+
+/// Tiles whose cache entries wait for their write or are being written:
+/// at most `bound`, so a burst of built tiles never holds more entries in
+/// memory than that.
+struct WriteBacklog {
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+    bound: usize,
+    /// The most tiles ever admitted at once.
+    #[cfg(test)]
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+impl WriteBacklog {
+    fn new(bound: usize) -> Self {
+        Self {
+            pending: Arc::default(),
+            bound,
+            #[cfg(test)]
+            peak: Default::default(),
+        }
+    }
+
+    /// A tile's place, held until its writes end; `None` while `bound`
+    /// tiles hold one.
+    fn try_admit(&self) -> Option<WriteSlot> {
+        let admitted = 1 + self
+            .pending
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < self.bound).then_some(n + 1)
+            })
+            .ok()?;
+        debug_assert!(admitted <= self.bound);
+        #[cfg(test)]
+        self.peak.fetch_max(admitted, Ordering::SeqCst);
+        Some(WriteSlot(Arc::clone(&self.pending)))
+    }
+
+    /// Tiles admitted whose slot has not dropped.
+    #[cfg(test)]
+    fn pending(&self) -> usize {
+        self.pending.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn peak(&self) -> usize {
+        self.peak.load(Ordering::SeqCst)
     }
 }
 
@@ -2200,6 +2235,21 @@ pub(crate) mod tests {
         assert_eq!(l.ready((3, 3), t1), None, "never probed");
     }
 
+    // Cache writes (RN9, RN10).
+
+    #[test]
+    fn road_writes_past_the_backlog_are_refused_until_a_slot_frees() {
+        let b = WriteBacklog::new(2);
+        let s1 = b.try_admit().unwrap();
+        let _s2 = b.try_admit().unwrap();
+        assert!(b.try_admit().is_none(), "past the backlog");
+        assert_eq!(b.pending(), 2);
+        drop(s1);
+        assert_eq!(b.pending(), 1);
+        assert!(b.try_admit().is_some(), "a freed slot");
+        assert_eq!(b.peak(), 2);
+    }
+
     // Merging.
 
     #[tokio::test]
@@ -2731,10 +2781,7 @@ pub(crate) mod tests {
         let r = svc.footprint(&tiles, Purpose::Generate).await;
         assert!(r.complete);
         let dropped = tiles.len() - ROAD_WRITE_BACKLOG;
-        assert_eq!(
-            svc.test.writes_peak.load(Ordering::SeqCst),
-            ROAD_WRITE_BACKLOG
-        );
+        assert_eq!(svc.writes.peak(), ROAD_WRITE_BACKLOG);
         assert_eq!(svc.stats_snapshot().road_writes_dropped, dropped as u64);
         gate.add_permits(tiles.len());
         assert_eq!(
@@ -2801,7 +2848,7 @@ pub(crate) mod tests {
         );
         gate.add_permits(1);
         assert_eq!(entries(&svc, &(d.clone() as _)).await, 1, "U's entry");
-        assert_eq!(svc.test.writes_peak.load(Ordering::SeqCst), 1);
+        assert_eq!(svc.writes.peak(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
