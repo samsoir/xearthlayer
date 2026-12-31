@@ -533,6 +533,63 @@ struct Extracted {
     encode_us: u64,
 }
 
+/// How far a tile's merge got through its sources, highest priority first.
+#[derive(Debug, Default)]
+struct MergeProgress {
+    /// The identities of the sources read, in order.
+    read: Vec<DsfIdentity>,
+    /// Sources looked at, gone ones included.
+    reached: usize,
+    /// Sources that existed and were read.
+    dsfs: usize,
+    /// Overlays merged.
+    overlays_read: usize,
+    /// Base meshes passed over at their header.
+    base_skipped: usize,
+}
+
+impl MergeProgress {
+    /// A source is looked at.
+    fn reach(&mut self) {
+        self.reached += 1;
+    }
+
+    /// A source read as `id` gave the merge `absorbed`, after which a zone
+    /// `covered` the tile or not: `true` when reading should stop, as an
+    /// overlay left the tile covered and no lower source can add roads.
+    fn absorbed(&mut self, id: DsfIdentity, absorbed: Absorbed, covered: bool) -> bool {
+        self.dsfs += 1;
+        self.read.push(id);
+        match absorbed {
+            Absorbed::Merged => {
+                self.overlays_read += 1;
+                covered
+            }
+            Absorbed::Base => {
+                self.base_skipped += 1;
+                false
+            }
+            Absorbed::Mismatch(_) => false,
+        }
+    }
+
+    /// What the merge of `tile`'s `sources` sources read: whole when it
+    /// reached every one.
+    fn read_from(&self, tile: Tile, sources: usize) -> ReadFrom {
+        ReadFrom {
+            tile,
+            dsfs: self.read.clone(),
+            whole: self.reached == sources,
+        }
+    }
+
+    /// Of `sources` sources, those never reached because a zone covered
+    /// the tile.
+    fn skipped(&self, sources: usize) -> usize {
+        sources - self.reached
+    }
+}
+
 /// What a source gave a tile's merge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Absorbed {
@@ -1067,44 +1124,33 @@ impl RoadService {
     ) -> Result<Merged, Unreadable> {
         let mut merger = Merger::new(tile);
         let mut writes = vec![];
-        let mut read = Vec::with_capacity(sources.len());
-        let (mut dsfs, mut reached, mut overlays_read, mut base_skipped) = (0, 0, 0, 0);
+        let mut progress = MergeProgress::default();
         for path in sources {
-            reached += 1;
+            progress.reach();
             let Some(stated) = self.identity_of(path, record).await? else {
                 continue;
             };
-            dsfs += 1;
             let (absorbed, id);
             (merger, absorbed, id) = self
                 .take(merger, tile, path, &stated, record, &mut writes)
                 .await?;
-            read.push(id.clone());
-            match absorbed {
-                Absorbed::Merged => {
-                    overlays_read += 1;
-                    if merger.covered() {
-                        break;
-                    }
-                }
-                Absorbed::Base => base_skipped += 1,
-                Absorbed::Mismatch(at) => note_mismatch(tile, &id, at),
+            if let Absorbed::Mismatch(at) = absorbed {
+                note_mismatch(tile, &id, at);
+            }
+            if progress.absorbed(id, absorbed, merger.covered()) {
+                break;
             }
         }
         let (roads, cpu) = on_blocking_pool("merge", move || timed(|| merger.finish())).await?;
         record.cpu_us += cpu;
         Ok(Merged {
             roads,
-            read_from: ReadFrom {
-                tile,
-                dsfs: read,
-                whole: reached == sources.len(),
-            },
+            read_from: progress.read_from(tile, sources.len()),
             writes,
-            dsfs,
-            overlays_read,
-            base_skipped,
-            skipped: sources.len() - reached,
+            dsfs: progress.dsfs,
+            overlays_read: progress.overlays_read,
+            base_skipped: progress.base_skipped,
+            skipped: progress.skipped(sources.len()),
         })
     }
 
@@ -2294,6 +2340,65 @@ pub(crate) mod tests {
         assert_eq!(d.sets_done(), 2);
         assert_eq!(free(), 1, "given back after the last entry");
         assert!(d.contains_sync("a") && d.contains_sync("b"));
+    }
+
+    // A merge's progress over its sources (RN11).
+
+    fn id(path: &str) -> DsfIdentity {
+        DsfIdentity {
+            path: path.into(),
+            len: 1,
+            mtime_nanos: 1,
+        }
+    }
+
+    #[test]
+    fn reading_stops_once_an_overlay_covers_the_tile_and_the_read_is_not_whole() {
+        let mut p = MergeProgress::default();
+        p.reach();
+        assert!(!p.absorbed(id("/a"), Absorbed::Merged, false));
+        p.reach();
+        assert!(p.absorbed(id("/b"), Absorbed::Merged, true));
+        assert_eq!(
+            p.read_from(TILE, 3),
+            ReadFrom {
+                tile: TILE,
+                dsfs: vec![id("/a"), id("/b")],
+                whole: false,
+            }
+        );
+        assert_eq!((p.dsfs, p.overlays_read, p.base_skipped), (2, 2, 0));
+        assert_eq!(p.skipped(3), 1, "the source never reached");
+    }
+
+    #[test]
+    fn a_base_mesh_or_misfiled_source_never_stops_reading() {
+        let mut p = MergeProgress::default();
+        p.reach();
+        assert!(!p.absorbed(id("/a"), Absorbed::Base, true));
+        p.reach();
+        assert!(!p.absorbed(id("/b"), Absorbed::Mismatch((9, 9)), true));
+        assert_eq!((p.dsfs, p.overlays_read, p.base_skipped), (2, 0, 1));
+        assert_eq!(p.read_from(TILE, 2).dsfs, [id("/a"), id("/b")]);
+    }
+
+    #[test]
+    fn a_gone_source_is_reached_but_not_read() {
+        let mut p = MergeProgress::default();
+        p.reach();
+        p.reach();
+        assert!(!p.absorbed(id("/b"), Absorbed::Merged, false));
+        let read = p.read_from(TILE, 2);
+        assert!(read.whole, "every source reached");
+        assert_eq!(read.dsfs, [id("/b")]);
+        assert_eq!((p.dsfs, p.skipped(2)), (1, 0));
+    }
+
+    #[test]
+    fn a_tile_with_no_sources_is_read_whole() {
+        let p = MergeProgress::default();
+        let read = p.read_from(TILE, 0);
+        assert!(read.whole && read.dsfs.is_empty());
     }
 
     // Merging.
