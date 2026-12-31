@@ -775,17 +775,11 @@ impl NightLitSource {
                 self.stats.record_payload_lookup(part, lookup);
             }
         }
-        let outcome = match (
+        let outcome = read_outcome(
             served.parts.is_empty(),
             served.lookup(),
             from_disk.load(Ordering::Relaxed),
-        ) {
-            (true, _, _) => ReadOutcome::Black,
-            (false, PayloadLookup::Hit, _) => ReadOutcome::MemoryHit,
-            (false, PayloadLookup::Joined, _) => ReadOutcome::Joined,
-            (false, PayloadLookup::Loaded, true) => ReadOutcome::DiskHit,
-            (false, PayloadLookup::Loaded, false) => ReadOutcome::Generated,
-        };
+        );
         (served.parts, outcome)
     }
 
@@ -1393,6 +1387,19 @@ fn pregen_outcome(
     }
 }
 
+/// Where a lit read's visible levels came from: black when it has no part
+/// (`parts_empty`), else as its parts were found (`lookup`), a load of its
+/// own being a disk hit when it read them from the disk tier (`from_disk`).
+fn read_outcome(parts_empty: bool, lookup: PayloadLookup, from_disk: bool) -> ReadOutcome {
+    match (parts_empty, lookup, from_disk) {
+        (true, _, _) => ReadOutcome::Black,
+        (false, PayloadLookup::Hit, _) => ReadOutcome::MemoryHit,
+        (false, PayloadLookup::Joined, _) => ReadOutcome::Joined,
+        (false, PayloadLookup::Loaded, true) => ReadOutcome::DiskHit,
+        (false, PayloadLookup::Loaded, false) => ReadOutcome::Generated,
+    }
+}
+
 /// Logs `Night lighting: summary` every [`SUMMARY_INTERVAL`] until the
 /// source is dropped.
 async fn log_summaries(stats: Weak<LitStats>, payloads: Weak<PayloadMemory>) {
@@ -1553,6 +1560,17 @@ impl LitTextureSource for NightLitSource {
 mod tests {
     use super::*;
     use crate::fuse::{DdsFilename, TextureKind};
+
+    #[test]
+    fn a_reads_outcome_follows_how_its_parts_were_found() {
+        use PayloadLookup::{Hit, Joined, Loaded};
+        assert_eq!(read_outcome(true, Loaded, true), ReadOutcome::Black);
+        assert_eq!(read_outcome(true, Hit, false), ReadOutcome::Black);
+        assert_eq!(read_outcome(false, Hit, false), ReadOutcome::MemoryHit);
+        assert_eq!(read_outcome(false, Joined, true), ReadOutcome::Joined);
+        assert_eq!(read_outcome(false, Loaded, true), ReadOutcome::DiskHit);
+        assert_eq!(read_outcome(false, Loaded, false), ReadOutcome::Generated);
+    }
 
     #[test]
     fn every_outcome_of_a_read_has_its_own_part_value() {
