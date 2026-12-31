@@ -542,6 +542,57 @@ mod tests {
     }
 
     #[test]
+    fn test_position_persists_after_telemetry_timeout() {
+        let aggregator = short_timeout_aggregator();
+        let t0 = Instant::now();
+        aggregator.receive_telemetry_at(make_telemetry_state(53.0, 10.0, 90.0), t0);
+
+        assert_eq!(
+            aggregator.telemetry_status_at(t0 + Duration::from_millis(101)),
+            TelemetryStatus::Disconnected
+        );
+        assert!(aggregator.has_position());
+        assert_eq!(aggregator.position(), Some((53.0, 10.0)));
+    }
+
+    #[test]
+    fn test_latest_telemetry_of_equal_accuracy_wins() {
+        let (tx, mut rx) = broadcast::channel(16);
+        let aggregator = StateAggregator::new(tx);
+        let t0 = Instant::now();
+
+        for i in 0..5u64 {
+            let at = t0 + Duration::from_millis(50 * i);
+            let mut state =
+                make_telemetry_state(53.0 + i as f64 * 0.001, 10.0 + i as f64 * 0.001, 90.0);
+            state.timestamp = at;
+            aggregator.receive_telemetry_at(state, at);
+        }
+
+        let (lat, lon) = aggregator.position().unwrap();
+        assert!((lat - 53.004).abs() < 0.0001);
+        assert!((lon - 10.004).abs() < 0.0001);
+        // The first update broadcast; the rest fell inside the interval
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn test_manual_reference_is_broadcast() {
+        let (tx, mut rx) = broadcast::channel(16);
+        let aggregator = StateAggregator::new(tx);
+
+        aggregator.receive_manual_reference(43.629444, 1.363889);
+
+        let state = rx.try_recv().expect("Should receive broadcast");
+        assert_eq!(state.source, PositionSource::ManualReference);
+        assert!((state.latitude - 43.629444).abs() < 0.001);
+        assert_eq!(
+            state.accuracy,
+            super::super::state::PositionAccuracy::MANUAL_REFERENCE
+        );
+    }
+
+    #[test]
     fn test_receive_network_position() {
         let (tx, _rx) = broadcast::channel(16);
         let aggregator = StateAggregator::new(tx);
