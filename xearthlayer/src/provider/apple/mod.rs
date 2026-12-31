@@ -593,6 +593,32 @@ fn refused_after_refresh(e: ProviderError, row: u32, col: u32, zoom: u8) -> Prov
     e
 }
 
+/// What the refresher does next, by when the key is due.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefreshStep {
+    /// The key has no lifetime: nothing to refresh ahead.
+    Stop,
+    /// Look again after this long.
+    Wait(Duration),
+    /// Refresh now.
+    RefreshNow,
+}
+
+impl RefreshStep {
+    /// After a refresh that failed.
+    const AFTER_FAILURE: Self = Self::Wait(REFRESH_RETRY);
+}
+
+/// The refresher's next step for a key that is due `ahead`.
+fn refresh_step(ahead: Ahead) -> RefreshStep {
+    match ahead {
+        Ahead::Never => RefreshStep::Stop,
+        Ahead::Expired => RefreshStep::Wait(REFRESH_RETRY),
+        Ahead::RefreshIn(wait) if !wait.is_zero() => RefreshStep::Wait(wait),
+        Ahead::RefreshIn(_) => RefreshStep::RefreshNow,
+    }
+}
+
 /// Refreshes the key at four fifths of its lifetime, so the requests in
 /// flight never meet an expired key together. A failed refresh is tried
 /// again every 30 s until the key expires; after that the next refusal
@@ -606,14 +632,13 @@ async fn refresh_ahead<C: AsyncHttpClient + HostProtocols + 'static>(shared: Wea
                 s.tokens.get_generation(),
             )
         };
-        match ahead {
-            Ahead::Never => {
+        match refresh_step(ahead) {
+            RefreshStep::Stop => {
                 debug!("Apple Maps access key has no lifetime: refreshed only when refused");
                 return;
             }
-            Ahead::Expired => tokio::time::sleep(REFRESH_RETRY).await,
-            Ahead::RefreshIn(wait) if !wait.is_zero() => tokio::time::sleep(wait).await,
-            Ahead::RefreshIn(_) => {
+            RefreshStep::Wait(wait) => tokio::time::sleep(wait).await,
+            RefreshStep::RefreshNow => {
                 let refreshed = match shared.upgrade() {
                     Some(s) => s
                         .refresh_credentials_if_needed(generation, true)
@@ -622,7 +647,9 @@ async fn refresh_ahead<C: AsyncHttpClient + HostProtocols + 'static>(shared: Wea
                     None => return,
                 };
                 if !refreshed {
-                    tokio::time::sleep(REFRESH_RETRY).await;
+                    if let RefreshStep::Wait(wait) = RefreshStep::AFTER_FAILURE {
+                        tokio::time::sleep(wait).await;
+                    }
                 }
             }
         }
@@ -671,6 +698,24 @@ impl<C: AsyncHttpClient + HostProtocols + 'static> AsyncProvider for AsyncAppleM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_refresher_waits_refreshes_or_stops_by_the_keys_lifetime() {
+        assert_eq!(refresh_step(Ahead::Never), RefreshStep::Stop);
+        assert_eq!(
+            refresh_step(Ahead::Expired),
+            RefreshStep::Wait(REFRESH_RETRY)
+        );
+        assert_eq!(
+            refresh_step(Ahead::RefreshIn(Duration::from_secs(5))),
+            RefreshStep::Wait(Duration::from_secs(5))
+        );
+        assert_eq!(
+            refresh_step(Ahead::RefreshIn(Duration::ZERO)),
+            RefreshStep::RefreshNow
+        );
+        assert_eq!(RefreshStep::AFTER_FAILURE, RefreshStep::Wait(REFRESH_RETRY));
+    }
 
     #[test]
     fn test_zoom_constants() {

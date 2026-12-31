@@ -71,8 +71,7 @@ impl AppleTokenManager {
         }
     }
 
-    #[cfg(test)]
-    fn with_credentials_at(credentials: AppleCredentials, set_at: Instant) -> Self {
+    pub(super) fn with_credentials_at(credentials: AppleCredentials, set_at: Instant) -> Self {
         let manager = Self::with_credentials(credentials);
         *manager.set_at.write().unwrap() = set_at;
         manager
@@ -89,8 +88,14 @@ impl AppleTokenManager {
     /// Swaps in new credentials. Never cleared first, so concurrent
     /// requests always have a key; the generation moves on.
     pub(super) fn set_credentials(&self, credentials: AppleCredentials) {
+        self.set_credentials_at(credentials, Instant::now());
+    }
+
+    /// [`set_credentials`](Self::set_credentials) with the instant the new
+    /// key's lifetime starts from given.
+    pub(super) fn set_credentials_at(&self, credentials: AppleCredentials, now: Instant) {
         *self.credentials.write().unwrap() = credentials;
-        *self.set_at.write().unwrap() = Instant::now();
+        *self.set_at.write().unwrap() = now;
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -417,6 +422,26 @@ mod tests {
         assert_eq!(manager.ahead(at(1440)), Ahead::RefreshIn(Duration::ZERO));
         assert_eq!(manager.ahead(at(1799)), Ahead::RefreshIn(Duration::ZERO));
         assert_eq!(manager.ahead(at(1800)), Ahead::Expired);
+    }
+
+    #[test]
+    fn a_refresh_starts_the_next_lifetime_from_the_refresh() {
+        let t0 = Instant::now();
+        let manager = AppleTokenManager::with_credentials_at(credentials("k1", Some(1800)), t0);
+        let refreshed_at = t0 + Duration::from_secs(1440);
+        manager.set_credentials_at(credentials("k2", Some(1800)), refreshed_at);
+        assert_eq!(manager.get_credentials().access_key, "k2");
+        assert_eq!(manager.get_generation(), 2);
+        assert_eq!(
+            manager.ahead(refreshed_at),
+            Ahead::RefreshIn(Duration::from_secs(1440)),
+            "counted from the refresh, not from the first key"
+        );
+        assert_eq!(
+            manager.ahead(t0 + Duration::from_secs(1800)),
+            Ahead::RefreshIn(Duration::from_secs(1080)),
+            "the first key's expiry no longer applies"
+        );
     }
 
     #[test]
