@@ -16,7 +16,7 @@
 //!
 //! Or directly:
 //! ```bash
-//! cargo test --test '*' -- --ignored --nocapture
+//! cargo test -p xearthlayer-publish --tests -- --ignored --nocapture
 //! ```
 
 use std::fs::{self, File};

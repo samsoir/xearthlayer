@@ -378,8 +378,9 @@ async fn a_killed_job_is_told_it_was_cancelled_once() {
     assert_eq!(calls_of(&calls).len(), 1, "shutdown does not call it again");
 }
 
-/// #407: a job killed while it waits for admission never runs a task, and
-/// is still told it was cancelled.
+/// #407: a killed job that never ran a task is still told it was cancelled.
+/// The gate opens before the loop's first turn, so the job is admitted on
+/// submission and the tail reads the kill before any task is dispatched.
 #[tokio::test]
 #[cfg_attr(
     not(feature = "system-tests"),
