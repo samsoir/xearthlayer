@@ -673,6 +673,28 @@ impl LeadTimes {
     }
 }
 
+/// The ready tiles' cache, weighted by [`MergedRoads::bytes`] up to
+/// `bytes`. LRU, not moka's default TinyLFU: admission by popularity would
+/// reject a tile just built once the cache is full, and every request for
+/// it would rebuild it.
+fn tile_cache(bytes: u64) -> moka::future::Cache<Tile, ReadyTile> {
+    moka::future::Cache::builder()
+        .eviction_policy(EvictionPolicy::lru())
+        .max_capacity(bytes)
+        .weigher(|_, v: &ReadyTile| v.roads.bytes().try_into().unwrap_or(u32::MAX))
+        .eviction_listener(|tile: Arc<Tile>, ready: ReadyTile, cause| {
+            if cause == RemovalCause::Size {
+                debug!(
+                    lat = tile.0,
+                    lon = tile.1,
+                    bytes_held = ready.roads.bytes(),
+                    "Night roads: LRU"
+                );
+            }
+        })
+        .build()
+}
+
 /// Whether `ensure` starts a build for its `trigger`: a DSF-open hint is
 /// ignored while [`ROAD_HINT_BACKLOG`] builds are `pending`, unless its own
 /// tile is one of them (no new build then); what a probe or a generation
@@ -730,24 +752,7 @@ impl RoadService {
         disk_permits: LitDiskPermits,
         config: RoadServiceConfig,
     ) -> Arc<Self> {
-        // LRU, not moka's default TinyLFU: admission by popularity would
-        // reject a tile just built once the cache is full, and every request
-        // for it would rebuild it.
-        let tiles = moka::future::Cache::builder()
-            .eviction_policy(EvictionPolicy::lru())
-            .max_capacity(config.tile_cache_bytes)
-            .weigher(|_, v: &ReadyTile| v.roads.bytes().try_into().unwrap_or(u32::MAX))
-            .eviction_listener(|tile: Arc<Tile>, ready: ReadyTile, cause| {
-                if cause == RemovalCause::Size {
-                    debug!(
-                        lat = tile.0,
-                        lon = tile.1,
-                        bytes_held = ready.roads.bytes(),
-                        "Night roads: LRU"
-                    );
-                }
-            })
-            .build();
+        let tiles = tile_cache(config.tile_cache_bytes);
         let permits = config.extract_permits.clamp(1, ROAD_EXTRACT_PERMITS);
         let writes = WriteBacklog::new(config.write_backlog);
         Arc::new(Self {
@@ -2505,6 +2510,22 @@ pub(crate) mod tests {
         let (m3, hit) = absorb_stored(Merger::new(TILE), TILE, Bytes::from_static(b"garbage"));
         assert_eq!(hit, None, "not an extraction: read from the file instead");
         assert!(m3.finish().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_tile_just_built_is_kept_over_a_popular_older_one_within_the_weight() {
+        let (old, new) = ((1, 1), (2, 2));
+        let one_tile = MergedRoads::empty(old).bytes() as u64;
+        let c = tile_cache(one_tile);
+        c.insert(old, ready(old)).await;
+        for _ in 0..5 {
+            assert!(c.get(&old).await.is_some());
+        }
+        c.insert(new, ready(new)).await;
+        c.run_pending_tasks().await;
+        assert!(c.contains_key(&new), "the new tile is kept");
+        assert!(!c.contains_key(&old), "the least recently used goes");
+        assert!(c.weighted_size() <= one_tile);
     }
 
     // Merging.
