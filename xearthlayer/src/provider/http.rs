@@ -63,6 +63,23 @@ pub const DEFAULT_HTTP2_KEEPALIVE_TIMEOUT_SECS: u64 = 10;
 // download is cancelled first and its retry opens yet another connect.
 const _: () = assert!(DEFAULT_CONNECT_TIMEOUT_SECS < crate::config::DEFAULT_REQUEST_TIMEOUT_SECS);
 
+/// The error for a non-success response, `None` for a success.
+///
+/// One statement of the mapping every HTTP client here applies: the status
+/// as a number (a 404 is a permanent "no imagery here", a 5xx is retried,
+/// see `executor/adapters/provider.rs`) and the URL as requested, credentials
+/// included; `ProviderError`'s `Display` and `Debug` redact it.
+pub(crate) fn status_error(status: reqwest::StatusCode, url: &str) -> Option<ProviderError> {
+    if status.is_success() {
+        None
+    } else {
+        Some(ProviderError::HttpStatus {
+            status: status.as_u16(),
+            url: url.to_string(),
+        })
+    }
+}
+
 /// A request's reqwest error as a `ProviderError`, the same for every
 /// provider client: a connect failure is `Connect`, anything else
 /// `HttpError`. `context` says what failed ("Request failed",
@@ -271,11 +288,8 @@ impl HttpClient for ReqwestClient {
             .map_err(|e| request_error("Request failed", e))?;
 
         // Check HTTP status
-        if !response.status().is_success() {
-            return Err(ProviderError::HttpStatus {
-                status: response.status().as_u16(),
-                url: url.to_string(),
-            });
+        if let Some(error) = status_error(response.status(), url) {
+            return Err(error);
         }
 
         // Read response body
@@ -294,11 +308,8 @@ impl HttpClient for ReqwestClient {
             .map_err(|e| request_error("Request failed", e))?;
 
         // Check HTTP status
-        if !response.status().is_success() {
-            return Err(ProviderError::HttpStatus {
-                status: response.status().as_u16(),
-                url: url.to_string(),
-            });
+        if let Some(error) = status_error(response.status(), url) {
+            return Err(error);
         }
 
         // Read response body
@@ -318,11 +329,8 @@ impl HttpClient for ReqwestClient {
             .map_err(|e| request_error("POST request failed", e))?;
 
         // Check HTTP status
-        if !response.status().is_success() {
-            return Err(ProviderError::HttpStatus {
-                status: response.status().as_u16(),
-                url: format!("POST {}", url),
-            });
+        if let Some(error) = status_error(response.status(), &format!("POST {}", url)) {
+            return Err(error);
         }
 
         // Read response body
@@ -438,16 +446,13 @@ impl AsyncHttpClient for AsyncReqwestClient {
         };
 
         // Check HTTP status
-        if !response.status().is_success() {
+        if let Some(error) = status_error(response.status(), url) {
             warn!(
                 url = %redact_url(url),
                 status = response.status().as_u16(),
                 "HTTP error status"
             );
-            return Err(ProviderError::HttpStatus {
-                status: response.status().as_u16(),
-                url: url.to_string(),
-            });
+            return Err(error);
         }
 
         // Read response body
@@ -481,11 +486,8 @@ impl AsyncHttpClient for AsyncReqwestClient {
             .map_err(|e| request_error("Request failed", e))?;
 
         // Check HTTP status
-        if !response.status().is_success() {
-            return Err(ProviderError::HttpStatus {
-                status: response.status().as_u16(),
-                url: url.to_string(),
-            });
+        if let Some(error) = status_error(response.status(), url) {
+            return Err(error);
         }
 
         // Read response body
@@ -510,11 +512,8 @@ impl AsyncHttpClient for AsyncReqwestClient {
             .map_err(|e| request_error("Request failed", e))?;
 
         // Check HTTP status
-        if !response.status().is_success() {
-            return Err(ProviderError::HttpStatus {
-                status: response.status().as_u16(),
-                url: url.to_string(),
-            });
+        if let Some(error) = status_error(response.status(), url) {
+            return Err(error);
         }
 
         // Read response body
@@ -536,11 +535,8 @@ impl AsyncHttpClient for AsyncReqwestClient {
             .map_err(|e| request_error("POST request failed", e))?;
 
         // Check HTTP status
-        if !response.status().is_success() {
-            return Err(ProviderError::HttpStatus {
-                status: response.status().as_u16(),
-                url: format!("POST {}", url),
-            });
+        if let Some(error) = status_error(response.status(), &format!("POST {}", url)) {
+            return Err(error);
         }
 
         // Read response body
@@ -555,6 +551,35 @@ impl AsyncHttpClient for AsyncReqwestClient {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_status_becomes_http_status_with_the_url_as_requested() {
+        let url = "https://tiles.example/1/2/3?key=SECRET";
+
+        for code in [404u16, 503, 403, 301] {
+            let status = reqwest::StatusCode::from_u16(code).unwrap();
+            let error = status_error(status, url).expect("a non-success status is an error");
+            match &error {
+                ProviderError::HttpStatus { status, url: kept } => {
+                    assert_eq!(*status, code);
+                    assert_eq!(kept, url, "the URL is kept as requested");
+                }
+                other => panic!("expected HttpStatus, got {other:?}"),
+            }
+            assert!(
+                !format!("{error} {error:?}").contains("SECRET"),
+                "neither Display nor Debug shows the credential"
+            );
+        }
+    }
+
+    #[test]
+    fn a_success_status_is_not_an_error() {
+        for code in [200u16, 204, 206] {
+            let status = reqwest::StatusCode::from_u16(code).unwrap();
+            assert_eq!(status_error(status, "https://tiles.example/t"), None);
+        }
+    }
 
     /// A URL on a loopback port nothing listens on: a refused connection.
     pub fn refused_url() -> String {

@@ -451,6 +451,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn test_concurrent_acquire() {
         let limiter = Arc::new(StorageConcurrencyLimiter::new(5, "test"));
         let mut handles = Vec::new();
@@ -494,52 +498,42 @@ mod tests {
         assert_eq!(limiter.in_flight(), 0);
     }
 
-    #[tokio::test]
-    async fn test_acquire_timeout_expires() {
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_acquire_names_its_limiter() {
         let limiter = StorageConcurrencyLimiter::new(1, "test_limiter");
-
-        // Take the only permit
         let _permit = limiter.acquire().await;
 
-        // Try to acquire with short timeout - should fail
-        let result = limiter.acquire_timeout(Duration::from_millis(50)).await;
+        let mut waiting = std::pin::pin!(limiter.acquire_timeout(Duration::from_millis(50)));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
 
-        assert!(result.is_err());
-        match result {
-            Err(AcquireTimeoutError::Timeout { limiter_label, .. }) => {
+        tokio::time::advance(Duration::from_millis(50)).await;
+
+        match futures::poll!(waiting.as_mut()) {
+            std::task::Poll::Ready(Err(AcquireTimeoutError::Timeout {
+                limiter_label,
+                timeout,
+            })) => {
                 assert_eq!(limiter_label, "test_limiter");
+                assert_eq!(timeout, Duration::from_millis(50));
             }
-            _ => panic!("Expected timeout error"),
-        }
+            _ => panic!("Expected the timeout error"),
+        };
     }
 
-    #[tokio::test]
-    async fn test_acquire_timeout_succeeds_after_release() {
-        use tokio::sync::oneshot;
+    #[tokio::test(start_paused = true)]
+    async fn a_release_during_the_wait_admits_the_waiter() {
+        let limiter = StorageConcurrencyLimiter::new(1, "test");
+        let holder = limiter.acquire().await;
 
-        let limiter = Arc::new(StorageConcurrencyLimiter::new(1, "test"));
-        let limiter_holder = Arc::clone(&limiter);
-        let limiter_waiter = Arc::clone(&limiter);
+        let mut waiting = std::pin::pin!(limiter.acquire_timeout(Duration::from_millis(200)));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
 
-        // Channel to signal when holder has acquired
-        let (tx, rx) = oneshot::channel();
+        drop(holder);
 
-        // Spawn a task that holds the permit briefly
-        tokio::spawn(async move {
-            let _permit = limiter_holder.acquire().await;
-            let _ = tx.send(()); // Signal that we have the permit
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            // Permit released when _permit goes out of scope
-        });
-
-        // Wait for holder to acquire
-        let _ = rx.await;
-
-        // Should succeed with longer timeout (holder releases after 50ms)
-        let result = limiter_waiter
-            .acquire_timeout(Duration::from_millis(200))
-            .await;
-
-        assert!(result.is_ok());
+        let std::task::Poll::Ready(Ok(permit)) = futures::poll!(waiting.as_mut()) else {
+            panic!("the waiter takes the released permit");
+        };
+        assert_eq!(limiter.in_flight(), 1);
+        drop(permit);
     }
 }

@@ -266,6 +266,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn http_404_from_the_provider_is_permanent() {
         let addr = serve_status("404 Not Found").await;
         let adapter = adapter_for(addr);
@@ -280,6 +284,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn http_503_from_the_provider_is_retryable() {
         let addr = serve_status("503 Service Unavailable").await;
         let adapter = adapter_for(addr);
@@ -291,6 +299,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_status_error_message_never_shows_a_credential() {
         let addr = serve_status("404 Not Found").await;
         let http = crate::provider::AsyncReqwestClient::new().unwrap();

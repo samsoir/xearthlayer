@@ -66,6 +66,10 @@ mod tests {
     /// default of 512 every task would run, so this fails if the
     /// `max_blocking_threads` call is removed.
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     fn blocking_pool_is_capped_at_the_derived_limit() {
         // Small explicit capacities keep the test fast and independent of the
         // host's core count.
@@ -75,6 +79,10 @@ mod tests {
 
     /// The production cap covers both lanes and must bind just the same.
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     fn blocking_pool_honours_a_lane_sizing_cap() {
         let sizing = LaneSizing::derive(ResourcePoolConfig::new(4, 2, 2), 0.5);
         let cap = sizing.blocking_threads_required();
@@ -163,6 +171,10 @@ mod tests {
 
     /// `enable_all` must stay on — the daemons need the time and I/O drivers.
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     fn runtime_has_time_and_io_drivers_enabled() {
         let runtime =
             build_service_runtime(ResourcePoolConfig::default().blocking_threads_required())
