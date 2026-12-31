@@ -361,6 +361,27 @@ fn probe_needs_roads(recipe_lit: bool, roads_attached: bool) -> bool {
     !recipe_lit && roads_attached
 }
 
+/// What follows a probe's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AfterProbe {
+    /// Queue the footprint for pre-generation (#433).
+    queue_pregeneration: bool,
+    /// Count a dark answer given while a road tile was still building: it
+    /// stands for the session (R7), though the road could have lit it.
+    note_dark_before_roads: bool,
+}
+
+/// What follows a probe's answer (`lit`), when it is this call's
+/// (`committed`): a lit one is pre-generated; a dark one given while its
+/// road wait timed out (`roads_timed_out`; `None`: roads not consulted, a
+/// failed tile is not a timeout) is noted.
+fn after_probe(committed: bool, lit: bool, roads_timed_out: Option<bool>) -> AfterProbe {
+    AfterProbe {
+        queue_pregeneration: committed && lit,
+        note_dark_before_roads: committed && !lit && roads_timed_out == Some(true),
+    }
+}
+
 /// The lit probe's answer for `footprint`, given its recipe step: lit by
 /// its recipes when `recipe_lit`, the roads not consulted (#428); else by
 /// a road of `road_tiles` (those ready when the probe's road wait ended)
@@ -1180,7 +1201,9 @@ impl NightLitSource {
             }
         };
         let (lit, committed) = self.commit(key, answer.is_lit());
-        if committed && lit {
+        let roads_timed_out = roads_seen.map(|(_, timed_out)| timed_out);
+        let after = after_probe(committed, lit, roads_timed_out);
+        if after.queue_pregeneration {
             self.queue_pregeneration(name);
         }
         self.stats.record_probe(&ProbeRecord {
@@ -1188,8 +1211,7 @@ impl NightLitSource {
             permit_wait,
             committed: committed.then_some(answer),
         });
-        let roads_timed_out = roads_seen.map(|(_, timed_out)| timed_out);
-        if committed && !lit && roads_timed_out == Some(true) {
+        if after.note_dark_before_roads {
             // A road still building could have lit it; the answer stands
             // for the session (R7).
             if let Some(roads) = &self.roads {
@@ -1708,6 +1730,41 @@ mod tests {
         assert!(!probe_needs_roads(true, true), "lit by its recipe");
         assert!(!probe_needs_roads(false, false), "no road lights");
         assert!(!probe_needs_roads(true, false));
+    }
+
+    #[test]
+    fn only_a_committed_lit_answer_queues_a_pregeneration() {
+        assert!(after_probe(true, true, None).queue_pregeneration);
+        assert!(after_probe(true, true, Some(false)).queue_pregeneration);
+        assert!(
+            !after_probe(false, true, None).queue_pregeneration,
+            "not this call's"
+        );
+        assert!(
+            !after_probe(true, false, Some(true)).queue_pregeneration,
+            "dark"
+        );
+    }
+
+    #[test]
+    fn a_committed_dark_answer_before_late_roads_is_noted_and_a_failed_tile_is_not() {
+        assert!(after_probe(true, false, Some(true)).note_dark_before_roads);
+        assert!(
+            !after_probe(true, false, Some(false)).note_dark_before_roads,
+            "a failed tile"
+        );
+        assert!(
+            !after_probe(false, false, Some(true)).note_dark_before_roads,
+            "not this call's answer"
+        );
+        assert!(
+            !after_probe(true, false, None).note_dark_before_roads,
+            "roads not consulted"
+        );
+        assert!(
+            !after_probe(true, true, Some(true)).note_dark_before_roads,
+            "lit"
+        );
     }
 
     #[test]
