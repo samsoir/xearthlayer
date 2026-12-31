@@ -213,7 +213,7 @@ fn upgrade_preview(analysis: &ConfigUpgradeAnalysis, upgraded: &ConfigFile) -> S
         );
         for key_name in &analysis.missing_keys {
             if let Ok(config_key) = key_name.parse::<ConfigKey>() {
-                let _ = writeln!(out, "  + {} = {}", key_name, config_key.get(&upgraded));
+                let _ = writeln!(out, "  + {} = {}", key_name, config_key.get(upgraded));
             } else {
                 let _ = writeln!(out, "  + {}", key_name);
             }
