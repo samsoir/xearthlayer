@@ -205,6 +205,8 @@ struct Unreadable;
 struct SessionRecipes {
     store: Arc<RecipeStore>,
     given_up: DashSet<(i32, i32)>,
+    /// Pause between two attempts at a read: [`READ_RETRY_DELAY`].
+    retry_delay: Duration,
 }
 
 impl SessionRecipes {
@@ -212,6 +214,16 @@ impl SessionRecipes {
         Self {
             store,
             given_up: DashSet::new(),
+            retry_delay: READ_RETRY_DELAY,
+        }
+    }
+
+    /// As [`Self::new`], pausing `delay` between two attempts at a read.
+    #[cfg(test)]
+    fn with_retry_delay(store: Arc<RecipeStore>, delay: Duration) -> Self {
+        Self {
+            retry_delay: delay,
+            ..Self::new(store)
         }
     }
 
@@ -221,7 +233,7 @@ impl SessionRecipes {
         if self.given_up.contains(&(lat, lon)) {
             return Err(Unreadable);
         }
-        with_retries(READ_RETRIES, READ_RETRY_DELAY, || {
+        with_retries(READ_RETRIES, self.retry_delay, || {
             self.store.get_with_region(lat, lon)
         })
         .map_err(|e| {
@@ -1667,6 +1679,42 @@ mod tests {
             }
             assert_eq!(source.served_payload(&name, &layout).await.0, None);
             assert_eq!(source.payloads.entry_count(), 0, "nothing cached");
+        }
+
+        #[test]
+        fn production_session_recipes_wait_the_read_retry_delay() {
+            let temp = TempDir::new().unwrap();
+            let store = Arc::new(RecipeStore::new(vec![temp.path().join("pkg")]));
+            assert_eq!(SessionRecipes::new(store).retry_delay, READ_RETRY_DELAY);
+            assert_eq!(source_in(&temp).recipes.retry_delay, READ_RETRY_DELAY);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_tile_given_up_on_fails_at_once_and_warns_once() {
+            let temp = TempDir::new().unwrap();
+            write_tree(&temp);
+            let store = Arc::new(RecipeStore::new(vec![temp.path().join("pkg")]));
+            let recipes = SessionRecipes::with_retry_delay(store, Duration::ZERO);
+            if !set_recipe_readable(&temp, false) {
+                return;
+            }
+            let log = crate::night::test_log::logged(|| {
+                assert_eq!(recipes.get(37, -123).unwrap_err(), Unreadable);
+                assert_eq!(recipes.get(37, -123).unwrap_err(), Unreadable);
+            });
+            assert_eq!(log.matches("unreadable after retries").count(), 1, "{log}");
+            assert!(set_recipe_readable(&temp, true));
+            assert_eq!(
+                recipes.get(37, -123).unwrap_err(),
+                Unreadable,
+                "given up on for the session"
+            );
+            let fresh = SessionRecipes::with_retry_delay(
+                Arc::new(RecipeStore::new(vec![temp.path().join("pkg")])),
+                Duration::ZERO,
+            );
+            assert!(fresh.get(37, -123).is_ok(), "the file reads again");
         }
 
         #[test]

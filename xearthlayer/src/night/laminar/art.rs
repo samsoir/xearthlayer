@@ -20,6 +20,7 @@
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use dashmap::DashMap;
 use sha2::{Digest, Sha256};
@@ -211,6 +212,8 @@ pub struct LaminarArt {
     /// Decoded patterns by `texture|ground scale`; Laminar has nine textures.
     patterns: OnceMap<LitPattern>,
     fingerprint: OnceLock<[u8; 32]>,
+    /// Pause between two attempts at a read: [`READ_RETRY_DELAY`].
+    retry_delay: Duration,
 }
 
 impl LaminarArt {
@@ -230,7 +233,16 @@ impl LaminarArt {
             resolved: DashMap::new(),
             patterns: DashMap::new(),
             fingerprint: OnceLock::new(),
+            retry_delay: READ_RETRY_DELAY,
         }
+    }
+
+    /// As built, pausing `delay` between two attempts at a read instead of
+    /// [`READ_RETRY_DELAY`].
+    #[cfg(test)]
+    pub(crate) fn with_retry_delay(mut self, delay: Duration) -> Self {
+        self.retry_delay = delay;
+        self
     }
 
     /// Digest of the art a lit texture can draw on: the library, every
@@ -321,7 +333,7 @@ impl LaminarArt {
 
     /// Reads `path` under the retry policy; a missing file is not retried.
     fn read(&self, path: &Path) -> Read {
-        let read = with_retries(READ_RETRIES, READ_RETRY_DELAY, || {
+        let read = with_retries(READ_RETRIES, self.retry_delay, || {
             match self.files.read(path) {
                 Ok(bytes) => Ok(Some(bytes)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -338,7 +350,7 @@ impl LaminarArt {
     /// Whether `path` is a file, under the retry policy; a missing one is
     /// not retried.
     fn is_file(&self, path: &Path) -> io::Result<bool> {
-        with_retries(READ_RETRIES, READ_RETRY_DELAY, || {
+        with_retries(READ_RETRIES, self.retry_delay, || {
             match self.files.is_file(path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
                 other => other,
@@ -867,7 +879,8 @@ mod tests {
             let temp = TempDir::new().unwrap();
             install_decodable(temp.path());
             let files = Arc::new(FlakyArtFiles::new(temp.path().join(file), 1));
-            let art = LaminarArt::with_files(temp.path().to_path_buf(), files.clone());
+            let art = LaminarArt::with_files(temp.path().to_path_buf(), files.clone())
+                .with_retry_delay(Duration::ZERO);
             assert_eq!(lookup(&art, URBAN), (true, None), "{file}");
             assert_eq!(files.reads(), 2, "{file}: one retry");
         }
@@ -879,7 +892,8 @@ mod tests {
         install_decodable(temp.path());
         let ter = ter_file(temp.path());
         let files = Arc::new(FlakyArtFiles::new(ter.clone(), usize::MAX));
-        let art = LaminarArt::with_files(temp.path().to_path_buf(), files.clone());
+        let art = LaminarArt::with_files(temp.path().to_path_buf(), files.clone())
+            .with_retry_delay(Duration::ZERO);
         assert_eq!(
             lookup(&art, URBAN),
             (false, Some((ter, ArtDoubtKind::GivenUp)))
@@ -894,7 +908,8 @@ mod tests {
         install_decodable(temp.path());
         let library = temp.path().join("library.txt");
         let files = Arc::new(FlakyArtFiles::new(library.clone(), usize::MAX));
-        let art = LaminarArt::with_files(temp.path().to_path_buf(), files.clone());
+        let art = LaminarArt::with_files(temp.path().to_path_buf(), files.clone())
+            .with_retry_delay(Duration::ZERO);
         let given_up = Some((library, ArtDoubtKind::GivenUp));
         assert_eq!(lookup(&art, URBAN), (false, given_up.clone()));
         assert_eq!(lookup(&art, URBAN), (false, given_up.clone()), "cached");
@@ -907,7 +922,8 @@ mod tests {
         let temp = TempDir::new().unwrap();
         install_decodable(temp.path());
         let files = Arc::new(FlakyArtFiles::new(lit_file(temp.path()), 1));
-        let art = LaminarArt::with_files(temp.path().to_path_buf(), files.clone());
+        let art = LaminarArt::with_files(temp.path().to_path_buf(), files.clone())
+            .with_retry_delay(Duration::ZERO);
         assert_eq!(lookup(&art, URBAN), (true, None));
         assert_eq!(files.reads(), 2, "one retry");
     }
@@ -918,7 +934,8 @@ mod tests {
         install_decodable(temp.path());
         let path = lit_file(temp.path());
         let files = Arc::new(FlakyArtFiles::new(path.clone(), usize::MAX));
-        let art = LaminarArt::with_files(temp.path().to_path_buf(), files.clone());
+        let art = LaminarArt::with_files(temp.path().to_path_buf(), files.clone())
+            .with_retry_delay(Duration::ZERO);
         let given_up = Some((path, ArtDoubtKind::GivenUp));
         let log = logged(|| {
             assert_eq!(lookup(&art, URBAN), (false, given_up.clone()));
@@ -938,7 +955,8 @@ mod tests {
         let temp = TempDir::new().unwrap();
         install_decodable(temp.path());
         let files = Arc::new(FlakyArtFiles::new(lit_file(temp.path()), 0).failing_stats(1));
-        let art = LaminarArt::with_files(temp.path().to_path_buf(), files);
+        let art = LaminarArt::with_files(temp.path().to_path_buf(), files)
+            .with_retry_delay(Duration::ZERO);
         assert_eq!(lookup(&art, URBAN), (true, None));
     }
 
@@ -948,7 +966,8 @@ mod tests {
         install_decodable(temp.path());
         let path = lit_file(temp.path());
         let files = Arc::new(FlakyArtFiles::new(path.clone(), 0).failing_stats(usize::MAX));
-        let art = LaminarArt::with_files(temp.path().to_path_buf(), files);
+        let art = LaminarArt::with_files(temp.path().to_path_buf(), files)
+            .with_retry_delay(Duration::ZERO);
         assert_eq!(
             lookup(&art, URBAN),
             (false, Some((path, ArtDoubtKind::GivenUp)))
@@ -1044,6 +1063,33 @@ mod tests {
     }
 
     #[test]
+    fn production_art_files_wait_the_read_retry_delay() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().to_path_buf();
+        assert_eq!(LaminarArt::new(root.clone()).retry_delay, READ_RETRY_DELAY);
+        let files = Arc::new(FlakyArtFiles::new(root.join("library.txt"), 0));
+        assert_eq!(
+            LaminarArt::with_files(root, files).retry_delay,
+            READ_RETRY_DELAY
+        );
+    }
+
+    #[test]
+    fn a_pattern_is_decoded_once_and_shared() {
+        let temp = TempDir::new().unwrap();
+        install_decodable(temp.path());
+        let files = Arc::new(FlakyArtFiles::new(lit_file(temp.path()), 0));
+        let art = LaminarArt::with_files(temp.path().to_path_buf(), files.clone());
+        let (a, b) = (art.pattern(URBAN).unwrap(), art.pattern(URBAN).unwrap());
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(files.reads(), 1, "one read and decode");
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     fn concurrent_first_calls_decode_the_lit_texture_once() {
         const CALLERS: usize = 8;
         let temp = TempDir::new().unwrap();
