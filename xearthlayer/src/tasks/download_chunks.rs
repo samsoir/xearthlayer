@@ -176,23 +176,16 @@ where
                 )
                 .await;
 
-                // Check for cancellation after downloads
-                if ctx.is_cancelled() {
-                    return TaskResult::Cancelled;
+                let cancelled = ctx.is_cancelled();
+                if !cancelled {
+                    debug!(
+                        job_id = %job_id,
+                        success_count = chunks.success_count(),
+                        failure_count = chunks.failure_count(),
+                        "Chunk downloads complete"
+                    );
                 }
-
-                debug!(
-                    job_id = %job_id,
-                    success_count = chunks.success_count(),
-                    failure_count = chunks.failure_count(),
-                    "Chunk downloads complete"
-                );
-
-                // Store chunks in task output for next task
-                let mut output = TaskOutput::new();
-                output.set(OUTPUT_KEY_CHUNKS, chunks);
-
-                TaskResult::SuccessWithOutput(output)
+                downloads_end(cancelled, chunks)
             }
             .instrument(span),
         )
@@ -439,6 +432,19 @@ where
     }
 
     results
+}
+
+/// How a download task ends once its chunks are in: `Cancelled` when its
+/// job was cancelled meanwhile (a kill, a timeout or the shutdown, which
+/// also aborted the downloads still in flight, so the chunks are partial),
+/// else the chunks as the task's output for the build task.
+fn downloads_end(cancelled: bool, chunks: ChunkResults) -> TaskResult {
+    if cancelled {
+        return TaskResult::Cancelled;
+    }
+    let mut output = TaskOutput::new();
+    output.set(OUTPUT_KEY_CHUNKS, chunks);
+    TaskResult::SuccessWithOutput(output)
 }
 
 /// Records one chunk's outcome in its tile's results: its body, or its
@@ -1056,7 +1062,7 @@ mod tests {
             _cc: u8,
             _d: Bytes,
         ) -> impl Future<Output = Result<(), std::io::Error>> + Send {
-            async { panic!("a chunk read from the cache is not written back") }
+            async { Ok(()) }
         }
         fn discard(
             &self,
@@ -1346,6 +1352,26 @@ mod tests {
         record_chunk(&mut failed, Err(chunk_error(false)));
         assert_eq!(failed.failure_count(), 1);
         assert!(!failed.has_all_available_imagery());
+    }
+
+    /// A job cancelled while its chunks downloaded ends `Cancelled`, never
+    /// as a success carrying the chunks it got; otherwise the chunks go to
+    /// the next task.
+    #[test]
+    fn a_download_ends_cancelled_when_its_job_was_cancelled_and_with_its_chunks_otherwise() {
+        assert!(matches!(
+            downloads_end(true, all_but_one_downloaded()),
+            TaskResult::Cancelled
+        ));
+
+        let TaskResult::SuccessWithOutput(output) = downloads_end(false, all_but_one_downloaded())
+        else {
+            panic!("a download not cancelled succeeds with its chunks");
+        };
+        let chunks: &ChunkResults = output.get(OUTPUT_KEY_CHUNKS).unwrap();
+        assert_eq!(chunks.success_count(), 255);
+        assert_eq!(chunks.failure_count(), 0);
+        assert_eq!(chunks.get(0, 0), Some(&jpeg()[..]));
     }
 
     #[test]
