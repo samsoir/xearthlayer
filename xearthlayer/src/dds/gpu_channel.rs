@@ -13733,11 +13733,15 @@ mod tests {
             "its slot is free as it is dropped, during the hold"
         );
         assert_eq!(prefetch.stats().depth(), 0);
-        waits_for("the worker took the request out of the channel", || {
-            prefetch.queued() == 0
-        })
+        // The channel frees its capacity as the worker receives the request,
+        // and the worker drops the request's place on the unit only after
+        // that, on its own thread: wait for both, never read the second
+        // the moment the first is seen.
+        waits_for(
+            "the worker took the request out of the channel and dropped its place",
+            || prefetch.queued() == 0 && rig.unit.load.waiting(GpuLane::Prefetch) == 0,
+        )
         .await;
-        assert_eq!(rig.unit.load.waiting(GpuLane::Prefetch), 0);
         assert!(rig.steps().is_empty(), "never begun");
         drop(coming);
         rig.shutdown.cancel();
