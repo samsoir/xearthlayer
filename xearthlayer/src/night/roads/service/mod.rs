@@ -497,6 +497,7 @@ impl TestProbes {
 }
 
 /// A source that stopped a tile build.
+#[derive(Debug, PartialEq, Eq)]
 struct Unreadable {
     path: String,
     error: String,
@@ -1167,14 +1168,7 @@ impl RoadService {
         })
         .await?;
         record.cpu_us += cpu;
-        match id {
-            Ok(id) => Ok(Some(id)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(Unreadable {
-                path: path.to_string_lossy().into_owned(),
-                error: e.to_string(),
-            }),
-        }
+        source_identity(id, path)
     }
 
     /// Offers one source to `merger`: from its stored extraction when the
@@ -1567,6 +1561,22 @@ fn settled(pending: &Pending) -> TileWait {
         Some(Some(roads)) => TileWait::Ready(roads),
         Some(None) => TileWait::Failed,
         None => TileWait::TimedOut,
+    }
+}
+
+/// The identity of the source at `path` as its `stat` found it: `None` when
+/// it is gone; any other failure makes it unreadable, which fails the tile.
+fn source_identity(
+    stated: std::io::Result<DsfIdentity>,
+    path: &Path,
+) -> Result<Option<DsfIdentity>, Unreadable> {
+    match stated {
+        Ok(id) => Ok(Some(id)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Unreadable {
+            path: path.to_string_lossy().into_owned(),
+            error: e.to_string(),
+        }),
     }
 }
 
@@ -2399,6 +2409,20 @@ pub(crate) mod tests {
         let p = MergeProgress::default();
         let read = p.read_from(TILE, 0);
         assert!(read.whole && read.dsfs.is_empty());
+    }
+
+    #[test]
+    fn a_gone_source_is_skipped_and_any_other_stat_failure_fails_the_tile() {
+        let p = Path::new("/x/+46+006.dsf");
+        let gone = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(source_identity(Err(gone), p), Ok(None));
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let Err(u) = source_identity(Err(denied), p) else {
+            panic!("an unreadable source fails the tile");
+        };
+        assert_eq!(u.path, "/x/+46+006.dsf");
+        assert!(source_identity(Err(std::io::Error::other("x")), p).is_err());
+        assert_eq!(source_identity(Ok(id("/a")), p), Ok(Some(id("/a"))));
     }
 
     // Merging.
