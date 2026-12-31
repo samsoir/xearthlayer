@@ -996,7 +996,47 @@ mod tests {
         assert_eq!(source.fill_counts(), vec![1; CHUNK_ROWS as usize]);
     }
 
+    /// A helper takes rows while the owner is in the middle of one: hooked
+    /// into the owner's fill of chunk row 3, it takes rows 4 to 15 before
+    /// the owner has finished row 3, and the owner places them as they
+    /// come. The file is the whole-image encode's, each row built once.
+    /// Catches: a row built twice or not at all when the owner and a helper
+    /// share the rows, a helper's row in another's place.
     #[test]
+    fn rows_split_between_the_owner_and_a_helper_make_the_same_bytes() {
+        let encoder = DdsEncoder::new(DdsFormat::BC1);
+        let slot: Arc<std::sync::Mutex<Option<ChunkRowHelper>>> = Arc::default();
+        let source = Arc::new(Hooked {
+            inner: NoiseSource::new(451),
+            at_row: 3,
+            hook: Box::new({
+                let slot = Arc::clone(&slot);
+                move || {
+                    let helper = slot.lock().unwrap().take();
+                    if let Some(helper) = helper {
+                        helper.run();
+                    }
+                }
+            }),
+        });
+        let build = encoder
+            .chunk_row_build(
+                Arc::clone(&source) as Arc<dyn ChunkRowSource>,
+                CancellationToken::new(),
+            )
+            .unwrap();
+        *slot.lock().unwrap() = Some(build.helper());
+        let tile = built(build.run().unwrap());
+        assert!(slot.lock().unwrap().is_none(), "the helper ran");
+        assert_same_bytes(&tile.dds, &reference(&encoder, 451));
+        assert_eq!(source.inner.fill_counts(), vec![1; CHUNK_ROWS as usize]);
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     fn helpers_on_their_own_threads_make_the_same_bytes() {
         let encoder = DdsEncoder::new(DdsFormat::BC1);
         let want = reference(&encoder, 451);
@@ -1042,7 +1082,9 @@ mod tests {
     }
 
     /// A helper that panics in the middle of chunk row 5 fails the build;
-    /// the owner does not wait for that row forever.
+    /// the owner does not wait for that row forever. The helper dies on
+    /// this thread, its unwind dropping what it held, as a helper's thread
+    /// does when it dies.
     #[test]
     fn a_helper_that_panics_fails_the_build() {
         let encoder = DdsEncoder::new(DdsFormat::BC1);
@@ -1055,7 +1097,8 @@ mod tests {
             .chunk_row_build(source, CancellationToken::new())
             .unwrap();
         let helper = build.helper();
-        assert!(std::thread::spawn(move || helper.run()).join().is_err());
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| helper.run()));
+        assert!(died.is_err(), "the helper panicked");
         assert!(matches!(build.run(), Err(DdsError::CompressionFailed(_))));
     }
 
@@ -1157,6 +1200,10 @@ mod tests {
     /// chunk row filled once. Catches: a row filled twice or not at all, a
     /// row in another row's place, the rows joined out of order.
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     fn a_canvas_assembled_with_helpers_is_the_one_assemble_canvas_makes() {
         let want = assemble_canvas(&NoiseSource::new(455));
         for helpers in [0, 1, 2, 4] {
@@ -1172,6 +1219,44 @@ mod tests {
             );
             assert!(canvas.fill > Duration::ZERO, "{helpers} helpers");
         }
+    }
+
+    /// A canvas helper takes rows while the owner is in the middle of one:
+    /// hooked into the owner's fill of chunk row 3, it fills rows 4 to 15
+    /// before the owner has finished row 3. The canvas is the one
+    /// `assemble_canvas` makes, each row filled once.
+    /// Catches: a row filled twice or not at all when the owner and a
+    /// helper share the rows, a helper's row joined out of place.
+    #[test]
+    fn rows_split_between_the_owner_and_a_canvas_helper_make_the_assemble_canvas_bytes() {
+        let slot: Arc<std::sync::Mutex<Option<CanvasHelper>>> = Arc::default();
+        let source = Arc::new(Hooked {
+            inner: NoiseSource::new(455),
+            at_row: 3,
+            hook: Box::new({
+                let slot = Arc::clone(&slot);
+                move || {
+                    let helper = slot.lock().unwrap().take();
+                    if let Some(helper) = helper {
+                        helper.run();
+                    }
+                }
+            }),
+        });
+        let assembly = CanvasAssembly::new(
+            Arc::clone(&source) as Arc<dyn ChunkRowSource>,
+            CancellationToken::new(),
+        );
+        *slot.lock().unwrap() = Some(assembly.helper());
+        let CanvasOutcome::Assembled(canvas) = assembly.run().unwrap() else {
+            panic!("the assembly stopped");
+        };
+        assert!(slot.lock().unwrap().is_none(), "the helper ran");
+        assert_same_bytes(
+            canvas.image.as_raw(),
+            assemble_canvas(&NoiseSource::new(455)).as_raw(),
+        );
+        assert_eq!(source.inner.fill_counts(), vec![1; CHUNK_ROWS as usize]);
     }
 
     /// A helper that takes every chunk row before the owner starts: the
@@ -1291,7 +1376,8 @@ mod tests {
     }
 
     /// A helper that panics in the middle of chunk row 5 fails the
-    /// assembly; the owner does not wait for that row forever.
+    /// assembly; the owner does not wait for that row forever. The helper
+    /// dies on this thread, its unwind dropping what it held.
     #[test]
     fn a_canvas_helper_that_panics_fails_the_assembly() {
         let source = Arc::new(Hooked {
@@ -1301,7 +1387,8 @@ mod tests {
         });
         let assembly = CanvasAssembly::new(source, CancellationToken::new());
         let helper = assembly.helper();
-        assert!(std::thread::spawn(move || helper.run()).join().is_err());
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| helper.run()));
+        assert!(died.is_err(), "the helper panicked");
         assert!(matches!(
             assembly.run(),
             Err(DdsError::CompressionFailed(_))
