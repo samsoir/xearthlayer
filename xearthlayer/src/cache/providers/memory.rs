@@ -332,10 +332,8 @@ mod tests {
 
         provider.set("key1", vec![0u8; 1000].into()).await.unwrap();
 
-        let result = provider.gc().await.unwrap();
-
-        // GC should complete without error
-        assert!(result.duration_ms < 1000); // Shouldn't take too long
+        // GC completes without error (how long moka takes is not ours to assert).
+        assert!(provider.gc().await.is_ok());
     }
 
     #[tokio::test]
@@ -351,21 +349,16 @@ mod tests {
         assert_eq!(provider.entry_count(), 1);
     }
 
-    #[tokio::test]
-    async fn test_memory_provider_with_ttl() {
-        let provider = MemoryCacheProvider::new(1_000_000, Some(Duration::from_millis(50)));
+    /// The one decision of ours about a TTL is that the configured one reaches
+    /// the cache; expiry itself is moka's.
+    #[test]
+    fn a_ttl_reaches_the_caches_policy() {
+        let ttl = Duration::from_millis(50);
+        let provider = MemoryCacheProvider::new(1_000_000, Some(ttl));
+        assert_eq!(provider.cache.policy().time_to_live(), Some(ttl));
 
-        provider.set("key1", vec![1, 2, 3].into()).await.unwrap();
-
-        // Value should exist immediately
-        assert!(provider.get("key1").await.unwrap().is_some());
-
-        // Wait for TTL to expire
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        provider.gc().await.unwrap();
-
-        // Value should be gone
-        assert!(provider.get("key1").await.unwrap().is_none());
+        let provider = MemoryCacheProvider::new(1_000_000, None);
+        assert_eq!(provider.cache.policy().time_to_live(), None);
     }
 
     #[tokio::test]
@@ -381,8 +374,7 @@ mod tests {
         // Run GC to trigger eviction
         provider.gc().await.unwrap();
 
-        // Wait a bit for async eviction
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // A second pass runs whatever maintenance the first one scheduled.
         provider.gc().await.unwrap();
 
         // Cache should be under limit
@@ -440,6 +432,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(feature = "system-tests"), ignore = "system test: make system-tests")]
     async fn test_memory_provider_concurrent_access() {
         use std::sync::Arc;
 
