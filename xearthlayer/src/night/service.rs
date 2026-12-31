@@ -354,6 +354,13 @@ fn probe_shortcut(zoom: u8, cached: Option<bool>) -> Option<bool> {
     }
 }
 
+/// Whether a probe waits for its roads: only for a footprint its recipe
+/// leaves dark (`recipe_lit` false, #428), with road lights on
+/// (`roads_attached`).
+fn probe_needs_roads(recipe_lit: bool, roads_attached: bool) -> bool {
+    !recipe_lit && roads_attached
+}
+
 /// The lit probe's answer for `footprint`, given its recipe step: lit by
 /// its recipes when `recipe_lit`, the roads not consulted (#428); else by
 /// a road of `road_tiles` (those ready when the probe's road wait ended)
@@ -1147,7 +1154,8 @@ impl NightLitSource {
             Ok(recipe_lit) => {
                 let mut ready = Vec::new();
                 let mut reach = 0.0;
-                if let (false, Some((roads, tiles))) = (recipe_lit, road_tiles) {
+                let needs_roads = probe_needs_roads(recipe_lit, road_tiles.is_some());
+                if let (true, Some((roads, tiles))) = (needs_roads, road_tiles) {
                     // Roads after the permit, and only for a footprint its
                     // recipe leaves dark: a lit task never waits for roads
                     // while holding one.
@@ -1692,6 +1700,14 @@ mod tests {
         assert_eq!(probe_shortcut(16, Some(true)), Some(true));
         assert_eq!(probe_shortcut(16, Some(false)), Some(false));
         assert_eq!(probe_shortcut(16, None), None, "probed");
+    }
+
+    #[test]
+    fn only_a_recipe_dark_footprint_with_road_lights_waits_for_roads() {
+        assert!(probe_needs_roads(false, true));
+        assert!(!probe_needs_roads(true, true), "lit by its recipe");
+        assert!(!probe_needs_roads(false, false), "no road lights");
+        assert!(!probe_needs_roads(true, false));
     }
 
     #[test]
