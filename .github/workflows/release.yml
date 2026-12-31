@@ -24,7 +24,7 @@ env:
   HOMEBREW_TAP_REPO: XEarthLayer/homebrew-tap
 
 jobs:
-  # First: Run make verify to gate all builds
+  # First: Run make verify-release to gate all builds
   verify:
     name: Verify
     # The house runners while HOMELAB_RUNNERS is 'on', GitHub's otherwise. A
@@ -70,8 +70,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libfuse3-dev
 
-      - name: Run make verify
-        run: make verify
+      # verify plus the system tests: every pre-release and final runs them
+      # (docs/dev/design-principles.md "Testing Strategy"); pull requests run
+      # make verify only.
+      - name: Run make verify-release
+        run: make verify-release
 
   # macOS release gate. Mirrors the Linux `verify` job; see ci.yml for why the
   # runner is pinned and why no dependency install is required.
@@ -88,8 +91,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run make verify
-        run: make verify
+      - name: Run make verify-release
+        run: make verify-release
 
       # The casks the release pushes to the tap, checked as the tap's Audit
       # workflow checks them (brew style, brew audit --strict) before anything
