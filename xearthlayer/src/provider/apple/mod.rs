@@ -537,13 +537,16 @@ impl<C: AsyncHttpClient + HostProtocols + 'static> Shared<C> {
             .await;
         pending.disarm();
         let now = (self.clock)();
-        match (retest_verdict(&answer), answer) {
-            (RetestVerdict::Succeeded, TileAnswer::Tile(body)) => {
+        match retest_verdict(&answer) {
+            RetestVerdict::Succeeded => {
                 self.selection.retest_succeeded();
                 info!("Apple Maps: gspe11 accepts the access key again; back on gspe11");
-                Ok(body)
+                match answer {
+                    TileAnswer::Tile(body) => Ok(body),
+                    _ => unreachable!("a re-test succeeds only on a tile"),
+                }
             }
-            (RetestVerdict::Refused, answer) => {
+            RetestVerdict::Refused => {
                 let next = self.selection.retest_refused(now);
                 match &answer {
                     TileAnswer::Unreachable(e) => debug!(
@@ -558,7 +561,7 @@ impl<C: AsyncHttpClient + HostProtocols + 'static> Shared<C> {
                 }
                 self.tile_from_sat_cdn(row, col, zoom).await
             }
-            (_, answer) => {
+            RetestVerdict::Inconclusive => {
                 let next = self.selection.retest_inconclusive(now);
                 if let TileAnswer::Failed(e) = &answer {
                     debug!(
@@ -649,7 +652,7 @@ enum RefreshStep {
 
 impl RefreshStep {
     /// After a refresh that failed.
-    const AFTER_FAILURE: Self = Self::Wait(REFRESH_RETRY);
+    const AFTER_FAILURE: Duration = REFRESH_RETRY;
 }
 
 /// The refresher's next step for a key that is due `ahead`.
@@ -687,9 +690,7 @@ async fn refresh_ahead<C: AsyncHttpClient + HostProtocols + 'static>(shared: Wea
                     None => return,
                 };
                 if !refreshed {
-                    if let RefreshStep::Wait(wait) = RefreshStep::AFTER_FAILURE {
-                        tokio::time::sleep(wait).await;
-                    }
+                    tokio::time::sleep(RefreshStep::AFTER_FAILURE).await;
                 }
             }
         }
@@ -754,7 +755,7 @@ mod tests {
             refresh_step(Ahead::RefreshIn(Duration::ZERO)),
             RefreshStep::RefreshNow
         );
-        assert_eq!(RefreshStep::AFTER_FAILURE, RefreshStep::Wait(REFRESH_RETRY));
+        assert_eq!(RefreshStep::AFTER_FAILURE, REFRESH_RETRY);
     }
 
     #[test]
@@ -1241,6 +1242,26 @@ mod tests {
             "re-tested again a minute after the drop"
         );
         assert_eq!(provider.protocol_reader().current(), Some(Protocol::Http2));
+    }
+
+    #[tokio::test]
+    async fn a_refresh_starts_the_next_keys_lifetime_on_the_shells_clock() {
+        let fake = FakeApple::new(Answer::Accept, Answer::Accept, Some(1800));
+        let clock = TestClock::new();
+        let provider = shell_at(&fake, &clock).await;
+        let shared = &provider.shared;
+        clock.advance(Duration::from_secs(24 * 60 * 60));
+        let generation = shared.tokens.get_generation();
+        shared
+            .refresh_credentials_if_needed(generation, true)
+            .await
+            .unwrap();
+        assert_eq!(shared.tokens.get_credentials().access_key, "key2");
+        assert_eq!(
+            shared.tokens.ahead((shared.clock)()),
+            Ahead::RefreshIn(Duration::from_secs(1440)),
+            "counted from the shell's clock at the refresh"
+        );
     }
 
     #[test]
