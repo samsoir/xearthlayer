@@ -2520,6 +2520,10 @@ pub(crate) mod tests {
     // Merging.
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn merges_both_packs_without_exclusions() {
         let t = install(None);
         let svc = patient(t.path(), Some(disk()));
@@ -2530,6 +2534,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_whole_tile_exclusion_hides_and_skips_lower_packs() {
         let t = install(Some("6/46/7/47"));
         // Corrupt the low DSF: if it were read, the tile would fail.
@@ -2541,6 +2549,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_tile_with_no_sources_is_complete_and_empty() {
         let t = install(None);
         let svc = patient(t.path(), None);
@@ -2550,6 +2562,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_source_removed_since_the_index_was_built_is_skipped() {
         let t = install(None);
         let svc = patient(t.path(), None);
@@ -2563,6 +2579,10 @@ pub(crate) mod tests {
     // Overlays and base meshes.
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn overlays_give_the_roads_and_a_base_mesh_is_read_only_to_its_header() {
         // Past its HEAD the base mesh is garbage: reading on fails the tile.
         let t = tempfile::tempdir().unwrap();
@@ -2583,6 +2603,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_tile_whose_only_network_is_in_a_base_mesh_has_no_roads() {
         // Past their HEAD the base meshes are garbage, raw and 7z: reading
         // either further fails the tile.
@@ -2614,6 +2638,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_base_mesh_above_the_overlays_is_read_only_to_its_header() {
         let base = past_head_garbage(base_mesh(6.8).bytes());
         let t = tempfile::tempdir().unwrap();
@@ -2629,6 +2657,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_base_mesh_skipped_at_its_header_writes_no_entry() {
         let t = tempfile::tempdir().unwrap();
         write_install(
@@ -2656,6 +2688,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_base_mesh_entry_from_an_earlier_session_is_never_loaded() {
         let t = tempfile::tempdir().unwrap();
         write_install(
@@ -2689,6 +2725,10 @@ pub(crate) mod tests {
         );
     }
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_dsf_filed_under_another_tile_is_skipped() {
         let t = tempfile::tempdir().unwrap();
         let mut misnamed = overlay(47, 6);
@@ -2714,6 +2754,10 @@ pub(crate) mod tests {
     // Hints.
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn dsf_hints_are_ignored_past_the_backlog_but_probes_are_not() {
         let t = install(None);
         let (c, gate) = gated(LONG, LONG);
@@ -2753,6 +2797,10 @@ pub(crate) mod tests {
     // Failure.
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn an_unreadable_dsf_fails_the_whole_tile_and_writes_no_entry() {
         // The high DSF is a valid 7z, so it would be cached if the tile succeeded.
         let t = install_with(sevenz(&high(None).bytes()), b"garbage".to_vec());
@@ -2767,6 +2815,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_failed_tile_answers_at_once_and_incomplete_later() {
         let t = install_with(high(None).bytes(), b"garbage".to_vec());
         let svc = patient(t.path(), None);
@@ -2780,6 +2832,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_failed_tile_keeps_the_other_tiles_of_a_footprint() {
         let t = install_with(high(None).bytes(), b"garbage".to_vec());
         let svc = patient(t.path(), None);
@@ -2792,6 +2848,10 @@ pub(crate) mod tests {
     // Disk cache.
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_raw_dsf_is_never_written_to_the_disk_cache() {
         let t = install(None);
         let d = disk();
@@ -2803,6 +2863,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_second_service_reads_a_compressed_extraction_from_the_disk_cache() {
         let t = install_with(sevenz(&high(None).bytes()), low().bytes());
         let d = disk();
@@ -2822,6 +2886,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_cache_entry_for_another_version_of_the_file_is_ignored() {
         let t = install_with(sevenz(&high(None).bytes()), low().bytes());
         let d = disk();
@@ -2842,6 +2910,10 @@ pub(crate) mod tests {
     // Identities.
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn identities_are_ordered_cached_and_change_with_the_file() {
         let t = install(None);
         let svc = patient(t.path(), None);
@@ -2863,6 +2935,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_source_gone_since_the_index_was_built_is_left_out_of_the_identities() {
         let t = install(None);
         let svc = patient(t.path(), None);
@@ -2875,6 +2951,10 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn identities_fail_when_a_source_cannot_be_stated() {
         use std::os::unix::fs::PermissionsExt;
         let t = install(None);
@@ -2954,6 +3034,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_build_records_what_it_read() {
         let t = install(None);
         let svc = patient(t.path(), None);
@@ -2978,6 +3062,10 @@ pub(crate) mod tests {
     // Coalescing, readiness and the cache.
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn concurrent_footprints_build_a_tile_once() {
         let t = install(None);
         let (c, gate) = gated(LONG, LONG);
@@ -2994,6 +3082,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn callers_that_stop_waiting_share_one_build_and_never_cancel_it() {
         let t = install(None);
         let (c, gate) = gated(LONG, LONG);
@@ -3023,6 +3115,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn pending_cache_writes_never_exceed_the_backlog() {
         // A burst of 7z tiles queues on one permit while no write can end:
         // the backlog's tiles wait to be written, the rest are dropped
@@ -3072,6 +3168,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_tiles_cache_write_never_holds_a_build() {
         // #429: a build released its extract permit only once its entries
         // were written, so a build queued on that permit waited for
@@ -3119,6 +3219,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn road_cache_writes_take_the_lit_disk_permits() {
         let tiles = [(46, 6), (47, 6)];
         let t = sevenz_install(&tiles);
@@ -3148,6 +3252,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_lit_disk_lookup_waits_for_one_road_entry_not_a_whole_tile() {
         // Three 7z overlays: the tile's write has three entries.
         let t = tempfile::tempdir().unwrap();
@@ -3204,6 +3312,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn ensure_alone_makes_the_tile_ready() {
         let t = install(None);
         let svc = patient(t.path(), None);
@@ -3218,6 +3330,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn the_tile_cache_evicts_by_weight_and_rebuilds() {
         let t = install(None);
         let other = (47, 6);
@@ -3257,6 +3373,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_tile_just_built_is_kept_over_a_popular_older_one() {
         // Admission by popularity would drop a new tile at once when the
         // cache is full and rebuild it on every request.
@@ -3290,6 +3410,10 @@ pub(crate) mod tests {
     // Per-build deadlines.
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_probe_after_the_first_probes_deadline_does_not_wait() {
         let t = install(None);
         let (c, _gate) = gated(LONG, LONG);
@@ -3338,6 +3462,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn probe_and_generate_deadlines_are_independent() {
         let t = install(None);
         let (c, gate) = gated(LONG, LONG);
@@ -3358,6 +3486,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn an_evicted_tile_asked_for_after_its_first_deadline_is_waited_for() {
         let t = install(None);
         let (c, gate) = gated(LONG, LONG);
@@ -3382,6 +3514,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_build_that_resolved_as_the_deadline_passed_is_not_a_timeout() {
         let t = install(None);
         let svc = patient(t.path(), None);
@@ -3399,6 +3535,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_look_at_the_tiles_now_never_waits_and_starts_nothing() {
         let t = install_with(high(None).bytes(), low().bytes());
         let failing = (47, 6);
@@ -3454,6 +3594,10 @@ pub(crate) mod tests {
     // Instrumentation.
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_footprint_past_a_building_tiles_deadline_times_out() {
         let t = install(None);
         let (c, _gate) = gated(LONG, LONG);
@@ -3470,6 +3614,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn generate_waits_and_timeouts_are_counted_apart() {
         let t = install(None);
         let (c, _gate) = gated(LONG, LONG);
@@ -3484,6 +3632,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_wait_that_ends_ready_is_a_wait_and_no_timeout() {
         let t = install(None);
         let (c, gate) = gated(LONG, LONG);
@@ -3502,6 +3654,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_failed_tile_is_incomplete_but_not_timed_out() {
         let t = install_with(high(None).bytes(), b"garbage".to_vec());
         let svc = patient(t.path(), None);
@@ -3528,6 +3684,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn lead_time_is_noted_for_the_first_probe_of_each_tile() {
         let t = install(None);
         let svc = patient(t.path(), None);
@@ -3560,6 +3720,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_probe_that_only_starts_a_build_notes_the_lead_once_the_tile_is_ready() {
         // #428: a probe the recipe answers starts its tiles' builds and
         // waits for none; its tiles' lead times are still noted.
@@ -3588,6 +3752,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_cancelled_first_caller_does_not_restart_the_pack_index() {
         let t = install(None);
         let svc = patient(t.path(), None);
@@ -3597,6 +3765,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn concurrent_identity_calls_share_one_stat_pass() {
         let t = install(None);
         let svc = patient(t.path(), None);
@@ -3622,6 +3794,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_tile_that_fails_while_a_build_is_being_started_starts_none() {
         // The build failed after `start` found the tile not failed, and its
         // guard removed the pending entry: the re-check under the entry's
@@ -3635,15 +3811,21 @@ pub(crate) mod tests {
         assert!(!r.complete && !r.timed_out, "failed, at once");
     }
 
-    /// Waits until no build is in flight.
+    /// Waits until no build is in flight, failing the test if one still
+    /// is after a generous bound.
     async fn builds_settled(svc: &RoadService) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !svc.builds.pending.is_empty() && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+        assert!(svc.builds.pending.is_empty(), "builds never settled");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn many_concurrent_callers_build_a_tile_once() {
         let t = install(None);
         let svc = patient(t.path(), None);
@@ -3665,6 +3847,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn many_concurrent_callers_fail_a_tile_once() {
         let t = install_with(high(None).bytes(), b"garbage".to_vec());
         let svc = patient(t.path(), None);
@@ -3686,6 +3872,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn the_summary_task_does_not_keep_the_service_alive() {
         let t = install(None);
         let svc = patient(t.path(), None);
