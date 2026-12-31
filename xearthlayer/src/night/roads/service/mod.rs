@@ -475,8 +475,8 @@ pub struct RoadService {
 #[cfg(test)]
 #[derive(Default)]
 struct TestProbes {
-    /// Road entry writes waiting for a lit disk permit.
-    writes_awaiting_permit: std::sync::atomic::AtomicUsize,
+    /// Tasks writing a tile's road entries that have started.
+    write_tasks_started: std::sync::atomic::AtomicUsize,
     /// Times a caller started waiting for a build, and the instant the
     /// latest of them waited until.
     waits_entered: std::sync::atomic::AtomicUsize,
@@ -1322,19 +1322,9 @@ impl RoadService {
         tokio::spawn(async move {
             // The tile's place, counted until the task ends, however it ends.
             let _slot = slot;
-            for (key, entry) in entries {
-                #[cfg(test)]
-                test.writes_awaiting_permit.fetch_add(1, Ordering::SeqCst);
-                let permit = disk_io.acquire().await;
-                #[cfg(test)]
-                test.writes_awaiting_permit.fetch_sub(1, Ordering::SeqCst);
-                let Some(_permit) = permit else {
-                    return;
-                };
-                if let Err(e) = disk.set(&key, entry).await {
-                    debug!(error = %e, key, "Night roads: road cache write failed");
-                }
-            }
+            #[cfg(test)]
+            test.write_tasks_started.fetch_add(1, Ordering::SeqCst);
+            write_entries(&*disk, &disk_io, entries).await;
         });
     }
 
@@ -1492,6 +1482,21 @@ fn tile_now(cached: Option<ReadyTile>, building: Option<&Pending>, failed: bool)
         TileNow::Failed
     } else {
         TileNow::Absent
+    }
+}
+
+/// Writes a tile's cache `entries` to `disk`, each under a lit disk permit
+/// of its own given back before the next, so a lit disk lookup queued
+/// meanwhile waits for one entry's write, never for the rest of the
+/// tile's. A failed write is logged and the next entry written.
+async fn write_entries(disk: &dyn Cache, disk_io: &LitDiskPermits, entries: Vec<(String, Bytes)>) {
+    for (key, entry) in entries {
+        let Some(_permit) = disk_io.acquire().await else {
+            return;
+        };
+        if let Err(e) = disk.set(&key, entry).await {
+            debug!(error = %e, key, "Night roads: road cache write failed");
+        }
     }
 }
 
@@ -2250,6 +2255,47 @@ pub(crate) mod tests {
         assert_eq!(b.peak(), 2);
     }
 
+    #[tokio::test]
+    async fn each_road_entry_takes_a_lit_disk_permit_and_gives_it_back_before_the_next() {
+        let gate = Arc::new(Semaphore::new(0));
+        let d = Loads::with_set_gate(disk(), Arc::clone(&gate));
+        let permits = LitDiskPermits::new();
+        let free = || permits.semaphore().available_permits();
+        // Other lit disk work holds every permit but one.
+        let _others = permits
+            .semaphore()
+            .acquire_many(crate::night::service::LIT_DISK_PERMITS as u32 - 1)
+            .await
+            .unwrap();
+        let entries = vec![
+            ("a".to_owned(), Bytes::from_static(b"1")),
+            ("b".to_owned(), Bytes::from_static(b"2")),
+        ];
+        let mut w = std::pin::pin!(write_entries(&d, &permits, entries));
+        assert!(futures::poll!(&mut w).is_pending());
+        assert_eq!(d.sets_waiting(), 1, "the first entry is being written");
+        assert_eq!(free(), 0, "under the last permit");
+        // A lit disk lookup queues behind the first entry's write.
+        let mut lookup = std::pin::pin!(permits.acquire());
+        assert!(futures::poll!(&mut lookup).is_pending());
+        gate.add_permits(1);
+        assert!(futures::poll!(&mut w).is_pending());
+        assert_eq!(
+            (d.sets_done(), d.sets_waiting()),
+            (1, 0),
+            "the second entry waits for a permit"
+        );
+        let std::task::Poll::Ready(Some(permit)) = futures::poll!(&mut lookup) else {
+            panic!("the lookup waits for one entry's write, not the tile's");
+        };
+        drop(permit);
+        gate.add_permits(1);
+        assert!(futures::poll!(&mut w).is_ready());
+        assert_eq!(d.sets_done(), 2);
+        assert_eq!(free(), 1, "given back after the last entry");
+        assert!(d.contains_sync("a") && d.contains_sync("b"));
+    }
+
     // Merging.
 
     #[tokio::test]
@@ -2870,8 +2916,8 @@ pub(crate) mod tests {
         assert_eq!(all as usize, crate::night::service::LIT_DISK_PERMITS);
         let held = disk_io.acquire_many(all).await.unwrap();
         assert!(svc.footprint(&tiles, Purpose::Generate).await.complete);
-        until("both tiles' writes wait for a disk permit", || {
-            svc.test.writes_awaiting_permit.load(Ordering::SeqCst) == 2
+        until("both tiles' writes have started", || {
+            svc.test.write_tasks_started.load(Ordering::SeqCst) == 2
         })
         .await;
         assert_eq!(d.sets_waiting() + d.sets_done(), 0, "no write without one");
