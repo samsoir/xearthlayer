@@ -179,61 +179,23 @@ where
         // after `cache.put()` completes. See issue #209.
         let cache = Arc::clone(&self.memory_cache);
         let tile = self.tile;
-        let dds_data_for_cache = dds_data.clone();
+        let data = dds_data.clone();
         let metrics_for_mem = metrics.clone();
         tokio::spawn(async move {
-            metrics_for_mem.mem_cache_write_started();
-
-            cache
-                .put(tile.row, tile.col, tile.zoom, dds_data_for_cache)
-                .await;
-
-            metrics_for_mem.mem_cache_write_completed();
-
-            debug!(
-                tile = ?tile,
-                "Memory cache write complete (async)"
-            );
+            write_tile_to_memory(&*cache, tile, data, &metrics_for_mem).await;
         });
 
         // DDS disk cache write. Persists the encoded DDS tile to disk so it
         // can be served without re-encoding after memory eviction.
         let dds_disk = Arc::clone(&self.dds_disk_cache);
-        let tile_for_disk = self.tile;
-        let dds_data_for_disk = dds_data.clone();
-        let dds_bytes = dds_data_for_disk.len() as u64;
+        let data = dds_data.clone();
         let metrics_for_dds = metrics.clone();
         tokio::spawn(async move {
-            metrics_for_dds.disk_write_started();
-
-            dds_disk
-                .put(
-                    tile_for_disk.row,
-                    tile_for_disk.col,
-                    tile_for_disk.zoom,
-                    dds_data_for_disk,
-                )
-                .await;
-
-            metrics_for_dds.disk_write_completed(dds_bytes, DD::TIER);
-
-            debug!(
-                tile = ?tile_for_disk,
-                "DDS disk cache write complete (async)"
-            );
+            write_tile_to_dds_disk(&*dds_disk, tile, data, &metrics_for_dds).await;
         });
     }
 
-    /// Spawns the fire-and-forget discard of `rejected` chunks from the chunk
-    /// cache, so the next request for the tile downloads them (#388).
-    ///
-    /// Every rejected chunk is discarded, whether it was read from the chunk
-    /// cache or just downloaded, so where each chunk came from need not be
-    /// tracked: a downloaded chunk that passed the header check but fails to
-    /// decode was written to the chunk cache too, and discarding a chunk
-    /// that is not cached does nothing. A downloaded chunk's own write is
-    /// spawned as well and may land after its discard; the entry is then
-    /// rejected and discarded on its next read instead.
+    /// Logs that a whole tile's cache writes are about to be spawned.
     fn log_cache_write(
         &self,
         job_id: &crate::executor::JobId,
@@ -252,6 +214,16 @@ where
         );
     }
 
+    /// Spawns the fire-and-forget discard of `rejected` chunks from the chunk
+    /// cache, so the next request for the tile downloads them (#388).
+    ///
+    /// Every rejected chunk is discarded, whether it was read from the chunk
+    /// cache or just downloaded, so where each chunk came from need not be
+    /// tracked: a downloaded chunk that passed the header check but fails to
+    /// decode was written to the chunk cache too, and discarding a chunk
+    /// that is not cached does nothing. A downloaded chunk's own write is
+    /// spawned as well and may land after its discard; the entry is then
+    /// rejected and discarded on its next read instead.
     fn spawn_chunk_discards(&self, rejected: Vec<(u8, u8)>) {
         if rejected.is_empty() {
             return;
@@ -450,6 +422,47 @@ where
             .instrument(span),
         )
     }
+}
+
+/// Writes an encoded tile to the memory cache, reporting the write's start
+/// and end, so a backlog of them shows as `mem_cache_writes_active` (#209).
+async fn write_tile_to_memory<M: MemoryCache>(
+    cache: &M,
+    tile: TileCoord,
+    data: Bytes,
+    metrics: &Option<MetricsClient>,
+) {
+    metrics.mem_cache_write_started();
+
+    cache.put(tile.row, tile.col, tile.zoom, data).await;
+
+    metrics.mem_cache_write_completed();
+
+    debug!(
+        tile = ?tile,
+        "Memory cache write complete (async)"
+    );
+}
+
+/// Writes an encoded tile to the DDS disk cache, reporting the write's start
+/// and its bytes under the cache's tier.
+async fn write_tile_to_dds_disk<DD: DdsDiskCache>(
+    cache: &DD,
+    tile: TileCoord,
+    data: Bytes,
+    metrics: &Option<MetricsClient>,
+) {
+    let bytes = data.len() as u64;
+    metrics.disk_write_started();
+
+    cache.put(tile.row, tile.col, tile.zoom, data).await;
+
+    metrics.disk_write_completed(bytes, DD::TIER);
+
+    debug!(
+        tile = ?tile,
+        "DDS disk cache write complete (async)"
+    );
 }
 
 /// How the encoder answered a tile's build, its bytes kept aside.
@@ -1396,6 +1409,80 @@ mod tests {
     // and would misread as allocator retention. This asserts the production
     // spawn actually emits the pair, not just that the daemon can count it.
     // ------------------------------------------------------------------
+
+    const TILE: TileCoord = TileCoord {
+        row: 100,
+        col: 200,
+        zoom: 15,
+    };
+
+    /// The metric events sent so far.
+    fn events_sent(
+        rx: &mut UnboundedReceiver<crate::metrics::MetricEvent>,
+    ) -> Vec<crate::metrics::MetricEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn the_memory_write_reports_its_start_then_its_end() {
+        use crate::metrics::MetricEvent;
+        let (tx, mut puts) = unbounded_channel();
+        let (metrics_tx, mut metrics_rx) = unbounded_channel();
+
+        write_tile_to_memory(
+            &CountingMemoryCache { tx },
+            TILE,
+            Bytes::from(stub_dds()),
+            &Some(MetricsClient::new(metrics_tx)),
+        )
+        .await;
+
+        let events = events_sent(&mut metrics_rx);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    MetricEvent::MemCacheWriteStarted,
+                    MetricEvent::MemCacheWriteCompleted
+                ]
+            ),
+            "events: {events:?}"
+        );
+        assert_eq!(puts.try_recv(), Ok((100, 200, 15)));
+    }
+
+    #[tokio::test]
+    async fn the_dds_disk_write_reports_its_bytes_and_tier() {
+        use crate::metrics::MetricEvent;
+        let (tx, mut puts) = unbounded_channel();
+        let (metrics_tx, mut metrics_rx) = unbounded_channel();
+
+        write_tile_to_dds_disk(
+            &CountingDdsDiskCache { tx },
+            TILE,
+            Bytes::from(stub_dds()),
+            &Some(MetricsClient::new(metrics_tx)),
+        )
+        .await;
+
+        let events = events_sent(&mut metrics_rx);
+        let bytes = stub_dds().len() as u64;
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    MetricEvent::DiskWriteStarted,
+                    MetricEvent::DiskWriteCompleted { bytes: b, tier }
+                ] if *b == bytes && *tier == CountingDdsDiskCache::TIER
+            ),
+            "events: {events:?}"
+        );
+        assert_eq!(puts.try_recv(), Ok((100, 200, 15)));
+    }
 
     #[tokio::test]
     async fn complete_tile_reports_mem_cache_write_started_and_completed() {
