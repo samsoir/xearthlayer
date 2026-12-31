@@ -453,14 +453,11 @@ pub struct RoadService {
     tiles: moka::future::Cache<Tile, ReadyTile>,
     /// Builds in flight, failed tiles and the builds' first asks.
     builds: BuildTable,
-    /// Tiles a probe has asked for, for the lead time: the first probe's
-    /// instant while the tile is not ready yet, `None` once noted.
-    probed: DashMap<Tile, Option<Instant>>,
+    /// When tiles were first probed and first ready, for the lead time.
+    leads: LeadTimes,
     /// Every source's identity, taken once per tile; concurrent first
     /// callers share one pass. A failed pass is not kept.
     identities: DashMap<Tile, Arc<OnceCell<Arc<[DsfIdentity]>>>>,
-    /// When each tile was first ready, for the lead time.
-    ready_at: DashMap<Tile, Instant>,
     /// Held by a build.
     extract: Arc<Semaphore>,
     /// The lit disk tier's permits, given at construction and shared with
@@ -559,6 +556,66 @@ fn absorb(merger: &mut Merger, tile: Tile, roads: &DsfRoads) -> Absorbed {
     }
 }
 
+/// When each tile was first probed and first ready, so that the lead time
+/// of the tile's first probe is noted exactly once: at that probe when the
+/// tile has been ready, else when its build makes it ready, so a negative
+/// lead is how long after the probe the roads came, whoever waited for
+/// them. A tile that never becomes ready notes none.
+#[derive(Default)]
+struct LeadTimes {
+    /// Tiles a probe has asked for: the first probe's instant while the
+    /// tile is not ready yet, `None` once noted.
+    probed: DashMap<Tile, Option<Instant>>,
+    /// When each tile was first ready.
+    ready_at: DashMap<Tile, Instant>,
+}
+
+impl LeadTimes {
+    /// A probe asked for `tile` at `at`: `(first_probe, ready)` when a
+    /// lead is to be noted now.
+    fn probe(&self, tile: Tile, at: Instant) -> Option<(Instant, Instant)> {
+        // The entry's lock is held while `ready_at` is read: a build that
+        // makes the tile ready meanwhile sets `ready_at` first, then waits
+        // for this lock in `ready`, so the lead is noted exactly once.
+        let Entry::Vacant(e) = self.probed.entry(tile) else {
+            return None;
+        };
+        let ready = self.ready_at.get(&tile).map(|r| *r);
+        match ready {
+            Some(ready) => {
+                e.insert(None);
+                Some((at, ready))
+            }
+            None => {
+                e.insert(Some(at));
+                None
+            }
+        }
+    }
+
+    /// The tile was ready at `at`: `(first_probe, ready)` when a probe
+    /// asked before and this is the tile's first readiness.
+    fn ready(&self, tile: Tile, at: Instant) -> Option<(Instant, Instant)> {
+        // `ready_at` before `probed` (see `probe`); its guard is dropped
+        // first.
+        let first = match self.ready_at.entry(tile) {
+            Entry::Vacant(e) => {
+                e.insert(at);
+                true
+            }
+            Entry::Occupied(_) => false,
+        };
+        if !first {
+            return None;
+        }
+        let probed = match self.probed.get_mut(&tile) {
+            Some(mut first) => first.take(),
+            None => None,
+        };
+        probed.map(|first_probe| (first_probe, at))
+    }
+}
+
 /// Whether `ensure` starts a build for its `trigger`: a DSF-open hint is
 /// ignored while [`ROAD_HINT_BACKLOG`] builds are `pending`, unless its own
 /// tile is one of them (no new build then); what a probe or a generation
@@ -643,9 +700,8 @@ impl RoadService {
             index: OnceLock::new(),
             tiles,
             builds: BuildTable::default(),
-            probed: DashMap::new(),
+            leads: LeadTimes::default(),
             identities: DashMap::new(),
-            ready_at: DashMap::new(),
             extract: Arc::new(Semaphore::new(permits)),
             disk_io: disk_permits,
             writes_pending: Arc::default(),
@@ -797,38 +853,11 @@ impl RoadService {
         }
     }
 
-    /// A probe asked for `tile` at `at`. The tile's first probe notes its
-    /// lead time: at once when the tile has been ready, else when its build
-    /// makes it ready ([`Self::note_ready`]), so a negative lead is how long
-    /// after the probe the roads came, whoever waited for them. A tile that
-    /// never becomes ready notes none.
+    /// A probe asked for `tile` at `at`: notes the tile's lead time when
+    /// this is its first probe and the tile has been ready (see
+    /// [`LeadTimes`]).
     fn note_probe(&self, tile: Tile, at: Instant) {
-        // The entry's lock is held while `ready_at` is read: a build that
-        // makes the tile ready meanwhile sets `ready_at` first, then waits
-        // for this lock in `note_ready`, so the lead is noted exactly once.
-        let Entry::Vacant(e) = self.probed.entry(tile) else {
-            return;
-        };
-        let ready = self.ready_at.get(&tile).map(|r| *r);
-        match ready {
-            Some(ready) => {
-                e.insert(None);
-                self.note_lead(tile, at, ready);
-            }
-            None => {
-                e.insert(Some(at));
-            }
-        }
-    }
-
-    /// The tile was ready at `ready` (its first time): notes the lead time
-    /// of a probe that asked before.
-    fn note_ready(&self, tile: Tile, ready: Instant) {
-        let probed = match self.probed.get_mut(&tile) {
-            Some(mut first) => first.take(),
-            None => None,
-        };
-        if let Some(first_probe) = probed {
+        if let Some((first_probe, ready)) = self.leads.probe(tile, at) {
             self.note_lead(tile, first_probe, ready);
         }
     }
@@ -983,17 +1012,8 @@ impl RoadService {
         match merged {
             Ok(m) => {
                 let now = Instant::now();
-                // `ready_at` before `probed` (see `note_probe`); its guard
-                // is dropped first.
-                let first = match self.ready_at.entry(tile) {
-                    Entry::Vacant(e) => {
-                        e.insert(now);
-                        true
-                    }
-                    Entry::Occupied(_) => false,
-                };
-                if first {
-                    self.note_ready(tile, now);
+                if let Some((first_probe, ready)) = self.leads.ready(tile, now) {
+                    self.note_lead(tile, first_probe, ready);
                 }
                 debug!(
                     lat = tile.0,
@@ -2140,6 +2160,44 @@ pub(crate) mod tests {
         ));
         assert!(matches!(tile_now(None, None, true), TileNow::Failed));
         assert!(matches!(tile_now(None, None, false), TileNow::Absent));
+    }
+
+    // Lead times (RN8).
+
+    #[test]
+    fn a_tile_ready_before_its_first_probe_notes_its_lead_at_the_probe() {
+        let l = LeadTimes::default();
+        let t0 = Instant::now();
+        let (t1, t2) = (t0 + Duration::from_secs(1), t0 + Duration::from_secs(2));
+        assert_eq!(l.ready(TILE, t0), None, "no probe yet");
+        assert_eq!(l.probe(TILE, t1), Some((t1, t0)));
+        assert_eq!(l.probe(TILE, t2), None, "once per tile");
+        assert_eq!(l.ready(TILE, t2), None);
+    }
+
+    #[test]
+    fn a_probe_before_the_tile_is_ready_notes_its_lead_once_ready() {
+        let l = LeadTimes::default();
+        let t0 = Instant::now();
+        let (t1, t2) = (t0 + Duration::from_secs(1), t0 + Duration::from_secs(2));
+        assert_eq!(l.probe(TILE, t0), None, "not ready yet");
+        assert_eq!(l.probe(TILE, t1), None, "a later probe is not the first");
+        assert_eq!(l.ready(TILE, t1), Some((t0, t1)));
+        assert_eq!(l.ready(TILE, t2), None, "ready once");
+        assert_eq!(l.probe(TILE, t2), None);
+    }
+
+    #[test]
+    fn each_tile_notes_its_own_lead() {
+        let l = LeadTimes::default();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let other = (2, 2);
+        assert_eq!(l.probe(TILE, t0), None);
+        assert_eq!(l.probe(other, t0), None);
+        assert_eq!(l.ready(TILE, t1), Some((t0, t1)));
+        assert_eq!(l.ready(other, t1), Some((t0, t1)));
+        assert_eq!(l.ready((3, 3), t1), None, "never probed");
     }
 
     // Merging.
