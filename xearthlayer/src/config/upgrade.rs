@@ -1417,6 +1417,24 @@ disk_io_concurrent = 64
         path
     }
 
+    /// The upgrade rewrites the whole file: a setting it does not know is
+    /// not written (the backup has it).
+    #[test]
+    fn an_upgrade_does_not_write_unknown_settings() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.ini");
+        std::fs::write(
+            &path,
+            "[general]\nlayout_version = 1\nno_such_setting = 1\n",
+        )
+        .unwrap();
+
+        upgrade_config_on(&path, false, false).unwrap();
+
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(!written.contains("no_such_setting"), "{written}");
+    }
+
     /// `config upgrade` writes the move: `[gpu] devices` holds the old
     /// value, `texture.gpu_device` is gone, and the result says so (#487).
     #[test]

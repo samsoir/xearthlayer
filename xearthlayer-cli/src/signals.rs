@@ -254,6 +254,21 @@ impl Heard {
     }
 }
 
+/// Record `signal`, then call `raise` (the shutdown flag), so whoever sees
+/// the flag can read the signal that raised it (#471). The lock is not held
+/// while `raise` runs.
+fn record_then_raise(
+    heard: &Mutex<Heard>,
+    signal: Signal,
+    active: &ActiveQueue,
+    default_when_idle: bool,
+    raise: impl FnOnce(),
+) -> Response {
+    let response = lock(heard).hear(signal, active, default_when_idle);
+    raise();
+    response
+}
+
 /// Routes the three signals to the active queue until dropped.
 pub struct SignalWatch {
     handle: Handle,
@@ -307,12 +322,18 @@ impl SignalWatch {
                     if signal == Signal::Hangup {
                         detach_terminal();
                     }
-                    let response = lock(&hearing).hear(signal, &active, default_when_idle);
-                    // Recorded first, so whoever sees the flag can read the
-                    // signal that raised it (#471).
-                    if let Some(flag) = &shutdown {
-                        flag.store(true, Ordering::SeqCst);
-                    }
+                    let response = record_then_raise(
+                        &hearing,
+                        signal,
+                        &active,
+                        default_when_idle,
+                        // Stored after the signal is recorded (#471).
+                        || {
+                            if let Some(flag) = &shutdown {
+                                flag.store(true, Ordering::SeqCst);
+                            }
+                        },
+                    );
                     let (action, queue) = match response {
                         Response::Apply(action, queue) => (action, queue),
                         Response::Default => {
@@ -527,6 +548,23 @@ mod tests {
             heard.hear(Signal::Interrupt, &running, false),
             Response::Apply(Action::Abandon, _)
         ));
+    }
+
+    #[test]
+    fn the_shutdown_flag_is_raised_only_after_the_signal_is_recorded() {
+        let heard = Mutex::new(Heard::default());
+        let mut recorded_when_raised = None;
+
+        record_then_raise(
+            &heard,
+            Signal::Terminate,
+            &ActiveQueue::default(),
+            false,
+            || recorded_when_raised = Some(lock(&heard).first),
+        );
+
+        assert_eq!(recorded_when_raised, Some(Some(Signal::Terminate)));
+        assert_eq!(lock(&heard).latest, Some((1, Signal::Terminate)));
     }
 
     #[test]

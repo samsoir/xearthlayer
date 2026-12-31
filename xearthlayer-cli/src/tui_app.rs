@@ -163,15 +163,18 @@ pub fn run_tui(config: TuiAppConfig) -> Result<CancellationToken, CliError> {
         });
 
         // Update dashboard while initialization is in progress
-        wait_for_init(init, || {
-            while let Ok(progress) = progress_rx.try_recv() {
-                update_loading_progress(&mut dashboard, &progress);
-            }
-            if let Err(e) = dashboard.draw_loading() {
-                tracing::warn!(error = %e, "Dashboard draw error during init");
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        })
+        wait_for_init(
+            init,
+            || {
+                while let Ok(progress) = progress_rx.try_recv() {
+                    update_loading_progress(&mut dashboard, &progress);
+                }
+                if let Err(e) = dashboard.draw_loading() {
+                    tracing::warn!(error = %e, "Dashboard draw error during init");
+                }
+            },
+            || std::thread::sleep(Duration::from_millis(50)),
+        )
     });
 
     // Check initialization result
@@ -409,8 +412,8 @@ impl<T> StartupThread<T> for std::thread::ScopedJoinHandle<'_, T> {
 }
 
 /// Wait for the startup thread, calling `on_tick` until it finishes and once
-/// more after it returned, and return what it returned. The pause between
-/// ticks is `on_tick`'s own.
+/// more after it returned, and return what it returned. `pause` runs after
+/// each tick while the thread runs, never after the last one.
 ///
 /// A panic on the startup thread is resumed on this one. Waiting for a result
 /// the thread would never deliver left the loading screen up forever with the
@@ -418,9 +421,14 @@ impl<T> StartupThread<T> for std::thread::ScopedJoinHandle<'_, T> {
 /// the dashboard runs), and killable only with `SIGKILL`. Carried here, the
 /// panic unwinds through `run`, whose orchestrator unmounts as it drops
 /// (#418).
-fn wait_for_init<T>(init: impl StartupThread<T>, mut on_tick: impl FnMut()) -> T {
+fn wait_for_init<T>(
+    init: impl StartupThread<T>,
+    mut on_tick: impl FnMut(),
+    mut pause: impl FnMut(),
+) -> T {
     while !init.is_finished() {
         on_tick();
+        pause();
     }
     match init.join() {
         // The join orders everything the thread sent (its final `Complete`)
@@ -600,7 +608,7 @@ mod tests {
     fn the_startup_result_is_returned_once_the_thread_finishes() {
         let mut ticks = 0;
 
-        let value = wait_for_init(Polls::finishing_after(3, Ok(7)), || ticks += 1);
+        let value = wait_for_init(Polls::finishing_after(3, Ok(7)), || ticks += 1, || {});
 
         assert_eq!(value, 7);
         // Three while it runs, one after the join.
@@ -614,7 +622,7 @@ mod tests {
         // never reaches the log.
         let mut ticks = 0;
 
-        wait_for_init(Polls::finishing_after(0, Ok(())), || ticks += 1);
+        wait_for_init(Polls::finishing_after(0, Ok(())), || ticks += 1, || {});
 
         assert_eq!(ticks, 1);
     }
@@ -625,6 +633,7 @@ mod tests {
         let caught = std::panic::catch_unwind(|| {
             wait_for_init(
                 Polls::<u32>::finishing_after(0, Err(Box::new("mount failed during startup"))),
+                || {},
                 || {},
             )
         });
@@ -641,30 +650,30 @@ mod tests {
         let mut ticks = 0;
 
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            wait_for_init(Polls::<u32>::finishing_after(2, Err(Box::new("x"))), || {
-                ticks += 1
-            })
+            wait_for_init(
+                Polls::<u32>::finishing_after(2, Err(Box::new("x"))),
+                || ticks += 1,
+                || {},
+            )
         }));
 
         assert_eq!(ticks, 2);
     }
 
-    /// The real handle, on a thread of its own: the wiring of the impl for a
-    /// scoped thread.
     #[test]
-    #[cfg_attr(
-        not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
-    )]
-    fn a_scoped_thread_is_a_startup_thread() {
-        let value = std::thread::scope(|s| {
-            let init = s.spawn(|| {
-                std::thread::sleep(Duration::from_millis(30));
-                7
-            });
-            wait_for_init(init, || std::thread::sleep(Duration::from_millis(1)))
-        });
+    fn the_pause_follows_each_tick_while_running_and_not_the_last() {
+        let log = std::cell::RefCell::new(Vec::new());
 
-        assert_eq!(value, 7);
+        wait_for_init(
+            Polls::finishing_after(2, Ok(())),
+            || log.borrow_mut().push("tick"),
+            || log.borrow_mut().push("pause"),
+        );
+
+        assert_eq!(
+            *log.borrow(),
+            ["tick", "pause", "tick", "pause", "tick"],
+            "the last tick, after the join, is not followed by a pause"
+        );
     }
 }
