@@ -1385,6 +1385,22 @@ impl RoadService {
         self.test.waits_entered.load(Ordering::SeqCst)
     }
 
+    /// Puts a build of `tile` in flight whose answer is `answer()`'s, made
+    /// when a caller first waits for it: a test reads there what the
+    /// caller holds while it asks for its roads.
+    #[cfg(test)]
+    pub(crate) fn build_answering(
+        &self,
+        tile: Tile,
+        answer: impl FnOnce() -> Option<ReadyTile> + Send + 'static,
+    ) {
+        let build = Build {
+            roads: futures::future::lazy(move |_| answer()).boxed().shared(),
+            permitted: watch::channel(None).1,
+        };
+        self.builds.pending.insert(tile, build);
+    }
+
     /// Builds in flight.
     #[cfg(test)]
     pub(crate) fn builds_pending(&self) -> usize {
@@ -3165,6 +3181,42 @@ pub(crate) mod tests {
             write_install(t.path(), (lat, lon), &[("High", Some(sevenz(&b.bytes())))]);
         }
         t
+    }
+
+    /// #429: a build's cache entries are written by a detached task, so the
+    /// build ends (its extract permit given back) with its write admitted
+    /// and not yet done: a build queued on the permit never waits for
+    /// another tile's write.
+    #[tokio::test]
+    async fn a_builds_cache_write_is_detached_from_its_extract_permit() {
+        let u = (46, 6);
+        let t = sevenz_install(&[u]);
+        let d = Arc::new(Loads::new(disk()));
+        let c = RoadServiceConfig {
+            extract_permits: 1,
+            ..config(LONG, LONG)
+        };
+        let svc = RoadService::with_config(
+            t.path().into(),
+            vec![],
+            Some(d.clone() as _),
+            LitDiskPermits::new(),
+            c,
+        );
+        let (permitted, _) = watch::channel(None);
+
+        let built = Arc::clone(&svc)
+            .build_tile(u, Trigger::DsfOpen, permitted)
+            .await;
+
+        assert!(built.is_some(), "the tile is built");
+        assert_eq!(svc.extract_permits_free(), 1, "its permit is given back");
+        assert_eq!(svc.writes.pending(), 1, "its write is admitted");
+        assert_eq!(
+            d.sets_done(),
+            0,
+            "and not done: the build did not wait for it"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

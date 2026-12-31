@@ -4421,6 +4421,72 @@ mod tests {
         /// test's own bound instead of finishing late.
         const FOREVER: u64 = 600_000;
 
+        /// Puts a build of each road tile of `name` in flight that answers
+        /// no roads, recording `held(source)` when a caller first waits for
+        /// it: what the caller holds while it asks for its roads.
+        fn record_when_roads_are_asked(
+            source: &Arc<NightLitSource>,
+            roads: &Arc<RoadService>,
+            name: &DdsFilename,
+            held: fn(&NightLitSource) -> usize,
+        ) -> Arc<std::sync::Mutex<Vec<usize>>> {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            for tile in tiles_of(source, name) {
+                let (source, seen) = (Arc::downgrade(source), Arc::clone(&seen));
+                roads.build_answering(tile, move || {
+                    let source = source.upgrade().expect("the asking source");
+                    seen.lock().unwrap().push(held(&source));
+                    None
+                });
+            }
+            seen
+        }
+
+        /// #428: a probe whose recipe leaves its footprint dark asks for its
+        /// roads holding no probe permit: every permit is free then.
+        #[tokio::test]
+        async fn a_probe_asks_for_its_roads_holding_no_probe_permit() {
+            let temp = TempDir::new().unwrap();
+            let roads = roads(xp_install(&temp, None), FOREVER, FOREVER, None);
+            let source = Arc::new(source_sharing(&temp, &roads).with_roads(roads.clone()));
+            let name = dark_name();
+            let free = record_when_roads_are_asked(&source, &roads, &name, |source| {
+                source.probes.available_permits()
+            });
+
+            assert_eq!(source.size(&name).await, 152, "dark, no roads");
+
+            let free = free.lock().unwrap();
+            assert!(!free.is_empty(), "the probe asked for its roads");
+            assert!(free.iter().all(|&n| n == LIT_PROBE_PERMITS), "{free:?}");
+        }
+
+        /// #428: a generation asks for its roads before it takes a
+        /// generation permit: every permit is free then.
+        #[tokio::test]
+        async fn a_generation_asks_for_its_roads_holding_no_generation_permit() {
+            let temp = TempDir::new().unwrap();
+            let roads = roads(xp_install(&temp, None), FOREVER, FOREVER, None);
+            let source = Arc::new(
+                source_sharing(&temp, &roads)
+                    .with_generator(Arc::new(White::default()))
+                    .with_roads(roads.clone()),
+            );
+            // ZL18 in the lit block: a small texture, quick to generate.
+            let name = name_at_zoom(37.20, -122.725, 18);
+            let all = source.generations.free();
+            let free = record_when_roads_are_asked(&source, &roads, &name, |source| {
+                source.generations.free()
+            });
+
+            let (payload, _) = source.served_payload(&name, &LitLayout::new(18, 4)).await;
+
+            assert!(payload.is_some(), "generated");
+            let free = free.lock().unwrap();
+            assert!(!free.is_empty(), "the generation asked for its roads");
+            assert!(free.iter().all(|&n| n == all), "{free:?} of {all}");
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         #[cfg_attr(
             not(feature = "system-tests"),
