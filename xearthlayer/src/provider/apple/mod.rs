@@ -537,62 +537,60 @@ impl<C: AsyncHttpClient + HostProtocols + 'static> Shared<C> {
             .await;
         pending.disarm();
         let now = (self.clock)();
-        match retest_verdict(&answer) {
-            RetestVerdict::Succeeded => {
+        match retest_verdict(answer) {
+            RetestVerdict::Succeeded(body) => {
                 self.selection.retest_succeeded();
                 info!("Apple Maps: gspe11 accepts the access key again; back on gspe11");
-                match answer {
-                    TileAnswer::Tile(body) => Ok(body),
-                    _ => unreachable!("a re-test succeeds only on a tile"),
-                }
+                Ok(body)
             }
-            RetestVerdict::Refused => {
+            RetestVerdict::Refused(unreachable) => {
                 let next = self.selection.retest_refused(now);
-                match &answer {
-                    TileAnswer::Unreachable(e) => debug!(
+                match unreachable {
+                    Some(e) => debug!(
                         error = %e,
                         next_retest_secs = next.as_secs(),
                         "Apple Maps: gspe11 re-test could not connect; staying on sat-cdn"
                     ),
-                    _ => debug!(
+                    None => debug!(
                         next_retest_secs = next.as_secs(),
                         "Apple Maps: gspe11 still refuses the access key; staying on sat-cdn"
                     ),
                 }
                 self.tile_from_sat_cdn(row, col, zoom).await
             }
-            RetestVerdict::Inconclusive => {
+            RetestVerdict::Inconclusive(e) => {
                 let next = self.selection.retest_inconclusive(now);
-                if let TileAnswer::Failed(e) = &answer {
-                    debug!(
-                        error = %e,
-                        next_retest_secs = next.as_secs(),
-                        "Apple Maps: gspe11 re-test inconclusive"
-                    );
-                }
+                debug!(
+                    error = %e,
+                    next_retest_secs = next.as_secs(),
+                    "Apple Maps: gspe11 re-test inconclusive"
+                );
                 self.tile_from_sat_cdn(row, col, zoom).await
             }
         }
     }
 }
 
-/// What a re-test of gspe11 concluded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a re-test of gspe11 concluded, with what the caller serves or
+/// logs.
+#[derive(Debug)]
 enum RetestVerdict {
-    /// A tile: back on gspe11.
-    Succeeded,
-    /// Refused, or not reachable (no better than refusing): the next rung.
-    Refused,
+    /// A tile, served: back on gspe11.
+    Succeeded(Vec<u8>),
+    /// Refused (`None`), or not reachable (its error), no better than
+    /// refusing: the next rung.
+    Refused(Option<ProviderError>),
     /// Failed some other way: the same rung again.
-    Inconclusive,
+    Inconclusive(ProviderError),
 }
 
 /// The verdict of a re-test answer.
-fn retest_verdict(answer: &TileAnswer) -> RetestVerdict {
+fn retest_verdict(answer: TileAnswer) -> RetestVerdict {
     match answer {
-        TileAnswer::Tile(_) => RetestVerdict::Succeeded,
-        TileAnswer::Refused(_) | TileAnswer::Unreachable(_) => RetestVerdict::Refused,
-        TileAnswer::Failed(_) => RetestVerdict::Inconclusive,
+        TileAnswer::Tile(body) => RetestVerdict::Succeeded(body),
+        TileAnswer::Refused(_) => RetestVerdict::Refused(None),
+        TileAnswer::Unreachable(e) => RetestVerdict::Refused(Some(e)),
+        TileAnswer::Failed(e) => RetestVerdict::Inconclusive(e),
     }
 }
 
@@ -1309,25 +1307,27 @@ mod tests {
             status,
             url: "https://h/tile".to_string(),
         };
-        assert_eq!(
-            retest_verdict(&TileAnswer::Tile(b"jpeg".to_vec())),
-            RetestVerdict::Succeeded
-        );
-        assert_eq!(
-            retest_verdict(&TileAnswer::Refused(status(403))),
-            RetestVerdict::Refused
-        );
-        assert_eq!(
-            retest_verdict(&TileAnswer::Unreachable(connect())),
-            RetestVerdict::Refused,
+        assert!(matches!(
+            retest_verdict(TileAnswer::Tile(b"jpeg".to_vec())),
+            RetestVerdict::Succeeded(body) if body == b"jpeg"
+        ));
+        assert!(matches!(
+            retest_verdict(TileAnswer::Refused(status(403))),
+            RetestVerdict::Refused(None)
+        ));
+        assert!(
+            matches!(
+                retest_verdict(TileAnswer::Unreachable(connect())),
+                RetestVerdict::Refused(Some(ProviderError::Connect(_)))
+            ),
             "a host that cannot be reached is no better than one that refuses"
         );
-        assert_eq!(
-            retest_verdict(&TileAnswer::Failed(ProviderError::HttpError(
+        assert!(matches!(
+            retest_verdict(TileAnswer::Failed(ProviderError::HttpError(
                 "connection reset".to_string()
             ))),
-            RetestVerdict::Inconclusive
-        );
+            RetestVerdict::Inconclusive(ProviderError::HttpError(_))
+        ));
     }
 
     #[test]
