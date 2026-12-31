@@ -445,7 +445,18 @@ impl RouteLimits {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+
+    #[test]
+    fn a_levels_requests_fit_its_connections_at_a_full_load() {
+        use crate::config::NetworkLevel;
+        for level in NetworkLevel::ALL {
+            let requests = 2 * level.scale(1024);
+            assert!(
+                http2_connections_per_host(requests) * STREAMS_PER_CONNECTION >= requests,
+                "{level:?}: {requests} requests fit at {STREAMS_PER_CONNECTION} per connection"
+            );
+        }
+    }
 
     #[test]
     fn connections_per_host_follow_the_levels() {
@@ -496,58 +507,100 @@ mod tests {
         route.report(probe, Outcome::Answered(protocol));
     }
 
+    /// The lease a request gets on its next poll: the report or drop before
+    /// it must have woken it (or left a lease free), so a request that would
+    /// wait fails the test rather than hang it.
+    async fn woken<L>(waiting: &mut std::pin::Pin<Box<L>>) -> Lease<Fake>
+    where
+        L: std::future::Future<Output = Result<Lease<Fake>, ProviderError>>,
+    {
+        match futures::poll!(waiting.as_mut()) {
+            std::task::Poll::Ready(lease) => lease.unwrap(),
+            std::task::Poll::Pending => panic!("the waiting request was not woken"),
+        }
+    }
+
     #[tokio::test]
-    async fn the_first_request_probes_and_the_others_wait_for_its_answer() {
+    async fn a_second_request_gets_no_lease_while_the_probe_is_out() {
         let route = HostRoute::<Fake>::new(LIMITS);
-        let opener = Arc::new(Opener::default());
+        let opener = Opener::default();
         let probe = route.lease(|k| opener.open(k)).await.unwrap();
         assert_eq!(probe.kind(), ConnectionKind::Probe);
 
-        let waiting = {
-            let (route, opener) = (Arc::clone(&route), Arc::clone(&opener));
-            tokio::spawn(async move { route.lease(|k| opener.open(k)).await.unwrap().kind() })
-        };
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut waiting = Box::pin(route.lease(|k| opener.open(k)));
         assert!(
-            !waiting.is_finished(),
+            futures::poll!(&mut waiting).is_pending(),
             "a second request waits while the probe is out"
         );
         assert_eq!(opener.count(ConnectionKind::Probe), 1);
 
         let change = route.report(probe, Outcome::Answered(Protocol::Http2));
         assert_eq!(change, Some(RouteChange::Decided(Protocol::Http2)));
-        assert_eq!(waiting.await.unwrap(), ConnectionKind::Http2);
+        assert_eq!(woken(&mut waiting).await.kind(), ConnectionKind::Http2);
         assert_eq!(route.protocol(), Some(Protocol::Http2));
     }
 
     #[tokio::test]
-    async fn a_failed_probe_hands_the_probe_to_a_waiting_request() {
+    async fn a_failed_probe_lets_the_next_request_probe() {
         let route = HostRoute::<Fake>::new(LIMITS);
-        let opener = Arc::new(Opener::default());
+        let opener = Opener::default();
         let probe = route.lease(|k| opener.open(k)).await.unwrap();
-        let waiting = {
-            let (route, opener) = (Arc::clone(&route), Arc::clone(&opener));
-            tokio::spawn(async move { route.lease(|k| opener.open(k)).await.unwrap().kind() })
-        };
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut waiting = Box::pin(route.lease(|k| opener.open(k)));
+        assert!(futures::poll!(&mut waiting).is_pending());
+
         assert_eq!(route.report(probe, Outcome::Failed), None);
-        assert_eq!(waiting.await.unwrap(), ConnectionKind::Probe);
+        let next = woken(&mut waiting).await;
+        assert_eq!(next.kind(), ConnectionKind::Probe);
         assert_eq!(opener.count(ConnectionKind::Probe), 2);
         assert_eq!(route.protocol(), None);
+
+        // With nobody waiting: the next request to come probes.
+        assert_eq!(route.report(next, Outcome::Failed), None);
+        let mut after = Box::pin(route.lease(|k| opener.open(k)));
+        assert_eq!(woken(&mut after).await.kind(), ConnectionKind::Probe);
     }
 
     #[tokio::test]
-    async fn a_probe_dropped_unanswered_hands_the_probe_on() {
+    async fn a_probe_dropped_unanswered_lets_the_next_request_probe() {
         let route = HostRoute::<Fake>::new(LIMITS);
-        let opener = Arc::new(Opener::default());
+        let opener = Opener::default();
         let probe = route.lease(|k| opener.open(k)).await.unwrap();
-        let waiting = {
-            let (route, opener) = (Arc::clone(&route), Arc::clone(&opener));
-            tokio::spawn(async move { route.lease(|k| opener.open(k)).await.unwrap().kind() })
-        };
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut waiting = Box::pin(route.lease(|k| opener.open(k)));
+        assert!(futures::poll!(&mut waiting).is_pending());
+
         drop(probe); // a cancelled job (#300) drops its request mid-probe
-        assert_eq!(waiting.await.unwrap(), ConnectionKind::Probe);
+        assert_eq!(woken(&mut waiting).await.kind(), ConnectionKind::Probe);
+        assert_eq!(opener.count(ConnectionKind::Probe), 2);
+    }
+
+    #[tokio::test]
+    async fn the_probe_connection_is_not_kept_once_the_host_is_decided() {
+        for protocol in [Protocol::Http2, Protocol::Http1] {
+            let route = HostRoute::<Fake>::new(LIMITS);
+            let opener = Opener::default();
+            let probe = route.lease(|k| opener.open(k)).await.unwrap();
+            let weak = Arc::downgrade(&probe.conn);
+            route.report(probe, Outcome::Answered(protocol));
+            assert!(
+                weak.upgrade().is_none(),
+                "the probe's client (its socket) goes with the probe on {protocol}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_leases_never_retire_a_connection() {
+        // The executor drops an attempt at its own timeout: the request is
+        // never reported, so it counts nothing against its connection.
+        let route = HostRoute::<Fake>::new(LIMITS);
+        let opener = Opener::default();
+        decide(&route, &opener, Protocol::Http2).await;
+        for _ in 0..FAILURES_TO_RETIRE + 2 {
+            drop(route.lease(|k| opener.open(k)).await.unwrap());
+        }
+        let _next = route.lease(|k| opener.open(k)).await.unwrap();
+        assert_eq!(opener.count(ConnectionKind::Http2), 1);
+        assert_eq!(route.protocol(), Some(Protocol::Http2));
     }
 
     #[tokio::test]

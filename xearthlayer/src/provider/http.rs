@@ -221,18 +221,48 @@ pub(crate) fn imagery_builder(
         // the pool finishes in the background included, holds a permit,
         // and gives up after the connect timeout, its wait included.
         .connector_layer(connect_limit)
-        .connect_timeout(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
-        .pool_idle_timeout(Duration::from_secs(DEFAULT_POOL_IDLE_TIMEOUT_SECS))
-        .tcp_keepalive(Duration::from_secs(DEFAULT_TCP_KEEPALIVE_SECS))
-        .tcp_nodelay(true)
+        .connect_timeout(IMAGERY.connect_timeout)
+        .pool_idle_timeout(IMAGERY.pool_idle_timeout)
+        .tcp_keepalive(IMAGERY.tcp_keepalive)
+        .tcp_nodelay(IMAGERY.tcp_nodelay)
         // A connection gone silent is closed, so its requests are reported
         // and its slot reconnects (see the constants). Not while idle.
-        .http2_keep_alive_interval(Duration::from_secs(DEFAULT_HTTP2_KEEPALIVE_INTERVAL_SECS))
-        .http2_keep_alive_timeout(Duration::from_secs(DEFAULT_HTTP2_KEEPALIVE_TIMEOUT_SECS))
-        .http2_adaptive_window(true)
+        .http2_keep_alive_interval(IMAGERY.http2_keepalive_interval)
+        .http2_keep_alive_timeout(IMAGERY.http2_keepalive_timeout)
+        .http2_keep_alive_while_idle(IMAGERY.http2_keepalive_while_idle)
+        .http2_adaptive_window(IMAGERY.http2_adaptive_window)
         // Decode `Content-Encoding: gzip`; chunk checks then see the image.
-        .gzip(true)
+        .gzip(IMAGERY.gzip)
 }
+
+/// What every imagery client is built with besides its timeout, user agent
+/// and connect limit ([`imagery_builder`]): the one statement of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ImagerySettings {
+    pub connect_timeout: Duration,
+    pub pool_idle_timeout: Duration,
+    pub tcp_keepalive: Duration,
+    pub tcp_nodelay: bool,
+    pub http2_keepalive_interval: Duration,
+    pub http2_keepalive_timeout: Duration,
+    /// Never: pings go out only while requests are in flight.
+    pub http2_keepalive_while_idle: bool,
+    pub http2_adaptive_window: bool,
+    pub gzip: bool,
+}
+
+/// The imagery clients' settings.
+pub(crate) const IMAGERY: ImagerySettings = ImagerySettings {
+    connect_timeout: Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
+    pool_idle_timeout: Duration::from_secs(DEFAULT_POOL_IDLE_TIMEOUT_SECS),
+    tcp_keepalive: Duration::from_secs(DEFAULT_TCP_KEEPALIVE_SECS),
+    tcp_nodelay: true,
+    http2_keepalive_interval: Duration::from_secs(DEFAULT_HTTP2_KEEPALIVE_INTERVAL_SECS),
+    http2_keepalive_timeout: Duration::from_secs(DEFAULT_HTTP2_KEEPALIVE_TIMEOUT_SECS),
+    http2_keepalive_while_idle: false,
+    http2_adaptive_window: true,
+    gzip: true,
+};
 
 /// Real HTTP client implementation using reqwest.
 #[derive(Clone)]
@@ -668,6 +698,22 @@ pub mod tests {
         assert!(NetworkLevel::ALL
             .iter()
             .all(|&level| max_connecting(level) <= pool_max_idle_per_host(level)));
+    }
+
+    #[test]
+    fn imagery_connections_ping_only_while_carrying_requests_and_decode_gzip() {
+        assert_eq!(IMAGERY.http2_keepalive_interval, Duration::from_secs(10));
+        assert_eq!(IMAGERY.http2_keepalive_timeout, Duration::from_secs(10));
+        assert!(
+            !IMAGERY.http2_keepalive_while_idle,
+            "an idle connection is never pinged"
+        );
+        assert!(IMAGERY.http2_adaptive_window);
+        assert!(IMAGERY.gzip, "chunk checks see the image, not gzip");
+        assert_eq!(IMAGERY.connect_timeout, Duration::from_secs(5));
+        assert_eq!(IMAGERY.pool_idle_timeout, Duration::from_secs(90));
+        assert_eq!(IMAGERY.tcp_keepalive, Duration::from_secs(30));
+        assert!(IMAGERY.tcp_nodelay);
     }
 
     #[test]

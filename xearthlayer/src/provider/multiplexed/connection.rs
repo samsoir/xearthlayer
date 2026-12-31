@@ -132,18 +132,11 @@ impl Connection for ReqwestConnection {
             );
             request_error("Request failed", e)
         })?;
-        let protocol = if response.version() == reqwest::Version::HTTP_2 {
-            Protocol::Http2
-        } else {
-            Protocol::Http1
-        };
+        let protocol = protocol_of(response.version());
         let status = response.status().as_u16();
-        let body = match response.bytes().await {
-            Ok(body) => body,
-            // The status is the answer (#301: a 404 is permanent, never
-            // retried); its body is not read by anyone, so losing it does not
-            // make the request a transport failure.
-            Err(e) if !(200..300).contains(&status) => {
+        let body = match settle_body(status, response.bytes().await) {
+            BodyOutcome::Body(body) => body,
+            BodyOutcome::Unread(e) => {
                 debug!(
                     url = %redact_url(&request.url),
                     status,
@@ -152,7 +145,7 @@ impl Connection for ReqwestConnection {
                 );
                 bytes::Bytes::new()
             }
-            Err(e) => {
+            BodyOutcome::Failed(e) => {
                 let e = redact_error(e);
                 warn!(
                     url = %redact_url(&request.url),
@@ -168,6 +161,92 @@ impl Connection for ReqwestConnection {
             status,
             body,
         })
+    }
+}
+
+/// The protocol a response came back on: HTTP/2, or HTTP/1.1 for anything
+/// else.
+pub(crate) fn protocol_of(version: reqwest::Version) -> Protocol {
+    if version == reqwest::Version::HTTP_2 {
+        Protocol::Http2
+    } else {
+        Protocol::Http1
+    }
+}
+
+/// What a response's body read comes to.
+pub(crate) enum BodyOutcome<E> {
+    /// The whole body.
+    Body(bytes::Bytes),
+    /// An error status whose body could not be read: still an answer, with
+    /// an empty body.
+    Unread(E),
+    /// A success whose body could not be read: a transport failure.
+    Failed(E),
+}
+
+/// The status is the answer (#301: a 404 is permanent, never retried); an
+/// error status's body is not read by anyone, so losing it does not make the
+/// request a transport failure. A success's body is the tile: losing it does.
+pub(crate) fn settle_body<E>(status: u16, read: Result<bytes::Bytes, E>) -> BodyOutcome<E> {
+    match read {
+        Ok(body) => BodyOutcome::Body(body),
+        Err(e) if !(200..300).contains(&status) => BodyOutcome::Unread(e),
+        Err(e) => BodyOutcome::Failed(e),
+    }
+}
+
+/// The HTTP versions a connection's client offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Versions {
+    /// HTTP/2 or HTTP/1.1, by ALPN.
+    Both,
+    Http1Only,
+    /// HTTP/2 by prior knowledge: hyper's pool then allows one connecting
+    /// task per host, so one client is one socket.
+    Http2Only,
+}
+
+/// How the client behind one kind of connection is built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConnectionSettings {
+    pub versions: Versions,
+    /// Idle connections kept per host, `None` for reqwest's default.
+    pub idle_per_host: Option<usize>,
+}
+
+impl ConnectionSettings {
+    /// The settings for `kind`. `http1_only` makes probes offer HTTP/1.1
+    /// only (the measurements' baseline); `idle_per_host` is the level's
+    /// HTTP/1.1 idle pool.
+    pub(crate) fn for_kind(
+        kind: ConnectionKind,
+        http1_only: bool,
+        idle_per_host: usize,
+    ) -> ConnectionSettings {
+        let (versions, idle_per_host) = match kind {
+            ConnectionKind::Probe if http1_only => (Versions::Http1Only, Some(1)),
+            // One request, then dropped with the probe.
+            ConnectionKind::Probe => (Versions::Both, Some(1)),
+            ConnectionKind::Http1 => (Versions::Http1Only, Some(idle_per_host)),
+            ConnectionKind::Http2 => (Versions::Http2Only, None),
+        };
+        ConnectionSettings {
+            versions,
+            idle_per_host,
+        }
+    }
+
+    fn apply(self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        let builder = match self.versions {
+            Versions::Both => builder,
+            Versions::Http1Only => builder.http1_only(),
+            Versions::Http2Only => builder.http2_prior_knowledge(),
+        };
+        match self.idle_per_host {
+            Some(idle) => builder.pool_max_idle_per_host(idle),
+            None => builder,
+        }
     }
 }
 
@@ -213,20 +292,10 @@ impl ConnectionFactory for ReqwestFactory {
     type Conn = ReqwestConnection;
 
     fn open(&self, kind: ConnectionKind) -> Result<Arc<ReqwestConnection>, ProviderError> {
-        let builder = imagery_builder(DEFAULT_HTTP_TIMEOUT_SECS, self.connect_limit.clone());
-        let builder = match kind {
-            ConnectionKind::Probe if self.http1_only => {
-                builder.http1_only().pool_max_idle_per_host(1)
-            }
-            // One request, then dropped with the probe.
-            ConnectionKind::Probe => builder.pool_max_idle_per_host(1),
-            ConnectionKind::Http1 => builder
-                .http1_only()
-                .pool_max_idle_per_host(self.idle_per_host),
-            // ALPN offers h2 only and hyper's pool then allows one connecting
-            // task per host: one client, one socket.
-            ConnectionKind::Http2 => builder.http2_prior_knowledge(),
-        };
+        let builder =
+            ConnectionSettings::for_kind(kind, self.http1_only, self.idle_per_host).apply(
+                imagery_builder(DEFAULT_HTTP_TIMEOUT_SECS, self.connect_limit.clone()),
+            );
         let builder = match &self.extra_root {
             Some(certificate) => builder.add_root_certificate(certificate.clone()),
             None => builder,
@@ -263,6 +332,87 @@ mod tests {
         url
     }
 
+    #[test]
+    fn a_response_on_http2_is_http2_and_anything_else_http1() {
+        use reqwest::Version;
+        assert_eq!(protocol_of(Version::HTTP_2), Protocol::Http2);
+        assert_eq!(protocol_of(Version::HTTP_11), Protocol::Http1);
+        assert_eq!(protocol_of(Version::HTTP_10), Protocol::Http1);
+        assert_eq!(protocol_of(Version::HTTP_3), Protocol::Http1);
+    }
+
+    #[test]
+    fn each_connection_kind_gets_its_settings() {
+        use ConnectionKind::{Http1, Http2, Probe};
+        assert_eq!(
+            ConnectionSettings::for_kind(Probe, false, 768),
+            ConnectionSettings {
+                versions: Versions::Both,
+                idle_per_host: Some(1),
+            },
+            "a probe offers both, and keeps one idle connection"
+        );
+        assert_eq!(
+            ConnectionSettings::for_kind(Probe, true, 768),
+            ConnectionSettings {
+                versions: Versions::Http1Only,
+                idle_per_host: Some(1),
+            },
+            "the HTTP/1.1 baseline's probe offers HTTP/1.1 only"
+        );
+        for http1_only in [false, true] {
+            assert_eq!(
+                ConnectionSettings::for_kind(Http1, http1_only, 768),
+                ConnectionSettings {
+                    versions: Versions::Http1Only,
+                    idle_per_host: Some(768),
+                },
+                "an HTTP/1.1 host's shared client keeps the level's idle pool"
+            );
+            assert_eq!(
+                ConnectionSettings::for_kind(Http2, http1_only, 768),
+                ConnectionSettings {
+                    versions: Versions::Http2Only,
+                    idle_per_host: None,
+                },
+                "an HTTP/2 slot is prior knowledge: one socket"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_body_is_an_empty_answer_for_an_error_status_and_a_failure_for_a_success() {
+        let body = || bytes::Bytes::from_static(b"x");
+        assert!(matches!(
+            settle_body(404, Err::<bytes::Bytes, _>("eof")),
+            BodyOutcome::Unread("eof")
+        ));
+        assert!(matches!(
+            settle_body(300, Err::<bytes::Bytes, _>("eof")),
+            BodyOutcome::Unread("eof")
+        ));
+        assert!(matches!(
+            settle_body(299, Err::<bytes::Bytes, _>("eof")),
+            BodyOutcome::Failed("eof")
+        ));
+        assert!(matches!(
+            settle_body(200, Err::<bytes::Bytes, _>("eof")),
+            BodyOutcome::Failed("eof")
+        ));
+        assert!(matches!(
+            settle_body(206, Err::<bytes::Bytes, _>("eof")),
+            BodyOutcome::Failed("eof")
+        ));
+        assert!(matches!(
+            settle_body::<&str>(200, Ok(body())),
+            BodyOutcome::Body(b) if b == body()
+        ));
+        assert!(matches!(
+            settle_body::<&str>(404, Ok(body())),
+            BodyOutcome::Body(b) if b == body()
+        ));
+    }
+
     async fn send_to(url: &str) -> Result<Answer, ProviderError> {
         let connection = ReqwestFactory::at_network_level(NetworkLevel::High)
             .open(ConnectionKind::Http1)
@@ -271,6 +421,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_404_whose_body_fails_is_still_an_answer() {
         let url = truncating_server("HTTP/1.1 404 Not Found");
         let answer = send_to(&url).await.expect("the status is an answer");
@@ -283,6 +437,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_success_whose_body_fails_is_a_transport_error() {
         let url = truncating_server("HTTP/1.1 200 OK");
         let result = send_to(&url).await;
