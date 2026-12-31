@@ -4390,6 +4390,10 @@ mod tests {
 
         #[cfg(unix)]
         #[tokio::test]
+        #[cfg_attr(
+            not(feature = "system-tests"),
+            ignore = "system test: make system-tests"
+        )]
         async fn a_road_dsf_that_cannot_be_stated_leaves_no_fingerprint() {
             use std::os::unix::fs::PermissionsExt;
             let temp = TempDir::new().unwrap();

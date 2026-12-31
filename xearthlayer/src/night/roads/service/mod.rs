@@ -1842,6 +1842,72 @@ pub(crate) mod tests {
         assert!(d.gate.is_none() && d.hold.is_none());
     }
 
+    /// One lit road of two points in `tile`, an overlay's or not.
+    fn roads_of(tile: Tile, overlay: bool) -> DsfRoads {
+        let mut chains = crate::night::roads::dsf::Chains::new();
+        chains.push(100, &[(0.1, 0.1), (0.2, 0.2)]);
+        DsfRoads {
+            tile,
+            overlay,
+            exclusions: vec![],
+            chains,
+        }
+    }
+
+    #[test]
+    fn absorb_merges_only_an_overlay_of_its_own_tile() {
+        let mut m = Merger::new(TILE);
+        assert_eq!(
+            absorb(&mut m, TILE, &roads_of(TILE, true)),
+            Absorbed::Merged
+        );
+        assert_eq!(absorb(&mut m, TILE, &roads_of(TILE, false)), Absorbed::Base);
+        assert_eq!(
+            absorb(&mut m, TILE, &roads_of((9, 9), true)),
+            Absorbed::Mismatch((9, 9))
+        );
+        assert_eq!(m.finish().len(), 1, "the overlay's road only");
+    }
+
+    #[test]
+    fn stat_all_keeps_order_leaves_out_a_gone_file_and_fails_on_another_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.dsf"), dir.path().join("b.dsf"));
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"bb").unwrap();
+        let gone = dir.path().join("gone.dsf");
+        let paths_of = |ids: Vec<DsfIdentity>| ids.into_iter().map(|i| i.path).collect::<Vec<_>>();
+        let name = |p: &PathBuf| p.to_string_lossy().into_owned();
+        assert_eq!(
+            paths_of(stat_all(&[a.clone(), gone, b.clone()]).unwrap()),
+            vec![name(&a), name(&b)],
+            "in order, the gone file left out"
+        );
+        let before = stat_all(std::slice::from_ref(&a)).unwrap();
+        std::fs::write(&a, b"a longer file").unwrap();
+        assert_ne!(
+            stat_all(std::slice::from_ref(&a)).unwrap(),
+            before,
+            "the identity moves with the file"
+        );
+        // A path through a file: `stat` fails with ENOTDIR, not NotFound.
+        let unstatable = a.join("x.dsf");
+        assert!(stat_all(&[b, unstatable]).is_err());
+    }
+
+    #[test]
+    fn waits_are_recorded_on_their_purposes_counter() {
+        let t = tempfile::tempdir().unwrap();
+        let svc = patient(t.path(), None);
+        svc.waits(Purpose::Generate).record(true, true);
+        let s = svc.stats_snapshot();
+        assert_eq!((s.generate_waits, s.generate_timeouts), (1, 1));
+        assert_eq!((s.probe_waits, s.probe_timeouts), (0, 0));
+        svc.waits(Purpose::Probe).record(true, false);
+        let s = svc.stats_snapshot();
+        assert_eq!((s.probe_waits, s.probe_timeouts), (1, 0));
+    }
+
     // Merging.
 
     #[tokio::test]
