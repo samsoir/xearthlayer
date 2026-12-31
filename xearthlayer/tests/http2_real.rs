@@ -4,7 +4,7 @@
 //! Ignored: they download real imagery and packages and report figures; run
 //! by hand:
 //!
-//!   cargo test -p xearthlayer --release --test http2_real -- --ignored --nocapture --test-threads=1
+//!   cargo test -p xearthlayer --features external-tests --release --test http2_real -- --nocapture --test-threads=1
 //!
 //! Environment, read by these tests only:
 //! - `XEL_REAL_PROVIDERS`: `bing,usgs` by default; `go2` is reachable
@@ -233,7 +233,10 @@ async fn run_provider(name: &str, level: NetworkLevel, http1: bool, offset: u32)
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs the internet: make test-external"
+)]
 async fn old_client_against_new_on_real_providers() {
     sockets::raise_fd_limit();
     let providers = std::env::var("XEL_REAL_PROVIDERS").unwrap_or_else(|_| "bing,usgs".into());
@@ -271,7 +274,10 @@ async fn old_client_against_new_on_real_providers() {
 /// connections) beat 100? Five configurations, three repeats in rotated
 /// order, a fresh chunk block per run. `XEL_SWEEP_OFFSET` is the block base.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs the internet: make test-external"
+)]
 async fn bing_streams_per_connection_sweep() {
     sockets::raise_fd_limit();
     let l = NetworkLevel::High;
@@ -416,7 +422,10 @@ async fn diag_run(name: &str, level: NetworkLevel, http1: bool, offset: u32) {
 /// `RUST_LOG` (route changes are `xearthlayer::provider` info, hyper-util
 /// logs each connect at debug).
 #[tokio::test(flavor = "multi_thread")]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs the internet: make test-external"
+)]
 async fn diagnose_new_client_sockets() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("xearthlayer::provider=info"));
@@ -489,7 +498,10 @@ async fn go2_run(
 /// so is that the comparison had data (at least 95% of the chunks fetched by
 /// both schemes).
 #[tokio::test(flavor = "multi_thread")]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs the internet: make test-external"
+)]
 async fn go2_over_http_against_https() {
     sockets::raise_fd_limit();
     let levels = std::env::var("XEL_REAL_LEVELS").unwrap_or_else(|_| "low,high".into());
@@ -545,7 +557,10 @@ async fn go2_over_http_against_https() {
 }
 
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs the internet: make test-external"
+)]
 fn package_parts_over_http1_against_http2() {
     let Ok(parts) = std::env::var("XEL_REAL_PACKAGE_PARTS") else {
         eprintln!("XEL_REAL_PACKAGE_PARTS not set: skipped");
@@ -602,7 +617,10 @@ fn package_parts_over_http1_against_http2() {
 /// provider pinned to it. One tile's 256 chunks, about 7 MB per host.
 /// Bytes must match after decoding; speed and protocol are reported.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs the internet: make test-external"
+)]
 async fn apple_gspe11_against_sat_cdn() {
     sockets::raise_fd_limit();
     let level = NetworkLevel::High;

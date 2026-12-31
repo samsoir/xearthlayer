@@ -1258,7 +1258,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn submit_starts_a_queue_and_reports_queued_first_then_progress_in_order() {
         let dir = TempDir::new().unwrap();
@@ -1294,7 +1294,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn submitted_comes_after_every_queued_of_its_batch_with_the_refusals() {
         let dir = TempDir::new().unwrap();
@@ -1335,7 +1335,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn remove_queues_each_target_and_answers_submitted() {
         let dir = TempDir::new().unwrap();
@@ -1360,7 +1360,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn release_queue_frees_the_lock_for_the_next_queue() {
         let dir = TempDir::new().unwrap();
@@ -1381,7 +1381,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn a_queue_started_after_a_release_gives_new_ids() {
         let dir = TempDir::new().unwrap();
@@ -1441,7 +1441,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn a_job_queued_after_the_queue_was_released_finishes_and_releases_it_again() {
         let dir = TempDir::new().unwrap();
@@ -1471,7 +1471,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn a_submit_while_run_is_active_still_installs_new_packages() {
         let dir = TempDir::new().unwrap();
@@ -1490,7 +1490,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn cancelling_a_job_in_its_swap_is_too_late() {
         let dir = TempDir::new().unwrap();
@@ -1526,7 +1526,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn cancel_all_cancels_the_queued_jobs() {
         let dir = TempDir::new().unwrap();
@@ -1602,7 +1602,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn cancel_all_returns_at_once_while_a_download_is_being_deleted() {
         let dir = TempDir::new().unwrap();
@@ -1646,7 +1646,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn exit_after_abandon_waits_for_the_swap_and_nothing_else() {
         let dir = TempDir::new().unwrap();
@@ -1677,7 +1677,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn exit_finishes_the_overlay_rebuild_before_releasing_the_queue() {
         let dir = TempDir::new().unwrap();

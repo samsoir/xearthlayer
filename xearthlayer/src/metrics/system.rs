@@ -111,7 +111,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_metrics_system_lifecycle() {
         let runtime = tokio::runtime::Handle::current();
@@ -136,7 +136,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_state_snapshot() {
         let runtime = tokio::runtime::Handle::current();
@@ -159,7 +159,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_state_handle_access() {
         let runtime = tokio::runtime::Handle::current();
@@ -180,7 +180,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_debug_output() {
         let runtime = tokio::runtime::Handle::current();

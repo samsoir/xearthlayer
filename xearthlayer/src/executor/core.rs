@@ -517,7 +517,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn the_admission_rate_holds_tile_jobs_and_lets_gc_pass() {
         let (rate_tx, rate_rx) = tokio::sync::watch::channel(Some(2.0));
@@ -557,7 +557,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_token_goes_to_the_oldest_waiting_tile_job() {
         let (_rate_tx, rate_rx) = tokio::sync::watch::channel(Some(1.0));
@@ -591,7 +591,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_paused_gate_burns_no_token_and_gc_passes_the_rate() {
         let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);
@@ -647,7 +647,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_rate_change_with_a_submission_is_caught_up_before_it() {
         let (rate_tx, rate_rx) = tokio::sync::watch::channel(Some(0.001));
@@ -699,7 +699,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_rate_change_is_caught_up_when_a_completion_wins_the_turn() {
         let (rate_tx, rate_rx) = tokio::sync::watch::channel(Some(0.001));
@@ -773,7 +773,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_job_decided_before_the_opening_is_seen_is_held() {
         let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);
@@ -851,7 +851,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_job_held_for_its_permit_spends_no_token() {
         let (_rate_tx, rate_rx) = tokio::sync::watch::channel(Some(1.0));
@@ -908,7 +908,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_token_due_before_the_loop_waits_still_wakes_it() {
         let (_rate_tx, rate_rx) = tokio::sync::watch::channel(Some(1.0));
@@ -970,7 +970,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_job_submitted_as_the_gate_opens_waits_behind_the_held_ones() {
         let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);
@@ -1019,7 +1019,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_job_of_an_unconfigured_group_starts_at_once() {
         let (executor, submitter) = JobExecutor::new(ExecutorConfig {
@@ -1056,7 +1056,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn without_a_rate_tiles_are_admitted_and_counted() {
         let (executor, submitter) = JobExecutor::new(ExecutorConfig {
@@ -1076,7 +1076,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn job_counts_see_jobs_held_by_the_gate_but_the_watchdog_figure_does_not() {
         let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);
@@ -1153,7 +1153,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn admitted_jobs_count_as_running_until_they_finish() {
         let (executor, submitter) = JobExecutor::new(ExecutorConfig::default());
@@ -1227,7 +1227,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn tasks_see_the_executor_shutting_down_when_shutdown_cancels_their_job() {
         let (executor, submitter) = JobExecutor::new(ExecutorConfig::default());
@@ -1296,7 +1296,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_dispatched_task_borrows_from_its_lanes_cpu_pool() {
         let (executor, submitter) = JobExecutor::new(ExecutorConfig::default());
@@ -1324,7 +1324,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_killed_job_is_cancelled_without_the_executor_shutting_down() {
         let (executor, submitter) = JobExecutor::new(ExecutorConfig::default());
@@ -1358,7 +1358,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_job_killed_while_waiting_never_runs() {
         let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);

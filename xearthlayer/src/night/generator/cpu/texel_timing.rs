@@ -4,7 +4,7 @@
 //! Paris and Montreal that the probe lights, as #436 timed. The inputs are
 //! those [`super::tests::real_install`] names. Run with
 //! `XEL_NIGHT_PACKAGES=... XEL_LAMINAR_ART=... cargo test --release -p
-//! xearthlayer --lib time_the_hoisted_texel_parts -- --ignored --nocapture`.
+//! xearthlayer --features external-tests --lib time_the_hoisted_texel_parts -- --nocapture`.
 //!
 //! Each part is timed over the same texels in raster order, the code before
 //! #437 (the `*_reference` copies, and `patch_at` without a cache) beside
@@ -201,7 +201,10 @@ fn time_parts(request: &LitRequest<'_>, runs: usize) -> Parts {
 }
 
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs an X-Plane installation: make test-external"
+)]
 fn time_the_hoisted_texel_parts() {
     let Some((packages, art)) = real_install() else {
         return;
@@ -309,10 +312,13 @@ type MaskTiming = (DdsFilename, f64, [f64; 2], [f64; 2]);
 /// compared bit for bit. Prints the totals per texture, and the mostly dark
 /// texture (the most texels skipped; around Geneva the lake gives one) on
 /// its own line. Run with `XEL_NIGHT_PACKAGES=... XEL_LAMINAR_ART=... cargo
-/// test --release -p xearthlayer --lib time_the_class_mask -- --ignored
+/// test --release -p xearthlayer --features external-tests --lib time_the_class_mask --
 /// --nocapture`.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs an X-Plane installation: make test-external"
+)]
 fn time_the_class_mask() {
     let Some((packages, art)) = real_install() else {
         return;

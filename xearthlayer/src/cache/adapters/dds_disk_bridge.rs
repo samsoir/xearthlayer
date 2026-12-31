@@ -160,7 +160,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_fire_and_forget_write_then_read() {
         let (bridge, service, _dir) = create_disk_bridge().await;

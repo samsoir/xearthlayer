@@ -759,7 +759,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn interruptible_sleep_completes_when_not_aborted() {
         let abort = AtomicBool::new(false);
@@ -784,7 +784,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn interruptible_sleep_returns_aborted_when_flag_set_upfront() {
         let abort = AtomicBool::new(true);
@@ -803,7 +803,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn interruptible_sleep_returns_aborted_when_flag_set_during_sleep() {
         let abort = Arc::new(AtomicBool::new(false));
@@ -833,7 +833,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn an_external_cancel_stops_every_part_and_reports_cancelled() {
         let base = crate::manager::download::test_server::slow_server();
@@ -865,7 +865,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn a_stop_mid_stream_aborts_the_part_without_a_retry_or_a_failure() {
         let base = crate::manager::download::test_server::slow_server();

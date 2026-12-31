@@ -19,7 +19,7 @@ const BODY: &[u8] = b"\xFF\xD8\xFF\xE0 a JPEG, for the test";
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn an_imagery_client_decodes_a_gzip_body() {
     let server = tls_server::start(ServerOptions {
@@ -39,7 +39,7 @@ async fn an_imagery_client_decodes_a_gzip_body() {
 #[test]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 fn a_package_download_keeps_the_gzip_bytes() {
     let runtime = tokio::runtime::Runtime::new().unwrap();

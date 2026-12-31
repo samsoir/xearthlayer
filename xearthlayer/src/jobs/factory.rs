@@ -491,7 +491,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_factory_job_lends_its_build_the_configured_helpers() {
         assert_eq!(helpers_lent_to_a_factory_job(Some(3)).await, 3);

@@ -195,9 +195,12 @@ mod tests {
 
     /// Every float from 0 to 1: the byte table assumes the encode is
     /// monotonic. Release only (about a billion `powf`):
-    /// `cargo test --release -p xearthlayer --lib the_byte_encoder_exhaustive -- --ignored`.
+    /// `cargo test --release -p xearthlayer --features measurement-tests --lib the_byte_encoder_exhaustive`.
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "measurement-tests"),
+        ignore = "measurement: make test-measurements"
+    )]
     fn the_byte_encoder_exhaustive() {
         let (encoder, mut mismatches) = (ByteEncoder::get(), 0u64);
         for bits in 0..=1.0f32.to_bits() {

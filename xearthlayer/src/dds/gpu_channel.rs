@@ -5411,7 +5411,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_units_channels_hold_one_request_per_upload_slot() {
         let processor = SlottedProcessor::new();
@@ -5435,7 +5435,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_unit_without_slots_keeps_the_waiting_channels_capacity() {
         let (unit, mut worker) = start_gpu_unit(
@@ -5488,7 +5488,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_started_unit_serves_its_channels_and_publishes_its_load() {
         // Never the system clock: on a loaded machine a tile could wait past
@@ -6280,7 +6280,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_panic_fails_the_tile_in_progress_and_hands_the_queue_back() {
         let clock = FakeClock::new();
@@ -6348,7 +6348,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_device_lost_while_idle_ends_the_loop() {
         let clock = FakeClock::new();
@@ -6382,7 +6382,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn shutdown_stops_an_idle_loop() {
         let clock = FakeClock::new();
@@ -6409,7 +6409,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn shutdown_stops_a_busy_loop_after_its_tile() {
         let clock = FakeClock::new();
@@ -6469,7 +6469,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn shutdown_answers_a_request_sent_while_the_queue_drains() {
         let clock = FakeClock::new();
@@ -6506,7 +6506,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_panic_answers_a_request_sent_while_the_queue_drains() {
         let clock = FakeClock::new();
@@ -6547,7 +6547,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn closed_channel_ends_the_loop_after_the_buffered_requests() {
         let clock = FakeClock::new();
@@ -6575,7 +6575,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn closed_channel_ends_an_idle_loop() {
         let clock = FakeClock::new();
@@ -6600,7 +6600,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn timings_are_filled_and_queue_wait_grows_with_queue_position() {
         const TILE: Duration = Duration::from_millis(20);
@@ -6747,7 +6747,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_demand_request_is_taken_before_the_prefetch_queue_ahead_of_it() {
         let clock = FakeClock::new();
@@ -6786,7 +6786,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_prefetch_request_past_the_deadline_is_processed_and_a_demand_one_handed_back() {
         let clock = FakeClock::new();
@@ -6825,7 +6825,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_late_tile_hands_back_the_demand_queue_only() {
         let clock = FakeClock::new();
@@ -6859,7 +6859,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_panic_hands_back_the_queues_of_both_lanes() {
         let clock = FakeClock::new();
@@ -6898,7 +6898,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn shutdown_answers_both_lanes_and_a_prefetch_request_sent_while_draining() {
         let clock = FakeClock::new();
@@ -6952,7 +6952,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn the_loop_ends_only_when_both_lanes_are_closed() {
         let clock = FakeClock::new();
@@ -7044,7 +7044,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn lone_tiles_give_the_latency_and_a_backlog_gives_the_period() {
         let ms = Duration::from_millis;
@@ -7094,7 +7094,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_routed_tile_waits_until_the_worker_has_it_in_flight() {
         let clock = FakeClock::new();
@@ -7123,7 +7123,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_handed_back_no_longer_waits() {
         let clock = FakeClock::new();
@@ -7149,7 +7149,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn after_a_panic_nothing_is_in_flight() {
         let clock = FakeClock::new();
@@ -7213,7 +7213,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn an_idle_gap_is_not_a_period() {
         let clock = FakeClock::new();
@@ -7250,7 +7250,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_begun_beside_another_is_no_latency() {
         let ms = Duration::from_millis;
@@ -7278,7 +7278,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_begin_that_panics_releases_every_place() {
         let clock = FakeClock::new();
@@ -7310,7 +7310,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_skipped_tile_no_longer_waits() {
         let clock = FakeClock::new();
@@ -7346,7 +7346,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_whose_caller_left_no_longer_waits() {
         let clock = FakeClock::new();
@@ -7377,7 +7377,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_the_valve_hands_back_no_longer_waits() {
         let clock = FakeClock::new();
@@ -7405,7 +7405,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_failed_at_shutdown_no_longer_waits() {
         let clock = FakeClock::new();
@@ -7527,7 +7527,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_caller_cancelled_while_queued_leaves_and_the_tile_is_never_started() {
         let clock = FakeClock::new();
@@ -7587,7 +7587,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_caller_cancelled_while_its_tile_is_encoded_waits_for_it() {
         let clock = FakeClock::new();
@@ -7680,7 +7680,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn the_worker_skips_a_request_whose_job_was_cancelled() {
         let clock = FakeClock::new();
@@ -7772,7 +7772,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn an_encode_waiting_on_the_gpu_occupies_no_blocking_thread() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -8139,7 +8139,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn an_idle_worker_with_both_lanes_closed_does_not_wait() {
         use super::inner::{wait_for_work, Woken};
@@ -8172,7 +8172,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn an_idle_worker_answers_a_request_and_ends_on_a_shutdown() {
         let clock = FakeClock::new();
@@ -8198,7 +8198,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn the_worker_runs_on_its_named_thread() {
         let clock = FakeClock::new();
@@ -8225,7 +8225,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn stopping_the_worker_ends_it_after_the_tile_in_progress() {
         let clock = FakeClock::new();
@@ -8270,7 +8270,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_stop_past_its_deadline_reports_the_worker_still_running() {
         let clock = FakeClock::new();
@@ -8300,7 +8300,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn a_blocking_stop_ends_an_idle_worker() {
         let (_tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
@@ -8325,7 +8325,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn the_chain_is_written_into_the_encoders_file_in_place() {
         /// Writes its byte across the payload, once, and records where.
@@ -8386,7 +8386,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn the_processor_is_given_the_deadline_from_when_its_tile_starts() {
         struct Deadlines(FakeClock, std::sync::mpsc::Sender<Duration>);
@@ -8440,7 +8440,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_missed_deadline_hands_the_queue_back_without_failing_the_gpu() {
         let clock = FakeClock::new();
@@ -8485,7 +8485,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn misses_in_a_row_fail_the_gpu_and_hand_the_queue_back() {
         let clock = FakeClock::new();
@@ -8551,7 +8551,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn failed_tiles_in_a_row_fail_the_gpu_and_hand_the_queue_back() {
         let clock = FakeClock::new();
@@ -8603,7 +8603,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn no_caller_waits_longer_than_the_deadline_plus_one_tile() {
         const TILE: Duration = Duration::from_millis(500);
@@ -8660,7 +8660,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_request_handed_back_for_its_wait_is_not_a_miss() {
         let clock = FakeClock::new();
@@ -8777,7 +8777,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_gpu_failed_by_late_tiles_is_left_undropped() {
         let clock = FakeClock::new();
@@ -8805,7 +8805,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_processor_that_panicked_is_left_undropped() {
         let clock = FakeClock::new();
@@ -8832,7 +8832,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn every_other_end_drops_the_processor() {
         let clock = FakeClock::new();
@@ -9191,7 +9191,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_cancel_after_the_send_leaves_and_the_worker_skips_the_request() {
         let clock = FakeClock::new();
@@ -9310,7 +9310,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_worker_processes_single_request() {
         let (channel, _worker) = channel_with(SoftwareProcessor);
@@ -9329,7 +9329,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_worker_processes_multiple_sequential_requests() {
         let (channel, _worker) = channel_with(SoftwareProcessor);
@@ -9353,7 +9353,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_worker_handles_concurrent_submissions() {
         let (channel, _worker) = channel_with(SoftwareProcessor);
@@ -9379,7 +9379,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_worker_stops_when_channel_dropped() {
         let (channel, worker) = channel_with(SoftwareProcessor);
@@ -9418,7 +9418,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_gpu_worker_panic_does_not_hang_caller() {
         let (channel, _worker) = channel_with(FnProcessor(
@@ -9448,7 +9448,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_gpu_worker_mapping_error_propagates() {
         let (channel, _worker) =
@@ -9524,7 +9524,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn after_a_panic_the_queue_and_every_later_tile_are_the_ispc_encode() {
         let clock = FakeClock::new();
@@ -9629,7 +9629,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn the_channel_records_each_answered_tile_in_its_stats() {
         let clock = FakeClock::new();
@@ -9691,7 +9691,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn queue_depth_rises_under_a_burst_and_returns_to_zero() {
         // A one-slot channel: of five callers, one is in progress, one is
@@ -9778,7 +9778,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn dropped_replies_count_as_failures() {
         // A worker that takes one request and drops it unanswered.
@@ -10089,7 +10089,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn with_two_requests_queued_the_second_is_begun_before_the_first_is_finished() {
         use Phase::{Begin, Finish};
@@ -10116,7 +10116,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_lone_tile_is_finished_without_waiting_for_another() {
         use Phase::{Begin, Finish};
@@ -10141,7 +10141,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn two_prefetch_tiles_are_never_in_the_processor_at_once() {
         use Phase::{Begin, Finish};
@@ -10177,7 +10177,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn demand_is_begun_first_and_prefetch_behind_it() {
         use Phase::{Begin, Finish};
@@ -10206,7 +10206,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_demand_request_behind_prefetch_waits_for_one_prefetch_tile() {
         use Phase::{Begin, Finish};
@@ -10252,7 +10252,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_late_tile_hands_back_the_demand_tile_begun_behind_it() {
         use Phase::{Abandon, Begin, Finish};
@@ -10296,7 +10296,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_late_tile_leaves_the_prefetch_tile_begun_behind_it() {
         use Phase::{Begin, Finish};
@@ -10346,7 +10346,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_panic_hands_back_the_tile_begun_behind_it() {
         use Phase::{Begin, Finish};
@@ -10382,7 +10382,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn failing_the_gpu_hands_back_the_tile_begun_behind_it() {
         use Phase::{Abandon, Begin, Finish};
@@ -10427,7 +10427,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_shutdown_finishes_the_tiles_begun_then_fails_the_queue() {
         use Phase::{Begin, Finish};
@@ -10465,7 +10465,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_whose_begin_failed_is_answered_in_its_turn() {
         use Phase::{Begin, Finish};
@@ -10503,7 +10503,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn one_late_tile_with_a_prefetch_tile_begun_behind_it_is_one_miss() {
         use Phase::{Begin, Finish};
@@ -10560,7 +10560,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_behind_an_in_time_tile_is_judged_from_that_tiles_finish() {
         use Phase::{Begin, Finish};
@@ -10613,7 +10613,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn three_tiles_each_under_the_deadline_overlapped_are_all_in_time() {
         use Phase::{Begin, Finish};
@@ -10662,7 +10662,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_device_lost_from_outside_hands_back_the_tile_begun_behind() {
         use Phase::{Abandon, Begin, Finish};
@@ -10696,7 +10696,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn failing_the_gpu_hands_back_the_prefetch_tile_begun_behind_it() {
         use Phase::{Abandon, Begin, Finish};
@@ -10739,7 +10739,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_panic_hands_back_the_prefetch_tile_begun_behind_it() {
         use Phase::{Begin, Finish};
@@ -10897,9 +10897,12 @@ mod tests {
     /// the worker makes writing it itself, byte for byte, the first time
     /// and again through the republished slot, with rows 256-byte aligned
     /// (256) and not (260) (#486). Run with
-    /// `cargo test -p xearthlayer --lib a_tile_through_an_upload_slot -- --ignored --test-threads=4`.
+    /// `cargo test -p xearthlayer --features external-tests --lib a_tile_through_an_upload_slot -- --test-threads=4`.
     #[test]
-    #[ignore = "needs a GPU"]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     fn a_tile_through_an_upload_slot_is_the_tile_the_worker_writes() {
         for size in [256, 260] {
             let Some(mut rig) = SlotRig::new(size) else {
@@ -10929,7 +10932,10 @@ mod tests {
     /// An abandoned tile's slot is published again, made again, and a tile
     /// through it is the tile the worker writes (#486).
     #[test]
-    #[ignore = "needs a GPU"]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     fn an_abandoned_tile_publishes_its_slot_again() {
         let Some(mut rig) = SlotRig::new(256) else {
             return;
@@ -10948,7 +10954,10 @@ mod tests {
     /// On a failed GPU an abandoned tile's slot is not made again: it stays
     /// taken over for the worker's guard to close (#486).
     #[test]
-    #[ignore = "needs a GPU"]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     fn a_failed_gpu_keeps_an_abandoned_slot_taken_over() {
         let Some(mut rig) = SlotRig::new(256) else {
             return;
@@ -10964,7 +10973,10 @@ mod tests {
 
     /// A tile that fails to begin publishes its slot again too (#486).
     #[test]
-    #[ignore = "needs a GPU"]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     fn a_tile_that_fails_to_begin_publishes_its_slot_again() {
         let Some(mut rig) = SlotRig::new(256) else {
             return;
@@ -11023,7 +11035,10 @@ mod tests {
 
     /// Single request through a unit's upload slot and its worker.
     #[tokio::test]
-    #[ignore] // Requires GPU hardware
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     async fn test_pipeline_single_request() {
         let Some((units, mut worker)) = gpu_unit(4) else {
             return;
@@ -11038,7 +11053,10 @@ mod tests {
 
     /// Multiple sequential requests reuse the slots the first ones used.
     #[tokio::test]
-    #[ignore] // Requires GPU hardware
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     async fn test_pipeline_sequential_requests() {
         let Some((units, mut worker)) = gpu_unit(4) else {
             return;
@@ -11054,7 +11072,10 @@ mod tests {
 
     /// Concurrent submissions wait their turn for the unit's two slots.
     #[tokio::test]
-    #[ignore] // Requires GPU hardware
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     async fn test_pipeline_concurrent_submissions() {
         let Some((units, mut worker)) = gpu_unit(4) else {
             return;
@@ -11069,7 +11090,10 @@ mod tests {
 
     /// Worker shuts down cleanly when its channels are closed.
     #[tokio::test]
-    #[ignore] // Requires GPU hardware
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     async fn test_pipeline_worker_shutdown() {
         let Some((units, mut worker)) = gpu_unit(4) else {
             return;
@@ -11089,7 +11113,10 @@ mod tests {
 
     /// Full pipeline with 4096×4096 tile (realistic workload).
     #[tokio::test]
-    #[ignore] // Requires GPU hardware
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     async fn test_pipeline_full_tile_4096x4096() {
         let Some((units, mut worker)) = gpu_unit(4096) else {
             return;
@@ -11110,7 +11137,10 @@ mod tests {
     /// of the five failed (`BufferStillMapped`, then a submission index
     /// that was never returned), and the GPU was off for the session.
     #[test]
-    #[ignore] // Requires GPU hardware
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     fn a_failed_tile_leaves_the_next_tiles_to_fresh_resources() {
         const SIZE: u32 = 4096;
         let levels = crate::dds::layout::full_chain_levels(SIZE, SIZE);
@@ -11271,7 +11301,10 @@ mod tests {
     /// iteration seeded with that diagonal came to a zero axis, and the
     /// block was encoded as its mean, one flat colour.
     #[test]
-    #[ignore] // Requires GPU hardware
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     fn a_two_colour_block_keeps_both_colours() {
         let Some((device, queue)) = gpu_resources_or_skip() else {
             eprintln!("Skipping: no usable GPU");
@@ -11321,7 +11354,10 @@ mod tests {
     /// sizes and the sub-block tail, on one processor, back to back, so the
     /// kept resources and their re-sizing are covered too.
     #[test]
-    #[ignore] // Requires GPU hardware
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     fn the_gpu_chain_encodes_as_the_cpu_chain_did() {
         let Some((device, queue)) = gpu_resources_or_skip() else {
             eprintln!("Skipping: no usable GPU");
@@ -11376,7 +11412,10 @@ mod tests {
     /// resources and the other set untouched; a tile that runs late with
     /// another begun behind it fails alone, and the other is still right.
     #[test]
-    #[ignore] // Requires GPU hardware
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     fn two_tiles_in_flight_encode_as_one_at_a_time() {
         let Some((device, queue)) = gpu_resources_or_skip() else {
             eprintln!("Skipping: no usable GPU");
@@ -11636,7 +11675,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn the_start_trial_keeps_the_faster_kernel_and_seeds_the_figures() {
         let clock = FakeClock::new();
@@ -11680,7 +11719,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn the_trial_tile_is_released_when_the_trial_ends() {
         let clock = FakeClock::new();
@@ -11716,7 +11755,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_unit_is_starting_until_its_trial_ends_and_its_tiles_wait() {
         let clock = FakeClock::new();
@@ -11765,7 +11804,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_failed_start_trial_fails_the_gpu_and_hands_its_tiles_back() {
         let clock = FakeClock::new();
@@ -11802,7 +11841,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_shutdown_during_the_start_trial_fails_the_queue() {
         let clock = FakeClock::new();
@@ -11885,7 +11924,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_late_trial_tile_fails_the_gpu_and_leaves_the_processor_undropped() {
         for fail in [false, true] {
@@ -11912,7 +11951,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_start_trial_that_times_nothing_fails_the_gpu() {
         let clock = FakeClock::new();
@@ -11930,7 +11969,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_panic_in_the_start_trial_fails_the_gpu_and_leaves_the_processor_undropped() {
         let clock = FakeClock::new();
@@ -11951,7 +11990,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_kernel_that_errors_in_the_start_trial_is_left_out() {
         let clock = FakeClock::new();
@@ -11987,9 +12026,12 @@ mod tests {
 
     /// The start trial on the production processor: both kernels timed,
     /// the faster kept. Run with
-    /// `cargo test -p xearthlayer --lib the_start_trial_runs_on_the_gpu -- --ignored --test-threads=4`.
+    /// `cargo test -p xearthlayer --features external-tests --lib the_start_trial_runs_on_the_gpu -- --test-threads=4`.
     #[test]
-    #[ignore = "needs a GPU"]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     fn the_start_trial_runs_on_the_gpu() {
         let Some((device, queue)) = gpu_resources_or_skip() else {
             return;
@@ -12078,7 +12120,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_caller_writes_level_0_and_the_worker_only_submits() {
         let clock = FakeClock::new();
@@ -12121,7 +12163,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_that_waited_out_frees_its_slot() {
         let clock = FakeClock::new();
@@ -12164,7 +12206,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_failed_gpu_refuses_the_callers_waiting_for_a_slot() {
         let clock = FakeClock::new();
@@ -12190,7 +12232,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_cancel_while_waiting_for_a_slot_leaves() {
         let clock = FakeClock::new();
@@ -12216,7 +12258,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_worker_that_unwinds_fails_its_gpu() {
         let clock = FakeClock::new();
@@ -12294,7 +12336,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_shutdown_refuses_the_callers_waiting_for_a_slot() {
         let clock = FakeClock::new();
@@ -12321,7 +12363,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn slots_that_cannot_be_published_fail_the_gpu() {
         use crate::dds::gpu_upload::test_slots::Publishing;
@@ -12347,7 +12389,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn slots_whose_publishing_panics_fail_the_gpu_and_leak_it() {
         use crate::dds::gpu_upload::test_slots::Publishing;
@@ -12516,7 +12558,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn the_next_prefetch_tile_is_written_while_one_is_in_flight() {
         use Step::{Begin, Finish};
@@ -12629,7 +12671,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_demand_tile_takes_the_slot_of_the_prefetch_tile_written_ahead() {
         use Step::{Begin, Finish};
@@ -12714,7 +12756,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_prefetch_tile_being_written_gives_its_slot_up_at_the_send() {
         use Step::{Begin, Finish};
@@ -12795,7 +12837,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_run_of_demand_tiles_has_both_slots_and_the_prefetch_tile_yields_once() {
         use Step::Begin;
@@ -12903,7 +12945,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_yielded_tile_whose_job_is_cancelled_while_it_waits_again_leaves() {
         let clock = FakeClock::new();
@@ -12940,7 +12982,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_gpu_that_fails_refuses_the_yielded_tile_waiting_to_claim_again() {
         let clock = FakeClock::new();
@@ -12974,7 +13016,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_shutdown_fails_a_void_request_once_and_leaks_no_slot() {
         let clock = FakeClock::new();
@@ -13005,7 +13047,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_failed_gpu_hands_back_a_void_request_with_the_queue() {
         let clock = FakeClock::new();
@@ -13075,7 +13117,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn the_held_prefetch_tile_is_begun_when_the_demand_caller_leaves() {
         use Step::{Begin, Finish};
@@ -13103,7 +13145,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_demand_caller_that_stops_waiting_holds_no_prefetch_tile_back() {
         use Step::{Begin, Finish};
@@ -13142,7 +13184,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_shutdown_fails_the_held_prefetch_tile_with_the_queue() {
         let clock = FakeClock::new();
@@ -13165,7 +13207,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_failed_gpu_hands_back_the_held_prefetch_tile() {
         let clock = FakeClock::new();
@@ -13200,7 +13242,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_held_prefetch_tile_whose_job_is_cancelled_is_skipped_at_once() {
         let clock = FakeClock::new();
@@ -13451,7 +13493,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_is_claimed_written_sent_and_encoded_in_one_operation() {
         use Step::{Begin, Finish};
@@ -13499,7 +13541,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn without_upload_slots_the_operation_sends_the_image_to_the_worker() {
         // Never the system clock: on a loaded machine the tile could wait
@@ -13552,7 +13594,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn tiles_waiting_for_a_slot_are_in_the_depth_and_their_cancels_counted() {
         let clock = FakeClock::new();
@@ -13598,7 +13640,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_slot_refused_by_a_failed_gpu_is_a_fallback() {
         let clock = FakeClock::new();
@@ -13627,7 +13669,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_slot_refused_to_a_cancelled_job_is_a_cancel_and_no_fallback() {
         let clock = FakeClock::new();
@@ -13651,7 +13693,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_slot_that_cannot_be_written_is_a_fallback_and_fails_the_gpu() {
         let clock = FakeClock::new();
@@ -13685,7 +13727,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_demand_tile_that_waited_too_long_for_a_slot_is_handed_back_unwritten() {
         let clock = FakeClock::new();
@@ -13726,7 +13768,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_shutdown_fails_a_tile_waiting_for_a_slot() {
         let clock = FakeClock::new();
@@ -13757,7 +13799,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_write_that_cannot_be_run_is_the_ports_error() {
         let clock = FakeClock::new();
@@ -13806,7 +13848,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_plain_demand_tile_records_its_hand_off() {
         let clock = FakeClock::new();
@@ -13831,7 +13873,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_prefetch_tile_records_no_hand_off() {
         let clock = FakeClock::new();
@@ -13856,7 +13898,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_demand_tile_that_waited_for_its_slot_records_no_hand_off() {
         let clock = FakeClock::new();
@@ -13883,7 +13925,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_demand_tile_queued_behind_a_tile_in_flight_records_no_hand_off() {
         let clock = FakeClock::new();
@@ -13924,7 +13966,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_yielded_tile_claims_again_inside_the_operation() {
         let clock = FakeClock::new();
@@ -13995,7 +14037,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_prefetch_claim_recalled_before_its_write_writes_nothing() {
         let clock = FakeClock::new();
@@ -14046,7 +14088,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_that_yields_twice_is_encoded_once() {
         let clock = FakeClock::new();
@@ -14096,7 +14138,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_cancel_during_the_second_write_ends_the_tile() {
         let clock = FakeClock::new();
@@ -14153,7 +14195,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_yielded_tile_cancelled_while_it_waits_again_counts_as_cancelled() {
         let clock = FakeClock::new();
@@ -14207,7 +14249,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_request_made_void_after_the_worker_took_it_yields() {
         let clock = FakeClock::new();
@@ -14268,7 +14310,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_paced_demand_run_keeps_the_free_slot_and_prefetch_yields_once() {
         const DEMAND: [u32; 4] = [100, 104, 108, 112];
@@ -14353,7 +14395,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_dropped_while_it_waits_for_a_slot_leaves_nothing() {
         let clock = FakeClock::new();
@@ -14384,7 +14426,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_dropped_during_its_write_frees_its_slot() {
         let clock = FakeClock::new();
@@ -14423,7 +14465,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_held_tile_dropped_while_queued_leaves_as_a_cancelled_one_does() {
         let clock = FakeClock::new();
@@ -14484,7 +14526,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_dropped_once_begun_is_finished_and_its_slot_comes_back() {
         use Step::{Begin, Finish};
@@ -14517,7 +14559,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_yielded_tile_dropped_while_it_waits_again_leaves_nothing() {
         let clock = FakeClock::new();

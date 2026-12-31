@@ -896,7 +896,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn the_sample_log_ends_at_shutdown() {
         let stats = Arc::new(GpuEncodeStats::default());
@@ -917,7 +917,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn the_sample_log_ends_at_the_tick_after_its_stats_are_dropped() {
         let stats = Arc::new(GpuEncodeStats::default());

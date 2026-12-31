@@ -358,7 +358,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_multiple_waiters_all_receive_result() {
         let coalescer = Arc::new(RequestCoalescer::new());
@@ -479,7 +479,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_concurrent_registration() {
         let coalescer = Arc::new(RequestCoalescer::new());
@@ -510,7 +510,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_wait_for_coalesced_returns_result() {
         let coalescer = Arc::new(RequestCoalescer::new());
@@ -551,7 +551,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_high_throughput_registration() {
         // Test that registration is truly lock-free under high contention

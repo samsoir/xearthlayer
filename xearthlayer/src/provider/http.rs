@@ -683,7 +683,7 @@ pub mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn the_sync_client_reports_a_refused_connection_as_connect() {
         let result = ReqwestClient::new().unwrap().get(&refused_url());
@@ -696,7 +696,7 @@ pub mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn the_async_client_reports_a_refused_connection_as_connect() {
         let client = AsyncReqwestClient::new().unwrap();

@@ -856,7 +856,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn prefetch_work_never_occupies_the_demand_pools() {
         let runtime = build_test_runtime();
@@ -884,7 +884,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn the_started_runtime_serves_both_budgets_it_assembled() {
         let runtime = build_test_runtime();
@@ -899,7 +899,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn demand_in_flight_pauses_prefetch_admission() {
         let runtime = build_test_runtime();
@@ -917,7 +917,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn prefetch_requests_never_count_as_demand() {
         let runtime = build_test_runtime();
@@ -934,7 +934,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_runtime_creation_and_shutdown() {
         let runtime = build_test_runtime();
@@ -953,7 +953,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn runtime_is_not_running_once_the_prefetch_lane_stops() {
         let runtime = build_test_runtime();
@@ -967,7 +967,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_runtime_multiple_instances() {
         // Test that multiple runtimes can be created and shut down independently
@@ -986,7 +986,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_dds_client_is_connected() {
         let runtime = build_test_runtime();

@@ -375,7 +375,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn concurrent_decisions_see_one_another() {
         let t0 = Instant::now();

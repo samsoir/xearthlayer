@@ -109,7 +109,7 @@ async fn load(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn an_http2_host_carries_high_on_at_most_sixteen_sockets() {
     sockets::raise_fd_limit();
@@ -152,7 +152,7 @@ async fn an_http2_host_carries_high_on_at_most_sixteen_sockets() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn a_server_allowing_fewer_streams_makes_requests_wait_not_open_sockets() {
     sockets::raise_fd_limit();
@@ -190,7 +190,7 @@ async fn a_server_allowing_fewer_streams_makes_requests_wait_not_open_sockets() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn connections_the_server_ends_are_replaced_one_per_slot() {
     sockets::raise_fd_limit();
@@ -234,7 +234,7 @@ async fn connections_the_server_ends_are_replaced_one_per_slot() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn an_http1_only_server_takes_the_http1_route() {
     let server = tls_server::start(ServerOptions {
@@ -251,7 +251,7 @@ async fn an_http1_only_server_takes_the_http1_route() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn the_http1_baseline_stays_on_http1_against_an_http2_server() {
     let server = tls_server::start(ServerOptions::default()).await;
@@ -272,7 +272,7 @@ const EXECUTOR_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn a_connection_gone_silent_is_closed_and_replaced() {
     // Probe on its own connection, then three answers on the HTTP/2 slot's

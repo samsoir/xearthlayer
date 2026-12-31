@@ -470,7 +470,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn gc_scheduler_respects_shutdown() {
         let ctx = create_test_setup();

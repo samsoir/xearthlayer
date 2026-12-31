@@ -1259,7 +1259,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn a_panic_unwinding_through_the_manager_signals_its_ortho_session_to_unmount() {
         // #418: the panic hook never unmounts, so a panic on the main thread

@@ -619,7 +619,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn real_signals_reach_the_active_queue() {
         let recorded = Arc::new(Recorded::default());

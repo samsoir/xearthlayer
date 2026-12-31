@@ -684,7 +684,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn disk_caching_off_touches_no_cache_directory() {
         use crate::provider::ProviderConfig;
@@ -728,7 +728,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn expected_dds_size_is_the_read_gate_size_by_default() {
         use crate::cache::integrity::EXPECTED_DDS_SIZE;
@@ -777,7 +777,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn test_start_callable_from_block_on() {
         use crate::provider::ProviderConfig;

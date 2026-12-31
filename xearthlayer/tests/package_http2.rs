@@ -16,7 +16,7 @@ use xearthlayer::manager::{CancelToken, DownloadState, HttpDownloader, MultiPart
 #[test]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 fn parallel_parts_share_one_connection() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -67,7 +67,7 @@ fn parallel_parts_share_one_connection() {
 #[test]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 fn a_failed_attempt_is_retried_on_a_new_connection() {
     let runtime = tokio::runtime::Runtime::new().unwrap();

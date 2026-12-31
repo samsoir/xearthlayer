@@ -584,7 +584,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn a_stop_request_ends_a_download_within_one_buffer() {
         let url = format!(

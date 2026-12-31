@@ -22,7 +22,7 @@
 //! Requires a GPU with timestamp queries; ignored. Run, in release:
 //!
 //! ```text
-//! cargo test --release -p xearthlayer --test gpu_mip_prototype -- --ignored --nocapture --test-threads=1
+//! cargo test --release -p xearthlayer --features external-tests --test gpu_mip_prototype -- --nocapture --test-threads=1
 //! ```
 //!
 //! `XEL_BENCH_GPUS`, `XEL_BENCH_CHUNKS` and `XEL_BENCH_TILE`: see
@@ -304,7 +304,10 @@ fn odd_image(w: u32, h: u32) -> RgbaImage {
 }
 
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs a GPU: make test-external"
+)]
 fn gpu_mip_chain_against_the_cpu_chain() {
     eprintln!("Machine: {}", machine_label());
     let tables = Tables::new();

@@ -1282,7 +1282,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn a_capture_sees_a_callsite_a_thread_with_no_subscriber_reached_first() {
         fn emit() {
@@ -2212,7 +2212,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_daemon_run_and_shutdown() {
         let (tx, rx) = mpsc::unbounded_channel();

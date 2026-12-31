@@ -423,7 +423,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_404_whose_body_fails_is_still_an_answer() {
         let url = truncating_server("HTTP/1.1 404 Not Found");
@@ -439,7 +439,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_success_whose_body_fails_is_a_transport_error() {
         let url = truncating_server("HTTP/1.1 200 OK");
@@ -453,7 +453,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn the_imagery_client_reports_a_refused_connection_as_connect() {
         use crate::provider::AsyncHttpClient;

@@ -15,8 +15,8 @@
 //! (`GpuEncoderChannel::send_tile`).
 //!
 //! Run with (release, as the measurements are about speed):
-//!   cargo test --release -p xearthlayer
-//!           --test gpu_pipeline_stress -- --ignored --nocapture --test-threads=1
+//!   cargo test --release -p xearthlayer --features external-tests
+//!           --test gpu_pipeline_stress -- --nocapture --test-threads=1
 //!
 //! Environment variables (read by these tests, never by the library):
 //!   XEL_TEST_GPU_DEVICE         adapter, as an entry of `gpu.devices`: `integrated`
@@ -208,7 +208,10 @@ mod gpu_stress {
     }
 
     #[tokio::test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     async fn stress_test_gpu_pipeline_with_idle_gaps() {
         let duration = Duration::from_secs(env_or("GPU_STRESS_DURATION_SECS", 120));
         let burst_size: usize = env_or("GPU_STRESS_BURST_SIZE", 15);
@@ -466,7 +469,10 @@ mod gpu_stress {
     /// thread, then a burst of `GPU_STRESS_BURST_SIZE` tiles at once on the
     /// blocking pool.
     #[tokio::test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     async fn ispc_reference_on_the_same_tile() {
         let burst_size: usize = env_or("GPU_STRESS_BURST_SIZE", 15);
         let singles: usize = env_or("GPU_STRESS_SINGLES", 10);
@@ -588,7 +594,10 @@ mod gpu_stress {
     /// slot could not be written is encoded on the CPU; and once the GPU is
     /// failed the scheduler sends it no tile.
     #[tokio::test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     async fn device_destroyed_mid_burst_ends_in_fallback_encodes() {
         use xearthlayer::dds::gpu_health::SharedGpuHealth;
 

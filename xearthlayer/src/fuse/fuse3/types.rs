@@ -344,7 +344,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn test_spawned_mount_handle_creation() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -368,7 +368,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_spawned_mount_handle_unmount_async() {
         let (tx, rx) = oneshot::channel();
@@ -390,7 +390,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_spawn_from_mount_handle_unmount_signal_completes() {
         use std::time::Duration;
@@ -423,7 +423,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_spawn_from_mount_handle_natural_exit() {
         use std::time::Duration;
@@ -454,7 +454,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_spawned_mount_handle_unmount_task_already_done() {
         let (tx, _rx) = oneshot::channel();

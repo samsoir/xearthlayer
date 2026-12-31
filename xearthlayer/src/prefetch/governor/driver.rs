@@ -277,7 +277,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn the_drivers_limit_holds_the_lanes_tile_jobs() {
         use crate::executor::{
@@ -397,7 +397,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn the_driver_runs_until_shutdown_and_leaves_the_lane_open() {
         let (rate_tx, rate_rx) = tokio::sync::watch::channel(None);

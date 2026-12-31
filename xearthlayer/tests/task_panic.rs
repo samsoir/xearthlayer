@@ -239,7 +239,7 @@ async fn next_job_of_the_group_runs(running: &Running) {
 #[tokio::test]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn a_panicking_task_fails_its_fail_fast_job_and_frees_its_group() {
     let running = start();
@@ -265,7 +265,7 @@ async fn a_panicking_task_fails_its_fail_fast_job_and_frees_its_group() {
 #[tokio::test]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn a_task_panicking_after_a_yield_fails_its_job() {
     let running = start();
@@ -288,7 +288,7 @@ async fn a_task_panicking_after_a_yield_fails_its_job() {
 #[tokio::test]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn continue_on_error_runs_the_task_after_a_panic() {
     let running = start();
@@ -315,7 +315,7 @@ async fn continue_on_error_runs_the_task_after_a_panic() {
 #[tokio::test]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn a_panicking_task_is_reported_as_a_failed_task() {
     let running = start();

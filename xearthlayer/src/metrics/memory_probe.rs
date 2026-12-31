@@ -476,7 +476,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     fn test_configure_allocator_keeps_large_blocks_off_the_arena() {

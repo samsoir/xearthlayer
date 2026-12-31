@@ -901,8 +901,8 @@ mod tests {
     /// Release-build timing of the full 4096×4096 chain, the raw-slice
     /// filter and its in-place form against the per-pixel reference, single
     /// thread. The three alternate run by run so all see the same machine
-    /// load. Run with `cargo test --release -p xearthlayer --lib
-    /// time_the_4096_mip_chain -- --ignored --nocapture`. The in-place gain
+    /// load. Run with `cargo test --release -p xearthlayer --features measurement-tests --lib
+    /// time_the_4096_mip_chain -- --nocapture`. The in-place gain
     /// shows only with `MALLOC_MMAP_THRESHOLD_=1048576` in front of the
     /// command, XEarthLayer's own setting on glibc (#227): glibc's default
     /// threshold adapts upward and serves the levels from the heap anyway.
@@ -911,7 +911,10 @@ mod tests {
     /// opaque, as every tile assembled from JPEG chunks is. Only the second
     /// shows the opaque skip of the alpha mean.
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "measurement-tests"),
+        ignore = "measurement: make test-measurements"
+    )]
     fn time_the_4096_mip_chain() {
         time_the_chain("noise", &noise(4096, 4096, 389));
         time_the_chain("opaque noise", &opaque_noise(4096, 4096, 389));

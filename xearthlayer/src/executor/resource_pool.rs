@@ -709,7 +709,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_dispatch_uses_single_permit() {
         // Simulate the dispatch pattern: try_acquire in one scope, use in another.

@@ -37,6 +37,11 @@ assets = [
     ["../LICENSE", "usr/share/doc/xearthlayer-publish/LICENSE", "644"],
 ]
 
+# System tests (docs/dev/design-principles.md "Testing Strategy"): the workflow
+# tests that run the built binary. Ignored without the feature: `make test-system`.
+[features]
+system-tests = []
+
 [dependencies]
 xearthlayer-package = { path = "../xearthlayer-package" }
 xearthlayer-publisher = { path = "../xearthlayer-publisher" }

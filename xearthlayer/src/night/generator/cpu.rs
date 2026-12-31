@@ -1664,9 +1664,12 @@ mod tests {
     /// Release-build timing of one Mexico City ZL16 texture at 1024 px on
     /// the installation [`real_install`] names; skipped elsewhere. Run with
     /// `XEL_NIGHT_PACKAGES=... XEL_LAMINAR_ART=... cargo test --release -p
-    /// xearthlayer --lib time_a_real_zl16_texture -- --ignored --nocapture`.
+    /// xearthlayer --features external-tests --lib time_a_real_zl16_texture -- --nocapture`.
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs an X-Plane installation: make test-external"
+    )]
     fn time_a_real_zl16_texture() {
         let Some((packages, art)) = real_install() else {
             return;
@@ -1715,10 +1718,13 @@ mod tests {
     /// Release-build timing of road light on the installation
     /// [`real_install`] names (Geneva, ZL16 at 1024 px, eu-west night
     /// recipes); skipped elsewhere. Run with `XEL_NIGHT_PACKAGES=...
-    /// XEL_LAMINAR_ART=... cargo test --release -p xearthlayer --lib
-    /// time_road_light_on_a_real_zl16_texture -- --ignored --nocapture`.
+    /// XEL_LAMINAR_ART=... cargo test --release -p xearthlayer --features external-tests --lib
+    /// time_road_light_on_a_real_zl16_texture -- --nocapture`.
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs an X-Plane installation: make test-external"
+    )]
     fn time_road_light_on_a_real_zl16_texture() {
         use crate::night::roads::field::tests::{crossing, street_grid_over};
         let Some((packages, art)) = real_install() else {
@@ -1792,10 +1798,13 @@ mod tests {
     /// names; the X-Plane installation the road service reads is
     /// `roads::service::real`'s. Skipped without any of them. Run with
     /// `XEL_NIGHT_PACKAGES=... XEL_LAMINAR_ART=... cargo test --release -p
-    /// xearthlayer --lib time_real_roads_on_real_zl16_textures -- --ignored
+    /// xearthlayer --features external-tests --lib time_real_roads_on_real_zl16_textures --
     /// --nocapture`.
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs an X-Plane installation: make test-external"
+    )]
     fn time_real_roads_on_real_zl16_textures() {
         use crate::night::roads::service::real;
         let Some((packages, art)) = real_install() else {
@@ -1934,10 +1943,13 @@ mod tests {
     /// reach the tone path and times both paths over them alone. Skipped,
     /// saying so on stderr, without the installation. Run with
     /// `XEL_NIGHT_PACKAGES=... XEL_LAMINAR_ART=... cargo test --release -p
-    /// xearthlayer --lib time_the_tone_path_on_real_zl16_textures --
-    /// --ignored --nocapture`.
+    /// xearthlayer --features external-tests --lib time_the_tone_path_on_real_zl16_textures --
+    /// --nocapture`.
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs an X-Plane installation: make test-external"
+    )]
     fn time_the_tone_path_on_real_zl16_textures() {
         use std::hint::black_box;
         use std::time::Instant;

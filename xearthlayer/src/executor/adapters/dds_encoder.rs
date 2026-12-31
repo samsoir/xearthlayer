@@ -500,7 +500,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_cpu_encoder_builds_the_tile_by_chunk_row_with_its_helpers() {
         let encoder = Arc::new(DdsEncoder::new(DdsFormat::BC1));
@@ -558,7 +558,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tiles_helpers_build_its_chunk_rows_beside_the_owner() {
         let encoder = Arc::new(DdsEncoder::new(DdsFormat::BC1));
@@ -961,7 +961,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_the_cpu_finishes_first_is_the_ispc_encode() {
         let (units, mut worker, seen) = scheduled(RouteMode::Auto, SLOW, FAST).await;
@@ -995,7 +995,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_the_gpu_finishes_first_goes_through_an_upload_slot() {
         let pools = Arc::new(ResourcePools::new(ResourcePoolConfig::new(1, 1, 8)));
@@ -1042,7 +1042,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn an_unsupported_format_is_refused_before_the_tile_reaches_its_gpu() {
         let (units, mut worker, seen) = scheduled(RouteMode::Forced, FAST, SLOW).await;
@@ -1076,7 +1076,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_for_a_gpu_is_assembled_with_its_helpers() {
         let pools = Arc::new(ResourcePools::new(ResourcePoolConfig::new(1, 1, 8)));
@@ -1134,7 +1134,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_gpu_tile_stopped_before_it_is_assembled_is_an_encode_error() {
         let (units, mut worker, seen) = scheduled(RouteMode::Auto, FAST, SLOW).await;
@@ -1167,7 +1167,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_gpu_tiles_assembly_is_stopped_between_chunk_rows() {
         let (units, mut worker, seen) = scheduled(RouteMode::Auto, FAST, SLOW).await;
@@ -1209,7 +1209,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_slot_that_cannot_be_written_fails_its_gpu() {
         let (units, mut worker, seen) = scheduled_with(
@@ -1249,7 +1249,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_gpu_failing_while_the_tile_is_assembled_is_the_ispc_encode() {
         let (units, mut worker, seen) = scheduled(RouteMode::Auto, FAST, SLOW).await;
@@ -1288,7 +1288,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_cancelled_tile_is_not_encoded_by_a_refused_slots_fallback() {
         let (units, mut worker, _) = scheduled(RouteMode::Auto, FAST, SLOW).await;
@@ -1332,7 +1332,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_moved_off_the_gpu_at_the_send_is_the_ispc_encode() {
         let ms = Duration::from_millis;
@@ -1386,7 +1386,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_the_gpu_fails_in_time_is_built_again_from_its_chunks() {
         use crate::dds::chunk_row::test_sources::FillOnce;
@@ -1449,7 +1449,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_failed_gpu_tile_is_not_built_again_when_cancelled_or_shut_down() {
         use crate::dds::chunk_row::test_sources::FillOnce;
@@ -1537,7 +1537,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn after_a_gpu_failure_tiles_take_the_chunk_row_build() {
         let (units, mut worker, _) = scheduled(RouteMode::Auto, FAST, SLOW).await;
@@ -1579,7 +1579,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn prefetch_and_forced_tiles_go_to_the_gpu_however_slow() {
         for (mode, lane) in [
@@ -2202,7 +2202,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_routed_tile_waiting_on_its_gpu_holds_no_blocking_thread() {
         let mut gated = Gated::start().await;
@@ -2256,7 +2256,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_yielded_prefetch_tile_claims_again_and_is_encoded_on_the_gpu_once() {
         let mut gated = Gated::start().await;
@@ -2310,7 +2310,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_yielded_tile_cancelled_while_it_waits_again_is_skipped() {
         let mut gated = Gated::start().await;
@@ -2340,7 +2340,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_yielded_tile_is_the_ispc_encode_when_its_gpu_fails_meanwhile() {
         let mut gated = Gated::start().await;
@@ -2368,7 +2368,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_yielded_tile_fails_with_the_shutdown_when_the_worker_stops_meanwhile() {
         let mut gated = Gated::start().await;
@@ -2406,7 +2406,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_demand_tile_that_waited_too_long_for_a_slot_is_the_ispc_encode() {
         let clock = Arc::new(MovedClock(Mutex::new(std::time::Instant::now())));
@@ -2517,7 +2517,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn every_tile_waiting_for_a_stuck_gpu_is_built_on_the_cpu() {
         use crate::dds::compute::STUCK_AFTER;
@@ -2619,7 +2619,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn demand_tiles_behind_a_late_gpu_tile_leave_for_the_cpu_at_the_deadline() {
         let (units, mut worker, slots, clock, open, mut finishing, _) = stuck_unit().await;
@@ -2714,7 +2714,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_units_watch_thread_ends_with_its_worker() {
         let (units, mut worker, _slots, _clock, open, _finishing, _) = stuck_unit().await;
@@ -2738,7 +2738,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_started_tile_whose_job_is_cancelled_leaves_a_stuck_gpu_not_rebuilt() {
         use crate::dds::compute::STUCK_AFTER;
@@ -2791,7 +2791,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_slot_waiter_is_refused_when_its_gpu_fails() {
         let (units, mut worker, slots, _clock, _open, _finishing, _) = stuck_unit().await;
@@ -2842,7 +2842,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_stuck_gpu_does_not_hold_up_the_shutdown() {
         use crate::dds::compute::STUCK_AFTER;
@@ -2997,7 +2997,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn at_most_four_prefetch_tiles_are_assembled_ahead_of_a_gpus_worker() {
         let mut gated = Gated::start().await;
@@ -3039,7 +3039,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn tiles_waiting_their_turn_are_in_the_lanes_queue_depth() {
         let gated = Gated::start().await;
@@ -3067,7 +3067,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_cancelled_while_it_waits_its_turn_is_not_assembled() {
         let gated = Gated::start().await;
@@ -3098,7 +3098,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_waiting_its_turn_ends_with_the_executors_shutdown() {
         let gated = Gated::start().await;
@@ -3123,7 +3123,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_gpu_failing_while_tiles_wait_their_turn_leaves_them_to_the_cpu() {
         let gated = Gated::start().await;
@@ -3191,7 +3191,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_waiting_its_turn_fails_with_the_shutdown_when_the_worker_stops() {
         let mut gated = Gated::start().await;
@@ -3222,7 +3222,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_yielded_tile_keeps_its_place_while_it_waits_to_claim_again() {
         let mut gated = Gated::start().await;
@@ -3267,7 +3267,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_demand_tile_is_assembled_at_once_while_prefetch_holds_every_place() {
         let mut gated = Gated::start().await;
@@ -3315,7 +3315,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_dropped_encode_gives_its_turn_or_its_place_back() {
         let gated = Gated::start().await;

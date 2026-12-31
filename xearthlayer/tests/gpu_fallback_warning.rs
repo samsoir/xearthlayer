@@ -90,7 +90,7 @@ impl TileProcessor for Panics {
 #[tokio::test]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn a_gpu_failure_logs_one_warning_however_many_tiles_fall_back() {
     use tracing_subscriber::layer::SubscriberExt;

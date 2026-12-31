@@ -915,7 +915,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn the_build_times_its_fills_and_compresses() {
         let encoder = DdsEncoder::new(DdsFormat::BC1).with_compressor(Arc::new(IspcCompressor));
@@ -1047,7 +1047,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn helpers_on_their_own_threads_make_the_same_bytes() {
         let encoder = DdsEncoder::new(DdsFormat::BC1);
@@ -1214,7 +1214,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn a_canvas_assembled_with_helpers_is_the_one_assemble_canvas_makes() {
         let want = assemble_canvas(&NoiseSource::new(455));

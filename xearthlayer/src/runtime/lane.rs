@@ -214,7 +214,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn receipt_maps_responses_to_outcomes() {
         for (response, expected) in [
@@ -243,7 +243,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn dropped_request_reports_dropped() {
         let (tx, mut rx) = mpsc::channel(1);

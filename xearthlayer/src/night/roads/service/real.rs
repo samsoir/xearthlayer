@@ -1,8 +1,8 @@
 //! Measurements over the developer's X-Plane installation, which is
 //! only read; every test returns at once where it is absent. Release
 //! build, one test per process so memory readings are its own:
-//! `cargo test --release -p xearthlayer --lib --
-//! night::roads::service::real::<name> --exact --ignored
+//! `cargo test --release -p xearthlayer --features external-tests --lib --
+//! night::roads::service::real::<name> --exact
 //! --nocapture`.
 
 use super::*;
@@ -131,7 +131,10 @@ fn peak_resident() -> f64 {
 /// and then with a disk tier, and the probe's crossing query on
 /// Tokyo's merged roads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs an X-Plane installation: make test-external"
+)]
 async fn tiles_ready_over_the_real_install() {
     if !installed() {
         return;
@@ -219,7 +222,10 @@ async fn tiles_ready_over_the_real_install() {
 /// through the service, and the entry a version 1 session stored for it
 /// (3.7 MB there) is never loaded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs an X-Plane installation: make test-external"
+)]
 async fn global_scenery_is_read_only_to_its_header_for_geneva() {
     if !installed() {
         return;
@@ -365,13 +371,19 @@ async fn memory_of_a_block(centre: Tile) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs an X-Plane installation: make test-external"
+)]
 async fn memory_of_a_3x3_block_around_geneva() {
     memory_of_a_block(GENEVA).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs an X-Plane installation: make test-external"
+)]
 async fn memory_of_a_3x3_block_around_tokyo() {
     memory_of_a_block(TOKYO).await;
 }

@@ -1088,7 +1088,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn concurrent_first_calls_decode_the_lit_texture_once() {
         const CALLERS: usize = 8;
@@ -1119,7 +1119,10 @@ mod tests {
     /// names is settled (no doubt), so the lit disk tier is written on a
     /// stock install; prints the counts and the fingerprint.
     #[test]
-    #[ignore = "needs a real Laminar installation"]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs an X-Plane installation: make test-external"
+    )]
     fn a_real_installation_is_settled() {
         let Some(root) = std::env::var_os("XEL_LAMINAR_ART") else {
             eprintln!("XEL_LAMINAR_ART is not set: skipped (point it at `1000 world terrain`)");
@@ -1195,9 +1198,12 @@ mod tests {
     /// `pattern` cold (one read and decode of a real lit texture) and warm
     /// (a remembered answer), printed. Run with
     /// `XEL_LAMINAR_ART=<install>/Resources/default scenery/1000 world terrain
-    /// cargo test --release -p xearthlayer pattern_cold_and_warm -- --ignored --nocapture`.
+    /// cargo test --release -p xearthlayer --features external-tests --lib pattern_cold_and_warm -- --nocapture`.
     #[test]
-    #[ignore = "timing: release build and a real Laminar installation"]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs an X-Plane installation: make test-external"
+    )]
     fn pattern_cold_and_warm() {
         let Some(root) = std::env::var_os("XEL_LAMINAR_ART") else {
             eprintln!("XEL_LAMINAR_ART is not set: skipped (point it at `1000 world terrain`)");

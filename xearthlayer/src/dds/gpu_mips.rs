@@ -737,7 +737,10 @@ mod tests {
     /// above, on the 4096 tile, odd sizes, non-square ones and a single
     /// row.
     #[test]
-    #[ignore] // Requires GPU hardware
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     fn the_gpu_chain_is_the_cpu_chain_with_either_filter() {
         let Some((device, queue)) = device() else {
             eprintln!("Skipping: no usable GPU");

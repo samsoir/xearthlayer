@@ -30,7 +30,7 @@
 //! measurement at a time, on a quiet machine:
 //!
 //! ```text
-//! cargo test --release -p xearthlayer --test gpu_calibration -- --ignored --nocapture --test-threads=1
+//! cargo test --release -p xearthlayer --features external-tests --test gpu_calibration -- --nocapture --test-threads=1
 //! ```
 //!
 //! Besides `XEL_BENCH_GPUS` (see `support/gpu_bench.rs`):
@@ -239,7 +239,10 @@ fn take(stats: &GpuEncodeStats) -> Option<GpuSample> {
 }
 
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs a GPU: make test-external"
+)]
 fn calibrate_the_encode_pipelines() {
     let lone_n: usize = env_or("XEL_BENCH_LONE", 20);
     let burst: usize = env_or("XEL_BENCH_BURST", 32);

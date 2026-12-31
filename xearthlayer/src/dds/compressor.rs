@@ -879,7 +879,7 @@ mod gpu_tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn concurrent_gpu_setup_does_not_crash() {
         // What the GPU tests of this binary do when the harness runs them in
@@ -919,7 +919,10 @@ mod gpu_tests {
     /// (default `integrated`), by a session's rules
     /// (`tests/support/gpu_adapter.rs`).
     #[test]
-    #[ignore] // Requires GPU hardware
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     fn create_gpu_device_registers_the_device_lost_callback() {
         let gpu_device =
             std::env::var("XEL_TEST_GPU_DEVICE").unwrap_or_else(|_| "integrated".to_string());

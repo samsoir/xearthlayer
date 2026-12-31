@@ -513,7 +513,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn each_lane_factory_encodes_on_its_own_gpu_channel() {
         use crate::dds::compute::{GpuUnitLoad, RouteMode};
@@ -650,7 +650,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn builds_a_runtime_on_the_cache_layers_disk_tiers() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -686,7 +686,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn builds_a_runtime_with_disk_caching_off() {
         let temp_dir = tempfile::tempdir().unwrap();

@@ -105,7 +105,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn test_semaphore_limits_concurrency() {
         let sem = Arc::new(CountingSemaphore::new(2));
@@ -136,7 +136,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn test_semaphore_drop_releases_permit() {
         let sem = Arc::new(CountingSemaphore::new(1));

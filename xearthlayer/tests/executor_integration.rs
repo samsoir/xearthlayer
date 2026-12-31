@@ -83,7 +83,7 @@ impl Task for FailingTask {
 #[tokio::test]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn test_executor_runs_single_task_job() {
     let counter = Arc::new(AtomicUsize::new(0));
@@ -123,7 +123,7 @@ async fn test_executor_runs_single_task_job() {
 #[tokio::test]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn test_executor_runs_sequential_tasks() {
     let counter = Arc::new(AtomicUsize::new(0));
@@ -164,7 +164,7 @@ async fn test_executor_runs_sequential_tasks() {
 #[tokio::test]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn test_executor_handles_job_with_zero_tasks() {
     let config = ExecutorConfig::default();
@@ -199,7 +199,7 @@ async fn test_executor_handles_job_with_zero_tasks() {
 #[tokio::test]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn test_executor_kill_signal_cancels_job() {
     let counter = Arc::new(AtomicUsize::new(0));
@@ -253,7 +253,7 @@ async fn test_executor_kill_signal_cancels_job() {
 #[tokio::test]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn test_executor_multiple_concurrent_jobs() {
     let config = ExecutorConfig::default();
@@ -319,7 +319,7 @@ async fn test_executor_multiple_concurrent_jobs() {
 #[tokio::test]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn test_executor_fail_fast_policy_stops_on_failure() {
     let counter = Arc::new(AtomicUsize::new(0));
@@ -361,7 +361,7 @@ async fn test_executor_fail_fast_policy_stops_on_failure() {
 #[tokio::test]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn test_executor_graceful_shutdown() {
     let counter = Arc::new(AtomicUsize::new(0));
@@ -445,7 +445,7 @@ async fn assert_group_admits_another_job(submitter: &xearthlayer::executor::JobS
 #[tokio::test]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn test_killed_job_releases_its_concurrency_permit() {
     let (submitter, shutdown, executor_handle) = start_executor_with_single_permit_group();
@@ -468,7 +468,7 @@ async fn test_killed_job_releases_its_concurrency_permit() {
 #[tokio::test]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn test_fail_fast_job_releases_its_concurrency_permit() {
     let (submitter, shutdown, executor_handle) = start_executor_with_single_permit_group();
@@ -516,7 +516,7 @@ fn start_gated_executor(
 #[tokio::test]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn test_paused_gate_admits_nothing_until_cleared() {
     let (submitter, gate, shutdown, executor_handle) = start_gated_executor(true);
@@ -545,7 +545,7 @@ async fn test_paused_gate_admits_nothing_until_cleared() {
 #[tokio::test]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn test_pausing_lets_an_admitted_job_finish_every_task() {
     let (submitter, gate, shutdown, executor_handle) = start_gated_executor(false);
@@ -575,7 +575,7 @@ async fn test_pausing_lets_an_admitted_job_finish_every_task() {
 #[tokio::test]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn test_paused_gate_holds_grouped_jobs_too() {
     let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);

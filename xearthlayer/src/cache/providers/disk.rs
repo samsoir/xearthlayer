@@ -707,7 +707,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn concurrent_writes_of_one_key_leave_one_complete_entry_and_no_temp_file() {
         let temp = TempDir::new().unwrap();

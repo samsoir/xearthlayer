@@ -520,7 +520,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_channel_client_request_dds_channel_full_on_demand_waits() {
         let (tx, _rx) = mpsc::channel(1);
@@ -572,7 +572,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_fuse_request_retries_on_channel_full() {
         // Channel capacity of 1

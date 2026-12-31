@@ -1101,9 +1101,12 @@ mod tests {
     /// Run it with glibc pinned as the service pins it (#227), or every
     /// buffer is recycled from an arena and the difference hides: `env
     /// MALLOC_MMAP_THRESHOLD_=1048576 MALLOC_ARENA_MAX=4 cargo test --release
-    /// -p xearthlayer --lib time_a_4096_tile_encode -- --ignored --nocapture`.
+    /// -p xearthlayer --features measurement-tests --lib time_a_4096_tile_encode -- --nocapture`.
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "measurement-tests"),
+        ignore = "measurement: make test-measurements"
+    )]
     fn time_a_4096_tile_encode() {
         const RUNS: usize = 41;
         let source = varied(4096, 4096);

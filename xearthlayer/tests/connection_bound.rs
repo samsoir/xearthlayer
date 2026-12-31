@@ -103,7 +103,7 @@ async fn slow_server() -> u16 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     not(feature = "system-tests"),
-    ignore = "system test: make system-tests"
+    ignore = "system test: make test-system"
 )]
 async fn sockets_stay_bounded_when_connections_open_slowly() {
     sockets::raise_fd_limit();

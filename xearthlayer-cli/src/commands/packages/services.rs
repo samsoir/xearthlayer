@@ -289,7 +289,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn removing_an_installed_package_deletes_it_and_leaves_no_aside_folder() {
         let packages = tempfile::tempdir().unwrap();
@@ -309,7 +309,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn a_finished_remove_leaves_no_queue_active_and_the_lock_free_for_the_next() {
         let packages = tempfile::tempdir().unwrap();
@@ -385,7 +385,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn removing_a_package_that_is_not_installed_reports_it_as_not_found() {
         let packages = tempfile::tempdir().unwrap();
@@ -406,7 +406,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn a_remove_refused_by_the_queue_lock_leaves_the_package_installed() {
         let packages = tempfile::tempdir().unwrap();

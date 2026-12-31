@@ -238,7 +238,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn requests_concluding_together_switch_once() {
         let selection = Selection::new();
@@ -333,7 +333,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn concurrent_unreachable_answers_switch_once() {
         let selection = Selection::new();

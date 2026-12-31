@@ -377,7 +377,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn the_cpu_trial_times_an_ispc_encode() {
         assert!(cpu_trial(&synthetic_ortho(64), 2) > Duration::ZERO);

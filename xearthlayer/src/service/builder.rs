@@ -637,7 +637,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "needs a GPU"]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     async fn test_create_encoder_gpu_compiles() {
         // This host's GPUs, as preflight detects and plans them. A host
         // with no GPU has no plan for `gpu`, and nothing to build.
@@ -685,7 +688,10 @@ mod tests {
     /// the scheduled backend in `Auto` mode, one unit per planned GPU that
     /// started, and with a GPU the CPU's trial seeds `C` on its own thread.
     #[tokio::test]
-    #[ignore = "needs a GPU"]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     async fn test_create_encoder_auto_on_this_host() {
         let config = detected_config("auto").expect("auto always plans");
         let plan = config.gpus().expect("planned").plan().clone();
@@ -722,7 +728,10 @@ mod tests {
     /// This is the shutdown contract: store the handle, drop the encoder, await the handle.
     /// If the handle doesn't complete, the process hangs on exit.
     #[tokio::test]
-    #[ignore] // Requires GPU hardware
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     async fn test_gpu_worker_handle_completes_on_encoder_drop() {
         let Some(config) = detected_config("gpu") else {
             return; // No GPU available
@@ -835,7 +844,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_gpu_that_cannot_start_stops_the_units_already_started() {
         use crate::dds::gpu_upload::test_slots::SlottedProcessor;
@@ -1069,7 +1078,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn auto_starts_the_other_gpus_when_one_cannot_start() {
         use crate::dds::gpu_health::tests::{capture, warnings};
@@ -1218,7 +1227,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn auto_with_a_gpu_seeds_c_from_the_cpu_trial() {
         let (units, worker) = one_fake_unit(crate::system::CompressorKind::Auto);
@@ -1244,7 +1253,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn gpu_and_auto_without_a_gpu_start_no_cpu_trial() {
         let (units, worker) = one_fake_unit(crate::system::CompressorKind::Gpu);

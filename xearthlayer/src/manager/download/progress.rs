@@ -508,7 +508,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn test_progress_reporter_lifecycle() {
         let counters = Arc::new(ProgressCounters::new_extended(

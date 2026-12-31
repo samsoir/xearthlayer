@@ -979,7 +979,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn disk_off_tile_is_cached_in_memory_only() {
         let temp_dir = tempdir().unwrap();
@@ -1104,7 +1104,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_cached_chunk_that_fails_to_decode_is_discarded_and_downloaded_again() {
         let temp_dir = tempdir().unwrap();

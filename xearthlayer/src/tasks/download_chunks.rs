@@ -1399,7 +1399,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_of_no_imagery_chunks_has_all_available_imagery() {
         let provider =
@@ -1481,7 +1481,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn cancellation_aborts_in_flight_chunk_downloads() {
         use crate::executor::JobId;
@@ -1806,7 +1806,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn cancellation_aborts_hedges_too() {
         use crate::executor::JobId;

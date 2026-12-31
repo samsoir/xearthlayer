@@ -68,7 +68,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn blocking_pool_is_capped_at_the_derived_limit() {
         // Small explicit capacities keep the test fast and independent of the
@@ -81,7 +81,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn blocking_pool_honours_a_lane_sizing_cap() {
         let sizing = LaneSizing::derive(ResourcePoolConfig::new(4, 2, 2), 0.5);
@@ -173,7 +173,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn runtime_has_time_and_io_drivers_enabled() {
         let runtime =

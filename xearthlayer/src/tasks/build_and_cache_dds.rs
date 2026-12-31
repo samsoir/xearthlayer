@@ -576,7 +576,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn the_build_writes_the_old_paths_bytes() {
         let chunks = corpus_chunks();
@@ -1146,7 +1146,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn complete_tile_writes_to_both_caches() {
         // 256 downloaded chunks that are all 256x256 images: the tile is
@@ -1242,7 +1242,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn undecodable_chunk_leaves_both_caches_unwritten() {
         let chunks = chunks_with([((4, 11), error_page())]);
@@ -1254,7 +1254,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn wrong_sized_chunk_leaves_both_caches_unwritten() {
         let chunks = chunks_with([((0, 0), encoded(512, 512, ImageFormat::Jpeg))]);
@@ -1298,7 +1298,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_complete_tile_lacks_no_imagery() {
         assert!(!missing_imagery_after_build(complete_chunks()).await);
@@ -1326,7 +1326,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_missing_only_no_imagery_chunks_is_whole_and_cached() {
         let chunks = chunks_failing([((0, 0), true), ((9, 2), true)]);
@@ -1340,7 +1340,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_of_only_no_imagery_chunks_is_whole_and_cached() {
         let mut water = ChunkResults::new();
@@ -1370,7 +1370,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_no_imagery_chunk_and_a_rejected_one_leave_the_tile_uncached() {
         let chunks = with_body(chunks_failing([((0, 0), true)]), (4, 11), error_page());
@@ -1381,7 +1381,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_complete_tile_is_whole_and_cached() {
         assert_eq!(build_served(complete_chunks()).await, (false, (true, true)));
@@ -1397,7 +1397,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn one_rejected_chunk_leaves_imagery_missing() {
         let chunks = chunks_with([((4, 11), error_page())]);
@@ -1423,7 +1423,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn unusable_chunks_are_discarded_from_the_chunk_cache() {
         let chunks = chunks_with([
@@ -1559,7 +1559,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn complete_tile_reports_mem_cache_write_started_and_completed() {
         use crate::metrics::MetricEvent;
@@ -1728,7 +1728,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn complete_tile_cancelled_mid_encode_reaches_both_caches() {
         let (task, mut mem_rx, mut disk_rx, mut ctx) = cancelled_mid_encode(complete_chunks());
@@ -1777,7 +1777,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn chunk_row_build_ignores_a_job_cancel_and_the_tile_is_cached() {
         let job = CancellationToken::new();
@@ -1898,7 +1898,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_no_imagery_tile_cancelled_mid_encode_reaches_both_caches() {
         let (task, mem_rx, disk_rx, mut ctx) =
@@ -1923,7 +1923,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_no_imagery_tile_with_a_rejected_chunk_cancelled_mid_encode_reaches_neither_cache() {
         let chunks = with_body(chunks_failing([((0, 0), true)]), (4, 11), error_page());
@@ -2143,7 +2143,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn gpu_job_cancelled_while_queued_returns_at_once_and_is_never_encoded() {
         let mut rig = gpu_rig();
@@ -2178,7 +2178,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn gpu_job_cancelled_while_its_tile_is_encoded_caches_it() {
         let mut rig = gpu_rig();
@@ -2204,7 +2204,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn gpu_job_cancelled_by_shutdown_while_encoded_caches_nothing() {
         let mut rig = gpu_rig();
@@ -2287,7 +2287,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_the_gpu_fails_is_rebuilt_and_cached_by_the_same_rule() {
         let cases = [
@@ -2329,7 +2329,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn gpu_no_imagery_tile_is_cached() {
         let chunks = chunks_failing([((0, 0), true), ((9, 2), true)]);
@@ -2340,7 +2340,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn gpu_no_imagery_tile_with_a_rejected_chunk_is_not_cached() {
         let chunks = with_body(chunks_failing([((0, 0), true)]), (4, 11), error_page());
@@ -2437,7 +2437,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn helpers_leave_the_bytes_unchanged() {
         let chunks = corpus_chunks();

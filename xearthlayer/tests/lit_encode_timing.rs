@@ -5,7 +5,7 @@
 //! package under it is used), and `XEL_LAMINAR_ART`, Laminar's `1000 world
 //! terrain` directory. Without them the test says so and times nothing.
 //! `XEL_NIGHT_PACKAGES=... XEL_LAMINAR_ART=... cargo test --release -p
-//! xearthlayer --test lit_encode_timing -- --ignored --nocapture`.
+//! xearthlayer --features external-tests --test lit_encode_timing -- --nocapture`.
 //!
 //! "Before" is the encoder before #439 (`support/lit_encode_before.rs`),
 //! whose memory is also #439's: the whole chain at once, a copy of the
@@ -131,7 +131,10 @@ fn encode_costs(img: &RgbaImage, runs: usize) -> (Cost, Cost) {
 /// thread. Every payload is also checked byte for byte against the encoder
 /// before #439. Inputs as the module says.
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs an X-Plane installation: make test-external"
+)]
 fn time_the_lit_encode() {
     let (Some(packages), Some(art)) = (
         std::env::var_os("XEL_NIGHT_PACKAGES"),

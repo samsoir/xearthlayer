@@ -1277,7 +1277,7 @@ google_api_key = THIS_IS_NOT_A_REAL_KEY_AND_NOT_SENSITIVE
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn run_bounded_returns_stdout_when_command_finishes_in_time() {
         let mut cmd = Command::new("echo");
@@ -1289,7 +1289,7 @@ google_api_key = THIS_IS_NOT_A_REAL_KEY_AND_NOT_SENSITIVE
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn run_bounded_returns_none_when_command_outlives_the_deadline() {
         let mut cmd = Command::new("sleep");
@@ -1313,7 +1313,7 @@ google_api_key = THIS_IS_NOT_A_REAL_KEY_AND_NOT_SENSITIVE
     #[test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     fn run_bounded_returns_none_when_the_command_fails() {
         let mut cmd = Command::new("false");

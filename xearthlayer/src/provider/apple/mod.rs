@@ -1172,7 +1172,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn the_key_is_refreshed_ahead_of_expiry() {
         let fake = FakeApple::new(Answer::Accept, Answer::Accept, Some(1800));
@@ -1189,7 +1189,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn without_a_lifetime_the_key_is_refreshed_only_when_refused() {
         let fake = FakeApple::new(Answer::Accept, Answer::Accept, None);
@@ -1345,7 +1345,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn start_builds_with_the_real_clock() {
         // `new` is `start`: it spawns the refresher, so this one is a system

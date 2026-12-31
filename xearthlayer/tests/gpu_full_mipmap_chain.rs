@@ -16,7 +16,7 @@
 //! of that size.
 //!
 //! Requires a GPU. Run with:
-//!   cargo test -p xearthlayer --test gpu_full_mipmap_chain -- --ignored --nocapture
+//!   cargo test -p xearthlayer --features external-tests --test gpu_full_mipmap_chain -- --nocapture
 //!
 //! `XEL_TEST_GPU_DEVICE` picks the adapter as an entry of `gpu.devices` does
 //! (`integrated`, the default, `discrete`, a `pci:` address, or part of the
@@ -132,14 +132,20 @@ fn expected_bc1_payload(width: u32, height: u32, levels: usize) -> usize {
 }
 
 #[tokio::test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs a GPU: make test-external"
+)]
 async fn gpu_emits_full_mipmap_chain_for_4096_tile() {
     full_chain_for_4096_tile(Bc1Kernel::default()).await;
 }
 
 /// The native fit and refine kernel (#484) fills the same chain.
 #[tokio::test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs a GPU: make test-external"
+)]
 async fn the_fit_refine_kernel_fills_the_full_chain() {
     full_chain_for_4096_tile(Bc1Kernel::FitRefine).await;
 }
@@ -209,7 +215,10 @@ async fn full_chain_for_4096_tile(kernel: Bc1Kernel) {
 /// breaks the loop — so a second request after the tail is what actually
 /// proves the worker is still alive.
 #[tokio::test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs a GPU: make test-external"
+)]
 async fn gpu_worker_survives_sub_block_levels() {
     let Some((units, mut worker)) = unit_for(64, None) else {
         return;
@@ -281,7 +290,10 @@ async fn on_one_worker(images: Vec<RgbaImage>) -> Option<Vec<Vec<u8>>> {
 /// second through the upload slot and the resource set the first used,
 /// each match the same tile encoded on a fresh worker, byte for byte.
 #[tokio::test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs a GPU: make test-external"
+)]
 async fn kept_resources_do_not_change_a_tile() {
     let (first, second) = (textured(1), textured(2));
     let Some(back_to_back) = on_one_worker(vec![first.clone(), second.clone()]).await else {
@@ -407,7 +419,10 @@ const MAX_BURSTS: usize = 20;
 /// in `MAX_BURSTS` fails the test, since the overlap it is for was then
 /// never tested.
 #[tokio::test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs a GPU: make test-external"
+)]
 async fn tiles_in_flight_together_do_not_change_a_tile() {
     let images: Vec<RgbaImage> = (10..14).map(textured).collect();
     let Some(alone) = each_alone(&images).await else {
@@ -494,7 +509,10 @@ async fn encode_on(
 /// included, again (#423's `AfterTile`) and published the upload slot
 /// again (#486).
 #[tokio::test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs a GPU: make test-external"
+)]
 async fn every_tile_carries_its_kernel_time_on_a_device_with_timestamps() {
     match kernel_timing_available() {
         None => {

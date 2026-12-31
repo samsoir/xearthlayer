@@ -555,7 +555,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn gc_through_the_executor_reports_the_bytes_it_freed_to_gc_evicted() {
         let temp_dir = TempDir::new().unwrap();
@@ -600,7 +600,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn gc_under_its_target_reports_no_eviction() {
         let temp_dir = TempDir::new().unwrap();

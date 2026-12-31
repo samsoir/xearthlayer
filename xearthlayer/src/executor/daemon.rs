@@ -1512,7 +1512,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_demand_count_returns_to_zero_after_success() {
         let (daemon, tx, tracker) = demand_daemon(Arc::new(MockJobFactory::new()));
@@ -1531,7 +1531,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn the_request_deadline_reaches_the_job() {
         let factory = Arc::new(MockJobFactory::new());
@@ -1562,7 +1562,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_demand_count_returns_to_zero_after_failure() {
         let (daemon, tx, tracker) = demand_daemon(Arc::new(MockJobFactory::failing()));
@@ -1579,7 +1579,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_demand_count_returns_to_zero_after_cancellation() {
         let (daemon, tx, tracker) = demand_daemon(Arc::new(MockJobFactory::new()));
@@ -1654,7 +1654,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_waiting_submit_holds_a_job_until_the_executor_has_room() {
         let config = ExecutorConfig {
@@ -1810,7 +1810,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_probe_skipped_job_is_served_from_dds_disk_as_a_cache_hit() {
         let disk = Arc::new(OneTileDdsDisk::default());
@@ -1845,7 +1845,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_fuse_latency_includes_time_queued_before_the_daemon() {
         use crate::metrics::MetricEvent;
@@ -1960,7 +1960,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_whole_generated_tile_is_served_whole() {
         use crate::metrics::FuseTileAnswer;
@@ -1976,7 +1976,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_tile_lacking_imagery_is_served_incomplete() {
         use crate::metrics::FuseTileAnswer;
@@ -1992,7 +1992,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_failed_job_is_served_as_the_placeholder() {
         use crate::metrics::FuseTileAnswer;
@@ -2008,7 +2008,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_request_not_from_x_plane_is_never_counted_as_served() {
         for factory in [MockJobFactory::new(), MockJobFactory::missing_imagery()] {
@@ -2020,7 +2020,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn a_memory_cache_hit_is_served_whole() {
         use crate::metrics::FuseTileAnswer;
@@ -2056,7 +2056,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_a_running_job_reports_its_start_then_its_finish() {
         for (factory, fails) in [
@@ -2092,7 +2092,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_a_killed_job_reports_its_finish() {
         let (daemon, tx, mut metrics_rx) = metrics_daemon(MockJobFactory::new());
@@ -2122,7 +2122,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_fuse_request_cancelled_while_queued_reports_a_timeout() {
         use crate::metrics::MetricEvent;
@@ -2183,7 +2183,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_probe_skipped_job_without_listeners_reads_nothing_back() {
         let disk = Arc::new(OneTileDdsDisk::default());
@@ -2248,7 +2248,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_cache_hit_fast_path() {
         let factory = Arc::new(MockJobFactory::new());
@@ -2295,7 +2295,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_cancelled_request_returns_empty() {
         let factory = Arc::new(MockJobFactory::new());
@@ -2344,7 +2344,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_concurrent_requests_same_tile_create_one_job() {
         // GIVEN: A daemon with a factory that tracks job creation count
@@ -2401,7 +2401,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_different_tiles_create_separate_jobs() {
         // GIVEN: A daemon with a factory that tracks job creation count
@@ -2459,7 +2459,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_coalesced_requests_all_receive_same_result() {
         // GIVEN: A daemon
@@ -2517,7 +2517,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
+        ignore = "system test: make test-system"
     )]
     async fn test_sequential_requests_after_completion_create_new_jobs() {
         // GIVEN: A daemon
