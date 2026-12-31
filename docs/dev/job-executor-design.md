@@ -840,8 +840,10 @@ cancelled. A tile that is not whole is never written (#180).
 
 A job's token is made at submission and shared with its `JobHandle`, so
 `JobHandle::kill` cancels it directly: running tasks see the kill at once,
-whatever the executor is doing, and a job killed before admission never runs
-(#407). The `Kill` signal it also sends sets the job's status to `Cancelled`
+whatever the executor is doing, and a job killed before admission starts its
+tasks with that token already cancelled (#407). Its first task can still be
+dispatched: the `work_notify` arm dispatches before any tail reads the kill
+(see the run loop above; open). The `Kill` signal it also sends sets the job's status to `Cancelled`
 when the executor next runs `process_signals`, which the cancelled tasks'
 completions bring about.
 
