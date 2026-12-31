@@ -627,7 +627,7 @@ impl AdaptivePrefetchCoordinator {
         };
 
         let fuse_pressure = self.fuse_pressure.as_ref().map_or(0.0, |b| b.fraction());
-        let now = (self.clock)();
+        let now = self.now();
         let result = super::plan_executor::execute_plan(
             plan,
             lane.as_ref(),
