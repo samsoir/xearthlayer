@@ -213,13 +213,52 @@ impl ActiveQueue {
     }
 }
 
+/// What the signal thread does with a signal once it is recorded.
+enum Response {
+    /// No queue to protect and the caller wants the signal's default action.
+    Default,
+    /// Apply the action to the queue, off the signal thread.
+    Apply(Action, Canceller),
+    /// No queue to protect and no default wanted: only recorded.
+    Recorded,
+}
+
+/// The signals heard so far: the first (it decides the exit code), how many
+/// and the last, and how many interrupts met a running queue.
+#[derive(Debug, Default)]
+struct Heard {
+    first: Option<Signal>,
+    /// How many signals came, and the last of them.
+    latest: Option<(u64, Signal)>,
+    interrupts: u32,
+}
+
+impl Heard {
+    /// Record `signal` and decide what the signal thread does with it.
+    fn hear(&mut self, signal: Signal, active: &ActiveQueue, default_when_idle: bool) -> Response {
+        self.first.get_or_insert(signal);
+        let count = self.latest.map_or(0, |(count, _)| count);
+        self.latest = Some((count + 1, signal));
+        let Some((action, queue)) = active.request(action(signal, self.interrupts)) else {
+            // Nothing to protect: behave as if no handler existed.
+            return if default_when_idle {
+                Response::Default
+            } else {
+                Response::Recorded
+            };
+        };
+        if signal == Signal::Interrupt {
+            self.interrupts += 1;
+        }
+        Response::Apply(action, queue)
+    }
+}
+
 /// Routes the three signals to the active queue until dropped.
 pub struct SignalWatch {
     handle: Handle,
     thread: Option<JoinHandle<()>>,
-    received: Arc<Mutex<Option<Signal>>>,
-    /// How many signals came, and the last of them.
-    latest: Arc<Mutex<Option<(u64, Signal)>>>,
+    heard: Arc<Mutex<Heard>>,
     hangup_flag: SigId,
 }
 
@@ -256,14 +295,11 @@ impl SignalWatch {
         let hangup_flag = signal_hook::flag::register(SIGHUP, Arc::clone(terminal_gone_flag()))?;
         let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
         let handle = signals.handle();
-        let received = Arc::new(Mutex::new(None));
-        let first = Arc::clone(&received);
-        let latest = Arc::new(Mutex::new(None));
-        let last = Arc::clone(&latest);
+        let heard = Arc::new(Mutex::new(Heard::default()));
+        let hearing = Arc::clone(&heard);
         let thread = std::thread::Builder::new()
             .name("xel-signals".into())
             .spawn(move || {
-                let mut interrupts = 0;
                 for raw in signals.forever() {
                     let Some(signal) = Signal::from_raw(raw) else {
                         continue;
@@ -271,27 +307,20 @@ impl SignalWatch {
                     if signal == Signal::Hangup {
                         detach_terminal();
                     }
-                    lock(&first).get_or_insert(signal);
-                    {
-                        let mut last = lock(&last);
-                        let count = last.map_or(0, |(count, _)| count);
-                        *last = Some((count + 1, signal));
-                    }
+                    let response = lock(&hearing).hear(signal, &active, default_when_idle);
                     // Recorded first, so whoever sees the flag can read the
                     // signal that raised it (#471).
                     if let Some(flag) = &shutdown {
                         flag.store(true, Ordering::SeqCst);
                     }
-                    let Some((action, queue)) = active.request(action(signal, interrupts)) else {
-                        // Nothing to protect: behave as if no handler existed.
-                        if default_when_idle {
+                    let (action, queue) = match response {
+                        Response::Apply(action, queue) => (action, queue),
+                        Response::Default => {
                             let _ = signal_hook::low_level::emulate_default_handler(raw);
+                            continue;
                         }
-                        continue;
+                        Response::Recorded => continue,
                     };
-                    if signal == Signal::Interrupt {
-                        interrupts += 1;
-                    }
                     if action == Action::Cancel {
                         notice("Cancelling, press Ctrl+C again to quit now");
                     }
@@ -309,8 +338,7 @@ impl SignalWatch {
         Ok(Self {
             handle,
             thread: Some(thread),
-            received,
-            latest,
+            heard,
             hangup_flag,
         })
     }
@@ -319,13 +347,13 @@ impl SignalWatch {
     /// intent (an interrupt) wins, and a later SIGTERM from a shutdown should
     /// not turn a 130 into a 143.
     pub fn received(&self) -> Option<Signal> {
-        *lock(&self.received)
+        lock(&self.heard).first
     }
 
     /// How many signals were received, and the last one, for a caller that
     /// reacts to each: the count goes up by one per signal.
     pub fn latest(&self) -> Option<(u64, Signal)> {
-        *lock(&self.latest)
+        lock(&self.heard).latest
     }
 }
 
@@ -441,14 +469,87 @@ mod tests {
     fn a_poisoned_slot_still_works() {
         let active = ActiveQueue::default();
         let poisoner = active.clone();
-        let _ = std::thread::spawn(move || {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _held = poisoner.0.lock().unwrap();
             panic!("poison the slot");
-        })
-        .join();
+        }));
         assert!(!active.stop_requested());
         active.request(Action::Cancel);
         assert!(active.stop_requested());
+    }
+
+    fn with_queue() -> (ActiveQueue, Arc<Recorded>) {
+        let recorded = Arc::new(Recorded::default());
+        let active = ActiveQueue::default();
+        active.set(Canceller::new(recorded.clone()));
+        (active, recorded)
+    }
+
+    #[test]
+    fn the_first_signal_is_kept_and_every_signal_counted() {
+        let mut heard = Heard::default();
+        let idle = ActiveQueue::default();
+
+        heard.hear(Signal::Interrupt, &idle, false);
+        heard.hear(Signal::Terminate, &idle, false);
+
+        assert_eq!(heard.first, Some(Signal::Interrupt));
+        assert_eq!(heard.latest, Some((2, Signal::Terminate)));
+    }
+
+    #[test]
+    fn with_no_queue_a_signal_is_only_recorded_unless_default_is_wanted() {
+        let mut heard = Heard::default();
+        let idle = ActiveQueue::default();
+
+        assert!(matches!(
+            heard.hear(Signal::Terminate, &idle, false),
+            Response::Recorded
+        ));
+        assert!(matches!(
+            heard.hear(Signal::Terminate, &idle, true),
+            Response::Default
+        ));
+    }
+
+    #[test]
+    fn interrupts_count_only_while_a_queue_is_set() {
+        let mut heard = Heard::default();
+        let idle = ActiveQueue::default();
+        let (running, _) = with_queue();
+
+        heard.hear(Signal::Interrupt, &idle, false);
+        assert!(matches!(
+            heard.hear(Signal::Interrupt, &running, false),
+            Response::Apply(Action::Cancel, _)
+        ));
+        assert!(matches!(
+            heard.hear(Signal::Interrupt, &running, false),
+            Response::Apply(Action::Abandon, _)
+        ));
+    }
+
+    #[test]
+    fn a_terminate_or_hangup_with_a_queue_abandons_and_is_no_interrupt() {
+        let mut heard = Heard::default();
+        let (running, _) = with_queue();
+
+        assert!(matches!(
+            heard.hear(Signal::Terminate, &running, false),
+            Response::Apply(Action::Abandon, _)
+        ));
+        assert!(matches!(
+            heard.hear(Signal::Hangup, &running, false),
+            Response::Apply(Action::Abandon, _)
+        ));
+        // Neither counted as an interrupt: this one is still the first.
+        // (The stop recorded by the abandons would upgrade the effective
+        // action, so ask a fresh queue.)
+        let (fresh, _) = with_queue();
+        assert!(matches!(
+            heard.hear(Signal::Interrupt, &fresh, false),
+            Response::Apply(Action::Cancel, _)
+        ));
     }
 
     #[test]
@@ -478,6 +579,10 @@ mod tests {
     /// The queue is always set before raising: with no queue, the watch
     /// falls back to the default action, which would end the test binary.
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     fn real_signals_reach_the_active_queue() {
         let recorded = Arc::new(Recorded::default());
         // The first cancel is slow, as when it deletes temp trees.
