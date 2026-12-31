@@ -17,7 +17,7 @@
 use crate::dds::compute::{Decision, GpuTicket, Outcome, RoutingRecord, Scheduler, Unit};
 use crate::dds::gpu_channel::{AssemblyTurn, BlockingWork, TileEnd};
 use crate::dds::units::ComputeUnits;
-use crate::dds::{CanvasAssembly, CanvasOutcome, ChunkRowOutcome, DdsEncoder};
+use crate::dds::{CanvasAssembly, CanvasOutcome, ChunkRowOutcome, DdsEncoder, DdsError, GpuLane};
 use crate::executor::{
     BlockingExecutor, EncodedTile, ExecutorError, ResourcePermit, TextureEncodeError,
     TextureEncoderAsync, TileBuild,
@@ -239,20 +239,17 @@ async fn encode_on_its_gpu<X: BlockingExecutor>(
     };
     // A prefetch tile's place in its lane's queue depth, from its wait: it
     // goes with the tile to its end, or is dropped with this future.
-    let in_depth = match turn {
-        Ok(AssemblyTurn::Assemble(in_depth)) => in_depth,
-        Ok(AssemblyTurn::Cancelled) => return Ok(Err(skipped())),
-        Ok(AssemblyTurn::Cpu(_)) => {
+    let (step, record) = after_turn(&turn, gpu, lane);
+    let in_depth = match (step, turn) {
+        (PortStep::Assemble, Ok(AssemblyTurn::Assemble(in_depth))) => in_depth,
+        (PortStep::Skipped, _) => return Ok(Err(skipped())),
+        (PortStep::ChunkRowBuild, _) => {
             // The tile's place on the GPU goes back before its build.
             drop(ticket);
-            let record = RoutingRecord {
-                unit: Unit::Gpu(gpu),
-                lane,
-                outcome: Outcome::CpuFallback,
-            };
-            return build_on_the_cpu(encoder, &scheduler, tile, Some(record), blocking).await;
+            return build_on_the_cpu(encoder, &scheduler, tile, record, blocking).await;
         }
-        Err(e) => return Ok(Err(e.into())),
+        (PortStep::Failed, Err(e)) => return Ok(Err(e.into())),
+        (step, turn) => unreachable!("after_turn gave {step:?} for {turn:?}"),
     };
     let TileBuild {
         source,
@@ -298,13 +295,9 @@ async fn encode_on_its_gpu<X: BlockingExecutor>(
         Ok(end) => end,
         Err(e) => return Ok(Err(e.into())),
     };
-    let record = end.outcome().map(|outcome| RoutingRecord {
-        unit: Unit::Gpu(gpu),
-        lane,
-        outcome,
-    });
-    match end {
-        TileEnd::Encoded(dds) => {
+    let (step, record) = after_gpu(&end, gpu, lane);
+    match (step, end) {
+        (PortStep::Done, TileEnd::Encoded(dds)) => {
             if let Some(record) = record {
                 scheduler.record(record);
             }
@@ -314,10 +307,10 @@ async fn encode_on_its_gpu<X: BlockingExecutor>(
                 encode: started.elapsed(),
             }))
         }
-        TileEnd::Cpu { image, .. } => {
+        (PortStep::EncodeOnCpu, TileEnd::Cpu { image, .. }) => {
             on_the_cpu_instead(encoder, &scheduler, image, record, decode, blocking).await
         }
-        TileEnd::Rebuild { why } => {
+        (PortStep::RebuildFromChunks, TileEnd::Rebuild { why }) => {
             tracing::debug!(
                 gpu,
                 lane = lane.name(),
@@ -325,14 +318,92 @@ async fn encode_on_its_gpu<X: BlockingExecutor>(
                 "The GPU failed a tile: it is built again on the CPU from its chunks"
             );
             let built = build_on_the_cpu(encoder, &scheduler, rebuild, record, blocking).await?;
-            // Both assemblies' decode time: the canvas's and the build's.
-            Ok(built.map(|tile| EncodedTile {
-                decode: decode + tile.decode,
-                ..tile
-            }))
+            Ok(built.map(|tile| with_canvas_decode(decode, tile)))
         }
-        TileEnd::Cancelled => Ok(Err(skipped())),
-        TileEnd::CancelledAfterStart { why } => Ok(Err(not_rebuilt(&why))),
+        (PortStep::Skipped, TileEnd::Cancelled) => Ok(Err(skipped())),
+        (PortStep::NotRebuilt, TileEnd::CancelledAfterStart { why }) => Ok(Err(not_rebuilt(&why))),
+        (step, end) => unreachable!("after_gpu gave {step:?} for {end:?}"),
+    }
+}
+
+/// What the port does next with a tile routed to a GPU (#475, #531): after
+/// its wait for its turn to be assembled ([`after_turn`]), then after its
+/// GPU's channel ended it ([`after_gpu`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortStep {
+    /// Assemble its canvas and send it to its GPU.
+    Assemble,
+    /// Its job was cancelled before anything was paid for: an encode
+    /// skipped.
+    Skipped,
+    /// Its GPU failed before it was assembled: the CPU route, the
+    /// chunk-row build.
+    ChunkRowBuild,
+    /// The GPU encoded it: the GPU's file is the tile.
+    Done,
+    /// The CPU's after all (moved at the send, or handed back): its image
+    /// is encoded on the CPU.
+    EncodeOnCpu,
+    /// The GPU took it and lost its image: built again on the CPU from the
+    /// chunks kept for this.
+    RebuildFromChunks,
+    /// The GPU took it and lost it after its job was cancelled: not built
+    /// again.
+    NotRebuilt,
+    /// It failed with its GPU's worker: the error.
+    Failed,
+}
+
+/// The port's step after a tile's wait for its turn to be assembled on GPU
+/// `gpu`, a tile of `lane`, and the record the tile makes once encoded: a
+/// tile whose GPU failed meanwhile is that GPU's fallback, built by chunk
+/// row; a tile cancelled or failed makes none.
+fn after_turn(
+    turn: &Result<AssemblyTurn, DdsError>,
+    gpu: usize,
+    lane: GpuLane,
+) -> (PortStep, Option<RoutingRecord>) {
+    match turn {
+        Ok(AssemblyTurn::Assemble(_)) => (PortStep::Assemble, None),
+        Ok(AssemblyTurn::Cancelled) => (PortStep::Skipped, None),
+        Ok(AssemblyTurn::Cpu(_)) => (
+            PortStep::ChunkRowBuild,
+            Some(RoutingRecord {
+                unit: Unit::Gpu(gpu),
+                lane,
+                outcome: Outcome::CpuFallback,
+            }),
+        ),
+        Err(_) => (PortStep::Failed, None),
+    }
+}
+
+/// The port's step after GPU `gpu`'s channel ended a tile of `lane`
+/// (`end`), and the record the tile makes once encoded: that of its end
+/// ([`TileEnd::outcome`]), none for a cancelled tile.
+fn after_gpu(end: &TileEnd, gpu: usize, lane: GpuLane) -> (PortStep, Option<RoutingRecord>) {
+    let record = end.outcome().map(|outcome| RoutingRecord {
+        unit: Unit::Gpu(gpu),
+        lane,
+        outcome,
+    });
+    let step = match end {
+        TileEnd::Encoded(_) => PortStep::Done,
+        TileEnd::Cpu { .. } => PortStep::EncodeOnCpu,
+        TileEnd::Rebuild { .. } => PortStep::RebuildFromChunks,
+        TileEnd::Cancelled => PortStep::Skipped,
+        TileEnd::CancelledAfterStart { .. } => PortStep::NotRebuilt,
+    };
+    (step, record)
+}
+
+/// A tile built again from its chunks after its GPU lost it (#531): its
+/// decode time is both assemblies', the canvas's (`canvas_fill`) and the
+/// build's.
+fn with_canvas_decode(canvas_fill: Duration, tile: EncodedTile) -> EncodedTile {
+    EncodedTile {
+        decode: canvas_fill + tile.decode,
+        ..tile
     }
 }
 
@@ -568,6 +639,140 @@ mod tests {
             "GPU worker is not running".into(),
         ));
         assert_eq!(err.message, "Compression failed: GPU worker is not running");
+    }
+
+    // ------------------------------------------------------------------
+    // What the port does after a tile's turn and after its GPU (#475, #531)
+    // ------------------------------------------------------------------
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    fn record(
+        unit: crate::dds::compute::Unit,
+        lane: crate::dds::GpuLane,
+        outcome: crate::dds::compute::Outcome,
+    ) -> Option<RoutingRecord> {
+        Some(RoutingRecord {
+            unit,
+            lane,
+            outcome,
+        })
+    }
+
+    /// Each way a tile's channel can end it is mapped to the port's next
+    /// step and the record the tile is to make once encoded: the GPU's
+    /// file is done, a tile the CPU finishes first or that was handed back
+    /// is encoded on the CPU, a tile the GPU took and lost is built again
+    /// from its chunks as that GPU's fallback, and a cancelled tile is
+    /// skipped, or not built again once the GPU had begun it, with no
+    /// record.
+    /// Catches: a record made for a cancelled tile, a rebuilt tile
+    /// recorded as anything but a fallback, a cancelled tile rebuilt.
+    #[test]
+    fn each_tile_end_is_mapped_to_the_ports_next_step() {
+        use crate::dds::compute::{Outcome, Unit};
+        use crate::dds::gpu_channel::CpuWhy;
+        use crate::dds::GpuLane::{Demand, Prefetch};
+        let cpu = |why| TileEnd::Cpu {
+            image: RgbaImage::new(1, 1),
+            why,
+        };
+        assert_eq!(
+            after_gpu(&TileEnd::Encoded(vec![1]), 0, Demand),
+            (PortStep::Done, record(Unit::Gpu(0), Demand, Outcome::Gpu))
+        );
+        assert_eq!(
+            after_gpu(&cpu(CpuWhy::Sooner), 0, Demand),
+            (
+                PortStep::EncodeOnCpu,
+                record(Unit::Gpu(0), Demand, Outcome::CpuSooner)
+            )
+        );
+        assert_eq!(
+            after_gpu(&cpu(CpuWhy::HandedBack("test".into())), 1, Prefetch),
+            (
+                PortStep::EncodeOnCpu,
+                record(Unit::Gpu(1), Prefetch, Outcome::CpuFallback)
+            )
+        );
+        let rebuild = TileEnd::Rebuild {
+            why: "test: readback failed".into(),
+        };
+        assert_eq!(
+            after_gpu(&rebuild, 0, Demand),
+            (
+                PortStep::RebuildFromChunks,
+                record(Unit::Gpu(0), Demand, Outcome::CpuFallback)
+            )
+        );
+        let after_start = TileEnd::CancelledAfterStart {
+            why: "test: readback failed".into(),
+        };
+        assert_eq!(
+            after_gpu(&after_start, 0, Demand),
+            (PortStep::NotRebuilt, None)
+        );
+        assert_eq!(
+            after_gpu(&TileEnd::Cancelled, 0, Demand),
+            (PortStep::Skipped, None)
+        );
+    }
+
+    /// A tile's wait for its turn to be assembled: its turn assembles it,
+    /// a GPU failed meanwhile sends it to the chunk-row build as that GPU's
+    /// fallback, a cancel skips it, and a worker shut down fails it.
+    /// Catches: a tile whose GPU failed before its assembly recorded as a
+    /// CPU decision, or assembled for a GPU that is gone.
+    #[test]
+    fn a_gpu_failed_before_assembly_sends_the_tile_to_the_chunk_row_build_as_that_gpus_fallback() {
+        use crate::dds::compute::{Outcome, Unit};
+        use crate::dds::GpuLane::{Demand, Prefetch};
+        assert_eq!(
+            after_turn(
+                &Ok(AssemblyTurn::Cpu("test: device lost".into())),
+                1,
+                Prefetch
+            ),
+            (
+                PortStep::ChunkRowBuild,
+                record(Unit::Gpu(1), Prefetch, Outcome::CpuFallback)
+            )
+        );
+        assert_eq!(
+            after_turn(&Ok(AssemblyTurn::Assemble(None)), 0, Demand),
+            (PortStep::Assemble, None)
+        );
+        assert_eq!(
+            after_turn(&Ok(AssemblyTurn::Cancelled), 1, Prefetch),
+            (PortStep::Skipped, None)
+        );
+        let closed = DdsError::CompressionFailed("GPU worker shut down".into());
+        assert_eq!(
+            after_turn(&Err(closed), 1, Prefetch),
+            (PortStep::Failed, None)
+        );
+    }
+
+    /// A tile built again from its chunks counts both assemblies' decode
+    /// time, the canvas's and the build's, and keeps the build's file and
+    /// encode time. Catches: the canvas's decode lost, or counted as
+    /// encode.
+    #[test]
+    fn a_rebuilt_tile_counts_both_assemblies_decode() {
+        let tile = with_canvas_decode(
+            ms(7),
+            EncodedTile {
+                dds: vec![1],
+                decode: ms(5),
+                encode: ms(3),
+            },
+        );
+        assert_eq!(
+            (tile.decode, tile.encode, tile.dds),
+            (ms(12), ms(3), vec![1])
+        );
     }
 
     #[test]
