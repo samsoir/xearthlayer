@@ -574,6 +574,7 @@ mod tests {
         assert!((lon - 10.004).abs() < 0.0001);
         // The first update broadcast; the rest fell inside the interval
         assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err(), "nothing else broadcast");
     }
 
     #[test]
