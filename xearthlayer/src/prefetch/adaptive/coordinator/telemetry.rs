@@ -41,7 +41,12 @@ pub fn extract_track(state: &AircraftState) -> f64 {
 ///
 /// `true` if enough time has passed for a new cycle.
 pub fn should_run_cycle(last_cycle: Instant, min_interval: Duration) -> bool {
-    Instant::now().duration_since(last_cycle) >= min_interval
+    should_run_cycle_at(last_cycle, min_interval, Instant::now())
+}
+
+/// [`should_run_cycle`] at the instant `now`.
+pub fn should_run_cycle_at(last_cycle: Instant, min_interval: Duration, now: Instant) -> bool {
+    now.saturating_duration_since(last_cycle) >= min_interval
 }
 
 /// Check if telemetry is stale (no recent updates).
@@ -56,8 +61,21 @@ pub fn should_run_cycle(last_cycle: Instant, min_interval: Duration) -> bool {
 /// `true` if telemetry is stale or was never received.
 #[allow(dead_code)] // Public utility function for external use
 pub fn is_telemetry_stale(last_telemetry: Option<Instant>, stale_threshold: Duration) -> bool {
+    is_telemetry_stale_at(last_telemetry, stale_threshold, Instant::now())
+}
+
+/// [`is_telemetry_stale`] at the instant `now`.
+///
+/// Never-received telemetry is stale here. The runner's staleness tick has its
+/// own rule (nothing received yet is not stale) and does not call this.
+#[allow(dead_code)] // Public utility function for external use
+pub fn is_telemetry_stale_at(
+    last_telemetry: Option<Instant>,
+    stale_threshold: Duration,
+    now: Instant,
+) -> bool {
     match last_telemetry {
-        Some(last) => last.elapsed() > stale_threshold,
+        Some(last) => now.saturating_duration_since(last) > stale_threshold,
         None => true, // Never received = stale
     }
 }
@@ -88,63 +106,69 @@ mod tests {
         assert!((extract_track(&state) - 180.0).abs() < 0.001);
     }
 
+    const SEC: Duration = Duration::from_secs(1);
+    const MS: Duration = Duration::from_millis(1);
+
     #[test]
     fn test_should_run_cycle_just_started() {
-        let now = Instant::now();
+        let t0 = Instant::now();
         // Just started - should not run yet
-        assert!(!should_run_cycle(now, Duration::from_secs(2)));
+        assert!(!should_run_cycle_at(t0, 2 * SEC, t0));
     }
 
     #[test]
     fn test_should_run_cycle_after_interval() {
-        let past = Instant::now() - Duration::from_secs(3);
+        let t0 = Instant::now();
         // After interval - should run
-        assert!(should_run_cycle(past, Duration::from_secs(2)));
+        assert!(should_run_cycle_at(t0, 2 * SEC, t0 + 3 * SEC));
     }
 
     #[test]
     fn test_should_run_cycle_exactly_at_interval() {
-        let past = Instant::now() - Duration::from_secs(2);
-        // At exactly the interval - should run
-        assert!(should_run_cycle(past, Duration::from_secs(2)));
+        let t0 = Instant::now();
+        // One tick short: no. At exactly the interval: yes.
+        assert!(!should_run_cycle_at(t0, 2 * SEC, t0 + 2 * SEC - MS));
+        assert!(should_run_cycle_at(t0, 2 * SEC, t0 + 2 * SEC));
     }
 
     #[test]
     fn test_is_telemetry_stale_none() {
         // Never received telemetry = stale
-        assert!(is_telemetry_stale(None, Duration::from_secs(5)));
+        assert!(is_telemetry_stale_at(None, 5 * SEC, Instant::now()));
     }
 
     #[test]
     fn test_is_telemetry_stale_fresh() {
         // Just received = not stale
-        let now = Some(Instant::now());
-        assert!(!is_telemetry_stale(now, Duration::from_secs(5)));
+        let t0 = Instant::now();
+        assert!(!is_telemetry_stale_at(Some(t0), 5 * SEC, t0));
     }
 
     #[test]
     fn test_is_telemetry_stale_old() {
         // Old telemetry = stale
-        let old = Some(Instant::now() - Duration::from_secs(10));
-        assert!(is_telemetry_stale(old, Duration::from_secs(5)));
+        let t0 = Instant::now();
+        assert!(is_telemetry_stale_at(Some(t0), 5 * SEC, t0 + 10 * SEC));
     }
 
     #[test]
     fn test_is_telemetry_stale_just_under_threshold() {
         // Just under the threshold - should NOT be stale
-        let just_under = Some(Instant::now() - Duration::from_millis(4900));
+        let t0 = Instant::now();
         assert!(
-            !is_telemetry_stale(just_under, Duration::from_secs(5)),
+            !is_telemetry_stale_at(Some(t0), 5 * SEC, t0 + 4900 * MS),
             "Should not be stale when under threshold"
         );
+        // At the threshold exactly: not stale either (strictly greater)
+        assert!(!is_telemetry_stale_at(Some(t0), 5 * SEC, t0 + 5 * SEC));
     }
 
     #[test]
     fn test_is_telemetry_stale_just_over_threshold() {
         // Just over the threshold - should be stale
-        let just_over = Some(Instant::now() - Duration::from_millis(5100));
+        let t0 = Instant::now();
         assert!(
-            is_telemetry_stale(just_over, Duration::from_secs(5)),
+            is_telemetry_stale_at(Some(t0), 5 * SEC, t0 + 5100 * MS),
             "Should be stale when over threshold"
         );
     }
