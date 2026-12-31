@@ -189,9 +189,9 @@ impl CacheGcJob {
         let max_candidates = estimated_files * 2;
 
         // Get eviction candidates from LRU index
-        let candidates = self
-            .lru_index
-            .get_eviction_candidates_at(self.min_age, max_candidates, now);
+        let candidates =
+            self.lru_index
+                .get_eviction_candidates_at(self.min_age, max_candidates, now);
 
         if candidates.is_empty() {
             tracing::debug!(
@@ -553,7 +553,10 @@ mod tests {
     /// cache, so the job's old figure (the size when it was made less the
     /// size at its end) would have under-reported, here by half.
     #[tokio::test]
-    #[cfg_attr(not(feature = "system-tests"), ignore = "system test: make system-tests")]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn gc_through_the_executor_reports_the_bytes_it_freed_to_gc_evicted() {
         let temp_dir = TempDir::new().unwrap();
         let index = Arc::new(LruIndex::new(temp_dir.path().to_path_buf()));
@@ -595,7 +598,10 @@ mod tests {
 
     /// A GC job with nothing to collect reports nothing.
     #[tokio::test]
-    #[cfg_attr(not(feature = "system-tests"), ignore = "system test: make system-tests")]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn gc_under_its_target_reports_no_eviction() {
         let temp_dir = TempDir::new().unwrap();
         let index = Arc::new(LruIndex::new(temp_dir.path().to_path_buf()));

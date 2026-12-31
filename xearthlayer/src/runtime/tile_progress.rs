@@ -103,6 +103,12 @@ impl TileProgressTracker {
     /// Derives the DSF region from the tile coordinate and increments
     /// the region's total tile count.
     pub fn tile_started(&self, tile: TileCoord) {
+        self.tile_started_at(tile, Instant::now());
+    }
+
+    /// [`tile_started`](Self::tile_started) with the start time given: a
+    /// region's start time is that of the first tile seen in it.
+    pub fn tile_started_at(&self, tile: TileCoord, at: Instant) {
         let (lat, lon) = tile.to_lat_lon();
         let region = DsfRegion::from_lat_lon(lat, lon);
 
@@ -111,7 +117,7 @@ impl TileProgressTracker {
             tiles_total: 0,
             tiles_completed: 0,
             tile_tasks: HashMap::new(),
-            started_at: Instant::now(),
+            started_at: at,
         });
 
         // Only count if this tile hasn't been seen before
@@ -622,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn test_snapshot_sorted_oldest_first() {
+    fn the_snapshot_lists_the_oldest_region_first() {
         let tracker = TileProgressTracker::new();
 
         // Add tiles in different DSF regions with staggered start times.
@@ -648,11 +654,11 @@ mod tests {
         assert_ne!(region_a, region_b);
         assert_ne!(region_b, region_c);
 
-        tracker.tile_started(tile_a);
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        tracker.tile_started(tile_b);
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        tracker.tile_started(tile_c);
+        // Started out of order: C last by name but latest by time
+        let t0 = Instant::now();
+        tracker.tile_started_at(tile_c, t0 + std::time::Duration::from_secs(2));
+        tracker.tile_started_at(tile_a, t0);
+        tracker.tile_started_at(tile_b, t0 + std::time::Duration::from_secs(1));
 
         let entries = tracker.snapshot();
         assert_eq!(entries.len(), 3);
