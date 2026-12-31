@@ -908,6 +908,18 @@ mod tests {
         ));
         assert_same_bytes(&tile.dds, &reference(&encoder, 449));
         assert_eq!(source.fill_counts(), vec![1; CHUNK_ROWS as usize]);
+    }
+
+    /// The build times its fills and its compresses. A real-clock verdict
+    /// (it needs the clock to have advanced), so a system test.
+    #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
+    fn the_build_times_its_fills_and_compresses() {
+        let encoder = DdsEncoder::new(DdsFormat::BC1).with_compressor(Arc::new(IspcCompressor));
+        let tile = built(build(&encoder, Arc::new(NoiseSource::new(449))));
         assert!(tile.fill > Duration::ZERO && tile.compress > Duration::ZERO);
     }
 
