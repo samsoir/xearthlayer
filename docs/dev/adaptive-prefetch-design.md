@@ -907,7 +907,12 @@ submitted.
   *Backpressure*). Above 0.8 the cycle is deferred and its whole plan kept as
   pending; above 0.5 half the plan is submitted and the rest kept as pending
 - **Transition throttle:** after takeoff, the submitted fraction ramps from 25%
-  to 100% over 30 s; the overflow is kept as pending
+  to 100% over 30 s; the overflow is kept as pending. The throttle follows the
+  phase detector on every path that moves it (`update_phase` in the plan path
+  and in the pending drain, `reset_phase_from_on_ground` when telemetry
+  resumes), all through `sync_phase`: a telemetry gap during the takeoff hold
+  once reset the detector to Cruise without the throttle, which then held
+  every plan as pending until shutdown, landing included
 - **Lane capacity:** tiles are submitted until the lane returns
   `LaneError::Full` (its request channel, 1,000 requests, is full); the remainder
   is kept as pending. Prefetch never waits for space, and pending tiles are never
