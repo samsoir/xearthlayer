@@ -897,10 +897,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(
-        not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
-    )]
     async fn demand_in_flight_pauses_prefetch_admission() {
         let runtime = build_test_runtime();
         let paused = runtime.demand().subscribe();
