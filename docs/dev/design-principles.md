@@ -41,7 +41,8 @@ All developers must use these Make targets instead of running commands directly:
 
 **Testing:**
 - `make test-unit` - Run unit tests only
-- `make integration-tests` - Run integration tests only (requires built binary)
+- `make system-tests` - Run the unit and the system tests (see "System Tests" below)
+- `make integration-tests` - Run the plain `#[ignore]`d tests: the built binary, GPU hardware, real providers
 - `make coverage` - Generate coverage report
 
 **Release:**
@@ -543,6 +544,14 @@ Time as input is state: a clock the test sets or advances itself (`FakeClock`, `
 - tokio's paused clock advancing on its own while tasks run (`start_paused` with timers inside the code under test; `start_paused` with an explicit `tokio::time::advance` on a future the test polls itself is allowed);
 - a verdict that depends on how much real time passed.
 
+How a decision becomes a unit condition:
+
+- **Extract the rule.** A decision inside a loop, daemon, worker or spawned task moves into a function of its inputs (`next_dispatch`, `after_attempt`, `finish_steps`), which production calls at the same point with the same arguments. The test calls the function with the state it sets up.
+- **Time is an input.** Pass the instant (`is_stale_at(now)`) or inject the clock (`with_clock`), and wire the real one in production, read where it was read before and once per decision. A production constructor keeps its real delays.
+- **Step, don't run.** A loop is driven one step at a time by the test (the executor's step harness, `executor/harness_tests.rs`), never by a runtime running alongside it.
+- **Fail, don't hang.** A result that should already be there is read with `try_recv` or `now_or_never`, so a missing one fails the test at once.
+- **Depend on nothing outside the test.** No path outside a temp dir, network, DNS, environment variable, process-global state, wall clock, test order or machine speed. Collaborators come through the code's own trait, and a fake honours that trait's contract; no trait is invented only to mock internal choreography.
+
 ```rust
 #[cfg(test)]
 mod tests {
@@ -574,7 +583,9 @@ Every system test carries this attribute after its test attribute:
 fn test_worker_answers_every_request() { /* ... */ }
 ```
 
-System tests compile in every build and run only on demand: `make system-tests` runs the unit and the system tests. CI does not run them. Every decision a system test covers also has a unit test.
+System tests compile in every build and run only on demand, behind the `system-tests` feature of `xearthlayer` and `xearthlayer-cli`: `make system-tests` runs the unit and the system tests. CI does not run them. Every decision a system test covers also has a unit test in the default suite, written before the test gets the attribute. A system test with no decision of its own (wiring: that a thread is started, that tokio calls a hook) needs none.
+
+GPU hardware tests and the measurements against real providers (`tests/http2_real.rs`) keep a plain `#[ignore]`: they need hardware or the internet, not only time, and `make integration-tests` runs them.
 
 #### 3. Property-Based Tests
 Use `proptest` for testing mathematical properties.

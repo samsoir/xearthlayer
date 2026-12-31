@@ -490,6 +490,8 @@ xearthlayer-publish --library <gen> <command>              # Any command in anot
 | `xearthlayer/src/executor/daemon.rs` | ExecutorDaemon - background job processor |
 | `xearthlayer/src/executor/client.rs` | DdsClient trait and ChannelDdsClient |
 | `xearthlayer/src/executor/job.rs` | Job trait and JobId, JobResult types |
+| `xearthlayer/src/executor/dispatch.rs` | `next_dispatch` (the next task with its permit, counted as dispatched), `Dispatched::run`, `run_task` |
+| `xearthlayer/src/executor/harness_tests.rs` | The step harness: the executor's rules tested one loop step at a time on a test clock, nothing running alongside |
 | `xearthlayer/src/executor/task.rs` | Task trait and TaskContext, TaskOutput |
 | `xearthlayer/src/jobs/dds_generate.rs` | DdsGenerateJob - tile generation job |
 | `xearthlayer/src/jobs/factory.rs` | DdsJobFactory trait for job creation |
@@ -605,10 +607,15 @@ See `docs/configuration.md` for full reference.
 ```bash
 make test           # Run all tests
 make system-tests   # Unit and system tests (spawns, sockets, waits); not run by CI
+make integration-tests  # The plain #[ignore]s: built binary, GPU hardware, real providers
 make test-scripts   # Release script tests (scripts/macos/tests, part of make verify)
 make verify         # Format + lint + test
 cargo test          # Direct cargo test
 ```
+
+**Every default test is a unit condition**: given state, call, assert the outcome. No sleeps, no waits (a timeout, guard, poll loop, `recv_timeout`, yield loop) and no verdict that depends on how much real time passed. Time is an input: a clock the test sets or moves (`with_clock`, a fake clock, an `Instant` passed to an `_at` function, `start_paused` with `tokio::time::advance` on a future the test polls itself); production reads the real clock at the same point, once per decision. A decision buried in a loop, daemon or worker is extracted into a function of its inputs and tested there; the executor is tested a step at a time (`executor/harness_tests.rs`, see `docs/dev/job-executor-design.md` "The step harness"). A result that should already be there is read with `try_recv` or `now_or_never`, so a regression fails rather than hangs. Tests depend on nothing outside them: no path outside a temp dir, network, environment variable, process-global state, test order or machine speed.
+
+**System tests** (a spawned task or thread, a daemon, executor or worker loop, a socket, or a sleep or wait) carry `#[cfg_attr(not(feature = "system-tests"), ignore = "system test: make system-tests")]` after the test attribute, run only under `make system-tests` (the `system-tests` feature of `xearthlayer` and `xearthlayer-cli`) and never in CI, and every decision one checks also has a default-suite unit test. A test that awaits one operation it started (`spawn_blocking(..).await`, `tokio::fs`, one `Command::output`) is still a unit condition. GPU hardware tests and `tests/http2_real.rs` keep a plain `#[ignore]` (`make integration-tests`). See `docs/dev/design-principles.md` "Testing Strategy".
 
 On macOS, `make verify-macos` additionally runs the live macFUSE smoke tests that CI
 cannot execute (hosted runners cannot approve macFUSE's FSKit extension). It runs them one
