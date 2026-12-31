@@ -885,6 +885,7 @@ impl AdaptivePrefetchCoordinator {
                 self.total_cycles += 1;
                 self.total_cache_hits += filtered_total as u64;
                 self.run_region_maintenance();
+                self.update_shared_status_no_plan();
                 return Some(0);
             }
 
@@ -911,6 +912,9 @@ impl AdaptivePrefetchCoordinator {
             );
 
             self.run_region_maintenance();
+            // A drain is a cycle like any other to the dashboard: the hold
+            // and the ramp show while pending tiles keep cycles on this path.
+            self.update_shared_status(&plan, submitted);
             return Some(submitted);
         }
 
@@ -3835,8 +3839,10 @@ mod tests {
             ramp_duration: std::time::Duration::from_secs(0),
             ..Default::default()
         };
+        let shared = crate::prefetch::state::SharedPrefetchStatus::new();
         let mut coord = AdaptivePrefetchCoordinator::new(config)
-            .with_prefetch_lane(Arc::clone(&client) as Arc<dyn PrefetchLane>);
+            .with_prefetch_lane(Arc::clone(&client) as Arc<dyn PrefetchLane>)
+            .with_shared_status(Arc::clone(&shared));
 
         // Held in Transition, the detector about to release to Cruise.
         coord.phase_detector.takeoff_timeout = std::time::Duration::from_millis(1);
@@ -3862,6 +3868,12 @@ mod tests {
         assert_eq!(
             submitted, 20,
             "the hold ended with the phase change, so the pending tiles go out"
+        );
+        let published = shared.snapshot().state_inputs;
+        assert_eq!(
+            (published.phase, published.throttle_fraction),
+            (FlightPhase::Cruise, None),
+            "the dashboard reads the drain cycle's phase and throttle"
         );
     }
 
