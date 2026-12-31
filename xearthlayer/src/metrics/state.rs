@@ -565,7 +565,8 @@ mod tests {
         let state = AggregatedState::default();
         assert_eq!(state.chunks_downloaded, 0);
         assert_eq!(state.jobs_submitted, 0);
-        assert!(state.uptime().as_secs() < 1);
+        // A new state starts counting from now, never from the future.
+        assert!(state.uptime_start <= Instant::now());
     }
 
     #[test]

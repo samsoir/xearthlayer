@@ -440,14 +440,14 @@ mod tests {
 
     #[test]
     fn test_snapshot_uptime() {
-        let state = AggregatedState::new();
+        let mut state = AggregatedState::new();
         let history = TimeSeriesHistory::default();
         let reporter = TuiReporter::new();
-
-        std::thread::sleep(Duration::from_millis(10));
+        let ten_seconds = Duration::from_secs(10);
+        state.uptime_start -= ten_seconds;
 
         let snapshot = reporter.report(&state, &history);
-        assert!(snapshot.uptime >= Duration::from_millis(10));
+        assert!(snapshot.uptime >= ten_seconds);
     }
 
     #[test]
