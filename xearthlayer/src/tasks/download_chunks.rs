@@ -431,30 +431,7 @@ where
             },
         };
         match result {
-            Ok(Ok(chunk_data)) => {
-                results.add_success(chunk_data.row, chunk_data.col, chunk_data.data);
-            }
-            Ok(Err(chunk_err)) => {
-                warn!(
-                    chunk_row = chunk_err.row,
-                    chunk_col = chunk_err.col,
-                    error = %chunk_err.error,
-                    no_imagery = chunk_err.no_imagery,
-                    "Chunk download failed"
-                );
-                let ChunkError {
-                    row,
-                    col,
-                    attempts,
-                    error,
-                    no_imagery,
-                } = chunk_err;
-                if no_imagery {
-                    results.add_no_imagery(row, col, attempts, error);
-                } else {
-                    results.add_failure(row, col, attempts, error);
-                }
-            }
+            Ok(outcome) => record_chunk(&mut results, outcome),
             Err(join_err) => {
                 warn!(error = %join_err, "Download task panicked");
             }
@@ -462,6 +439,38 @@ where
     }
 
     results
+}
+
+/// Records one chunk's outcome in its tile's results: its body, or its
+/// failure, told apart as "no imagery here" when the provider said so
+/// (#523).
+fn record_chunk(results: &mut ChunkResults, outcome: Result<ChunkData, ChunkError>) {
+    match outcome {
+        Ok(chunk_data) => {
+            results.add_success(chunk_data.row, chunk_data.col, chunk_data.data);
+        }
+        Err(chunk_err) => {
+            warn!(
+                chunk_row = chunk_err.row,
+                chunk_col = chunk_err.col,
+                error = %chunk_err.error,
+                no_imagery = chunk_err.no_imagery,
+                "Chunk download failed"
+            );
+            let ChunkError {
+                row,
+                col,
+                attempts,
+                error,
+                no_imagery,
+            } = chunk_err;
+            if no_imagery {
+                results.add_no_imagery(row, col, attempts, error);
+            } else {
+                results.add_failure(row, col, attempts, error);
+            }
+        }
+    }
 }
 
 /// Downloads a single chunk, checking disk cache first.
@@ -1272,6 +1281,64 @@ mod tests {
             .unwrap();
         assert!(!error.no_imagery, "given up at once");
         assert_eq!(permanent.calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn chunk_error(no_imagery: bool) -> ChunkError {
+        ChunkError {
+            row: 3,
+            col: 4,
+            attempts: 1,
+            error: "HTTP 404".into(),
+            no_imagery,
+        }
+    }
+
+    /// A tile's results with every chunk but (3, 4) downloaded.
+    fn all_but_one_downloaded() -> ChunkResults {
+        let mut results = ChunkResults::new();
+        for row in 0..16u8 {
+            for col in 0..16u8 {
+                if (row, col) != (3, 4) {
+                    results.add_success(row, col, jpeg());
+                }
+            }
+        }
+        results
+    }
+
+    /// A tile has all its imagery when every chunk is accounted for and
+    /// each failure is "no imagery", so the 255 other chunks are there.
+    #[test]
+    fn a_chunk_error_with_no_imagery_is_recorded_as_no_imagery() {
+        let mut water = all_but_one_downloaded();
+        record_chunk(&mut water, Err(chunk_error(true)));
+        assert_eq!(water.failure_count(), 1);
+        assert!(water.has_all_available_imagery());
+
+        let mut failed = all_but_one_downloaded();
+        record_chunk(&mut failed, Err(chunk_error(false)));
+        assert_eq!(failed.failure_count(), 1);
+        assert!(!failed.has_all_available_imagery());
+    }
+
+    #[test]
+    fn a_chunk_is_recorded_with_its_body() {
+        let mut results = ChunkResults::new();
+        record_chunk(
+            &mut results,
+            Ok(ChunkData {
+                row: 3,
+                col: 4,
+                data: jpeg(),
+                downloaded: true,
+            }),
+        );
+
+        assert_eq!(results.success_count(), 1);
+        assert_eq!(results.failure_count(), 0);
+        let chunk = &results.successes[0];
+        assert_eq!((chunk.row, chunk.col), (3, 4));
+        assert_eq!(chunk.data, jpeg());
     }
 
     /// The tile's results say which failures had no imagery, so a tile over
