@@ -491,6 +491,10 @@ mod tests {
     /// The CPU encoder builds by chunk row, with its helpers on threads of
     /// their own, and returns every permit it was lent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_cpu_encoder_builds_the_tile_by_chunk_row_with_its_helpers() {
         let encoder = Arc::new(DdsEncoder::new(DdsFormat::BC1));
         assert!(encoder.uses_build_helpers());
@@ -545,6 +549,10 @@ mod tests {
     /// The owner and the helpers are driven together: with four lent
     /// permits, more than one thread fills chunk rows.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_tiles_helpers_build_its_chunk_rows_beside_the_owner() {
         let encoder = Arc::new(DdsEncoder::new(DdsFormat::BC1));
         let pools = ResourcePools::new(ResourcePoolConfig::new(1, 1, 8));
@@ -953,6 +961,10 @@ mod tests {
     /// never sees the tile; one record. Catches: a CPU decision sent to the
     /// GPU, no record, no `C` sample.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_tile_the_cpu_finishes_first_is_the_ispc_encode() {
         let (units, mut worker, seen) = scheduled(RouteMode::Auto, SLOW, FAST).await;
         let tile = encode_tile_of(&on(&units, GpuLane::Demand), tile_build(470, Vec::new())).await;
@@ -983,6 +995,10 @@ mod tests {
     /// (the fake would see `Worker`), the canvas sent without a slot, no
     /// record, permits held.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_tile_the_gpu_finishes_first_goes_through_an_upload_slot() {
         let pools = Arc::new(ResourcePools::new(ResourcePoolConfig::new(1, 1, 8)));
         let held_while_working = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
@@ -1026,6 +1042,10 @@ mod tests {
     /// the tile's place on the GPU is returned. Catches: the format left
     /// to the worker to refuse.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn an_unsupported_format_is_refused_before_the_tile_reaches_its_gpu() {
         let (units, mut worker, seen) = scheduled(RouteMode::Forced, FAST, SLOW).await;
         let encoder = Arc::new(
@@ -1056,6 +1076,10 @@ mod tests {
     /// helpers dropped unused (one thread would fill every row), a canvas
     /// whose rows are out of place, permits held through the GPU encode.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_tile_for_a_gpu_is_assembled_with_its_helpers() {
         let pools = Arc::new(ResourcePools::new(ResourcePoolConfig::new(1, 1, 8)));
         let held_while_working = Arc::new(AtomicUsize::new(usize::MAX));
@@ -1110,6 +1134,10 @@ mod tests {
     /// not assembled: an encode error, no chunk row filled, nothing sent,
     /// the tile's place on the GPU returned.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_gpu_tile_stopped_before_it_is_assembled_is_an_encode_error() {
         let (units, mut worker, seen) = scheduled(RouteMode::Auto, FAST, SLOW).await;
         let source = Arc::new(NoiseSource::new(479));
@@ -1139,6 +1167,10 @@ mod tests {
     /// on the GPU is returned. Catches: the assembly given a token of its
     /// own, so that it runs to the end and the tile is sent.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_gpu_tiles_assembly_is_stopped_between_chunk_rows() {
         let (units, mut worker, seen) = scheduled(RouteMode::Auto, FAST, SLOW).await;
         let stop = CancellationToken::new();
@@ -1177,6 +1209,10 @@ mod tests {
     /// left healthy, the tile sent without its slot, a lost or doubled
     /// record, a reservation kept.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_slot_that_cannot_be_written_fails_its_gpu() {
         let (units, mut worker, seen) = scheduled_with(
             SlottedProcessor::new().failing_writes(),
@@ -1213,6 +1249,10 @@ mod tests {
     /// and the tile is the ISPC encode, one `CpuFallback` record. Catches: a
     /// refused claim sent anyway, a lost or doubled record.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_gpu_failing_while_the_tile_is_assembled_is_the_ispc_encode() {
         let (units, mut worker, seen) = scheduled(RouteMode::Auto, FAST, SLOW).await;
         let health = units.gpus()[0].health().clone();
@@ -1248,6 +1288,10 @@ mod tests {
     /// A job cancelled before its refused or unwritable slot's fallback
     /// encodes nothing and records nothing.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_cancelled_tile_is_not_encoded_by_a_refused_slots_fallback() {
         let (units, mut worker, _) = scheduled(RouteMode::Auto, FAST, SLOW).await;
         let health = units.gpus()[0].health().clone();
@@ -1288,6 +1332,10 @@ mod tests {
     /// routed after it would not move it: they are not ahead of it.
     /// Catches: no check at the send, the record or the stats missing.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_tile_moved_off_the_gpu_at_the_send_is_the_ispc_encode() {
         let ms = Duration::from_millis;
         let (units, mut worker, seen) = scheduled(RouteMode::Auto, ms(10), ms(25)).await;
@@ -1338,6 +1386,10 @@ mod tests {
     /// error passed on (X-Plane's magenta), the chunks not kept, a lost or
     /// doubled record, the miss no longer counted.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_tile_the_gpu_fails_in_time_is_built_again_from_its_chunks() {
         use crate::dds::chunk_row::test_sources::FillOnce;
         let (units, mut worker, seen) = scheduled_with(
@@ -1397,6 +1449,10 @@ mod tests {
     /// (#385: nothing is paid for), and the executor's shutdown stops the
     /// build of one that is: an encode error either way, no record.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_failed_gpu_tile_is_not_built_again_when_cancelled_or_shut_down() {
         use crate::dds::chunk_row::test_sources::FillOnce;
         let cancel = CancellationToken::new();
@@ -1481,6 +1537,10 @@ mod tests {
     /// GPU still chosen, a fallback tile assembled as one image (one thread
     /// would fill every chunk row).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn after_a_gpu_failure_tiles_take_the_chunk_row_build() {
         let (units, mut worker, _) = scheduled(RouteMode::Auto, FAST, SLOW).await;
         units.gpus()[0].health().fail("test: device lost");
@@ -1519,6 +1579,10 @@ mod tests {
     /// A prefetch tile waits for the GPU however slow; `gpu` sends a demand
     /// tile to the GPU however slow.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn prefetch_and_forced_tiles_go_to_the_gpu_however_slow() {
         for (mode, lane) in [
             (RouteMode::Auto, GpuLane::Prefetch),
@@ -2139,6 +2203,10 @@ mod tests {
     /// Catches: the wait for the worker moved onto a blocking thread, or
     /// the write's thread kept until the reply.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_routed_tile_waiting_on_its_gpu_holds_no_blocking_thread() {
         let mut gated = Gated::start().await;
         let blocking = Arc::new(ThreadsInUse::default());
@@ -2189,6 +2257,10 @@ mod tests {
     /// place. Catches: a yielded tile sent to the CPU, lost, encoded
     /// twice, or its reservation kept or dropped early.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_yielded_prefetch_tile_claims_again_and_is_encoded_on_the_gpu_once() {
         let mut gated = Gated::start().await;
         let (demand, first, ahead) = gated
@@ -2239,6 +2311,10 @@ mod tests {
     /// is skipped: nothing encoded, nothing recorded, its place returned,
     /// no slot kept.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_yielded_tile_cancelled_while_it_waits_again_is_skipped() {
         let mut gated = Gated::start().await;
         let cancel = CancellationToken::new();
@@ -2265,6 +2341,10 @@ mod tests {
     /// the claim, and the tile is the ISPC encode, recorded as a fallback,
     /// as for any refused claim.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_yielded_tile_is_the_ispc_encode_when_its_gpu_fails_meanwhile() {
         let mut gated = Gated::start().await;
         let (demand, first, ahead) = gated
@@ -2289,6 +2369,10 @@ mod tests {
     /// The worker shut down while a yielded tile waits to claim again: the
     /// tile fails with the shutdown, as any tile waiting for a slot.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_yielded_tile_fails_with_the_shutdown_when_the_worker_stops_meanwhile() {
         let mut gated = Gated::start().await;
         let (demand, first, ahead) = gated
@@ -2323,6 +2407,10 @@ mod tests {
     /// Catches: the tile failed or lost, written into the slot all the
     /// same, or its reservation kept.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_demand_tile_that_waited_too_long_for_a_slot_is_the_ispc_encode() {
         let clock = Arc::new(MovedClock(Mutex::new(std::time::Instant::now())));
         let processor = SlottedProcessor::new();
@@ -2430,6 +2518,10 @@ mod tests {
     /// Catches: callers held until X-Plane's timeout, a caller answered
     /// twice, a rule that waits for a new tile, or the device dropped.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn every_tile_waiting_for_a_stuck_gpu_is_built_on_the_cpu() {
         use crate::dds::compute::STUCK_AFTER;
         let (units, mut worker, slots, clock, open, mut finishing, dropped) = stuck_unit().await;
@@ -2528,6 +2620,10 @@ mod tests {
     /// Catches: callers held until the stuck threshold, a caller that
     /// leaves a GPU in time, a prefetch tile sent away, or the GPU failed.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn demand_tiles_behind_a_late_gpu_tile_leave_for_the_cpu_at_the_deadline() {
         let (units, mut worker, slots, clock, open, mut finishing, _) = stuck_unit().await;
         let tile = |lane: GpuLane, seed: u32| {
@@ -2619,6 +2715,10 @@ mod tests {
     /// A unit's watch thread ends with its worker (#529). Catches: a watch
     /// thread left running for the session after its unit stopped.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_units_watch_thread_ends_with_its_worker() {
         let (units, mut worker, _slots, _clock, open, _finishing, _) = stuck_unit().await;
         assert!(!worker.watch_ended(), "watching while the worker runs");
@@ -2639,6 +2739,10 @@ mod tests {
     /// cancelled. Catches: a caller held by a stuck GPU because its job was
     /// cancelled, a cancelled tile rebuilt, or the wrong message.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_started_tile_whose_job_is_cancelled_leaves_a_stuck_gpu_not_rebuilt() {
         use crate::dds::compute::STUCK_AFTER;
         let (units, mut worker, _slots, clock, open, mut finishing, _) = stuck_unit().await;
@@ -2688,6 +2792,10 @@ mod tests {
     /// fails, stuck or not (#529): it does not wait for the worker to close
     /// the slots. Catches: a waiter held until the slots close.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_slot_waiter_is_refused_when_its_gpu_fails() {
         let (units, mut worker, slots, _clock, _open, _finishing, _) = stuck_unit().await;
         let channel = units.gpus()[0].channel(GpuLane::Demand);
@@ -2735,6 +2843,10 @@ mod tests {
     /// Catches: a stop that waits for the stuck call, or a shutdown that
     /// drops a stuck GPU's device.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_stuck_gpu_does_not_hold_up_the_shutdown() {
         use crate::dds::compute::STUCK_AFTER;
         let (units, mut worker, _slots, clock, open, mut finishing, dropped) = stuck_unit().await;
@@ -2886,6 +2998,10 @@ mod tests {
     /// fifth never assembled), a place returned at the send (the sixth
     /// assembled while a tile written ahead still holds its canvas).
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn at_most_four_prefetch_tiles_are_assembled_ahead_of_a_gpus_worker() {
         let mut gated = Gated::start().await;
         let (held, mut tiles) = gated.with_every_place_held(500).await;
@@ -2924,6 +3040,10 @@ mod tests {
     /// and again by the send (ten), a place in the depth kept after the
     /// tile's end.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn tiles_waiting_their_turn_are_in_the_lanes_queue_depth() {
         let gated = Gated::start().await;
         let stats = Arc::clone(gated.units.gpus()[0].channel(GpuLane::Prefetch).stats());
@@ -2948,6 +3068,10 @@ mod tests {
     /// cancelled, counted so, nothing assembled, its place among the
     /// waiting returned, and no place taken from the tiles that hold one.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_tile_cancelled_while_it_waits_its_turn_is_not_assembled() {
         let gated = Gated::start().await;
         let (held, tiles) = gated.with_every_place_held(510).await;
@@ -2975,6 +3099,10 @@ mod tests {
     /// The executor's shutdown ends a tile's wait for its turn as it stops
     /// a build: an encode error, nothing assembled, its place returned.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_tile_waiting_its_turn_ends_with_the_executors_shutdown() {
         let gated = Gated::start().await;
         let (held, tiles) = gated.with_every_place_held(520).await;
@@ -2996,6 +3124,10 @@ mod tests {
     /// a waiting tile left waiting, assembled for a GPU that is gone,
     /// failed, or recorded as a CPU decision.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_gpu_failing_while_tiles_wait_their_turn_leaves_them_to_the_cpu() {
         let gated = Gated::start().await;
         let (held, mut tiles) = gated.with_every_place_held(530).await;
@@ -3060,6 +3192,10 @@ mod tests {
     /// The worker shut down while a tile waits its turn: the tile fails
     /// with the shutdown, unassembled, as a tile waiting for a slot does.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_tile_waiting_its_turn_fails_with_the_shutdown_when_the_worker_stops() {
         let mut gated = Gated::start().await;
         let (held, tiles) = gated.with_every_place_held(540).await;
@@ -3087,6 +3223,10 @@ mod tests {
     /// place returned at the send or at the yield (four canvases beside
     /// the yielded tile's).
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_yielded_tile_keeps_its_place_while_it_waits_to_claim_again() {
         let mut gated = Gated::start().await;
         let (demand, first, ahead) = gated
@@ -3128,6 +3268,10 @@ mod tests {
     /// written ahead. Catches: demand counted among the tiles assembled
     /// ahead, or made to wait for a place.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_demand_tile_is_assembled_at_once_while_prefetch_holds_every_place() {
         let mut gated = Gated::start().await;
         let in_flight = gated.routed(GpuLane::Prefetch, 560);
@@ -3172,6 +3316,10 @@ mod tests {
     /// holds a place, the place, which the next waiting tile takes and is
     /// assembled. Catches: a place leaked by a dropped future.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_dropped_encode_gives_its_turn_or_its_place_back() {
         let gated = Gated::start().await;
         let (held, mut tiles) = gated.with_every_place_held(570).await;

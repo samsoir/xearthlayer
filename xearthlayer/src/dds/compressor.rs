@@ -877,6 +877,10 @@ mod gpu_tests {
     use crate::dds::gpu_health::SharedGpuHealth;
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     fn concurrent_gpu_setup_does_not_crash() {
         // What the GPU tests of this binary do when the harness runs them in
         // parallel: several threads enumerating adapters while others create
