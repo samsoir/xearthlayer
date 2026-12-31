@@ -99,6 +99,17 @@ impl SpawnedMountHandle {
         }
     }
 
+    /// A handle with no task, only the unmount signal: dropping it sends the
+    /// signal and waits for nothing, and no unmount command runs.
+    #[cfg(test)]
+    pub(crate) fn signal_only(unmount_tx: oneshot::Sender<()>, mountpoint: PathBuf) -> Self {
+        Self {
+            task: None,
+            unmount_tx: Some(unmount_tx),
+            mountpoint,
+        }
+    }
+
     /// Create a `SpawnedMountHandle` from a fuse3 `MountHandle`.
     ///
     /// Spawns a tokio task that runs the FUSE event loop and handles
@@ -172,14 +183,7 @@ impl SpawnedMountHandle {
     pub fn unmount_sync(&mut self) {
         let mountpoint_str = self.mountpoint.to_string_lossy().to_string();
 
-        // Signal the task to stop (if channel still exists).
-        // The mount_task will drop the fuse3 MountHandle, triggering its
-        // internal unmount which drains pending kernel operations (release()
-        // calls for open file handles, etc.).
-        if let Some(tx) = self.unmount_tx.take() {
-            debug!(mountpoint = %mountpoint_str, "Sending unmount signal");
-            let _ = tx.send(());
-        }
+        self.signal_unmount();
 
         // Wait for the task to complete the unmount. The fuse3 MountHandle::drop()
         // spawns an internal tokio task for unmount — we must keep our task alive
@@ -246,6 +250,21 @@ impl SpawnedMountHandle {
         }
     }
 
+    /// Signal the task to stop, if the signal is still unsent. Returns
+    /// whether it was sent now.
+    ///
+    /// The mount_task will drop the fuse3 MountHandle, triggering its
+    /// internal unmount which drains pending kernel operations (release()
+    /// calls for open file handles, etc.).
+    fn signal_unmount(&mut self) -> bool {
+        let Some(tx) = self.unmount_tx.take() else {
+            return false;
+        };
+        debug!(mountpoint = %self.mountpoint.display(), "Sending unmount signal");
+        let _ = tx.send(());
+        true
+    }
+
     /// Attempt to unmount the filesystem at `mountpoint`.
     ///
     /// Delegates to the platform-abstracted [`unmount_fuse`] helper
@@ -278,6 +297,10 @@ impl Drop for SpawnedMountHandle {
         // If we're being dropped without explicit unmount, try fusermount
         if self.task.is_some() {
             self.unmount_sync();
+        } else {
+            // No task to wait for or mount to check: only a signal still
+            // unsent, which only a handle made without a task has.
+            self.signal_unmount();
         }
     }
 }
@@ -486,6 +509,30 @@ mod tests {
 
         assert!(matches!(failed, Some(Err(e)) if e.to_string() == "gone"));
         assert!(matches!(finished, Some(Ok(()))));
+    }
+
+    /// The unmount signal is sent once, and only while it is still unsent.
+    #[test]
+    fn the_unmount_signal_is_sent_once() {
+        let (tx, mut rx) = oneshot::channel();
+        let mut handle = SpawnedMountHandle::signal_only(tx, PathBuf::from("/test/mount"));
+
+        assert!(handle.signal_unmount());
+        assert!(rx.try_recv().is_ok());
+        assert!(!handle.signal_unmount());
+    }
+
+    /// A handle with no task to wait for still signals its unmount when dropped.
+    #[test]
+    fn dropping_a_handle_with_no_task_signals_its_unmount() {
+        let (tx, mut rx) = oneshot::channel();
+
+        drop(SpawnedMountHandle::signal_only(
+            tx,
+            PathBuf::from("/test/mount"),
+        ));
+
+        assert!(rx.try_recv().is_ok());
     }
 
     /// With no task and no signal left, unmounting has nothing to do and succeeds.

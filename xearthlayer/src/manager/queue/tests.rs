@@ -378,6 +378,10 @@ fn start(stages: &FakeStages) -> (InstallQueue<FakeStages>, Arc<Events>) {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn a_second_queue_on_the_same_temp_directory_is_refused() {
     let stages = FakeStages::new(u64::MAX);
     let (_queue, _) = start(&stages);
@@ -387,6 +391,10 @@ fn a_second_queue_on_the_same_temp_directory_is_refused() {
 
 /// A UI keeps its job rows across queues, so an id never repeats.
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn ids_never_repeat_across_queues() {
     let stages = FakeStages::new(u64::MAX);
     let (queue, _) = start(&stages);
@@ -401,6 +409,10 @@ fn ids_never_repeat_across_queues() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn starting_a_queue_sweeps_what_a_killed_run_left_behind() {
     let stages = FakeStages::new(u64::MAX);
     let leftover = stages.temp_dir().join("install_eu_ortho_1.0.0");
@@ -415,6 +427,10 @@ fn starting_a_queue_sweeps_what_a_killed_run_left_behind() {
 /// A sweep can delete whole packages, so `start` does not wait for it,
 /// and no job, install or remove, starts until it is done.
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn start_returns_at_once_and_no_job_starts_until_the_sweep_is_done() {
     let stages = FakeStages::new(u64::MAX);
     let held = Arc::new(Gate::default());
@@ -438,6 +454,10 @@ fn start_returns_at_once_and_no_job_starts_until_the_sweep_is_done() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn a_panicking_sweep_does_not_wedge_the_queue() {
     let stages = FakeStages::new(u64::MAX);
     stages.0.panic_in_sweep.store(true, Ordering::SeqCst);
@@ -452,6 +472,10 @@ fn a_panicking_sweep_does_not_wedge_the_queue() {
 /// The sweep cannot be cut short, so dropping a queue still sweeping does
 /// not join it; the lock stays held until the sweep is done.
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn dropping_a_queue_still_sweeping_returns_and_keeps_its_lock_until_the_sweep_ends() {
     let stages = FakeStages::new(u64::MAX);
     let held = Arc::new(Gate::default());
@@ -476,6 +500,10 @@ fn dropping_a_queue_still_sweeping_returns_and_keeps_its_lock_until_the_sweep_en
 
 /// Item 1: the network never waits for the disk.
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn downloads_run_ahead_while_an_install_is_held() {
     let stages = FakeStages::new(u64::MAX);
     let held = Fake::hold(&stages.0.hold_install, "A");
@@ -509,6 +537,10 @@ fn downloads_run_ahead_while_an_install_is_held() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn a_download_waits_for_space_and_starts_when_an_install_frees_it() {
     // A's and B's parts fill 90 of the 100 temp bytes; C's 60 fit once A
     // has installed and its parts are gone.
@@ -532,6 +564,10 @@ fn a_download_waits_for_space_and_starts_when_an_install_frees_it() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn a_package_that_cannot_fit_alone_fails_and_the_rest_continue() {
     let stages = FakeStages::new(199);
     stages.size("A", 50).size("B", 10);
@@ -557,6 +593,10 @@ fn a_package_that_cannot_fit_alone_fails_and_the_rest_continue() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn a_package_the_packages_disk_cannot_hold_fails_before_downloading_and_the_rest_install() {
     let stages = FakeStages::split(1_000, 200);
     stages.size("A", 50).size("B", 50);
@@ -582,6 +622,10 @@ fn a_package_the_packages_disk_cannot_hold_fails_before_downloading_and_the_rest
 /// A tree installed earlier in the busy period still takes up the packages
 /// disk, so a package submitted after it installs is charged for it.
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn a_tree_installed_earlier_in_the_busy_period_stays_charged() {
     let stages = FakeStages::split(1_000, 200);
     stages.size("A", 50).size("B", 1).size("C", 50);
@@ -621,6 +665,10 @@ fn a_tree_installed_earlier_in_the_busy_period_stays_charged() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn a_remove_overtakes_a_download_waiting_for_space() {
     // A's parts (50) plus B's (50) are one more than the temp disk holds.
     let stages = FakeStages::split(99, 10_000);
@@ -648,6 +696,10 @@ fn a_remove_overtakes_a_download_waiting_for_space() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn a_second_job_for_the_same_package_is_refused() {
     let stages = FakeStages::new(u64::MAX);
     let held = Fake::hold(&stages.0.hold_install, "A");
@@ -672,6 +724,10 @@ fn a_second_job_for_the_same_package_is_refused() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn a_job_reports_its_events_in_order() {
     let stages = FakeStages::new(u64::MAX);
     let (queue, events) = start(&stages);
@@ -692,6 +748,10 @@ fn a_job_reports_its_events_in_order() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn install_batch_returns_results_in_order_and_isolates_failures() {
     let stages = FakeStages::new(u64::MAX);
     stages.0.fail_download.lock().unwrap().insert("B".into());
@@ -708,6 +768,10 @@ fn install_batch_returns_results_in_order_and_isolates_failures() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn free_space_is_read_again_after_the_queue_goes_idle() {
     let stages = FakeStages::new(100);
     stages.size("A", 50).size("B", 50);
@@ -722,6 +786,10 @@ fn free_space_is_read_again_after_the_queue_goes_idle() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn take_finished_hands_over_each_outcome_once() {
     let stages = FakeStages::new(u64::MAX);
     let (queue, _) = start(&stages);
@@ -734,6 +802,10 @@ fn take_finished_hands_over_each_outcome_once() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn dropping_the_queue_cancels_queued_work_and_returns() {
     let stages = FakeStages::new(u64::MAX);
     let held = Fake::hold(&stages.0.hold_download, "A");
@@ -752,6 +824,10 @@ fn dropping_the_queue_cancels_queued_work_and_returns() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn a_download_that_finishes_during_shutdown_still_reports_cancelled() {
     let stages = FakeStages::new(u64::MAX);
     let held = Fake::hold(&stages.0.hold_download, "A");
@@ -786,6 +862,10 @@ fn assert_panicked(result: &ManagerResult<InstallResult>, expected: &str) {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn a_panicking_install_fails_its_job_and_the_queue_carries_on() {
     let stages = FakeStages::new(u64::MAX);
     stages
@@ -810,6 +890,10 @@ fn a_panicking_install_fails_its_job_and_the_queue_carries_on() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn a_panicking_download_fails_its_job_and_the_next_download_runs() {
     let stages = FakeStages::new(u64::MAX);
     stages
@@ -839,6 +923,10 @@ impl QueueObserver for PanickingObserver {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn a_panicking_observer_does_not_stop_the_queue() {
     let stages = FakeStages::new(u64::MAX);
     let queue = InstallQueue::start(stages.clone(), Arc::new(PanickingObserver)).unwrap();
@@ -850,6 +938,10 @@ fn a_panicking_observer_does_not_stop_the_queue() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn free_space_is_read_once_per_busy_period() {
     // Each package's parts fill the whole temp disk, so every download after
     // the first is admitted only once the install ahead of it has finished.
@@ -874,6 +966,10 @@ fn free_space_is_read_once_per_busy_period() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn cancelling_a_queued_job_finishes_it_without_preparing_it() {
     let stages = FakeStages::new(u64::MAX);
     let held = Fake::hold(&stages.0.hold_download, "A");
@@ -890,6 +986,10 @@ fn cancelling_a_queued_job_finishes_it_without_preparing_it() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn cancelling_a_download_waiting_for_space_releases_it() {
     let stages = FakeStages::split(99, 10_000);
     stages.size("A", 50).size("B", 50).size("C", 10);
@@ -912,6 +1012,10 @@ fn cancelling_a_download_waiting_for_space_releases_it() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn cancelling_a_running_download_stops_it() {
     let stages = FakeStages::new(u64::MAX);
     let _held = Fake::hold(&stages.0.hold_download, "A");
@@ -927,6 +1031,10 @@ fn cancelling_a_running_download_stops_it() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn cancelling_a_downloaded_job_skips_its_install() {
     let stages = FakeStages::new(u64::MAX);
     let held = Fake::hold(&stages.0.hold_install, "A");
@@ -949,6 +1057,10 @@ fn cancelling_a_downloaded_job_skips_its_install() {
 /// temp tree deleted first, instead of joining the install queue and
 /// reporting only when the installer reaches it.
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn a_download_that_finishes_after_its_cancel_is_not_queued_for_install() {
     let stages = FakeStages::new(u64::MAX);
     let install_x = Fake::hold(&stages.0.hold_install, "X");
@@ -988,6 +1100,10 @@ fn a_download_that_finishes_after_its_cancel_is_not_queued_for_install() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn cancelling_an_install_before_its_swap_leaves_nothing_installed() {
     let stages = FakeStages::new(u64::MAX);
     let _held = Fake::hold(&stages.0.hold_install, "A");
@@ -1004,6 +1120,10 @@ fn cancelling_an_install_before_its_swap_leaves_nothing_installed() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn a_swap_cannot_be_cancelled_and_completes() {
     let stages = FakeStages::new(u64::MAX);
     let swap = Fake::hold(&stages.0.hold_swap, "A");
@@ -1020,6 +1140,10 @@ fn a_swap_cannot_be_cancelled_and_completes() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn an_unknown_job_cannot_be_cancelled() {
     let stages = FakeStages::new(u64::MAX);
     let (queue, _) = start(&stages);
@@ -1027,6 +1151,10 @@ fn an_unknown_job_cannot_be_cancelled() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn cancel_all_cancels_every_unfinished_job() {
     let stages = FakeStages::new(u64::MAX);
     let _held = Fake::hold(&stages.0.hold_install, "A");
@@ -1050,6 +1178,10 @@ fn cancel_all_cancels_every_unfinished_job() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn abandoning_returns_without_waiting_for_a_slow_install() {
     let stages = FakeStages::new(u64::MAX);
     // An install that ignores its token, like a long temp-directory delete.
@@ -1072,6 +1204,10 @@ fn abandoning_returns_without_waiting_for_a_slow_install() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn an_abandoned_queue_keeps_its_lock_until_its_detached_threads_finish() {
     let stages = FakeStages::new(u64::MAX);
     let stuck = Fake::hold(&stages.0.hold_install, "A");
@@ -1095,6 +1231,10 @@ fn an_abandoned_queue_keeps_its_lock_until_its_detached_threads_finish() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn abandoning_still_waits_for_a_swap_in_progress() {
     let stages = FakeStages::new(u64::MAX);
     let swap = Fake::hold(&stages.0.hold_swap, "A");
@@ -1128,6 +1268,10 @@ fn abandoning_still_waits_for_a_swap_in_progress() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn a_submit_after_abandoning_is_refused() {
     let stages = FakeStages::new(u64::MAX);
     let (queue, _) = start(&stages);
@@ -1142,6 +1286,10 @@ fn a_submit_after_abandoning_is_refused() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn a_batch_refuses_a_duplicate_per_package_and_installs_the_rest() {
     let stages = FakeStages::new(u64::MAX);
     let (queue, _) = start(&stages);
@@ -1158,6 +1306,10 @@ fn a_batch_refuses_a_duplicate_per_package_and_installs_the_rest() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn abandoning_does_not_wait_for_the_cleanup_after_a_swap() {
     let stages = FakeStages::new(u64::MAX);
     let cleanup = Fake::hold(&stages.0.hold_after_swap, "A");
@@ -1176,6 +1328,10 @@ fn abandoning_does_not_wait_for_the_cleanup_after_a_swap() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn an_install_that_never_ends_its_swap_clears_it_on_return() {
     let stages = FakeStages::new(u64::MAX);
     stages.0.skip_end_swap.lock().unwrap().insert("A".into());
@@ -1223,6 +1379,10 @@ fn wait_on_a_thread(
 /// The first Ctrl+C must clean temp: a cancelled job whose download was
 /// waiting to install finishes only once its temp tree is deleted.
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn cancelling_waits_for_a_downloaded_package_to_be_deleted() {
     let stages = FakeStages::new(u64::MAX);
     let (queue, ids, gate) = a_downloaded_payload_held_in_its_drop(&stages);
@@ -1248,6 +1408,10 @@ fn cancelling_waits_for_a_downloaded_package_to_be_deleted() {
 
 /// A second Ctrl+C quits at once: abandoning does not wait for the delete.
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn abandoning_does_not_wait_for_a_downloaded_package_to_be_deleted() {
     let stages = FakeStages::new(u64::MAX);
     let (queue, ids, gate) = a_downloaded_payload_held_in_its_drop(&stages);
@@ -1270,6 +1434,10 @@ fn abandoning_does_not_wait_for_a_downloaded_package_to_be_deleted() {
 /// Abandoning returns to its caller at once: the delete runs elsewhere, so
 /// a UI that abandons keeps drawing and can leave.
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn abandon_returns_while_a_downloaded_package_is_still_being_deleted() {
     let stages = FakeStages::new(u64::MAX);
     let (queue, _ids, gate) = a_downloaded_payload_held_in_its_drop(&stages);
@@ -1295,6 +1463,10 @@ fn abandon_returns_while_a_downloaded_package_is_still_being_deleted() {
 /// The same holds for a job cancelled while it waits for space: its
 /// prepared package owns a temp directory too.
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn cancelling_a_download_waiting_for_space_waits_for_its_temp_directory() {
     let stages = FakeStages::split(99, 10_000);
     stages.size("A", 50).size("B", 50);
@@ -1334,6 +1506,10 @@ fn cancelling_a_download_waiting_for_space_waits_for_its_temp_directory() {
 /// The store keys packages by folder name, which ignores case, so the
 /// duplicate guard must too.
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn a_job_for_the_same_package_in_another_case_is_refused() {
     let stages = FakeStages::new(u64::MAX);
     let _held = OpenOnDrop(Fake::hold(&stages.0.hold_download, "eu"));
@@ -1354,6 +1530,10 @@ fn a_job_for_the_same_package_in_another_case_is_refused() {
 /// Reading the free space can block on a slow filesystem, so it happens
 /// outside the state lock: the queue still takes work meanwhile.
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn reading_the_free_space_does_not_hold_the_queue() {
     let stages = FakeStages::new(u64::MAX);
     let read = Arc::new(Gate::default());
@@ -1391,6 +1571,10 @@ fn remove_eu() -> Job {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn cancelling_a_queued_remove_removes_nothing() {
     let stages = FakeStages::new(u64::MAX);
     let held = Fake::hold(&stages.0.hold_install, "A");
@@ -1410,6 +1594,10 @@ fn cancelling_a_queued_remove_removes_nothing() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make system-tests"
+)]
 fn a_started_remove_cannot_be_cancelled_and_completes() {
     let stages = FakeStages::new(u64::MAX);
     let held = Fake::hold(&stages.0.hold_remove, "EU");
