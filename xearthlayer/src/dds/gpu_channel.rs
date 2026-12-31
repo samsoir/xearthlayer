@@ -7884,7 +7884,17 @@ mod tests {
         slots: &Arc<crate::dds::gpu_upload::UploadSlots>,
         lane: GpuLane,
     ) -> crate::dds::gpu_upload::SlotClaim {
-        futures::FutureExt::now_or_never(slots.claim(lane, Instant::now()))
+        slot_at(slots, lane, Instant::now())
+    }
+
+    /// A free slot of `slots`, claimed for `lane` at once, asked for at
+    /// `at`: a test's fake clock, when the claim's wait is judged on it.
+    fn slot_at(
+        slots: &Arc<crate::dds::gpu_upload::UploadSlots>,
+        lane: GpuLane,
+        at: Instant,
+    ) -> crate::dds::gpu_upload::SlotClaim {
+        futures::FutureExt::now_or_never(slots.claim(lane, at))
             .expect("a slot is free")
             .expect("the slots are open")
     }
@@ -9369,10 +9379,6 @@ mod tests {
     /// An unsupported format is refused by the caller's side of the channel:
     /// nothing is sent, so the worker never sees it and no GPU is needed.
     #[tokio::test]
-    #[cfg_attr(
-        not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
-    )]
     async fn channel_rejects_unsupported_format_without_sending() {
         let (channel, mut rx) = mock_channel();
         let mut rx = rx.take().expect("receiver");
@@ -15017,8 +15023,8 @@ mod tests {
     /// The GPU failed from outside the loop (its device lost) while tiles
     /// are begun: the tile finishing is answered in its turn, then every
     /// tile still begun comes back with its image, whatever its lane, then
-    /// the queue, and the processor is dropped. Catches: begun tiles finished on a dead device,
-    /// or left unanswered.
+    /// the queue, and the processor is dropped. Catches: begun tiles
+    /// finished on a dead device, or left unanswered.
     #[test]
     fn a_failure_from_outside_hands_back_the_begun_tiles_then_the_queue() {
         use Phase::{Abandon, Begin, Finish};
@@ -15900,7 +15906,8 @@ mod tests {
         let (seen, steps) = (processor.seen(), processor.steps());
         let (processor, states) = states_at_each_finish(processor);
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
-        let (reply, _) = send_slotted(&tx, slot_now(&slots, GpuLane::Demand), 8);
+        let asked = slot_at(&slots, GpuLane::Demand, clock.now());
+        let (reply, _) = send_slotted(&tx, asked, 8);
         let behind = one(&tx, &clock, 4);
         drop(tx);
 
@@ -15941,7 +15948,9 @@ mod tests {
         let slots = processor.upload_slots().expect("slotted");
         let (processor, states) = states_at_each_finish(processor);
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
-        let (waited, _) = send_slotted(&tx, slot_now(&slots, GpuLane::Demand), 8);
+        // Asked for on the fake clock, which the worker judges its wait on.
+        let asked = slot_at(&slots, GpuLane::Demand, clock.now());
+        let (waited, _) = send_slotted(&tx, asked, 8);
         clock.advance(LATE);
         let behind = one(&tx, &clock, 4);
         drop(tx);
@@ -16126,7 +16135,8 @@ mod tests {
         let steps = processor.steps();
         let (processor, states) = states_at_each_finish(processor);
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
-        let (gone, _) = send_slotted(&tx, slot_now(&slots, GpuLane::Demand), 8);
+        let asked = slot_at(&slots, GpuLane::Demand, clock.now());
+        let (gone, _) = send_slotted(&tx, asked, 8);
         drop(gone);
         let behind = one(&tx, &clock, 4);
         drop(tx);
@@ -16880,8 +16890,9 @@ mod tests {
     /// A tile dropped while it waits for a slot, while it waits to claim
     /// again after a yield, or during its write (the port's work running
     /// later) leaves nothing: not in the slots' queue, not in the depth,
-    /// not waiting on its unit, and its slot free once the work ends.
-    /// Catches: a dropped tile's slot, place or depth leaked.
+    /// not waiting on its unit, and its slot free once the work ends; one
+    /// dropped once sent and queued frees its slot at once. Catches: a
+    /// dropped tile's slot, place or depth leaked.
     #[test]
     fn a_tile_dropped_at_any_step_leaves_nothing() {
         for when in [
@@ -16940,6 +16951,27 @@ mod tests {
                 assert_eq!(slots.states(), ["free", "free"], "{when}");
             }
         }
+
+        // Sent and queued: the prefetch request waits in the channel with
+        // its slot, which is free once its caller is gone, and the worker
+        // can no longer start it.
+        let clock = FakeClock::new();
+        let (slots, _) = slots_with_targets();
+        let (tx, mut rx) = mpsc::channel(2);
+        let channel = slotted_channel(tx, &clock, &slots, GpuLane::Prefetch);
+        let cancel = CancellationToken::new();
+        let mut tile = sending(&channel, tile_for(12), &cancel, &Inline);
+        assert!(poll_once(tile.as_mut()).is_none(), "sent and queued");
+        assert_ne!(slots.states(), ["free", "free"], "the slot is sent");
+        drop(tile);
+        assert_eq!(
+            slots.states(),
+            ["free", "free"],
+            "sent and queued: its slot"
+        );
+        assert_eq!(channel.stats().depth(), 0, "sent and queued");
+        let request = rx.try_recv().expect("the request is still queued");
+        assert!(!request.claim.start(), "the worker cannot start it");
     }
 
     /// How a request's caller reads the worker's reply: an encoded tile;
@@ -16947,9 +16979,11 @@ mod tests {
     /// worker can no longer start it), or waiting for it once started; a
     /// failed tile the CPU's to build again, or failed with the worker's
     /// shutdown; a handed-back image the CPU's; a reply never sent an
-    /// error. Each counted once; the GPU's health untouched. Catches: a
-    /// cancel that leaves a started tile, a failed tile given magenta
-    /// rather than built again (#531), a lost reply counted as a tile.
+    /// error. Each counted once; the GPU's health untouched. A prefetch
+    /// caller that leaves its queued request frees its slot at once.
+    /// Catches: a cancel that leaves a started tile, a failed tile given
+    /// magenta rather than built again (#531), a lost reply counted as a
+    /// tile, a left request's slot held in the channel.
     #[test]
     fn a_reply_is_read_by_the_cancel_rule_and_counted_once() {
         let clock = FakeClock::new();
@@ -17052,6 +17086,24 @@ mod tests {
             assert!(!health.is_failed(), "{case}");
             assert_eq!(channel.stats().depth(), 0, "{case}");
         }
+
+        // Cancelled while queued with a slot: the caller leaves, its
+        // prefetch slot is free at once rather than waiting in the channel
+        // with the request, and the worker can no longer start it (#486).
+        let (slots, _) = slots_with_targets();
+        let (tx, mut rx) = mpsc::channel(2);
+        let channel = slotted_channel(tx, &clock, &slots, GpuLane::Prefetch);
+        let cancel = CancellationToken::new();
+        let mut tile = sending(&channel, tile_for(12), &cancel, &Inline);
+        assert!(poll_once(tile.as_mut()).is_none(), "sent with its slot");
+        assert_ne!(slots.states(), ["free", "free"], "the slot is sent");
+        cancel.cancel();
+        let end = poll_once(tile.as_mut()).expect("left at once");
+        assert!(matches!(end, Ok(Ok(TileEnd::Cancelled))), "{end:?}");
+        assert_eq!(slots.states(), ["free", "free"], "its slot is free at once");
+        let request = rx.try_recv().expect("the request is still queued");
+        assert!(!request.claim.start(), "the worker cannot start it");
+        assert_eq!(sample(&channel).cancelled, 1);
     }
 
     /// An unsupported format is refused before anything is sent or
@@ -17172,13 +17224,6 @@ mod tests {
         assert!(processor.ran.lock().unwrap().is_empty());
     }
 
-    /// How a trial that does not pass ends the loop: failed in time, the
-    /// GPU failed and the processor dropped; late (failing or not) or
-    /// panicking, failed and the processor left undropped; nothing timed,
-    /// failed; a shutdown, no failure. The unit is never ready. Catches:
-    /// the lateness checked after the error, a hung GPU's processor
-    /// dropped, a GPU serving without `L` and `P`, a shutdown that fails
-    /// the GPU.
     /// A trial case: its name, the processor, the timed runs, the end
     /// expected and how the GPU's failure starts.
     type TrialCase<'a> = (
@@ -17189,6 +17234,13 @@ mod tests {
         Option<&'a str>,
     );
 
+    /// How a trial that does not pass ends the loop: failed in time, the
+    /// GPU failed and the processor dropped; late (failing or not) or
+    /// panicking, failed and the processor left undropped; nothing timed,
+    /// failed; a shutdown, no failure. The unit is never ready. Catches:
+    /// the lateness checked after the error, a hung GPU's processor
+    /// dropped, a GPU serving without `L` and `P`, a shutdown that fails
+    /// the GPU.
     #[test]
     fn a_trial_that_does_not_pass_ends_the_loop_by_how_it_failed() {
         let clock = FakeClock::new();
