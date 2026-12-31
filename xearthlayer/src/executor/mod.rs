@@ -207,7 +207,7 @@ pub(crate) use traits::encode_canvas;
 pub use traits::{
     BlockingExecutor, ChunkDownloadError, ChunkProvider, DdsDiskCache, DdsDiskCacheChecker,
     DiskCache, EncodedTile, ExecutorError, MemoryCache, TextureEncodeError, TextureEncoderAsync,
-    TileBuild, Timer, TokioExecutor,
+    TileBuild, TokioExecutor,
 };
 
 // Chunk results (for download/assemble stages)

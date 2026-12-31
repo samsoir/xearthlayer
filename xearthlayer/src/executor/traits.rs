@@ -549,53 +549,6 @@ impl BlockingExecutor for TokioExecutor {
 }
 
 // ============================================================================
-// Timer Trait
-// ============================================================================
-
-/// Trait for timing operations (timeouts, delays).
-pub trait Timer: Send + Sync + 'static {
-    /// Wraps a future with a timeout.
-    ///
-    /// Returns `Err(ExecutorError::Timeout)` if the future doesn't complete
-    /// within the specified duration.
-    fn timeout<F, R>(
-        &self,
-        duration: std::time::Duration,
-        future: F,
-    ) -> Pin<Box<dyn Future<Output = Result<R, ExecutorError>> + Send>>
-    where
-        F: Future<Output = R> + Send + 'static,
-        R: Send + 'static;
-
-    /// Sleeps for the specified duration.
-    fn sleep(&self, duration: std::time::Duration) -> Pin<Box<dyn Future<Output = ()> + Send>>;
-}
-
-impl Timer for TokioExecutor {
-    fn timeout<F, R>(
-        &self,
-        duration: std::time::Duration,
-        future: F,
-    ) -> Pin<Box<dyn Future<Output = Result<R, ExecutorError>> + Send>>
-    where
-        F: Future<Output = R> + Send + 'static,
-        R: Send + 'static,
-    {
-        Box::pin(async move {
-            tokio::time::timeout(duration, future)
-                .await
-                .map_err(|_| ExecutorError::Timeout)
-        })
-    }
-
-    fn sleep(&self, duration: std::time::Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        Box::pin(async move {
-            tokio::time::sleep(duration).await;
-        })
-    }
-}
-
-// ============================================================================
 // Sync Executor (Test Only)
 // ============================================================================
 
@@ -661,35 +614,6 @@ mod tests {
         let executor = TokioExecutor::new();
         let result = executor.execute_blocking(|| 42).await;
         assert_eq!(result.unwrap(), 42);
-    }
-
-    #[tokio::test]
-    async fn test_tokio_executor_timeout_success() {
-        let executor = TokioExecutor::new();
-
-        let result = executor
-            .timeout(std::time::Duration::from_secs(1), async { 42 })
-            .await;
-
-        assert_eq!(result.unwrap(), 42);
-    }
-
-    #[tokio::test]
-    #[cfg_attr(
-        not(feature = "system-tests"),
-        ignore = "system test: make system-tests"
-    )]
-    async fn test_tokio_executor_timeout_expires() {
-        let executor = TokioExecutor::new();
-
-        let result = executor
-            .timeout(std::time::Duration::from_millis(10), async {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                42
-            })
-            .await;
-
-        assert!(matches!(result, Err(ExecutorError::Timeout)));
     }
 
     #[test]
