@@ -1927,6 +1927,9 @@ pub(crate) mod test_slots {
         Works,
         Fails,
         Panics,
+        /// Nothing: the slots were published before the worker started
+        /// ([`SlottedProcessor::published`]).
+        Done,
     }
 
     impl Drop for SlottedProcessor {
@@ -1962,6 +1965,16 @@ pub(crate) mod test_slots {
         /// What `publish_slots` does.
         pub(crate) fn publishing(mut self, publishing: Publishing) -> Self {
             self.publishing = publishing;
+            self
+        }
+
+        /// Both slots published now, before any worker: a test claims them
+        /// and queues their requests before it runs the loop, whose own
+        /// `publish_slots` then does nothing.
+        pub(crate) fn published(mut self) -> Self {
+            self.republish(0);
+            self.republish(1);
+            self.publishing = Publishing::Done;
             self
         }
 
@@ -2153,6 +2166,7 @@ pub(crate) mod test_slots {
                     return Err(DdsError::CompressionFailed("test: no slots".to_string()))
                 }
                 Publishing::Panics => panic!("test: publishing panicked"),
+                Publishing::Done => return Ok(()),
             }
             self.republish(0);
             self.republish(1);
