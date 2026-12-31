@@ -287,12 +287,17 @@ fn start_cpu_trial_for_auto(
     scheduler: &Arc<crate::dds::compute::Scheduler>,
     tile: crate::dds::calibration::TrialTile,
 ) -> bool {
-    let wanted =
-        scheduler.mode() == crate::dds::compute::RouteMode::Auto && !scheduler.gpus().is_empty();
+    let wanted = wants_cpu_trial(scheduler);
     if wanted {
         start_cpu_trial(scheduler, tile);
     }
     wanted
+}
+
+/// Whether `scheduler` wants the CPU's trial: it routes tile by tile
+/// (`auto`) and has a GPU to route to.
+fn wants_cpu_trial(scheduler: &crate::dds::compute::Scheduler) -> bool {
+    scheduler.mode() == crate::dds::compute::RouteMode::Auto && !scheduler.gpus().is_empty()
 }
 
 /// Seeds the CPU's `C` with one ISPC thread's time for the trial tile
@@ -384,12 +389,20 @@ struct StartedUnits {
     infos: Vec<GpuUnitInfo>,
 }
 
+/// One started GPU unit: what [`start_units`] keeps of it.
+struct StartedUnit {
+    unit: crate::dds::gpu_channel::GpuUnit,
+    worker: GpuWorker,
+    info: GpuUnitInfo,
+}
+
 /// Starts one unit per GPU of `plan` (#475), each at its place among the
 /// units started, on the processor `open` makes for it with the unit's own
 /// health, with `trial`'s start trial when given. A GPU that cannot be started stops `gpu` with
 /// an error naming it and why, the units already started stopped and
 /// their workers joined first ([`GpuWorker::stop`]); `auto` leaves it out
-/// with a WARN naming it and the error, and starts the others.
+/// with a WARN naming it and the error, and starts the others
+/// ([`start_each`]).
 fn start_units<P: crate::dds::gpu_channel::PipelinedProcessor + 'static>(
     plan: &crate::system::UnitPlan,
     adapters: &[crate::system::GpuAdapter],
@@ -405,56 +418,19 @@ fn start_units<P: crate::dds::gpu_channel::PipelinedProcessor + 'static>(
     use crate::dds::gpu_health::SharedGpuHealth;
 
     let shutdown = tokio_util::sync::CancellationToken::new();
-    let mut started = StartedUnits::default();
-    // A GPU that cannot be started: the units started so far are stopped
-    // and their workers joined before the error is returned, so none is
-    // still in its trial or dropping its device while the process exits.
-    let refuse = |started: StartedUnits, error: ServiceError| {
-        shutdown.cancel();
-        for worker in started.workers {
-            worker.stop();
-        }
-        error
-    };
-    for planned in &plan.gpus {
-        let Some(adapter) = adapters.get(planned.index).cloned() else {
-            let error = ServiceError::ConfigError(format!(
-                "the GPU plan names adapter {}, which the detected GPUs do not hold",
-                planned.index
-            ));
-            return Err(refuse(started, error));
-        };
-        // Its place among the units started: its number in the registry
-        // and in the scheduler.
-        let place = started.units.len();
+    // The units started so far: the next one's place, its number in the
+    // registry and in the scheduler.
+    let mut place = 0;
+    let start = |planned: &crate::system::PlannedGpu, adapter: &crate::system::GpuAdapter| {
         let health = SharedGpuHealth::new();
         let mut spec = UnitSpec::new(adapter.clone());
         if let Some(tile) = trial {
             spec = spec.with_trial(StartTrial::new(tile.clone()));
         }
-        let opened = open(planned, &health).and_then(|processor| {
+        let (unit, worker) = open(planned, &health).and_then(|processor| {
             start_gpu_unit(processor, spec, shutdown.clone(), health.clone())
                 .map_err(|e| format!("GPU worker thread: {e}"))
-        });
-        let (unit, worker) = match opened {
-            Ok(opened) => opened,
-            // `auto` carries on with the other units, the CPU when none is
-            // left (#475).
-            Err(error) if kind == crate::system::CompressorKind::Auto => {
-                tracing::warn!(
-                    adapter = %adapter,
-                    error = %error,
-                    "GPU left out: it could not be started; auto carries on without it"
-                );
-                continue;
-            }
-            Err(error) => {
-                let error = ServiceError::ConfigError(format!(
-                    "GPU compressor: {adapter} could not be started: {error}"
-                ));
-                return Err(refuse(started, error));
-            }
-        };
+        })?;
         // Each lane's per-minute `GPU encode sample` line, ended with the
         // worker by the shutdown token (#419, #421).
         for lane in GpuLane::ALL {
@@ -470,16 +446,90 @@ fn start_units<P: crate::dds::gpu_channel::PipelinedProcessor + 'static>(
             adapter = %adapter,
             "GPU unit started; its start trial runs before its first tile"
         );
-        started.units.push(unit);
-        started.workers.push(GpuWorker {
-            adapter: adapter.clone(),
-            handle: worker,
-        });
-        started.infos.push(GpuUnitInfo {
-            adapter,
-            warning: planned.warning.clone(),
-            health,
-        });
+        place += 1;
+        Ok(StartedUnit {
+            unit,
+            worker: GpuWorker {
+                adapter: adapter.clone(),
+                handle: worker,
+            },
+            info: GpuUnitInfo {
+                adapter: adapter.clone(),
+                warning: planned.warning.clone(),
+                health,
+            },
+        })
+    };
+    // A GPU that cannot be started: the units started so far are stopped
+    // and their workers joined before the error is returned, so none is
+    // still in its trial or dropping its device while the process exits.
+    let stop_started = |started: Vec<StartedUnit>| {
+        shutdown.cancel();
+        let (units, workers): (Vec<_>, Vec<_>) = started
+            .into_iter()
+            .map(|started| (started.unit, started.worker))
+            .unzip();
+        for worker in workers {
+            worker.stop();
+        }
+        drop(units);
+    };
+    let started = start_each(plan, adapters, kind, start, stop_started)?;
+    let mut units = StartedUnits::default();
+    for (_, started) in started {
+        units.units.push(started.unit);
+        units.workers.push(started.worker);
+        units.infos.push(started.info);
+    }
+    Ok(units)
+}
+
+/// Starts one unit per GPU of `plan`, in its order, each by `start` on the
+/// detected adapter the plan names: the start-failure policy (#475). A
+/// GPU that cannot be started stops `gpu` with an error naming it and why;
+/// `auto` leaves it out with a WARN naming it and the error, and the next
+/// GPU started takes its place. A plan naming an adapter `adapters` does
+/// not hold stops either. Before any error is returned, the units started
+/// so far are handed to `stop_started`. Returns each unit started with its
+/// adapter, in the order started.
+fn start_each<U>(
+    plan: &crate::system::UnitPlan,
+    adapters: &[crate::system::GpuAdapter],
+    kind: crate::system::CompressorKind,
+    mut start: impl FnMut(&crate::system::PlannedGpu, &crate::system::GpuAdapter) -> Result<U, String>,
+    mut stop_started: impl FnMut(Vec<U>),
+) -> Result<Vec<(crate::system::GpuAdapter, U)>, ServiceError> {
+    let mut started: Vec<(crate::system::GpuAdapter, U)> = Vec::new();
+    let mut refuse = |started: Vec<(crate::system::GpuAdapter, U)>, error: ServiceError| {
+        stop_started(started.into_iter().map(|(_, unit)| unit).collect());
+        error
+    };
+    for planned in &plan.gpus {
+        let Some(adapter) = adapters.get(planned.index).cloned() else {
+            let error = ServiceError::ConfigError(format!(
+                "the GPU plan names adapter {}, which the detected GPUs do not hold",
+                planned.index
+            ));
+            return Err(refuse(started, error));
+        };
+        match start(planned, &adapter) {
+            Ok(unit) => started.push((adapter, unit)),
+            // `auto` carries on with the other units, the CPU when none is
+            // left (#475).
+            Err(error) if kind == crate::system::CompressorKind::Auto => {
+                tracing::warn!(
+                    adapter = %adapter,
+                    error = %error,
+                    "GPU left out: it could not be started; auto carries on without it"
+                );
+            }
+            Err(error) => {
+                let error = ServiceError::ConfigError(format!(
+                    "GPU compressor: {adapter} could not be started: {error}"
+                ));
+                return Err(refuse(started, error));
+            }
+        }
     }
     Ok(started)
 }
@@ -783,6 +833,10 @@ mod tests {
     /// processor is slow to drop, as a device can be, so a worker left
     /// detached has not dropped it when the error comes back.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn a_gpu_that_cannot_start_stops_the_units_already_started() {
         use crate::dds::gpu_upload::test_slots::SlottedProcessor;
         use crate::system::PlannedGpu;
@@ -898,10 +952,125 @@ mod tests {
         (inventory, plan)
     }
 
+    /// Under `gpu` a GPU that cannot be started stops the startup with an
+    /// error naming it and why, and the units started before it are handed
+    /// to be stopped before the error comes back; so is every unit started
+    /// before a planned GPU the detected adapters do not hold.
+    /// Catches: the error returned with units still running, a unit
+    /// stopped twice or not at all, or the failed GPU left out under `gpu`.
+    #[test]
+    fn a_gpu_that_cannot_start_stops_those_started_before_the_error() {
+        let (inventory, plan) = both_gpus_planned();
+        let mut stopped = Vec::new();
+        let result = start_each(
+            &plan,
+            inventory.adapters(),
+            crate::system::CompressorKind::Gpu,
+            |planned, _adapter| match planned.index {
+                0 => Ok(0),
+                _ => Err("test: the device cannot be opened".to_string()),
+            },
+            |started| stopped.push(started),
+        );
+        let error = result.err().expect("the second GPU stops the startup");
+        assert_eq!(stopped, [vec![0]]);
+        let error = error.to_string();
+        assert!(
+            error.contains("NVIDIA GeForce RTX 4070")
+                && error.contains("test: the device cannot be opened"),
+            "{error}"
+        );
+
+        let (inventory, mut plan) = both_gpus_planned();
+        plan.gpus[1].index = 7;
+        let mut stopped = Vec::new();
+        let result = start_each(
+            &plan,
+            inventory.adapters(),
+            crate::system::CompressorKind::Auto,
+            |planned, _adapter| Ok(planned.index),
+            |started| stopped.push(started),
+        );
+        let error = result.err().expect("an adapter the plan names is missing");
+        assert_eq!(stopped, [vec![0]]);
+        assert!(error.to_string().contains("adapter 7"), "{error}");
+    }
+
+    /// Under `auto` a GPU that cannot be started is left out, warned once
+    /// with its name and the error, and the next takes its place: the
+    /// first unit started, paired with its own GPU; nothing is stopped.
+    /// Catches: `auto` stopping at the failure, the failed GPU's place kept
+    /// (the next unit numbered after it), or a unit paired with another
+    /// GPU.
+    #[test]
+    fn auto_puts_the_next_gpu_in_the_place_of_one_that_cannot_start() {
+        use crate::dds::gpu_health::tests::{capture, warnings};
+
+        let (inventory, plan) = both_gpus_planned();
+        let mut stopped: Vec<Vec<usize>> = Vec::new();
+        let (result, events) = capture(|| {
+            start_each(
+                &plan,
+                inventory.adapters(),
+                crate::system::CompressorKind::Auto,
+                |planned, _adapter| match planned.index {
+                    0 => Err("test: the device cannot be opened".to_string()),
+                    index => Ok(index),
+                },
+                |started| stopped.push(started),
+            )
+        });
+        let started = result.expect("auto carries on");
+        assert_eq!(started.len(), 1);
+        assert_eq!(
+            (started[0].0.name.as_str(), started[0].1),
+            ("NVIDIA GeForce RTX 4070", 1)
+        );
+        assert!(stopped.is_empty());
+        let warned = warnings(&events);
+        assert_eq!(warned.len(), 1, "{events:?}");
+        assert!(
+            warned[0]
+                .fields
+                .get("adapter")
+                .is_some_and(|a| a.contains("AMD Radeon 780M")),
+            "{:?}",
+            warned[0]
+        );
+    }
+
+    /// The CPU's trial is wanted only by `auto` with a GPU to route to:
+    /// `gpu` never compares against `C`, and the CPU alone has nothing to
+    /// compare it with. A GPU's health and load are enough to decide it;
+    /// no worker is started.
+    /// Catches: a trial started under `gpu` or for the CPU alone, or none
+    /// under `auto` with a GPU.
+    #[test]
+    fn the_cpu_trial_is_wanted_only_by_auto_with_a_gpu() {
+        use crate::dds::compute::{GpuUnitLoad, RouteMode, ScheduledGpu, Scheduler};
+        let gpu = || ScheduledGpu {
+            health: crate::dds::gpu_health::SharedGpuHealth::new(),
+            load: Arc::new(GpuUnitLoad::new()),
+        };
+        assert!(wants_cpu_trial(&Scheduler::new(
+            RouteMode::Auto,
+            vec![gpu()]
+        )));
+        assert!(!wants_cpu_trial(&Scheduler::new(
+            RouteMode::Forced,
+            vec![gpu()]
+        )));
+        assert!(!wants_cpu_trial(&Scheduler::new(RouteMode::Auto, vec![])));
+    }
+
     /// Under `auto` the first GPU failing to start leaves it out, warned
     /// once with its name and the error, and the second is started in its
     /// place, the scheduler's first GPU (#475); no error.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn auto_starts_the_other_gpus_when_one_cannot_start() {
         use crate::dds::gpu_health::tests::{capture, warnings};
         use crate::dds::gpu_upload::test_slots::SlottedProcessor;
@@ -1047,6 +1216,10 @@ mod tests {
     /// Under `auto` with a GPU the CPU's trial runs on its own thread and
     /// seeds `C` (#475).
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn auto_with_a_gpu_seeds_c_from_the_cpu_trial() {
         let (units, worker) = one_fake_unit(crate::system::CompressorKind::Auto);
         let scheduler = units.scheduler();
@@ -1069,6 +1242,10 @@ mod tests {
     /// `gpu` never compares against `C`: no CPU trial starts, and `C` stays
     /// unknown; nor under `auto` with no GPU (#475).
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make system-tests"
+    )]
     async fn gpu_and_auto_without_a_gpu_start_no_cpu_trial() {
         let (units, worker) = one_fake_unit(crate::system::CompressorKind::Gpu);
         let scheduler = units.scheduler();
