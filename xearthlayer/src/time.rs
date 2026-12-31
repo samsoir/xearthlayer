@@ -32,9 +32,17 @@ use std::time::{Instant, SystemTime};
 /// }
 /// ```
 pub fn system_time_to_instant(system_time: SystemTime) -> Option<Instant> {
-    let now_system = SystemTime::now();
-    let now_instant = Instant::now();
+    system_time_to_instant_at(system_time, SystemTime::now(), Instant::now())
+}
 
+/// [`system_time_to_instant`] with both readings of "now" given.
+///
+/// `now_system` and `now_instant` must be the same moment on the two clocks.
+pub fn system_time_to_instant_at(
+    system_time: SystemTime,
+    now_system: SystemTime,
+    now_instant: Instant,
+) -> Option<Instant> {
     match now_system.duration_since(system_time) {
         Ok(elapsed) => now_instant.checked_sub(elapsed),
         Err(_) => Some(now_instant), // Future time, use now
@@ -48,33 +56,42 @@ mod tests {
 
     #[test]
     fn system_time_to_instant_now() {
-        let now = SystemTime::now();
-        let instant = system_time_to_instant(now);
-
-        assert!(instant.is_some());
-        // Should be very close to now
-        assert!(instant.unwrap().elapsed() < Duration::from_millis(100));
+        let s0 = SystemTime::now();
+        let i0 = Instant::now();
+        assert_eq!(system_time_to_instant_at(s0, s0, i0), Some(i0));
     }
 
     #[test]
     fn system_time_to_instant_past() {
-        let past = SystemTime::now() - Duration::from_secs(60);
-        let instant = system_time_to_instant(past);
-
-        assert!(instant.is_some());
-        // Should be about 60 seconds ago
-        let elapsed = instant.unwrap().elapsed();
-        assert!(elapsed >= Duration::from_secs(59));
-        assert!(elapsed <= Duration::from_secs(61));
+        let s0 = SystemTime::now();
+        let i0 = Instant::now();
+        let minute = Duration::from_secs(60);
+        assert_eq!(
+            system_time_to_instant_at(s0 - minute, s0, i0),
+            Some(i0 - minute)
+        );
     }
 
     #[test]
     fn system_time_to_instant_future() {
-        let future = SystemTime::now() + Duration::from_secs(60);
-        let instant = system_time_to_instant(future);
+        let s0 = SystemTime::now();
+        let i0 = Instant::now();
+        // Future times return now (not fail)
+        let future = s0 + Duration::from_secs(60);
+        assert_eq!(system_time_to_instant_at(future, s0, i0), Some(i0));
+    }
 
-        // Future times should return now (not fail)
-        assert!(instant.is_some());
-        assert!(instant.unwrap().elapsed() < Duration::from_millis(100));
+    #[test]
+    fn system_time_to_instant_before_the_instant_clock_is_none() {
+        // The widest gap the two clocks can hold: more than any `Instant` can step back by.
+        let reach = Duration::from_secs(i64::MAX as u64);
+        let now_system = SystemTime::UNIX_EPOCH + reach;
+        let long_ago = SystemTime::UNIX_EPOCH - reach;
+        let i0 = Instant::now();
+        assert!(
+            i0.checked_sub(reach * 2).is_none(),
+            "the gap must exceed the instant clock"
+        );
+        assert_eq!(system_time_to_instant_at(long_ago, now_system, i0), None);
     }
 }
