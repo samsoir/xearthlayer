@@ -234,6 +234,24 @@ where
     /// that is not cached does nothing. A downloaded chunk's own write is
     /// spawned as well and may land after its discard; the entry is then
     /// rejected and discarded on its next read instead.
+    fn log_cache_write(
+        &self,
+        job_id: &crate::executor::JobId,
+        dds_size: usize,
+        cancelled: bool,
+        failure_count: usize,
+    ) {
+        debug!(
+            job_id = %job_id,
+            tile = ?self.tile,
+            size_bytes = dds_size,
+            cancelled = cancelled,
+            // A whole tile's failures are all 404s.
+            no_imagery_count = failure_count,
+            "DDS encoding complete, spawning cache write"
+        );
+    }
+
     fn spawn_chunk_discards(&self, rejected: Vec<(u8, u8)>) {
         if rejected.is_empty() {
             return;
@@ -354,106 +372,157 @@ where
                 let whole = source.is_whole();
                 self.spawn_chunk_discards(rejected);
 
-                let dds_data = match result {
+                let (answer, dds_data) = match result {
                     Ok(Ok(tile)) => {
                         metrics.assembly_completed(tile.decode.as_micros() as u64);
                         encode.completed(tile.dds.len() as u64, tile.encode.as_micros() as u64);
                         // Bytes::from adopts the encoder's allocation (O(1)),
                         // so the cache spawns clone a refcount (#237).
-                        Bytes::from(tile.dds)
+                        (EncodeAnswer::Encoded, Bytes::from(tile.dds))
                     }
-                    // A shutdown stops the build before it cancels the job,
-                    // so both are read.
-                    Ok(Err(_)) | Err(_) if ctx.is_cancelled() || ctx.is_shutting_down() => {
-                        return TaskResult::Cancelled;
-                    }
-                    Ok(Err(e)) => {
-                        return TaskResult::Failed(TaskError::new(format!(
-                            "Encoding failed: {}",
-                            e.message
-                        )));
-                    }
-                    Err(e) => {
-                        return TaskResult::Failed(TaskError::new(format!(
-                            "Encode task failed: {}",
-                            e
-                        )));
-                    }
+                    Ok(Err(e)) => (EncodeAnswer::EncoderFailed(e.message), Bytes::new()),
+                    Err(e) => (EncodeAnswer::ExecutorFailed(e.to_string()), Bytes::new()),
                 };
 
                 let dds_size = dds_data.len();
 
                 // The job may have been cancelled while the encode ran: by a
                 // FUSE timeout, its error policy, or the executor shutting
-                // down. The tile is paid for, so it is cached before the
-                // cancel is honoured, and the next request for it is a cache
-                // hit instead of a second download and encode. Not when the
-                // cancel is the executor's shutdown (#385). The job's cancel
-                // is read before the shutdown (see
+                // down. The job's cancel is read before the shutdown (see
                 // `TaskContext::is_shutting_down`).
                 let cancelled = ctx.is_cancelled();
+                let state = BuildState {
+                    whole,
+                    cancelled,
+                    shutting_down: ctx.is_shutting_down(),
+                };
 
-                // Cache writes are gated on the tile being whole (decided
-                // above, after the build). A tile built with a chunk that
-                // failed for a reason that may clear (a timeout, a 5xx, the
-                // transport) or did not decode has magenta squares where the
-                // provider has imagery, indistinguishable from a good tile
-                // once persisted, and would never be fetched again. We still
-                // serve it to X-Plane (so the sim doesn't stall), but never
-                // remember it, cancelled or not (#180, #388). A chunk the
-                // provider answered 404 for has no imagery to fetch (#301):
-                // a tile missing only such chunks is as whole as it will
-                // ever be, and is cached like a complete one (#541).
-                if whole {
-                    if cancelled && ctx.is_shutting_down() {
-                        debug!(
-                            job_id = %job_id,
-                            tile = ?self.tile,
-                            "Executor shutting down; encoded tile not cached"
-                        );
-                    } else {
+                match build_end(&answer, state) {
+                    BuildEnd::Failed(message) => TaskResult::Failed(TaskError::new(message)),
+                    BuildEnd::Cancelled { cache } => {
+                        if cache {
+                            self.log_cache_write(job_id, dds_size, cancelled, failure_count);
+                            self.spawn_cache_writes(&dds_data, &metrics);
+                        } else if whole && matches!(answer, EncodeAnswer::Encoded) {
+                            debug!(
+                                job_id = %job_id,
+                                tile = ?self.tile,
+                                "Executor shutting down; encoded tile not cached"
+                            );
+                        }
+                        TaskResult::Cancelled
+                    }
+                    BuildEnd::Served {
+                        cache,
+                        missing_imagery,
+                    } => {
+                        if cache {
+                            self.log_cache_write(job_id, dds_size, cancelled, failure_count);
+                            self.spawn_cache_writes(&dds_data, &metrics);
+                        } else {
+                            warn!(
+                                job_id = %job_id,
+                                tile = ?self.tile,
+                                success_count = success_count,
+                                failure_count = failure_count,
+                                rejected_count = rejected_count,
+                                size_bytes = dds_size,
+                                "Tile incomplete; serving DDS to X-Plane but skipping cache writes"
+                            );
+                        }
+
                         debug!(
                             job_id = %job_id,
                             tile = ?self.tile,
                             size_bytes = dds_size,
-                            cancelled = cancelled,
-                            // A whole tile's failures are all 404s.
-                            no_imagery_count = failure_count,
-                            "DDS encoding complete, spawning cache write"
+                            "DDS tile complete"
                         );
-                        self.spawn_cache_writes(&dds_data, &metrics);
+
+                        // Return DDS data directly to avoid cache read race
+                        // conditions
+                        let mut output = TaskOutput::new();
+                        output.set("dds_data", dds_data);
+                        output.set(OUTPUT_KEY_MISSING_IMAGERY, missing_imagery);
+                        TaskResult::SuccessWithOutput(output)
                     }
-                } else if !cancelled {
-                    warn!(
-                        job_id = %job_id,
-                        tile = ?self.tile,
-                        success_count = success_count,
-                        failure_count = failure_count,
-                        rejected_count = rejected_count,
-                        size_bytes = dds_size,
-                        "Tile incomplete; serving DDS to X-Plane but skipping cache writes"
-                    );
                 }
-
-                if cancelled {
-                    return TaskResult::Cancelled;
-                }
-
-                debug!(
-                    job_id = %job_id,
-                    tile = ?self.tile,
-                    size_bytes = dds_size,
-                    "DDS tile complete"
-                );
-
-                // Return DDS data directly to avoid cache read race conditions
-                let mut output = TaskOutput::new();
-                output.set("dds_data", dds_data);
-                output.set(OUTPUT_KEY_MISSING_IMAGERY, !whole);
-                TaskResult::SuccessWithOutput(output)
             }
             .instrument(span),
         )
+    }
+}
+
+/// How the encoder answered a tile's build, its bytes kept aside.
+pub(crate) enum EncodeAnswer {
+    /// The tile was encoded.
+    Encoded,
+    /// The encoder refused the tile, with its message.
+    EncoderFailed(String),
+    /// The blocking executor failed the encode (a panic, say), with its
+    /// message.
+    ExecutorFailed(String),
+}
+
+/// What the task knows once its encoder has answered.
+#[derive(Clone, Copy)]
+pub(crate) struct BuildState {
+    /// The tile is whole ([`TileChunks::is_whole`]).
+    pub whole: bool,
+    /// The job's token is cancelled.
+    pub cancelled: bool,
+    /// The executor is shutting down.
+    pub shutting_down: bool,
+}
+
+/// What the task does with a built tile and what it returns.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BuildEnd {
+    /// Return the tile to X-Plane, writing it to the memory and DDS disk
+    /// caches when `cache`; `missing_imagery` is what X-Plane is told.
+    Served { cache: bool, missing_imagery: bool },
+    /// Return `Cancelled`, writing the tile to the caches first when `cache`.
+    Cancelled { cache: bool },
+    /// Fail the task with this message.
+    Failed(String),
+}
+
+/// What the task writes and returns once its encoder has answered
+/// (#180, #385, #388, #446, #523, #541).
+///
+/// Only a whole tile is cached: a tile built with a chunk that failed for a
+/// reason that may clear (a timeout, a 5xx, the transport) or did not decode
+/// has magenta squares where the provider has imagery, indistinguishable
+/// from a good tile once persisted, and would never be fetched again. It is
+/// still served to X-Plane, so the sim does not stall (#180, #388). A chunk
+/// the provider answered 404 for has no imagery to fetch (#301): a tile
+/// missing only such chunks is as whole as it will ever be, and is cached
+/// like a complete one (#541).
+///
+/// A job cancelled while its encode ran (a FUSE timeout, its error policy)
+/// still caches a whole tile before the cancel is honoured: it is paid for,
+/// and the next request for it is a cache hit (#385). Not when the cancel is
+/// the executor's shutdown. A shutdown that has not yet reached the job's
+/// token does not stop the writes.
+///
+/// An encode that failed under a cancel or a shutdown is a cancel, never a
+/// failure: a shutdown stops the build before it cancels the job. Otherwise
+/// the failure carries one prefix (#446).
+pub(crate) fn build_end(answer: &EncodeAnswer, state: BuildState) -> BuildEnd {
+    match answer {
+        EncodeAnswer::Encoded if state.cancelled => BuildEnd::Cancelled {
+            cache: state.whole && !state.shutting_down,
+        },
+        EncodeAnswer::Encoded => BuildEnd::Served {
+            cache: state.whole,
+            missing_imagery: !state.whole,
+        },
+        _ if state.cancelled || state.shutting_down => BuildEnd::Cancelled { cache: false },
+        EncodeAnswer::EncoderFailed(message) => {
+            BuildEnd::Failed(format!("Encoding failed: {message}"))
+        }
+        EncodeAnswer::ExecutorFailed(message) => {
+            BuildEnd::Failed(format!("Encode task failed: {message}"))
+        }
     }
 }
 
@@ -560,6 +629,123 @@ mod tests {
     fn test_task_name() {
         // Verify the task name constant
         assert_eq!("BuildAndCacheDds", "BuildAndCacheDds");
+    }
+
+    // ------------------------------------------------------------------
+    // How a build ends once its encoder has answered (#180, #385, #541)
+    // ------------------------------------------------------------------
+
+    fn state(whole: bool, cancelled: bool, shutting_down: bool) -> BuildState {
+        BuildState {
+            whole,
+            cancelled,
+            shutting_down,
+        }
+    }
+
+    #[test]
+    fn a_tile_not_whole_is_served_and_never_cached() {
+        assert_eq!(
+            build_end(&EncodeAnswer::Encoded, state(false, false, false)),
+            BuildEnd::Served {
+                cache: false,
+                missing_imagery: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_whole_tile_is_served_and_cached() {
+        assert_eq!(
+            build_end(&EncodeAnswer::Encoded, state(true, false, false)),
+            BuildEnd::Served {
+                cache: true,
+                missing_imagery: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_whole_tile_whose_job_is_cancelled_is_cached_then_cancelled() {
+        assert_eq!(
+            build_end(&EncodeAnswer::Encoded, state(true, true, false)),
+            BuildEnd::Cancelled { cache: true }
+        );
+    }
+
+    #[test]
+    fn a_tile_not_whole_whose_job_is_cancelled_is_not_cached() {
+        assert_eq!(
+            build_end(&EncodeAnswer::Encoded, state(false, true, false)),
+            BuildEnd::Cancelled { cache: false }
+        );
+    }
+
+    #[test]
+    fn a_shutdown_caches_nothing() {
+        for whole in [true, false] {
+            assert_eq!(
+                build_end(&EncodeAnswer::Encoded, state(whole, true, true)),
+                BuildEnd::Cancelled { cache: false },
+                "whole: {whole}"
+            );
+        }
+    }
+
+    /// The executor's shutdown cancels its own token before the job's
+    /// (`JobExecutor::shutdown`). In between, a whole tile is cached and
+    /// served: today's order, pinned as it is.
+    #[test]
+    fn a_shutdown_that_has_not_reached_the_job_still_caches_a_whole_tile() {
+        assert_eq!(
+            build_end(&EncodeAnswer::Encoded, state(true, false, true)),
+            BuildEnd::Served {
+                cache: true,
+                missing_imagery: false
+            }
+        );
+    }
+
+    #[test]
+    fn an_encode_error_under_a_cancel_or_a_shutdown_is_a_cancel() {
+        for whole in [true, false] {
+            assert_eq!(
+                build_end(
+                    &EncodeAnswer::EncoderFailed("x".into()),
+                    state(whole, true, false)
+                ),
+                BuildEnd::Cancelled { cache: false },
+                "encoder, job cancelled, whole: {whole}"
+            );
+            assert_eq!(
+                build_end(
+                    &EncodeAnswer::ExecutorFailed("x".into()),
+                    state(whole, false, true)
+                ),
+                BuildEnd::Cancelled { cache: false },
+                "executor, shutting down, whole: {whole}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_encode_error_otherwise_fails_with_one_prefix() {
+        for whole in [true, false] {
+            assert_eq!(
+                build_end(
+                    &EncodeAnswer::EncoderFailed("encoder refused the image".into()),
+                    state(whole, false, false)
+                ),
+                BuildEnd::Failed("Encoding failed: encoder refused the image".into())
+            );
+            assert_eq!(
+                build_end(
+                    &EncodeAnswer::ExecutorFailed("task panicked: p".into()),
+                    state(whole, false, false)
+                ),
+                BuildEnd::Failed("Encode task failed: task panicked: p".into())
+            );
+        }
     }
 
     // ------------------------------------------------------------------
