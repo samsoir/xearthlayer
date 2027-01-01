@@ -10,7 +10,7 @@
 //! use std::path::Path;
 //! use xearthlayer::system::SystemInfo;
 //!
-//! let cache_path = Path::new("/home/user/.xearthlayer/cache");
+//! let cache_path = Path::new("/home/user/.cache/xearthlayer");
 //! let info = SystemInfo::detect(cache_path);
 //!
 //! println!("CPU cores: {}", info.cpu_cores);

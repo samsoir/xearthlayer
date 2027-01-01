@@ -118,10 +118,8 @@ mod tests {
         let temp = TempDir::new().unwrap();
         // Neither `nested` nor `deeper` exists yet — write_atomic must
         // create the whole path, not just assume it's there. This is what
-        // makes `IndexCache::save` safe on a fresh install whose
-        // `logging.file` points somewhere other than `~/.xearthlayer`
-        // (I2/#253): nothing else on that path guarantees the directory
-        // exists.
+        // makes `IndexCache::save` safe on a fresh install (I2/#253):
+        // nothing else on that path guarantees the directory exists.
         let path = temp.path().join("nested/deeper/entry.cache");
 
         write_atomic(&path, |w| w.write_all(b"payload")).unwrap();

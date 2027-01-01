@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 /// Distinguishes between user-provided patches and installed regional packages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SourceType {
-    /// User-provided mesh from `~/.xearthlayer/patches/`.
+    /// User-provided mesh from the patches directory (`patches.directory`,
+    /// default `paths::patches_dir()`).
     ///
     /// Patches contain custom elevation/mesh data from airport addon developers.
-    /// XEL generates textures dynamically for patches.
+    /// XEL serves the textures a patch holds and generates the ones it lacks.
     Patch,
 
     /// Installed regional package (e.g., `na`, `eu`, `sa`).
@@ -63,12 +64,18 @@ impl std::fmt::Display for SourceType {
 /// use xearthlayer::ortho_union::{OrthoSource, SourceType};
 ///
 /// // Create a patch source
-/// let patch = OrthoSource::new_patch("KLAX_Mesh", "/home/user/.xearthlayer/patches/KLAX_Mesh");
+/// let patch = OrthoSource::new_patch(
+///     "KLAX_Mesh",
+///     "/home/user/.local/share/xearthlayer/patches/KLAX_Mesh",
+/// );
 /// assert_eq!(patch.sort_key, "_patches/KLAX_Mesh");
 /// assert!(patch.source_type.is_patch());
 ///
 /// // Create a regional package source
-/// let package = OrthoSource::new_package("na", "/home/user/.xearthlayer/packages/na_ortho");
+/// let package = OrthoSource::new_package(
+///     "na",
+///     "/home/user/.local/share/xearthlayer/packages/zzXEL_na_ortho",
+/// );
 /// assert_eq!(package.sort_key, "na");
 /// assert!(package.source_type.is_regional_package());
 ///
