@@ -11,7 +11,7 @@ Scenery packages are distributed through **package libraries** - index files tha
 
 ## Configuration
 
-Set your library URL in `~/.config/xearthlayer/config.ini`:
+Set your library URL in `config.ini` (`xearthlayer config path` shows where):
 
 ```ini
 [xplane]
@@ -220,11 +220,11 @@ Installed Packages (2)
 ======================
 
 EU-ALPS (ortho) v2.0.0
-  Path: /home/user/X-Plane 12/Custom Scenery/zzXEL_eu-alps_ortho
+  Path: /home/user/.local/share/xearthlayer/packages/zzXEL_eu-alps_ortho
   Size: 4.2 GB
 
 NA-SOCAL (ortho) v1.2.0
-  Path: /home/user/X-Plane 12/Custom Scenery/zzXEL_na-socal_ortho
+  Path: /home/user/.local/share/xearthlayer/packages/zzXEL_na-socal_ortho
   Size: 8.7 GB
 ```
 
@@ -258,7 +258,7 @@ Downloading part 3/3... [====================] 100%
 Verifying checksums...
 Extracting...
 
-Success: Installed EU-PARIS (ortho) v1.0.0 to /home/user/X-Plane 12/Custom Scenery/zzXEL_eu-paris_ortho
+Success: Installed EU-PARIS (ortho) v1.0.0 to /home/user/.local/share/xearthlayer/packages/zzXEL_eu-paris_ortho
 Downloaded 1.2 GB, extracted 4521 files
 ```
 
@@ -282,7 +282,7 @@ Package Details:
   Mountpoint: zzXEL_eu-paris_ortho
 
 Installation:
-  Path: /home/user/X-Plane 12/Custom Scenery/zzXEL_eu-paris_ortho
+  Path: /home/user/.local/share/xearthlayer/packages/zzXEL_eu-paris_ortho
   Size: 1.2 GB
 
 Archive Parts:
@@ -307,8 +307,10 @@ xearthlayer packages update --all
 
 The update process:
 1. Downloads the new version
-2. Removes the old version
-3. Extracts the new version
+2. Extracts it into a hidden folder beside the installed one
+3. Swaps the new version in and deletes the old one
+
+If anything fails before the swap, the old version stays installed.
 
 While `xearthlayer run` is active, `update` is refused (see [While XEarthLayer is running](#while-xearthlayer-is-running)).
 
@@ -324,10 +326,10 @@ You'll be prompted for confirmation:
 
 ```
 Package: EU-PARIS (ortho) v1.0.0
-Path: /home/user/X-Plane 12/Custom Scenery/zzXEL_eu-paris_ortho
+Path: /home/user/.local/share/xearthlayer/packages/zzXEL_eu-paris_ortho
 Size: 1.2 GB
 
-Remove this package? [y/N]: y
+Are you sure you want to remove this package? [y/N]: y
 
 Removing package...
 Success: Removed eu-paris (ortho)
@@ -365,17 +367,46 @@ xearthlayer packages install eu-paris --type overlay
 
 ## CLI Reference
 
-All package commands support these common options:
-
 `<REGION>` is a region code or the start of one; see
 [Selecting Packages by Region Code](#selecting-packages-by-region-code).
 `install` and `remove` take one or more, or `--all` instead.
+
+Options by command:
+
+| Command | Options |
+|---------|---------|
+| `list` | `--install-dir`, `-v` |
+| `check` | `--library-url`, `--install-dir` |
+| `install` | `--type`, `--library-url`, `--install-dir`, `--temp-dir`, `--all` |
+| `update` | `--type`, `--library-url`, `--install-dir`, `--temp-dir`, `--all` |
+| `remove` | `--type`, `--install-dir`, `--all`, `-f` |
+| `info` | `--type`, `--install-dir` |
+
+Options shared by several commands:
 
 | Option | Description |
 |--------|-------------|
 | `--library-url <URL>` | Override the library URL from config |
 | `--install-dir <PATH>` | Override the installation directory |
 | `--type <TYPE>` | Package type: `ortho` or `overlay` |
+
+### list
+
+```bash
+xearthlayer packages list [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
+| `-v, --verbose` | Show each package's path and size |
+
+### check
+
+```bash
+xearthlayer packages check [OPTIONS]
+```
+
+Lists every package in the library with its state: up to date, update available, not installed, or installed but no longer in the library.
 
 ### install
 
@@ -398,8 +429,9 @@ xearthlayer packages update [REGION] [OPTIONS]
 
 | Option | Description |
 |--------|-------------|
-| `--all` | Update all packages |
+| `--all` | Update all packages without prompting |
 | `--type <TYPE>` | Package type filter |
+| `--temp-dir <PATH>` | Temporary download directory |
 
 ### remove
 
@@ -412,6 +444,16 @@ xearthlayer packages remove --all [OPTIONS]
 |--------|-------------|
 | `--all` | Remove every installed package of the type |
 | `-f, --force` | Skip confirmation prompt |
+| `--type <TYPE>` | Package type (default: ortho) |
+
+### info
+
+```bash
+xearthlayer packages info <REGION> [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
 | `--type <TYPE>` | Package type (default: ortho) |
 
 ## Disk Space
@@ -451,16 +493,10 @@ If a download fails:
 
 ## X-Plane Integration
 
-Installed packages appear in your Custom Scenery folder with names like:
+Packages install to the packages directory (e.g., `~/.local/share/xearthlayer/packages/`), named like `zzXEL_eu-paris_ortho` and `yzXEL_eu-paris_overlay`. X-Plane sees them through two entries in Custom Scenery:
 
-- `zzXEL_eu-paris_ortho` (orthophoto)
-- `yzXEL_eu-paris_overlay` (overlay)
-
-### Package Installation Methods
-
-**Ortho packages** are installed to the package directory (e.g., `~/.local/share/xearthlayer/packages/`) and mounted via FUSE to Custom Scenery when you run `xearthlayer run`.
-
-**Overlay packages** are installed to the package directory, then a symlink is automatically created in Custom Scenery pointing to the installed package. This allows X-Plane to access the overlay files directly without FUSE.
+- `zzXEL_ortho`, the FUSE mount over every ortho package and tile patch, present while `xearthlayer run` is running
+- `yzXEL_overlay`, a folder of links to every overlay package's DSF files, rebuilt when overlays are installed or removed. X-Plane reads the overlay files directly, without FUSE.
 
 If you also use SimHeaven X-World Pro, see [X-World Pro](x-world-pro.md) for how XEarthLayer leaves its overlays out where X-World Pro is active.
 
