@@ -1,7 +1,7 @@
 //! Job trait and related types.
 //!
 //! A job is a named unit of work composed of tasks, with error handling policies
-//! and completion criteria. Jobs can depend on other jobs and can spawn child jobs.
+//! and completion criteria. Jobs can spawn child jobs.
 //!
 //! # Example
 //!
@@ -102,17 +102,19 @@ impl From<&str> for JobId {
 /// Jobs are the primary unit of work scheduling. Each job:
 /// - Has a unique identifier and human-readable name
 /// - Contains one or more tasks that are executed sequentially or in parallel
-/// - Can declare dependencies on other jobs
 /// - Has an error policy that determines how failures are handled
 /// - Has a priority that affects scheduling order
 ///
 /// # Lifecycle
 ///
 /// 1. Job is submitted to the executor via `JobExecutor::submit()`
-/// 2. Executor waits for dependencies (if any)
+/// 2. Executor admits it (a concurrency group permit, and on the prefetch
+///    lane the admission gate and rate; child jobs bypass admission)
 /// 3. Executor calls `create_tasks()` to get the task list
 /// 4. Tasks are executed according to their resource requirements
-/// 5. When all tasks complete, `on_complete()` determines final status
+/// 5. When its work is done, or it ends early, the error policy decides its
+///    final status
+/// 6. `on_complete()` is told that status, before the job's handle reports it
 ///
 /// # Child Jobs
 ///
@@ -134,17 +136,6 @@ pub trait Job: Send + Sync + 'static {
     /// on any task failure.
     fn error_policy(&self) -> ErrorPolicy {
         ErrorPolicy::FailFast
-    }
-
-    /// Returns IDs of jobs that must complete before this job can start.
-    ///
-    /// The executor will wait for all dependencies to complete successfully
-    /// before starting this job. If any dependency fails, this job will be
-    /// cancelled.
-    ///
-    /// The default is no dependencies.
-    fn dependencies(&self) -> Vec<JobId> {
-        vec![]
     }
 
     /// Returns the priority for this job's tasks.
@@ -174,7 +165,7 @@ pub trait Job: Send + Sync + 'static {
 
     /// Creates the tasks for this job.
     ///
-    /// This is called when the job is ready to execute (dependencies satisfied).
+    /// This is called when the job is admitted and starts.
     /// Tasks are returned as trait objects and will be executed in order,
     /// respecting their resource requirements.
     ///
@@ -184,31 +175,34 @@ pub trait Job: Send + Sync + 'static {
     /// use different resource pools.
     fn create_tasks(&self) -> Vec<Box<dyn Task>>;
 
-    /// Called when all tasks and child jobs complete.
+    /// The job's completion hook: told the job's final status once the
+    /// executor has decided it (#533).
     ///
-    /// This method allows the job to inspect results and determine the final
-    /// status. The default implementation returns `Succeeded` if there are no
-    /// failures, `Failed` otherwise.
+    /// Called exactly once for every job that reaches a final status, under
+    /// every error policy: `Succeeded` or `Failed` as the policy decides
+    /// when its work is done or the policy ends it early, `Cancelled` when
+    /// it is killed (before admission too, #407) or running when the
+    /// executor shuts down. A job still waiting for admission at shutdown
+    /// never started and is not called. It is called before the job's
+    /// handle reports the status, so a caller woken by
+    /// [`JobHandle::wait`](super::JobHandle::wait) finds the hook's work
+    /// done. The status is the error policy's alone: the hook only hears it.
+    ///
+    /// The hook runs on the executor's loop, so it must be cheap (a log
+    /// line, a metric); a panic in it is caught and logged. The default
+    /// does nothing.
     ///
     /// # Arguments
     ///
-    /// * `result` - The execution results including task outcomes and child job statuses
-    fn on_complete(&self, result: &JobResult) -> JobStatus {
-        let no_failed_tasks = result.failed_tasks.is_empty();
-        let no_failed_children = result.failed_children.is_empty();
-
-        if no_failed_tasks && no_failed_children {
-            JobStatus::Succeeded
-        } else {
-            JobStatus::Failed
-        }
-    }
+    /// * `result` - The job's task and child outcomes
+    /// * `status` - The job's final status
+    fn on_complete(&self, _result: &JobResult, _status: JobStatus) {}
 }
 
 /// Results of job execution.
 ///
-/// This struct contains the outcomes of all tasks and child jobs, allowing
-/// the job's `on_complete` method to determine the final status.
+/// This struct contains the outcomes of all tasks and child jobs, handed to
+/// the job's completion hook with its final status.
 #[derive(Debug, Default, Clone)]
 pub struct JobResult {
     /// Names of tasks that completed successfully.
@@ -238,7 +232,20 @@ pub struct JobResult {
     /// relying on cache reads, avoiding race conditions with eventual
     /// consistency caches like moka.
     pub output_data: Option<Bytes>,
+
+    /// The tile in `output_data` lacks imagery the provider has: a chunk
+    /// failed for a reason that may clear, or did not decode (#523). Such a
+    /// tile is served with magenta squares and never cached. A tile missing
+    /// only chunks the provider has no imagery for (HTTP 404) is not
+    /// counted here: it is as whole as it will ever be, and cached (#541).
+    /// The build sets it from `TileChunks::is_whole`, the rule that also
+    /// decides its cache writes.
+    pub output_missing_imagery: bool,
 }
+
+/// The tile build's output key that says whether its tile lacks imagery the
+/// provider has (`bool`), read into [`JobResult::output_missing_imagery`].
+pub const OUTPUT_KEY_MISSING_IMAGERY: &str = "missing_imagery";
 
 impl JobResult {
     /// Creates a new empty job result.

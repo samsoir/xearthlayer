@@ -140,6 +140,8 @@ impl MetricsReporter for TuiReporter {
 
             // FUSE metrics
             fuse_tiles_served: state.fuse_tiles_served,
+            fuse_tiles_incomplete: state.fuse_tiles_incomplete,
+            fuse_tiles_failed: state.fuse_tiles_failed,
             fuse_requests_active: state.fuse_requests_active as usize,
             fuse_requests_waiting: state.fuse_requests_waiting as usize,
 
@@ -438,14 +440,14 @@ mod tests {
 
     #[test]
     fn test_snapshot_uptime() {
-        let state = AggregatedState::new();
+        let mut state = AggregatedState::new();
         let history = TimeSeriesHistory::default();
         let reporter = TuiReporter::new();
-
-        std::thread::sleep(Duration::from_millis(10));
+        let ten_seconds = Duration::from_secs(10);
+        state.uptime_start -= ten_seconds;
 
         let snapshot = reporter.report(&state, &history);
-        assert!(snapshot.uptime >= Duration::from_millis(10));
+        assert!(snapshot.uptime >= ten_seconds);
     }
 
     #[test]

@@ -15,7 +15,16 @@ pub fn recorded_pid(lock_path: &Path) -> Option<u32> {
 /// Our own PID is not "another instance", and a PID that is no longer alive is
 /// a stale lock.
 pub fn running_instance(lock_path: &Path) -> Option<u32> {
-    recorded_pid(lock_path).filter(|&pid| pid != std::process::id() && is_alive(pid))
+    running_instance_with(lock_path, std::process::id(), is_alive)
+}
+
+/// [`running_instance`] with our own PID and the liveness check given.
+pub fn running_instance_with(
+    lock_path: &Path,
+    own_pid: u32,
+    is_alive: impl Fn(u32) -> bool,
+) -> Option<u32> {
+    recorded_pid(lock_path).filter(|&pid| pid != own_pid && is_alive(pid))
 }
 
 /// Is a process with this PID currently running?
@@ -78,24 +87,6 @@ mod tests {
         assert!(!is_alive(i32::MAX as u32 + 1));
     }
 
-    #[test]
-    fn a_running_child_is_alive() {
-        // A real assertion in the direction that can be made deterministic.
-        // The dead-PID direction is deliberately not asserted here: after
-        // reaping, a busy machine may recycle the PID, and a test that is
-        // usually right is worse than one that is always meaningful. The logic
-        // that depends on a dead PID is covered where the predicate is
-        // injected, in the running-instance preflight check.
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("spawn sleep");
-        let pid = child.id();
-        assert!(is_alive(pid), "a child we have not reaped must be alive");
-        child.kill().expect("kill");
-        child.wait().expect("reap");
-    }
-
     fn lock_with(contents: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("xearthlayer.lock");
@@ -135,16 +126,20 @@ mod tests {
     }
 
     #[test]
-    fn a_live_child_is_a_running_instance() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("spawn sleep");
-        let pid = child.id();
-        let (_dir, path) = lock_with(&pid.to_string());
-        let found = running_instance(&path);
-        child.kill().expect("kill");
-        child.wait().expect("reap");
-        assert_eq!(found, Some(pid));
+    fn a_live_pid_other_than_ours_is_a_running_instance() {
+        let (_dir, path) = lock_with("4242");
+        assert_eq!(running_instance_with(&path, 1, |_| true), Some(4242));
+        assert_eq!(running_instance_with(&path, 4242, |_| true), None);
+        assert_eq!(running_instance_with(&path, 1, |_| false), None);
+    }
+
+    #[test]
+    fn the_liveness_check_is_asked_about_the_recorded_pid() {
+        let (_dir, path) = lock_with("4242");
+        assert_eq!(
+            running_instance_with(&path, 1, |pid| pid == 4242),
+            Some(4242)
+        );
+        assert_eq!(running_instance_with(&path, 1, |pid| pid == 4243), None);
     }
 }

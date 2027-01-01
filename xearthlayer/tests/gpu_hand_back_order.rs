@@ -102,6 +102,10 @@ fn request(clock: &FakeClock, width: u32) -> (GpuEncodeRequest, oneshot::Receive
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make test-system"
+)]
 async fn the_queue_is_handed_back_before_the_late_tile_is_answered() {
     use tracing_subscriber::layer::SubscriberExt;
 

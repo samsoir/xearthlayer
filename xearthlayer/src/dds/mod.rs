@@ -54,7 +54,7 @@
 //! 13-level mipmap chain significantly faster than the pure-Rust fallback, using AVX2/SSE4
 //! SIMD instructions to process multiple blocks simultaneously.
 //!
-//! Two compressor traits serve different backend models:
+//! Two backend models:
 //!
 //! [`ImageCompressor`] — single-level compression (caller manages mipmap iteration):
 //! - [`IspcCompressor`] — SIMD-optimized (default, recommended)
@@ -67,15 +67,25 @@
 //! night lighting, which names [`IspcCompressor`]. [`compress_level`] is the
 //! same into a buffer of its own.
 //!
-//! [`MipmapCompressor`] — full-pipeline compression:
-//! - [`GpuEncoderChannel`] — Worker-side mipmap streaming via GPU compute
+//! A GPU unit ([`gpu_channel`]), the full pipeline of a tile: its worker
+//! builds the mip chain and compresses every level of a tile sent through
+//! its [`GpuEncoderChannel`](gpu_channel::GpuEncoderChannel). Which unit
+//! encodes a tile is the compute scheduler's decision ([`compute`]), and
+//! the session's units, with their scheduler, are held by their registry
+//! ([`units`]), which `DdsEncoder` is given
+//! ([`DdsEncoder::with_scheduler`]). The dependency points one way:
+//! [`units`] names [`gpu_channel`] and [`compute`], [`gpu_channel`] names
+//! [`compute`]'s load and routing types, and [`compute`] names neither;
+//! a tile's lane ([`GpuLane`]) is below them all.
 //!
-//! A [`MipmapCompressor`] may hand an image back ([`ChainOutcome::Returned`])
-//! instead of compressing it: the GPU channel does when its worker has
-//! failed (#420, health in [`gpu_health`]). [`DdsEncoder`] then encodes it
-//! with its fallback [`ImageCompressor`] through the same in-place loop as
-//! an [`ImageCompressor`] backend, so the file is byte for byte that
-//! compressor's.
+//! A GPU may leave a tile to the CPU instead of encoding it
+//! ([`gpu_channel::TileEnd::Cpu`]): when its worker has failed (#420,
+//! health in [`gpu_health`]), or when the tile waited past the worker's
+//! deadline. [`DdsEncoder`] then encodes the image with its
+//! [`ImageCompressor`] through the same in-place loop, so the file is byte
+//! for byte that compressor's. A tile the GPU took and failed has no image
+//! left ([`gpu_channel::TileEnd::Rebuild`], #531): the encode port builds
+//! it again on the CPU from the chunks it kept, the same bytes.
 //!
 //! # Compatibility
 //!
@@ -85,28 +95,57 @@
 //! - OpenGL texture compression extensions
 //! - Most DDS viewing/editing tools
 
-mod bc1;
+pub(crate) mod bc1;
+pub mod calibration;
+pub(crate) mod chunk_row;
 mod compressor;
+pub mod compute;
 mod conversion;
 mod encoder;
+#[cfg(test)]
+// The ignored GPU tests' way to a real GPU: the support the hardware suites
+// under `tests/` use to select an adapter, compiled here from the same
+// source, so the crate's tests and the suites select it in one way. (Kept
+// inside the attributes: rustfmt sorts the modules and would leave a
+// comment above them behind.)
+#[path = "../../tests/support/gpu_adapter.rs"]
+pub(crate) mod gpu_adapter;
+mod gpu_bc1;
 pub mod gpu_channel;
 pub mod gpu_health;
 mod gpu_mips;
 pub mod gpu_stats;
 pub mod gpu_timestamps;
+#[cfg(test)]
+// The ignored GPU tests' way to a real GPU unit: the support the hardware
+// suites under `tests/` use to start one, compiled here from the same
+// source (`gpu_adapter` is its sibling), so the crate's tests and the
+// suites start a unit in one way.
+#[path = "../../tests/support/gpu_unit.rs"]
+pub(crate) mod gpu_unit;
+pub mod gpu_upload;
 mod header;
+mod lane;
 pub mod layout;
 mod mipmap;
 mod types;
+pub mod units;
 
 // Public API
-pub use compressor::{
-    compress_level, compress_level_into, create_gpu_resources, default_compressor, ChainOutcome,
-    ImageCompressor, IspcCompressor, MipmapCompressor, SoftwareCompressor,
+pub use chunk_row::{
+    assemble_canvas, AssembledCanvas, BuiltTile, CanvasAssembly, CanvasHelper, CanvasOutcome,
+    ChunkRowBuild, ChunkRowHelper, ChunkRowOutcome, ChunkRowSource, CHUNK_ROWS, CHUNK_ROW_LEN,
+    CHUNK_ROW_LEVELS, TILE_PIXELS,
 };
-pub use encoder::{AwaitedEncode, DdsEncoder};
-pub use gpu_channel::create_gpu_encoder_channels;
+pub use compressor::{
+    compress_level, compress_level_into, create_gpu_device, default_compressor, ImageCompressor,
+    IspcCompressor, SoftwareCompressor,
+};
+pub use encoder::DdsEncoder;
+pub use gpu_bc1::Bc1Kernel;
+pub use lane::GpuLane;
 pub use types::{DdsError, DdsFormat, DdsHeader};
 
-// Re-export for advanced usage
+// Public for the integration tests (`tests/gpu_*.rs`), which compare the GPU
+// chain against the CPU one; production reaches them inside `dds` only.
 pub use mipmap::{MipFilter, MipmapGenerator, MipmapStream};

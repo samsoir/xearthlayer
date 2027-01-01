@@ -94,30 +94,13 @@ impl MipmapGenerator {
     /// the same bytes on either path. Linear light since #467.
     pub const FILTER: MipFilter = MipFilter::LinearLight;
 
-    /// Generate full mipmap chain from source image.
-    ///
-    /// Continues downsampling by 2× until reaching 1×1 or a minimum size.
-    ///
-    /// # Arguments
-    ///
-    /// * `source` - Source image (must have power-of-2 dimensions)
-    ///
-    /// # Returns
-    ///
-    /// Vector of images: [original, half-size, quarter-size, ...]
-    pub fn generate_chain(source: &RgbaImage) -> Vec<RgbaImage> {
-        let mut mipmaps = vec![source.clone()];
-
-        let mut current = source.clone();
-        while current.width() > 1 && current.height() > 1 {
-            current = Self::downsample_box_2x(&current);
-            mipmaps.push(current.clone());
-        }
-
-        mipmaps
-    }
-
     /// Generate mipmap chain up to a specific count.
+    ///
+    /// The reference chain the tests compare against, the CPU and GPU
+    /// production chains alike, and public for the integration tests
+    /// (#442). It clones the source and every level, about 85 MiB of copies
+    /// for a 4096 source: production builds levels in place with
+    /// [`MipmapStream`], and nothing in production may call this.
     ///
     /// # Arguments
     ///
@@ -140,16 +123,6 @@ impl MipmapGenerator {
         }
 
         mipmaps
-    }
-
-    /// Count the total number of mipmap levels from full size down to 1×1.
-    ///
-    /// `floor(log2(min(width, height))) + 1`, from
-    /// [`layout::full_chain_levels`](crate::dds::layout::full_chain_levels).
-    /// Matches the behavior of `generate_chain()` which stops when
-    /// `width <= 1 || height <= 1`.
-    pub fn full_chain_count(width: u32, height: u32) -> usize {
-        crate::dds::layout::full_chain_levels(width, height) as usize
     }
 
     /// Downsample image by 2× using a box filter in linear light.
@@ -183,28 +156,41 @@ impl MipmapGenerator {
     /// its levels in a shader with the same filter and tables
     /// (`dds::gpu_mips`, [`Self::FILTER`]).
     pub(crate) fn downsample_box_2x(source: &RgbaImage) -> RgbaImage {
-        let new_width = source.width() / 2;
-        let new_height = source.height() / 2;
-        if new_width == 0 || new_height == 0 {
-            return RgbaImage::new(new_width, new_height);
-        }
+        let mut output = RgbaImage::new(source.width() / 2, source.height() / 2);
+        Self::downsample_box_2x_into(source, &mut output);
+        output
+    }
 
+    /// [`downsample_box_2x`](Self::downsample_box_2x) into `out`, which is
+    /// already the halved size: the same bytes, nothing allocated. For a
+    /// buffer reused across images of one size, as the chunk-row build
+    /// reuses one per level for all 16 chunk rows (#449).
+    ///
+    /// # Panics
+    ///
+    /// If `out` is not `source.width() / 2` x `source.height() / 2`.
+    pub(crate) fn downsample_box_2x_into(source: &RgbaImage, out: &mut RgbaImage) {
+        let (new_width, new_height) = (source.width() / 2, source.height() / 2);
+        assert_eq!(
+            out.dimensions(),
+            (new_width, new_height),
+            "the output must be the source's halved size"
+        );
+        if new_width == 0 || new_height == 0 {
+            return;
+        }
         let src_row = source.width() as usize * CHANNELS;
         let out_row = new_width as usize * CHANNELS;
-        let mut output = vec![0u8; out_row * new_height as usize];
-
+        let out_bytes: &mut [u8] = out;
         // `chunks_exact` drops an odd last source row, as the halved
         // dimensions require.
-        for (out, rows) in output
+        for (out, rows) in out_bytes
             .chunks_exact_mut(out_row)
             .zip(source.as_raw().chunks_exact(2 * src_row))
         {
             let (top, bottom) = rows.split_at(src_row);
             downsample_row(out, top, bottom);
         }
-
-        RgbaImage::from_raw(new_width, new_height, output)
-            .expect("output buffer is sized from the halved dimensions")
     }
 
     /// [`downsample_box_2x`](Self::downsample_box_2x), the same bytes,
@@ -267,6 +253,9 @@ impl MipmapGenerator {
 
 const CHANNELS: usize = 4;
 
+/// The alpha bytes of two RGBA texels read as one little-endian word.
+const OPAQUE_PAIR: u64 = 0xFF00_0000_FF00_0000;
+
 /// One output row of [`MipmapGenerator::downsample_box_2x`] from its two
 /// source rows: no per-pixel bounds checks (#389). R, G and B go to linear
 /// light through [`SRGB_TO_LINEAR_WIDE`] and back through [`SUM_TO_SRGB`],
@@ -288,9 +277,18 @@ fn downsample_row(out: &mut [u8], top: &[u8], bottom: &[u8]) {
             // A sum is below 2^18; the table folds in the rounded mean.
             pixel[c] = to_srgb[sum as usize & (SUM_TABLE_LEN - 1)];
         }
-        let alpha = [t[3], t[7], b[3], b[7]].map(u32::from);
-        // The mean of four bytes is a byte.
-        pixel[3] = quarter_half_to_even(alpha.iter().sum()) as u8;
+        // Four opaque texels average to opaque, and every tile assembled
+        // from JPEG chunks is opaque throughout: the common case skips the
+        // mean. Tested on each row's two texels as one word: the same test
+        // byte by byte gained nothing (`time_the_4096_mip_chain`).
+        let word = |pair: &[u8]| u64::from_le_bytes(pair.try_into().expect("a pair is 8 bytes"));
+        pixel[3] = if word(t) & word(b) & OPAQUE_PAIR == OPAQUE_PAIR {
+            u8::MAX
+        } else {
+            let alpha = [t[3], t[7], b[3], b[7]].map(u32::from);
+            // The mean of four bytes is a byte.
+            quarter_half_to_even(alpha.iter().sum()) as u8
+        };
     }
 }
 
@@ -375,6 +373,7 @@ impl MipmapStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dds::layout;
 
     /// `sum / 4` rounded to the nearest whole step, a tie going to the even
     /// one: round half to even, by its definition, in exact arithmetic on the
@@ -483,6 +482,16 @@ mod tests {
         let len = width as usize * height as usize * 4;
         let bytes = noise_bytes(seed).filter(|&b| b != 255).take(len).collect();
         RgbaImage::from_raw(width, height, bytes).expect("buffer sized for the image")
+    }
+
+    /// [`noise`] with every alpha at 255, as a tile assembled from JPEG
+    /// chunks is.
+    fn opaque_noise(width: u32, height: u32, seed: u64) -> RgbaImage {
+        let mut image = noise(width, height, seed);
+        for pixel in image.pixels_mut() {
+            pixel[3] = u8::MAX;
+        }
+        image
     }
 
     fn solid(width: u32, height: u32, colour: [u8; 4]) -> RgbaImage {
@@ -697,12 +706,37 @@ mod tests {
         assert_matches_reference(&corners_2x2(), "corners");
     }
 
+    /// Four opaque texels skip the alpha mean. The skip gives the mean's
+    /// own bytes: on opaque noise, where every block takes it, and on all
+    /// sixteen blocks of alphas 254 and 255, where one takes it and the
+    /// other fifteen, one to four texels short, must not.
+    #[test]
+    fn downsample_matches_reference_on_opaque_and_nearly_opaque_blocks() {
+        for (width, height) in [(64, 64), (257, 129), (4, 2)] {
+            assert_matches_reference(&opaque_noise(width, height, 7), "opaque noise");
+        }
+
+        let mut source = noise(32, 2, 7);
+        for block in 0..16u32 {
+            for texel in 0..4 {
+                let alpha = if block >> texel & 1 == 1 { 255 } else { 254 };
+                source.get_pixel_mut(2 * block + texel % 2, texel / 2)[3] = alpha;
+            }
+        }
+        assert_matches_reference(&source, "alphas of 254 and 255");
+        let downsampled = MipmapGenerator::downsample_box_2x(&source);
+        let opaque = downsampled.pixels().filter(|p| p[3] == 255).count();
+        // All four at 255, and the three-of-four blocks, whose mean of
+        // 254.75 rounds to 255.
+        assert_eq!(opaque, 5);
+    }
+
     /// The production chain of a 4096×4096 tile, every level through
     /// [`MipmapStream`], against the reference applied level by level.
     #[test]
     fn full_4096_chain_matches_reference_at_every_level() {
         let source = noise(4096, 4096, 389);
-        let count = MipmapGenerator::full_chain_count(4096, 4096);
+        let count = layout::full_chain_levels(4096, 4096) as usize;
 
         let mut expected = source.clone();
         let mut stream = MipmapStream::new(source, count);
@@ -765,7 +799,7 @@ mod tests {
     fn every_level_keeps_the_source_light_within_half_a_step() {
         let source = noise_with_whole_step_mean(4096, 4096, 394);
         let source_means = light_means(&source);
-        let count = MipmapGenerator::full_chain_count(4096, 4096);
+        let count = layout::full_chain_levels(4096, 4096) as usize;
 
         let mut stream = MipmapStream::new(source, count);
         let mut levels = 0;
@@ -867,21 +901,32 @@ mod tests {
     /// Release-build timing of the full 4096×4096 chain, the raw-slice
     /// filter and its in-place form against the per-pixel reference, single
     /// thread. The three alternate run by run so all see the same machine
-    /// load. Run with `cargo test --release -p xearthlayer --lib
-    /// time_the_4096_mip_chain -- --ignored --nocapture`. The in-place gain
+    /// load. Run with `cargo test --release -p xearthlayer --features measurement-tests --lib
+    /// time_the_4096_mip_chain -- --nocapture`. The in-place gain
     /// shows only with `MALLOC_MMAP_THRESHOLD_=1048576` in front of the
     /// command, XEarthLayer's own setting on glibc (#227): glibc's default
     /// threshold adapts upward and serves the levels from the heap anyway.
+    ///
+    /// Timed on two tiles: noise in every channel, and the same noise
+    /// opaque, as every tile assembled from JPEG chunks is. Only the second
+    /// shows the opaque skip of the alpha mean.
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "measurement-tests"),
+        ignore = "measurement: make test-measurements"
+    )]
     fn time_the_4096_mip_chain() {
+        time_the_chain("noise", &noise(4096, 4096, 389));
+        time_the_chain("opaque noise", &opaque_noise(4096, 4096, 389));
+    }
+
+    fn time_the_chain(what: &str, source: &RgbaImage) {
         const RUNS: usize = 21;
-        let source = noise(4096, 4096, 389);
 
         // (whole chain, 4096 -> 2048 step) of one run.
         let run = |downsample: fn(&RgbaImage) -> RgbaImage| {
             let started = std::time::Instant::now();
-            let mut level = downsample(&source);
+            let mut level = downsample(source);
             let first = started.elapsed();
             while level.width() > 1 && level.height() > 1 {
                 level = downsample(&level);
@@ -926,7 +971,7 @@ mod tests {
             )
         };
         println!(
-            "4096 chain, {RUNS} runs each: reference {}; raw slices {}; in place {}",
+            "4096 chain, {what}, {RUNS} runs each: reference {}; raw slices {}; in place {}",
             summary(&reference),
             summary(&raw),
             summary(&in_place)
@@ -987,40 +1032,6 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_chain_256() {
-        let source = RgbaImage::new(256, 256);
-        let chain = MipmapGenerator::generate_chain(&source);
-
-        // 256 → 128 → 64 → 32 → 16 → 8 → 4 → 2 → 1
-        assert_eq!(chain.len(), 9);
-
-        assert_eq!(chain[0].dimensions(), (256, 256));
-        assert_eq!(chain[1].dimensions(), (128, 128));
-        assert_eq!(chain[2].dimensions(), (64, 64));
-        assert_eq!(chain[3].dimensions(), (32, 32));
-        assert_eq!(chain[4].dimensions(), (16, 16));
-        assert_eq!(chain[5].dimensions(), (8, 8));
-        assert_eq!(chain[6].dimensions(), (4, 4));
-        assert_eq!(chain[7].dimensions(), (2, 2));
-        assert_eq!(chain[8].dimensions(), (1, 1));
-    }
-
-    #[test]
-    fn test_generate_chain_4096() {
-        let source = RgbaImage::new(4096, 4096);
-        let chain = MipmapGenerator::generate_chain(&source);
-
-        // 4096 → 2048 → 1024 → 512 → 256 → 128 → 64 → 32 → 16 → 8 → 4 → 2 → 1
-        assert_eq!(chain.len(), 13);
-
-        assert_eq!(chain[0].dimensions(), (4096, 4096));
-        assert_eq!(chain[1].dimensions(), (2048, 2048));
-        assert_eq!(chain[2].dimensions(), (1024, 1024));
-        assert_eq!(chain[3].dimensions(), (512, 512));
-        assert_eq!(chain[4].dimensions(), (256, 256));
-    }
-
-    #[test]
     fn test_generate_chain_with_count() {
         let source = RgbaImage::new(4096, 4096);
         let chain = MipmapGenerator::generate_chain_with_count(&source, 5);
@@ -1058,22 +1069,10 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_chain_4x4() {
-        let source = RgbaImage::new(4, 4);
-        let chain = MipmapGenerator::generate_chain(&source);
-
-        // 4 → 2 → 1
-        assert_eq!(chain.len(), 3);
-        assert_eq!(chain[0].dimensions(), (4, 4));
-        assert_eq!(chain[1].dimensions(), (2, 2));
-        assert_eq!(chain[2].dimensions(), (1, 1));
-    }
-
-    #[test]
     fn test_mipmap_preserves_average_color() {
         let source = gradient_4x4();
 
-        let chain = MipmapGenerator::generate_chain(&source);
+        let chain = MipmapGenerator::generate_chain_with_count(&source, 3);
 
         // The 1×1 mipmap should approximate the average color
         let final_pixel = chain.last().unwrap().get_pixel(0, 0);
@@ -1219,34 +1218,11 @@ mod tests {
     }
 
     #[test]
-    fn test_full_chain_count_square() {
-        // 4096×4096: 4096→2048→1024→512→256→128→64→32→16→8→4→2→1 = 13 levels
-        assert_eq!(MipmapGenerator::full_chain_count(4096, 4096), 13);
-    }
-
-    #[test]
-    fn test_full_chain_count_small() {
-        // 4×4: 4→2→1 = 3 levels
-        assert_eq!(MipmapGenerator::full_chain_count(4, 4), 3);
-    }
-
-    #[test]
-    fn test_full_chain_count_1x1() {
-        // Already at minimum
-        assert_eq!(MipmapGenerator::full_chain_count(1, 1), 1);
-    }
-
-    #[test]
-    fn test_full_chain_count_256() {
-        // 256→128→64→32→16→8→4→2→1 = 9 levels
-        assert_eq!(MipmapGenerator::full_chain_count(256, 256), 9);
-    }
-
-    #[test]
-    fn test_full_chain_count_matches_generate_chain() {
+    fn full_chain_levels_matches_the_reference_chain() {
         let source = RgbaImage::new(256, 256);
-        let chain = MipmapGenerator::generate_chain(&source);
-        assert_eq!(MipmapGenerator::full_chain_count(256, 256), chain.len(),);
+        // Asked for more levels than exist, the chain stops at 1x1.
+        let chain = MipmapGenerator::generate_chain_with_count(&source, usize::MAX);
+        assert_eq!(layout::full_chain_levels(256, 256) as usize, chain.len());
     }
 
     #[test]
@@ -1279,5 +1255,28 @@ mod tests {
         assert_eq!(avg[1], 50);
         assert_eq!(avg[2], 50);
         assert_eq!(avg[3], 255);
+    }
+
+    /// Into a reused buffer, the same bytes as the allocating form (#449).
+    #[test]
+    fn downsample_into_writes_what_downsample_returns() {
+        for (width, height, seed) in [(2, 2, 1), (3, 5, 2), (64, 4, 3), (4096, 256, 4), (7, 1, 5)] {
+            let source = noise(width, height, seed);
+            let mut out = RgbaImage::new(width / 2, height / 2);
+            MipmapGenerator::downsample_box_2x_into(&source, &mut out);
+            assert_eq!(
+                out,
+                MipmapGenerator::downsample_box_2x(&source),
+                "{width}x{height}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "halved size")]
+    fn downsample_into_refuses_an_output_of_another_size() {
+        let source = noise(8, 8, 6);
+        let mut out = RgbaImage::new(8, 8);
+        MipmapGenerator::downsample_box_2x_into(&source, &mut out);
     }
 }

@@ -29,8 +29,9 @@
 //!   overlays and the scenery index, and starts prefetch) is carried to the
 //!   main thread when the thread ends, and unwinds from there as above.
 //! - **A panic on any other thread** does not touch the mount: a tokio task or
-//!   `spawn_blocking` closure becomes a `JoinError`, the GPU worker catches its
-//!   own, and a plain thread that nothing catches ends alone.
+//!   `spawn_blocking` closure becomes a `JoinError`, an executor task's is
+//!   caught and fails its job (#540), the GPU worker catches its own, and a
+//!   plain thread that nothing catches ends alone.
 //! - **Not covered**: a panic raised while another unwinds (a `Drop` that
 //!   panics) aborts the process before the drop path runs, as does
 //!   `SIGKILL`. The stale mount is then left for the next `run` to clear

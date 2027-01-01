@@ -76,13 +76,6 @@ impl VirtualDdsConfig {
     }
 }
 
-impl Default for VirtualDdsConfig {
-    fn default() -> Self {
-        // A 4096x4096 BC1 tile with its full mip chain.
-        Self::new(crate::fuse::EXPECTED_DDS_SIZE as u64)
-    }
-}
-
 // =============================================================================
 // FileAttrBuilder - Trait for building FUSE file attributes
 // =============================================================================
@@ -466,13 +459,16 @@ pub trait DdsRequestor: FileAttrBuilder {
     ) -> Bytes {
         let client = self.dds_client();
         let cancellation_token = CancellationToken::new();
+        // One instant for both sides: this wait ends at it, and the job
+        // hedges the tile's stalled chunks while it is ahead (#491).
+        let deadline = tokio::time::Instant::now() + timeout;
 
         // Submit request via DdsClient
-        let rx = client.request_dds(tile, cancellation_token.clone());
+        let rx = client.request_dds(tile, cancellation_token.clone(), deadline);
 
         // Await response with timeout (instrumented for profiling)
         let dds_await_span = tracing::debug_span!(target: "profiling", "dds_await", tile_row = tile.row, tile_col = tile.col,);
-        match tokio::time::timeout(timeout, rx)
+        match tokio::time::timeout_at(deadline, rx)
             .instrument(dds_await_span)
             .await
         {
@@ -546,12 +542,6 @@ mod tests {
         // Large file
         let config = VirtualDdsConfig::new(11_184_952);
         assert_eq!(config.blocks(), 2731);
-    }
-
-    #[test]
-    fn test_virtual_dds_config_default() {
-        let config = VirtualDdsConfig::default();
-        assert_eq!(config.size(), 11_184_952);
     }
 
     #[test]

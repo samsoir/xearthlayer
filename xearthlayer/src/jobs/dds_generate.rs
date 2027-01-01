@@ -17,9 +17,7 @@ use crate::executor::{
     BlockingExecutor, ChunkProvider, DdsDiskCache, DiskCache, DownloadConfig, MemoryCache,
     TextureEncoderAsync,
 };
-use crate::executor::{
-    ErrorPolicy, Job, JobId, JobResult, JobStatus, Priority, Task, TILE_GENERATION_GROUP,
-};
+use crate::executor::{ErrorPolicy, Job, JobId, Priority, Task, TILE_GENERATION_GROUP};
 use crate::tasks::{BuildAndCacheDdsTask, CachedTileProbeTask, DownloadChunksTask};
 use std::sync::Arc;
 
@@ -85,6 +83,13 @@ where
     /// Prepend a cache re-check so a tile cached since queueing is skipped
     /// (prefetch lane only, #296)
     probe_cache: bool,
+
+    /// When X-Plane stops waiting for the tile, on the demand lane; the
+    /// download hedges stalled chunks while it is ahead (#491)
+    deadline: Option<tokio::time::Instant>,
+
+    /// Idle CPU permits the build task may borrow for helper threads (#450)
+    build_helpers: usize,
 }
 
 impl<P, E, M, DD, D, X> DdsGenerateJob<P, E, M, DD, D, X>
@@ -134,13 +139,35 @@ where
             executor,
             download_config,
             probe_cache: false,
+            deadline: None,
+            build_helpers: 0,
         }
+    }
+
+    /// Lets the build task borrow up to `helpers` idle CPU permits of its
+    /// lane (#450).
+    pub fn with_build_helpers(mut self, helpers: usize) -> Self {
+        self.build_helpers = helpers;
+        self
+    }
+
+    /// The helpers the build task may borrow.
+    #[cfg(test)]
+    pub(crate) fn build_helpers(&self) -> usize {
+        self.build_helpers
     }
 
     /// Starts the job with a cache probe, so it becomes a no-op when the
     /// tile is already cached by the time the job is admitted.
     pub fn with_cache_probe(mut self) -> Self {
         self.probe_cache = true;
+        self
+    }
+
+    /// Hedges the tile's stalled chunk downloads while `deadline`, when
+    /// X-Plane stops waiting for it, is ahead (#491).
+    pub fn with_deadline(mut self, deadline: tokio::time::Instant) -> Self {
+        self.deadline = Some(deadline);
         self
     }
 
@@ -191,37 +218,35 @@ where
                 Arc::clone(&self.dds_disk_cache),
             )));
         }
+        let mut download = DownloadChunksTask::with_config(
+            self.tile,
+            Arc::clone(&self.provider),
+            Arc::clone(&self.disk_cache),
+            self.download_config.clone(),
+        );
+        if let Some(deadline) = self.deadline {
+            download = download.with_deadline(deadline);
+        }
         tasks.extend([
-            Box::new(DownloadChunksTask::with_config(
-                self.tile,
-                Arc::clone(&self.provider),
-                Arc::clone(&self.disk_cache),
-                self.download_config.clone(),
-            )) as Box<dyn Task>,
-            Box::new(BuildAndCacheDdsTask::new(
-                self.tile,
-                Arc::clone(&self.encoder),
-                Arc::clone(&self.memory_cache),
-                Arc::clone(&self.dds_disk_cache),
-                Arc::clone(&self.disk_cache),
-                Arc::clone(&self.executor),
-            )),
+            Box::new(download) as Box<dyn Task>,
+            Box::new(
+                BuildAndCacheDdsTask::new(
+                    self.tile,
+                    Arc::clone(&self.encoder),
+                    Arc::clone(&self.memory_cache),
+                    Arc::clone(&self.dds_disk_cache),
+                    Arc::clone(&self.disk_cache),
+                    Arc::clone(&self.executor),
+                )
+                .with_build_helpers(self.build_helpers),
+            ),
         ]);
         tasks
-    }
-
-    fn on_complete(&self, result: &JobResult) -> JobStatus {
-        // Simple success/fail based on task results
-        if result.failed_tasks.is_empty() && result.failed_children.is_empty() {
-            JobStatus::Succeeded
-        } else {
-            JobStatus::Failed
-        }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::jobs) mod tests {
     use super::*;
 
     // Note: Full integration tests require mock implementations of the traits.
@@ -246,7 +271,7 @@ mod tests {
         assert_eq!("DdsGenerate", "DdsGenerate");
     }
 
-    struct StubProvider;
+    pub(in crate::jobs) struct StubProvider;
     impl ChunkProvider for StubProvider {
         fn download_chunk(
             &self,
@@ -271,12 +296,9 @@ mod tests {
         ) -> Result<Vec<u8>, crate::executor::TextureEncodeError> {
             unreachable!("tasks are only listed, never run")
         }
-        fn expected_size(&self, _w: u32, _h: u32) -> usize {
-            0
-        }
     }
 
-    struct StubMemory;
+    pub(in crate::jobs) struct StubMemory;
     impl MemoryCache for StubMemory {
         fn get(
             &self,
@@ -303,7 +325,7 @@ mod tests {
         }
     }
 
-    struct StubDdsDisk;
+    pub(in crate::jobs) struct StubDdsDisk;
     impl DdsDiskCache for StubDdsDisk {
         fn get(
             &self,
@@ -332,7 +354,7 @@ mod tests {
         }
     }
 
-    struct StubDisk;
+    pub(in crate::jobs) struct StubDisk;
     impl DiskCache for StubDisk {
         fn get(
             &self,
@@ -367,7 +389,7 @@ mod tests {
         }
     }
 
-    struct StubExecutor;
+    pub(in crate::jobs) struct StubExecutor;
     impl BlockingExecutor for StubExecutor {
         fn execute_blocking<F, R>(
             &self,
@@ -401,6 +423,12 @@ mod tests {
             Arc::new(StubExecutor),
             DownloadConfig::default(),
         )
+    }
+
+    #[test]
+    fn a_job_passes_its_build_helpers_on() {
+        assert_eq!(make_job().build_helpers(), 0);
+        assert_eq!(make_job().with_build_helpers(3).build_helpers(), 3);
     }
 
     #[test]

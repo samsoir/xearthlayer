@@ -13,7 +13,7 @@ members = [
 # `develop/X.Y.Z` line it instead carries a pre-release identifier, which sorts
 # below the target release per semver, and is bumped to the dated X.Y.Z only at
 # stable promotion. See docs/dev/app-release-runbook.md.
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 authors = ["XEarthLayer Contributors"]
 license = "GPL-3.0-or-later"
@@ -35,7 +35,7 @@ sha2 = "0.10"
 regex = "1.10"
 rayon = "1.10"
 tracing = "0.1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "http2", "gzip"] }
 tempfile = "3.8"
 # zlib-rs: pure-Rust deflate/inflate that picks SIMD (AVX2, SSE, NEON) at run
 # time, so one binary is fast on every CPU. Package archives are built and

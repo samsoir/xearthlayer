@@ -376,11 +376,11 @@ mod tests {
 
     #[test]
     fn test_uptime_increases() {
-        let stats = CacheStats::new();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        let uptime = stats.uptime();
+        let ten_seconds = std::time::Duration::from_secs(10);
+        let mut stats = CacheStats::new();
+        stats.created_at -= ten_seconds;
 
-        assert!(uptime.as_millis() >= 10);
+        assert!(stats.uptime() >= ten_seconds);
     }
 
     #[test]

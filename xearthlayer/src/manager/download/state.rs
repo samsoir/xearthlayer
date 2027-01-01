@@ -80,22 +80,6 @@ impl DownloadState {
     pub fn progress_ratio(&self) -> f64 {
         self.progress_percent() / 100.0
     }
-
-    /// Record a successful download of a part.
-    pub fn record_success(&mut self, bytes: u64) {
-        self.downloaded_parts += 1;
-        self.bytes_downloaded += bytes;
-    }
-
-    /// Record a failed download of a part.
-    pub fn record_failure(&mut self, part_index: usize) {
-        self.failed.push(part_index);
-    }
-
-    /// Get the failed part indices and clear the failure list.
-    pub fn take_failures(&mut self) -> Vec<usize> {
-        std::mem::take(&mut self.failed)
-    }
 }
 
 #[cfg(test)]
@@ -163,49 +147,5 @@ mod tests {
 
         assert_eq!(state.progress_percent(), 50.0);
         assert_eq!(state.progress_ratio(), 0.5);
-    }
-
-    #[test]
-    fn test_download_state_record_success() {
-        let mut state = DownloadState::new(
-            vec!["http://a".to_string()],
-            vec!["abc".to_string()],
-            vec![PathBuf::from("/a")],
-        );
-
-        state.record_success(1024);
-
-        assert_eq!(state.downloaded_parts, 1);
-        assert_eq!(state.bytes_downloaded, 1024);
-    }
-
-    #[test]
-    fn test_download_state_record_failure() {
-        let mut state = DownloadState::new(
-            vec!["http://a".to_string()],
-            vec!["abc".to_string()],
-            vec![PathBuf::from("/a")],
-        );
-
-        state.record_failure(0);
-
-        assert!(state.has_failures());
-        assert_eq!(state.failure_count(), 1);
-        assert_eq!(state.failed[0], 0);
-    }
-
-    #[test]
-    fn test_download_state_take_failures() {
-        let mut state = DownloadState::new(
-            vec!["http://a".to_string()],
-            vec!["abc".to_string()],
-            vec![PathBuf::from("/a")],
-        );
-
-        state.record_failure(0);
-        let failures = state.take_failures();
-
-        assert_eq!(failures, vec![0]);
-        assert!(state.failed.is_empty());
     }
 }

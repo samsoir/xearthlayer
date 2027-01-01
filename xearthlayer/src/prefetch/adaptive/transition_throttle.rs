@@ -96,7 +96,13 @@ impl TransitionThrottle {
     /// - `Transition → Cruise`: starts ramp-up
     /// - `→ Ground`: resets to idle (full throughput)
     /// - Direct `Ground → Cruise`: no ramp (shouldn't happen in normal flow)
-    pub fn on_phase_change(&mut self, _from: FlightPhase, to: FlightPhase) {
+    pub fn on_phase_change(&mut self, from: FlightPhase, to: FlightPhase) {
+        self.on_phase_change_at(from, to, Instant::now());
+    }
+
+    /// [`on_phase_change`](Self::on_phase_change) at the instant `now`: a ramp
+    /// started by this change is measured from it.
+    pub fn on_phase_change_at(&mut self, _from: FlightPhase, to: FlightPhase, now: Instant) {
         match to {
             FlightPhase::Transition => {
                 tracing::info!("TransitionThrottle: entering hold (transition phase)");
@@ -109,9 +115,7 @@ impl TransitionThrottle {
                         start_fraction = format!("{:.0}%", self.ramp_start_fraction * 100.0),
                         "TransitionThrottle: starting ramp-up"
                     );
-                    self.state = ThrottleState::Ramping {
-                        started_at: Instant::now(),
-                    };
+                    self.state = ThrottleState::Ramping { started_at: now };
                 }
                 // If not coming from Held (e.g., direct Ground→Cruise), stay Idle
             }
@@ -132,12 +136,17 @@ impl TransitionThrottle {
     ///
     /// This method auto-transitions from Ramping to Idle when the ramp completes.
     pub fn fraction(&mut self) -> f64 {
+        self.fraction_at(Instant::now())
+    }
+
+    /// [`fraction`](Self::fraction) at the instant `now`.
+    pub fn fraction_at(&mut self, now: Instant) -> f64 {
         match self.state {
             ThrottleState::Idle => 1.0,
             ThrottleState::Held => 0.0,
             ThrottleState::Ramping { started_at } => {
                 match ramp_fraction(
-                    started_at.elapsed(),
+                    now.saturating_duration_since(started_at),
                     self.ramp_duration,
                     self.ramp_start_fraction,
                 ) {
@@ -191,15 +200,12 @@ mod tests {
 
     #[test]
     fn test_cruise_after_transition_starts_ramp() {
+        let t0 = Instant::now();
         let mut throttle = TransitionThrottle::with_config(Duration::from_secs(30), 0.25);
-        throttle.on_phase_change(FlightPhase::Ground, FlightPhase::Transition);
-        throttle.on_phase_change(FlightPhase::Transition, FlightPhase::Cruise);
+        throttle.on_phase_change_at(FlightPhase::Ground, FlightPhase::Transition, t0);
+        throttle.on_phase_change_at(FlightPhase::Transition, FlightPhase::Cruise, t0);
 
-        let frac = throttle.fraction();
-        assert!(
-            frac >= 0.25 && frac < 0.35,
-            "Expected ~0.25 at ramp start, got {frac}"
-        );
+        assert_eq!(throttle.fraction_at(t0), 0.25);
         assert!(throttle.is_active());
     }
 
@@ -214,39 +220,43 @@ mod tests {
 
     #[test]
     fn test_ramp_completes_to_full() {
+        let t0 = Instant::now();
         let mut throttle = TransitionThrottle::with_config(Duration::from_millis(50), 0.25);
-        throttle.on_phase_change(FlightPhase::Ground, FlightPhase::Transition);
-        throttle.on_phase_change(FlightPhase::Transition, FlightPhase::Cruise);
+        throttle.on_phase_change_at(FlightPhase::Ground, FlightPhase::Transition, t0);
+        throttle.on_phase_change_at(FlightPhase::Transition, FlightPhase::Cruise, t0);
 
-        std::thread::sleep(Duration::from_millis(60));
-        assert_eq!(throttle.fraction(), 1.0);
+        // One tick short of the end the ramp is still running
+        assert!(throttle.fraction_at(t0 + Duration::from_millis(49)) < 1.0);
+        assert!(throttle.is_active());
+
+        assert_eq!(throttle.fraction_at(t0 + Duration::from_millis(50)), 1.0);
         assert!(!throttle.is_active());
     }
 
     #[test]
     fn test_ramp_resets_on_re_transition() {
-        // Long ramp so no plausible scheduling delay advances it meaningfully;
-        // this test covers the state machine, not the interpolation.
+        let t0 = Instant::now();
         let mut throttle = TransitionThrottle::with_config(Duration::from_secs(60), 0.25);
 
         // First cycle: Transition → Cruise (start ramp)
-        throttle.on_phase_change(FlightPhase::Ground, FlightPhase::Transition);
-        throttle.on_phase_change(FlightPhase::Transition, FlightPhase::Cruise);
-        let started = throttle.fraction();
-        assert!(started >= 0.25 && started < 0.35);
+        throttle.on_phase_change_at(FlightPhase::Ground, FlightPhase::Transition, t0);
+        throttle.on_phase_change_at(FlightPhase::Transition, FlightPhase::Cruise, t0);
+        assert_eq!(throttle.fraction_at(t0), 0.25);
 
         // Touch-and-go: Cruise → Ground → Transition → Cruise
-        throttle.on_phase_change(FlightPhase::Cruise, FlightPhase::Ground);
-        assert_eq!(throttle.fraction(), 1.0); // Ground = full
+        let t1 = t0 + Duration::from_secs(20);
+        throttle.on_phase_change_at(FlightPhase::Cruise, FlightPhase::Ground, t1);
+        assert_eq!(throttle.fraction_at(t1), 1.0); // Ground = full
 
-        throttle.on_phase_change(FlightPhase::Ground, FlightPhase::Transition);
-        assert_eq!(throttle.fraction(), 0.0); // Transition = held
+        throttle.on_phase_change_at(FlightPhase::Ground, FlightPhase::Transition, t1);
+        assert_eq!(throttle.fraction_at(t1), 0.0); // Transition = held
 
-        throttle.on_phase_change(FlightPhase::Transition, FlightPhase::Cruise);
-        let restart = throttle.fraction();
-        assert!(
-            restart >= 0.25 && restart < 0.35,
-            "Ramp should restart from 0.25, got {restart}"
+        let t2 = t1 + Duration::from_secs(10);
+        throttle.on_phase_change_at(FlightPhase::Transition, FlightPhase::Cruise, t2);
+        assert_eq!(
+            throttle.fraction_at(t2),
+            0.25,
+            "Ramp should restart from 0.25"
         );
     }
 

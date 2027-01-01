@@ -23,11 +23,9 @@ use tokio_util::sync::CancellationToken;
 
 use xearthlayer::aircraft_position::SharedAircraftPosition;
 use xearthlayer::config::ConfigFile;
-use xearthlayer::executor::LaneSizing;
 use xearthlayer::manager::{InstalledPackage, LocalPackageStore};
 use xearthlayer::prefetch::{PrewarmHandle, SharedPrefetchStatus};
 use xearthlayer::service::{PrewarmOrchestrator, ServiceOrchestrator, StartupProgress};
-use xearthlayer::system::CompressorKind;
 use xearthlayer::update::{RemoteUpdateChecker, UpdateChecker, UpdateInfo};
 use xearthlayer::xplane::XPlaneEnvironment;
 
@@ -118,11 +116,7 @@ pub fn run_tui(config: TuiAppConfig) -> Result<CancellationToken, CliError> {
         chunk_disk_cache_max: chunk_disk_max,
         disk_caching: orchestrator.config().disk_cache_enabled(),
         provider_name: cfg.provider.provider_type.clone(),
-        // Same derivation the runtime builder uses, so the group the panel
-        // shows is the group the lane enforces.
         prefetch_lane: PrefetchLaneConfig {
-            group: LaneSizing::from_configured_share(cfg.prefetch.capacity_share)
-                .prefetch_tile_generation,
             generation_timeout: Duration::from_secs(cfg.generation.timeout),
         },
         symbols: SymbolPreference::from_config(&cfg.tui.symbols),
@@ -169,14 +163,18 @@ pub fn run_tui(config: TuiAppConfig) -> Result<CancellationToken, CliError> {
         });
 
         // Update dashboard while initialization is in progress
-        wait_for_init(init, Duration::from_millis(50), || {
-            while let Ok(progress) = progress_rx.try_recv() {
-                update_loading_progress(&mut dashboard, &progress);
-            }
-            if let Err(e) = dashboard.draw_loading() {
-                tracing::warn!(error = %e, "Dashboard draw error during init");
-            }
-        })
+        wait_for_init(
+            init,
+            || {
+                while let Ok(progress) = progress_rx.try_recv() {
+                    update_loading_progress(&mut dashboard, &progress);
+                }
+                if let Err(e) = dashboard.draw_loading() {
+                    tracing::warn!(error = %e, "Dashboard draw error during init");
+                }
+            },
+            || std::thread::sleep(Duration::from_millis(50)),
+        )
     });
 
     // Check initialization result
@@ -189,10 +187,11 @@ pub fn run_tui(config: TuiAppConfig) -> Result<CancellationToken, CliError> {
         dashboard = dashboard.with_runtime_health(runtime_health);
     }
 
-    // The GPU encoder's health, read every tick: a GPU that fails during
-    // the session turns the encoder line amber (#420).
-    if let Some(gpu_health) = orchestrator.gpu_health() {
-        dashboard = dashboard.with_gpu_health(gpu_health);
+    let encoder_backend = orchestrator.encoder_backend();
+    // The imagery hosts' protocol, read every tick: the Provider line shows
+    // `(http/2)` once the provider's hosts answer over HTTP/2.
+    if let Some(imagery_protocol) = orchestrator.imagery_protocol() {
+        dashboard = dashboard.with_imagery_protocol(imagery_protocol);
     }
 
     // Wire in tile progress tracker for active tile display
@@ -203,16 +202,10 @@ pub fn run_tui(config: TuiAppConfig) -> Result<CancellationToken, CliError> {
     // Key features' state for the Status pane: what the service actually
     // selected and resolved, not what the configuration asked for.
     dashboard.set_feature_status(FeatureStatus {
-        encoder: match (orchestrator.gpu_adapter(), orchestrator.gpu_warning()) {
-            (Some(adapter), Some(_)) => EncoderStatus::GpuSharedWithSim(adapter.clone()),
-            (Some(adapter), None) => EncoderStatus::Gpu(adapter.clone()),
-            // No adapter means a CPU encoder: a GPU that fails to start
-            // stops the service rather than falling back.
-            (None, _) => match CompressorKind::parse(&cfg.texture.compressor) {
-                Some(CompressorKind::Software) => EncoderStatus::Software,
-                _ => EncoderStatus::Ispc,
-            },
-        },
+        // GPUs named from the Processors pane's snapshot, read once (#475).
+        encoder: encoder_backend
+            .as_ref()
+            .map(|backend| EncoderStatus::of(backend, orchestrator.compute_snapshot().as_ref())),
         night: orchestrator.night_lighting(),
         xworld_pro,
         startup_warnings,
@@ -256,13 +249,11 @@ pub fn run_tui(config: TuiAppConfig) -> Result<CancellationToken, CliError> {
 
     // Start prewarm if airport specified
     if let Some(ref icao) = airport_icao {
-        let prewarm_config = orchestrator.config().prewarm.clone();
         match PrewarmOrchestrator::start(
             orchestrator,
             icao,
             xplane_env.as_ref(),
             &aircraft_position,
-            &prewarm_config,
             &runtime_handle,
         ) {
             Ok(result) => {
@@ -379,6 +370,8 @@ pub fn run_tui(config: TuiAppConfig) -> Result<CancellationToken, CliError> {
 
         // Update dashboard at tick rate
         if last_tick.elapsed() >= tick_rate {
+            dashboard.record_compute(orchestrator.compute_snapshot(), Instant::now());
+            dashboard.record_governor(orchestrator.governor());
             let snapshot = orchestrator.telemetry_snapshot();
             match dashboard.draw(&snapshot) {
                 Ok(()) => {}
@@ -401,8 +394,26 @@ pub fn run_tui(config: TuiAppConfig) -> Result<CancellationToken, CliError> {
     Ok(orchestrator.cancellation())
 }
 
-/// Wait for the startup thread, calling `on_tick` every `tick` until it
-/// finishes and once more after it returned, and return what it returned.
+/// The thread `wait_for_init` waits for: finished or not, and what it
+/// returned (or the panic it ended with).
+trait StartupThread<T> {
+    fn is_finished(&self) -> bool;
+    fn join(self) -> std::thread::Result<T>;
+}
+
+impl<T> StartupThread<T> for std::thread::ScopedJoinHandle<'_, T> {
+    fn is_finished(&self) -> bool {
+        std::thread::ScopedJoinHandle::is_finished(self)
+    }
+
+    fn join(self) -> std::thread::Result<T> {
+        std::thread::ScopedJoinHandle::join(self)
+    }
+}
+
+/// Wait for the startup thread, calling `on_tick` until it finishes and once
+/// more after it returned, and return what it returned. `pause` runs after
+/// each tick while the thread runs, never after the last one.
 ///
 /// A panic on the startup thread is resumed on this one. Waiting for a result
 /// the thread would never deliver left the loading screen up forever with the
@@ -411,13 +422,13 @@ pub fn run_tui(config: TuiAppConfig) -> Result<CancellationToken, CliError> {
 /// panic unwinds through `run`, whose orchestrator unmounts as it drops
 /// (#418).
 fn wait_for_init<T>(
-    init: std::thread::ScopedJoinHandle<'_, T>,
-    tick: Duration,
+    init: impl StartupThread<T>,
     mut on_tick: impl FnMut(),
+    mut pause: impl FnMut(),
 ) -> T {
     while !init.is_finished() {
         on_tick();
-        std::thread::sleep(tick);
+        pause();
     }
     match init.join() {
         // The join orders everything the thread sent (its final `Complete`)
@@ -561,36 +572,47 @@ pub fn run_headless(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
 
-    /// Run `body` on a thread of its own and give up after `limit`, so a test
-    /// of a wait that hangs fails rather than hanging the suite.
-    fn within<T: Send + 'static>(limit: Duration, body: impl FnOnce() -> T + Send + 'static) -> T {
-        let (done, outcome) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = done.send(body());
-        });
-        outcome
-            .recv_timeout(limit)
-            .expect("the wait did not end: a panicking startup thread was waited on forever")
+    /// A startup thread that reports running for `left` polls, then finished,
+    /// and joins with `result`. No thread behind it.
+    struct Polls<T> {
+        left: std::cell::Cell<usize>,
+        result: std::thread::Result<T>,
+    }
+
+    impl<T> Polls<T> {
+        fn finishing_after(left: usize, result: std::thread::Result<T>) -> Self {
+            Self {
+                left: std::cell::Cell::new(left),
+                result,
+            }
+        }
+    }
+
+    impl<T> StartupThread<T> for Polls<T> {
+        fn is_finished(&self) -> bool {
+            let left = self.left.get();
+            if left == 0 {
+                return true;
+            }
+            self.left.set(left - 1);
+            false
+        }
+
+        fn join(self) -> std::thread::Result<T> {
+            self.result
+        }
     }
 
     #[test]
     fn the_startup_result_is_returned_once_the_thread_finishes() {
-        let ticks = within(Duration::from_secs(10), || {
-            let mut ticks = 0;
-            let value = std::thread::scope(|s| {
-                let init = s.spawn(|| {
-                    std::thread::sleep(Duration::from_millis(30));
-                    7
-                });
-                wait_for_init(init, Duration::from_millis(1), || ticks += 1)
-            });
-            assert_eq!(value, 7);
-            ticks
-        });
+        let mut ticks = 0;
 
-        assert!(ticks > 0, "the loading screen is drawn while startup runs");
+        let value = wait_for_init(Polls::finishing_after(3, Ok(7)), || ticks += 1, || {});
+
+        assert_eq!(value, 7);
+        // Three while it runs, one after the join.
+        assert_eq!(ticks, 4);
     }
 
     #[test]
@@ -598,43 +620,60 @@ mod tests {
         // The startup thread sends `Complete` as its last act; a tick after
         // it finishes must still drain it, or "All services initialized"
         // never reaches the log.
-        let last = within(Duration::from_secs(10), || {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let mut last = None;
-            std::thread::scope(|s| {
-                let init = s.spawn(move || tx.send("complete").unwrap());
-                // Finished before the wait starts: the loop never ticks.
-                while !init.is_finished() {
-                    std::thread::yield_now();
-                }
-                wait_for_init(init, Duration::from_millis(1), || {
-                    while let Ok(progress) = rx.try_recv() {
-                        last = Some(progress);
-                    }
-                })
-            });
-            last
-        });
+        let mut ticks = 0;
 
-        assert_eq!(last, Some("complete"));
+        wait_for_init(Polls::finishing_after(0, Ok(())), || ticks += 1, || {});
+
+        assert_eq!(ticks, 1);
     }
 
     #[test]
     fn a_panic_on_the_startup_thread_is_carried_to_the_waiting_thread() {
         // #418: the loop waited for a result a panicked thread never sends.
-        let caught = within(Duration::from_secs(10), || {
-            std::panic::catch_unwind(|| {
-                std::thread::scope(|s| {
-                    let init = s.spawn(|| -> u32 { panic!("mount failed during startup") });
-                    wait_for_init(init, Duration::from_millis(1), || {})
-                })
-            })
+        let caught = std::panic::catch_unwind(|| {
+            wait_for_init(
+                Polls::<u32>::finishing_after(0, Err(Box::new("mount failed during startup"))),
+                || {},
+                || {},
+            )
         });
 
         let payload = caught.expect_err("the panic reaches the waiting thread");
         assert_eq!(
             payload.downcast_ref::<&str>(),
             Some(&"mount failed during startup")
+        );
+    }
+
+    #[test]
+    fn a_panic_gives_no_last_tick() {
+        let mut ticks = 0;
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wait_for_init(
+                Polls::<u32>::finishing_after(2, Err(Box::new("x"))),
+                || ticks += 1,
+                || {},
+            )
+        }));
+
+        assert_eq!(ticks, 2);
+    }
+
+    #[test]
+    fn the_pause_follows_each_tick_while_running_and_not_the_last() {
+        let log = std::cell::RefCell::new(Vec::new());
+
+        wait_for_init(
+            Polls::finishing_after(2, Ok(())),
+            || log.borrow_mut().push("tick"),
+            || log.borrow_mut().push("pause"),
+        );
+
+        assert_eq!(
+            *log.borrow(),
+            ["tick", "pause", "tick", "pause", "tick"],
+            "the last tick, after the join, is not followed by a pause"
         );
     }
 }

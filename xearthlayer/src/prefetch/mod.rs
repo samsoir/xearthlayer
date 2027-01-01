@@ -38,6 +38,7 @@ mod condition;
 pub mod config;
 pub mod coordinates;
 mod error;
+pub mod governor;
 pub mod inference;
 mod listener;
 mod prewarm;
@@ -73,8 +74,8 @@ pub use scenery_index::{
 
 // Cold-start prewarm
 pub use prewarm::{
-    generate_dsf_grid, start_prewarm, DsfGridBounds, FileTerrainScanner, PrewarmConfig,
-    PrewarmHandle, PrewarmStatus, TerrainScanner,
+    prewarm_area, start_prewarm, DsfGridBounds, FileTerrainScanner, PrewarmHandle, PrewarmStatus,
+    TerrainScanner,
 };
 
 // Scenery index cache

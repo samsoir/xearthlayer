@@ -75,6 +75,10 @@ pub struct ServiceOrchestrator {
 
     /// Configuration (retained for accessors).
     pub(super) config: OrchestratorConfig,
+
+    /// The prefetch governor's status, read by the dashboard every tick
+    /// (#475); `None` when the session runs none.
+    pub(super) governor: Option<crate::prefetch::governor::GovernorView>,
 }
 
 impl ServiceOrchestrator {
@@ -154,6 +158,7 @@ impl ServiceOrchestrator {
             sim_state,
             cancellation,
             config,
+            governor: None,
         })
     }
 
@@ -584,24 +589,32 @@ impl ServiceOrchestrator {
         self.mount_manager.get_service()
     }
 
-    /// The GPU encoding textures, or `None` when a CPU encoder is in use or
-    /// services are not initialized yet.
-    pub fn gpu_adapter(&self) -> Option<&crate::system::GpuAdapter> {
-        self.service().and_then(|s| s.gpu_adapter())
+    /// What the texture encoder is, or `None` when services are not
+    /// initialized yet. The GPU's health inside is shared: a clone is read
+    /// every tick by the dashboard (#420).
+    pub fn encoder_backend(&self) -> Option<crate::service::EncoderBackend> {
+        self.service().map(|s| s.encoder_backend().clone())
     }
 
-    /// The GPU encoder's health beside [`gpu_adapter`](Self::gpu_adapter),
-    /// or `None` when a CPU encoder is in use or services are not
-    /// initialized yet. A clone shares the state: the dashboard keeps one
-    /// and reads it every tick (#420).
-    pub fn gpu_health(&self) -> Option<crate::dds::gpu_health::SharedGpuHealth> {
-        self.service().and_then(|s| s.gpu_health()).cloned()
+    /// The compute units now (#475), or `None` before the service starts:
+    /// the dashboard's Processors pane reads it every tick.
+    pub fn compute_snapshot(&self) -> Option<crate::dds::compute::ComputeSnapshot> {
+        self.service().map(XEarthLayerService::compute_snapshot)
     }
 
-    /// The encoder policy's warning that GPU encoding shares the GPU X-Plane
-    /// renders with, or `None` (#203).
-    pub fn gpu_warning(&self) -> Option<&str> {
-        self.service().and_then(|s| s.gpu_warning())
+    /// Which protocol the imagery hosts speak, or `None` when services are
+    /// not initialized yet. A clone shares the state: the dashboard keeps
+    /// one and reads it every tick.
+    pub fn imagery_protocol(&self) -> Option<crate::provider::ProtocolReader> {
+        self.service().map(|s| s.imagery_protocol().clone())
+    }
+
+    /// The prefetch governor's name and status now (#475), `None` when the
+    /// session runs none: the dashboard reads it every tick.
+    pub fn governor(&self) -> Option<crate::prefetch::governor::GovernorReading> {
+        self.governor
+            .as_ref()
+            .map(crate::prefetch::governor::GovernorView::read)
     }
 
     /// What night lighting is doing this session, decided when the ortho

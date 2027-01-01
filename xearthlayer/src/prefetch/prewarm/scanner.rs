@@ -259,8 +259,6 @@ mod tests {
 
     #[test]
     fn scan_keeps_tiles_straddling_the_grid_edge() {
-        use super::super::grid::generate_dsf_grid;
-
         let dir = tempfile::tempdir().unwrap();
         // LOAD_CENTER as Ortho4XP prints it
         for (name, load_center) in [
@@ -276,7 +274,13 @@ mod tests {
             std::fs::write(dir.path().join(name), body).unwrap();
         }
 
-        let bounds = DsfGridBounds::from_tiles(&generate_dsf_grid(33.83, -116.51, 3, 4));
+        // The grid of the flight in #494: KPSP, 3 rows by 4 columns.
+        let bounds = DsfGridBounds {
+            min_lat: 32.0,
+            max_lat: 35.0,
+            min_lon: -119.0,
+            max_lon: -115.0,
+        };
         let found: HashSet<_> = scan_terrain_directory(dir.path(), &bounds)
             .into_iter()
             .map(|t| (t.row, t.col, t.zoom))

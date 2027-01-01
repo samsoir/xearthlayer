@@ -194,7 +194,7 @@ impl SrgbTables {
 }
 
 /// Little-endian bytes of `words`.
-fn bytes_of(words: &[u32]) -> Vec<u8> {
+pub(crate) fn bytes_of(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
@@ -202,7 +202,7 @@ fn bytes_of(words: &[u32]) -> Vec<u8> {
 /// its next submission. Never mapped: on a lost or destroyed device the
 /// buffer is invalid and the tile using it fails, where a mapping would
 /// have to be refused here (#420).
-fn buffer_with(
+pub(crate) fn buffer_with(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     label: &str,
@@ -581,15 +581,20 @@ mod tests {
     // The shader on hardware (ignored)
     // =========================================================================
 
-    /// A device on `XEL_TEST_GPU_DEVICE` (`integrated` by default), or
-    /// `None` when the host has no such GPU.
+    /// A device on `XEL_TEST_GPU_DEVICE` (`integrated` by default),
+    /// selected by a session's rules and opened as the service opens a GPU
+    /// (`tests/support/gpu_adapter.rs`). `None`, with the reason on
+    /// stderr, only when the host has no such GPU: the test skips. An
+    /// adapter that cannot be opened panics: the test must not pass
+    /// without it.
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
         let selector =
             std::env::var("XEL_TEST_GPU_DEVICE").unwrap_or_else(|_| "integrated".to_string());
         let health = crate::dds::gpu_health::SharedGpuHealth::new();
-        crate::dds::create_gpu_resources(&selector, &health)
-            .ok()
-            .map(|(device, queue, _, _)| (device, queue))
+        let gpu = crate::dds::gpu_adapter::SuiteGpu::select(&selector)
+            .map_err(|e| eprintln!("no usable GPU: {e}"))
+            .ok()?;
+        Some(gpu.open(&health).expect("the GPU opens"))
     }
 
     /// The chain the shader builds from `image` with `filter`: every level
@@ -732,7 +737,10 @@ mod tests {
     /// above, on the 4096 tile, odd sizes, non-square ones and a single
     /// row.
     #[test]
-    #[ignore] // Requires GPU hardware
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs a GPU: make test-external"
+    )]
     fn the_gpu_chain_is_the_cpu_chain_with_either_filter() {
         let Some((device, queue)) = device() else {
             eprintln!("Skipping: no usable GPU");

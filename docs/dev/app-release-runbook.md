@@ -5,7 +5,7 @@ This runbook documents the complete workflow for releasing new versions of XEart
 ## Overview
 
 Releases are automated via GitHub Actions when a version tag (`v*`) is pushed. The workflow:
-1. Runs `make verify` (format, lint, test)
+1. Runs `make verify-release` (format, lint, the unit tests, the script tests and the system tests) on Linux and macOS
 2. Builds the release binaries once (`xearthlayer` and `xearthlayer-publish`, which
    ships as its own artifact on every channel; see #284)
 3. Packages for multiple platforms (Linux tarball, macOS tarball, Debian, RPM, AUR) —
@@ -18,7 +18,7 @@ Releases are automated via GitHub Actions when a version tag (`v*`) is pushed. T
    `website-sync.yml` reads `version.json` and notifies the website
 
 XEarthLayer runs a stable line on `main` and two unstable lines: a maintenance line
-(`develop/0.5.1`) and a next-minor line (`develop/0.6.0`). The **Stable Release** golden
+(`develop/0.5.2`) and a next-minor line (`develop/0.6.0`). The **Stable Release** golden
 path below is the common case; **Unstable / Preview Release**, **Hotfix Release**, and
 **Promoting a Develop Line to Stable** follow it.
 
@@ -32,8 +32,8 @@ XEarthLayer has three long-lived branches on two channels:
 
 | Channel | Branch | Version | Example | GitHub Release | Assets | version.json / website |
 |---------|--------|---------|---------|----------------|--------|------------------------|
-| **Stable** | `main` | `X.Y.Z` | `0.5.0` | Latest | Linux + macOS tarballs + `.deb` + `.rpm` + AUR | ✅ updated |
-| **Unstable**, maintenance | `develop/0.5.1` | `X.Y.Z-dev.N` | `0.5.1-dev.0` | Pre-release (`--latest=false`) | Linux + macOS tarballs | ❌ skipped |
+| **Stable** | `main` | `X.Y.Z` | `0.5.1` | Latest | Linux + macOS tarballs + `.deb` + `.rpm` + AUR | ✅ updated |
+| **Unstable**, maintenance | `develop/0.5.2` | `X.Y.Z-dev.N` | `0.5.2-dev.0` | Pre-release (`--latest=false`) | Linux + macOS tarballs | ❌ skipped |
 | **Unstable**, next minor | `develop/0.6.0` | `X.Y.Z-dev.N` | `0.6.0-dev.0` | Pre-release (`--latest=false`) | Linux + macOS tarballs | ❌ skipped |
 
 The maintenance line takes fixes and minor updates to the current release. The next-minor
@@ -185,6 +185,25 @@ git push -u origin release/X.Y.Z
 gh pr create --base main --title "Release vX.Y.Z" --body "Release vX.Y.Z"
 ```
 
+### Rehearse the Release
+
+Before tagging (Step 4), rehearse the pipeline from the release branch, against an existing stable tag (e.g. v0.5.1; with a pre-release tag the stable-only jobs are skipped, so the rehearsal is partial):
+
+```bash
+gh workflow run release.yml --ref <branch> -f tag=v0.5.1 -f dry_run=true
+```
+
+Every job runs except Publish Release. The jobs check out the dispatched ref, so a
+rehearsal builds that ref's code under the named tag's label: it rehearses the
+pipeline, not the tag's code: the deb and the other artifacts carry the dispatched branch's Cargo version, not the tag's. Check:
+
+- every job but Publish Release is green;
+- the runner names in the logs are the house runners (or GitHub's, if
+  `HOMELAB_RUNNERS` is off);
+- on the macOS artifacts, `codesign -dv` shows the Developer ID identity;
+- on the `.pkg`, `spctl -a -t install` accepts it and `xcrun stapler validate`
+  passes.
+
 ### Step 4: Wait for CI, Then Create Tag
 
 **IMPORTANT**: Create the tag BEFORE merging the PR to avoid version.json push conflicts.
@@ -194,6 +213,16 @@ gh pr create --base main --title "Release vX.Y.Z" --body "Release vX.Y.Z"
 git tag vX.Y.Z
 git push origin vX.Y.Z
 ```
+
+### If the Homelab Is Down
+
+Cancel the stuck run first (`gh run cancel <run-id>`, then `gh run view <run-id>`
+shows it cancelled): its jobs stay queued for the house labels and would run
+`publish` when the homelab returns. Then turn the variable off
+(`gh variable set HOMELAB_RUNNERS --body off`; `--body on` to return) and start a
+fresh run on GitHub's runners: `gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z`. Do not
+rely on rerunning a run that was queued for the house runners: `runs-on` is
+evaluated when a run starts, so only a new run picks the hosted runners.
 
 ### Step 5: Monitor Release Workflow
 
@@ -213,12 +242,15 @@ gh run watch --repo samsoir/xearthlayer
 # ✓ Publish Release (~30 sec; its last step pushes the Homebrew cask for the tag's channel)
 ```
 
-> **Prepare AUR Package is now a real build.** It runs in an `archlinux:base-devel`
+> **Prepare AUR Package is a real build, and the AUR is not pushed to.** It runs in an `archlinux:base-devel`
 > container and compiles the package with a stock `makepkg.conf`, which has LTO
 > enabled. That is deliberate: it is the only check that proves the shipped
 > PKGBUILD actually links, after `options=(!lto)` went missing and broke every
 > Arch-family build (issue #222). The step also derives `.SRCINFO` from the
 > PKGBUILD via `makepkg --printsrcinfo`, so the two cannot drift.
+>
+> Nothing pushes to the AUR: the package is the release asset `aur-package.zip`,
+> built locally with `makepkg`.
 >
 > The job is release-blocking — `publish` requires `prepare-aur != failure` — so a
 > transient pacman-mirror failure stops the release. Recover with
@@ -320,7 +352,7 @@ stable line on `main` stays authoritative for everything user-facing.
 
 | | Stable | Preview |
 |---|--------|---------|
-| Branch | `main` | `develop/0.5.1` or `develop/0.6.0` |
+| Branch | `main` | `develop/0.5.2` or `develop/0.6.0` |
 | Version | `X.Y.Z` | `X.Y.Z-dev.N` (`-alpha`/`-beta`/`-rc`) |
 | Assets | Linux + macOS tarballs + `.deb` + `.rpm` + AUR | Linux + macOS tarballs |
 | GitHub Release | Latest | Pre-release, `--latest=false` |
@@ -644,7 +676,7 @@ gh pr create --title "chore: update version.json to X.Y.Z"
 
 **Prevention:**
 - Include `version.json` in Step 2 of the release process (alongside Cargo.toml and CHANGELOG.md)
-- Asset filenames follow a predictable pattern: `xearthlayer[-gpu]-vX.Y.Z-...`
+- Asset filenames follow a predictable pattern: `xearthlayer-vX.Y.Z-...` (one build: GPU encoding is in every binary since 0.4.2)
 
 ---
 

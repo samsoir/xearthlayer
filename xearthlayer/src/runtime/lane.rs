@@ -165,7 +165,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let lane = lane_with(tx);
         lane.submit(tile()).unwrap();
-        let req = rx.recv().await.unwrap();
+        let req = rx.try_recv().unwrap();
         assert_eq!(req.origin, RequestOrigin::Prefetch);
         assert!(req.response_tx.is_none());
     }
@@ -188,6 +188,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn outcome_follows_the_response() {
+        for (response, expected) in [
+            (
+                DdsResponse::cache_hit(Bytes::from_static(b"x"), Duration::ZERO),
+                LaneOutcome::AlreadyCached,
+            ),
+            (
+                DdsResponse::new(Bytes::from_static(b"x"), false, Duration::ZERO, true),
+                LaneOutcome::Generated,
+            ),
+            (
+                DdsResponse::new(Bytes::new(), false, Duration::ZERO, false),
+                LaneOutcome::Failed,
+            ),
+        ] {
+            assert_eq!(outcome_of(Ok(response)), expected);
+        }
+
+        let (tx, rx) = oneshot::channel::<DdsResponse>();
+        drop(tx);
+        assert_eq!(outcome_of(rx.await), LaneOutcome::Dropped);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn receipt_maps_responses_to_outcomes() {
         for (response, expected) in [
             (
@@ -213,6 +241,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn dropped_request_reports_dropped() {
         let (tx, mut rx) = mpsc::channel(1);
         let receipt = lane_with(tx).submit_with_receipt(tile()).unwrap();

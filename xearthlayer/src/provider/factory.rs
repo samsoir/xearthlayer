@@ -13,8 +13,9 @@ use super::arcgis::{ArcGisProvider, AsyncArcGisProvider};
 use super::bing::{AsyncBingMapsProvider, BingMapsProvider};
 use super::go2::{AsyncGo2Provider, Go2Provider};
 use super::google::{AsyncGoogleMapsProvider, GoogleMapsProvider};
-use super::http::{AsyncReqwestClient, ReqwestClient};
+use super::http::ReqwestClient;
 use super::mapbox::{AsyncMapBoxProvider, MapBoxProvider};
+use super::multiplexed::{MultiplexedClient, ProtocolReader};
 use super::types::{AsyncProvider, Provider, ProviderError};
 use super::usgs::{AsyncUsgsProvider, UsgsProvider};
 use std::sync::Arc;
@@ -248,9 +249,11 @@ impl ProviderFactory {
 /// # Example
 ///
 /// ```ignore
-/// use xearthlayer::provider::{AsyncProviderFactory, ProviderConfig, AsyncReqwestClient};
+/// use xearthlayer::provider::{AsyncProviderFactory, ProviderConfig, MultiplexedClient};
 ///
-/// let http_client = AsyncReqwestClient::new()?;
+/// use xearthlayer::config::NetworkLevel;
+///
+/// let http_client = MultiplexedClient::for_imagery(NetworkLevel::High, 1536)?;
 /// let factory = AsyncProviderFactory::new(http_client);
 ///
 /// // Create a Bing Maps provider (sync operation)
@@ -261,7 +264,7 @@ impl ProviderFactory {
 /// let (provider, name, max_zoom) = factory.create(&google_config).await?;
 /// ```
 pub struct AsyncProviderFactory {
-    http_client: AsyncReqwestClient,
+    http_client: MultiplexedClient,
 }
 
 /// Enum to hold different async provider types.
@@ -269,13 +272,24 @@ pub struct AsyncProviderFactory {
 /// This allows the factory to return different concrete provider types
 /// while maintaining a common interface.
 pub enum AsyncProviderType {
-    Apple(AsyncAppleMapsProvider<AsyncReqwestClient>),
-    ArcGis(AsyncArcGisProvider<AsyncReqwestClient>),
-    Bing(AsyncBingMapsProvider<AsyncReqwestClient>),
-    Go2(AsyncGo2Provider<AsyncReqwestClient>),
-    Google(AsyncGoogleMapsProvider<AsyncReqwestClient>),
-    MapBox(AsyncMapBoxProvider<AsyncReqwestClient>),
-    Usgs(AsyncUsgsProvider<AsyncReqwestClient>),
+    Apple(AsyncAppleMapsProvider<MultiplexedClient>),
+    ArcGis(AsyncArcGisProvider<MultiplexedClient>),
+    Bing(AsyncBingMapsProvider<MultiplexedClient>),
+    Go2(AsyncGo2Provider<MultiplexedClient>),
+    Google(AsyncGoogleMapsProvider<MultiplexedClient>),
+    MapBox(AsyncMapBoxProvider<MultiplexedClient>),
+    Usgs(AsyncUsgsProvider<MultiplexedClient>),
+}
+
+impl AsyncProviderType {
+    /// What the dashboard's Provider line reads: Apple reports the host it
+    /// is using (#506); every other provider, the client's hosts.
+    pub fn protocol_reader(&self, client: &MultiplexedClient) -> ProtocolReader {
+        match self {
+            Self::Apple(provider) => provider.protocol_reader(),
+            _ => client.protocol_reader(),
+        }
+    }
 }
 
 impl AsyncProvider for AsyncProviderType {
@@ -330,7 +344,7 @@ impl AsyncProvider for AsyncProviderType {
 
 impl AsyncProviderFactory {
     /// Create a new async provider factory with the given HTTP client.
-    pub fn new(http_client: AsyncReqwestClient) -> Self {
+    pub fn new(http_client: MultiplexedClient) -> Self {
         Self { http_client }
     }
 
@@ -402,6 +416,14 @@ impl AsyncProviderFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::NetworkLevel;
+
+    #[test]
+    fn a_provider_without_a_reader_of_its_own_reads_the_client() {
+        let client = MultiplexedClient::for_imagery(NetworkLevel::High, 1536).unwrap();
+        let provider = AsyncProviderType::Bing(AsyncBingMapsProvider::new(client.clone()));
+        assert_eq!(provider.protocol_reader(&client).current(), None);
+    }
 
     #[test]
     fn test_provider_config_apple() {

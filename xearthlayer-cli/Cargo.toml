@@ -42,7 +42,6 @@ xearthlayer = { path = "../xearthlayer" }
 xearthlayer-package = { path = "../xearthlayer-package" }
 clap.workspace = true
 semver.workspace = true
-image = "0.25"
 tracing.workspace = true
 dirs = "5"
 ratatui = "0.29"
@@ -67,6 +66,7 @@ chrono.workspace = true
 [features]
 profiling = ["xearthlayer/profiling"]
 debug-map = ["xearthlayer/debug-map"]
+system-tests = ["xearthlayer/system-tests"]
 
 [dev-dependencies]
 proptest = "1.4"

@@ -80,7 +80,7 @@ This requires a generalized job execution framework.
 |---------|-------------|
 | **Job** | A named unit of work with tasks, error policy, and completion criteria |
 | **Task** | A single async operation that may spawn child jobs |
-| **JobExecutor** | Runs jobs respecting dependencies and concurrency limits |
+| **JobExecutor** | Runs jobs respecting admission, priorities and resource limits |
 | **JobHandle** | Reference to a submitted job for status/cancellation |
 | **TaskContext** | Execution context passed to tasks for spawning children and accessing resources |
 | **ResourcePool** | Semaphore-backed capacity limit for a resource type (network, disk, CPU) |
@@ -186,6 +186,30 @@ impl Default for ResourcePoolConfig {
 - Prevents resource exhaustion: can't spawn 1000 HTTP requests while encoding is starved
 - Aligns with existing `StorageConcurrencyLimiter` and `CPUConcurrencyLimiter` patterns
 
+**Borrowed CPU permits (#450)**: `TaskContext::try_borrow_cpu(n)` takes up to
+`n` idle permits from the lane's CPU pool with `try_acquire`. It never waits and
+never takes more than the pool holds, so a busy lane lends nothing. Only the
+demand lane's build task borrows (`DEMAND_BUILD_HELPERS` = 4, through
+`with_build_helpers`; the prefetch lane's factory lends none), and only when the
+encoder `uses_build_helpers`: every `DdsEncoder` (the trait's default is false).
+The permits are borrowed before the scheduler decides the tile's unit, and both
+routes use them: the CPU route's chunk-row build and the GPU route's canvas
+assembly (`CanvasAssembly`, #475), which returns them once the canvas is
+assembled, before the tile waits for an upload slot. A lent permit is a
+real permit, so the dashboard counts it as CPU in use, and the tokio blocking
+pool, capped at one thread per CPU and disk permit plus headroom (#227), has a
+thread for it. `join!` also waits for a helper closure that has not started yet,
+so on a saturated blocking pool a finished tile can wait for a thread to run a
+helper that then finds no row; the wait is bounded by the pool's headroom. A
+helper drops its permit when it finds no chunk row left; releasing a lent permit
+does not wake the dispatch loop, the owning task's completion does, milliseconds
+later. Permits are lent only while idle at the moment of borrowing, so a lent
+permit does not delay a task already queued, but a CPU task queued after the
+loan, or one whose permit is borrowed in the moment between a task finishing and
+the dispatcher handling it, may wait for a lent permit, at most until the
+borrowing build ends. The executor's `shutdown_token` stops the build between
+chunk rows.
+
 ### Relationship Model
 
 ```
@@ -233,28 +257,19 @@ pub trait Job: Send + Sync + 'static {
         ErrorPolicy::FailFast
     }
 
-    /// IDs of jobs that must complete before this job can start.
-    fn dependencies(&self) -> Vec<JobId> {
-        vec![]
-    }
-
     /// Priority for this job's tasks. Default: PREFETCH (0).
     fn priority(&self) -> Priority {
         Priority::PREFETCH
     }
 
     /// Create the tasks for this job.
-    /// Called when the job is ready to execute.
+    /// Called when the job is admitted and starts.
     fn create_tasks(&self) -> Vec<Box<dyn Task>>;
 
-    /// Called when all tasks and child jobs complete.
-    /// Allows job to inspect results and determine final status.
-    fn on_complete(&self, result: &JobResult) -> JobStatus {
-        match result.failed_tasks.is_empty() && result.failed_children.is_empty() {
-            true => JobStatus::Succeeded,
-            false => JobStatus::Failed,
-        }
-    }
+    /// The completion hook: told the final status once the executor has
+    /// decided it, exactly once, under every error policy. Must be cheap: it
+    /// runs on the executor's loop. See "Job lifecycle".
+    fn on_complete(&self, _result: &JobResult, _status: JobStatus) {}
 }
 
 /// Unique job identifier.
@@ -354,8 +369,8 @@ pub struct TaskContext {
     /// Handles to child jobs spawned by this task.
     child_handles: Vec<JobHandle>,
 
-    /// Output from previous tasks in this job.
-    previous_outputs: HashMap<String, TaskOutput>,
+    /// Output from previous tasks in this job, keyed by task name.
+    task_outputs: Arc<RwLock<HashMap<String, TaskOutput>>>,
 
     /// Shared resources (caches, indices, etc.).
     resources: Arc<Resources>,
@@ -377,11 +392,18 @@ impl TaskContext {
         handle
     }
 
-    /// Get output from a previous task in this job.
-    pub fn get_output<T: Any + Send + Sync>(&self, task_name: &str, key: &str) -> Option<&T> {
-        self.previous_outputs
-            .get(task_name)
-            .and_then(|o| o.get(key))
+    /// Get a clone of an output from a previous task in this job.
+    pub fn get_output<T: Any + Send + Sync + Clone>(&self, task_name: &str, key: &str) -> Option<T> {
+        let outputs = self.task_outputs.read().ok()?;
+        outputs.get(task_name)?.get::<T>(key).cloned()
+    }
+
+    /// Take an output of a previous task out of the job, so it is freed when
+    /// the caller drops it rather than when the job ends (#444). Only a task
+    /// that is never retried may take its input: a retry would find it gone.
+    pub fn take_output<T: Any + Send + Sync>(&self, task_name: &str, key: &str) -> Option<T> {
+        let mut outputs = self.task_outputs.write().ok()?;
+        outputs.get_mut(task_name)?.take::<T>(key)
     }
 
     /// Access shared resources.
@@ -421,11 +443,19 @@ pub enum ErrorPolicy {
         /// Minimum success ratio (0.0 - 1.0).
         threshold: f64,
     },
-
-    /// Custom completion logic (defer to `Job::on_complete`).
-    Custom,
 }
 ```
+
+The policy alone decides a job's status. A `Custom` variant that let the job
+decide through `on_complete` had no user and was removed in #533, when
+`on_complete` became a hook that hears the status and cannot change it.
+
+`ContinueOnError` and `PartialSuccess` attempt every task: after a failure the
+executor enqueues the job's next task unless the policy ended the job
+(`ActiveJob::apply_error_policy`). Before #533 any failure stopped the sequence,
+so a job of these policies whose failing task was not its last never reached a
+final status. A `Retry` result counts as a failure and goes through the same
+check.
 
 #### Retry Policy
 
@@ -511,7 +541,7 @@ impl Default for Priority {
 ### JobExecutor
 
 ```rust
-/// Executes jobs respecting dependencies, resource pools, and policies.
+/// Executes jobs respecting admission, resource pools, and policies.
 pub struct JobExecutor {
     /// Channel for receiving new jobs (including child jobs).
     job_receiver: mpsc::Receiver<Box<dyn Job>>,
@@ -522,14 +552,12 @@ pub struct JobExecutor {
     /// Priority queue of ready tasks (ordered by priority, then FIFO).
     task_queue: PriorityQueue<QueuedTask>,
 
-    /// Jobs waiting for dependencies.
-    pending: HashMap<JobId, PendingJob>,
+    /// Jobs waiting for admission (a concurrency group permit, the
+    /// admission gate, the admission rate), highest priority first.
+    waiting_for_permit: BinaryHeap<WaitingJob>,
 
     /// Jobs currently executing.
     running: HashMap<JobId, RunningJob>,
-
-    /// Completed jobs (kept for dependency resolution).
-    completed: HashMap<JobId, JobResult>,
 
     /// Resource pools (network, disk, CPU).
     resource_pools: Arc<ResourcePools>,
@@ -625,14 +653,80 @@ impl JobExecutor {
             // ... handle result, notify job ...
         });
     }
-
-    fn dependencies_satisfied(&self, job: &PendingJob) -> bool {
-        job.dependencies
-            .iter()
-            .all(|dep| self.completed.contains_key(dep))
-    }
 }
 ```
+
+The sketch above is the original design. As built (`executor/core.rs` `run`),
+each turn of the loop starts with `begin_turn` (marks the activity, catches up
+with an admission rate or gate change, `catch_up_admission`, and gives the
+instant a token is due), waits in a biased `select!` on shutdown, a submission
+(`on_submission`: catch up, then `handle_job_submission`), a task completion
+(`handle_task_completion`), `work_notify` (`dispatch_tasks`), a gate or rate
+change and the token timer, then runs the tail, `end_turn`: `process_signals`,
+`collect_child_jobs`, `dispatch_tasks`, `complete_finished_jobs`,
+`update_pending_work_count`. `end_turn` is the one statement of that order; the
+step harness calls it too.
+
+The tail reads the kills before it dispatches, but the `work_notify` arm
+dispatches before any tail: a job killed while held for admission and admitted
+by the catch-up at the top of a turn has its first task dispatched by that
+turn's `work_notify` arm before its kill is read. The task's context is
+already cancelled (the kill cancels the job's token at once, #407), so a task
+that reads its token ends at once; one that never reads it would run. This is
+open (#554).
+
+Dispatch is two steps (`executor/dispatch.rs`). `next_dispatch` is the
+decision: the first queued task, in priority order, whose resource pool has a
+permit (`find_dispatchable_task`, `try_acquire`, never waiting), with its
+`TaskContext`, counted as dispatched (`mark_dispatched`: one more task of its
+job in flight, one fewer queued, `TaskStarted` emitted); a task of a job that
+is cancelled or has failed is discarded on the way; `None` when nothing can run
+now. It returns a `Dispatched` (the task, its job, its context and its
+permit). `Dispatched::run` runs the task to its `TaskCompletion`, a panic
+included (`run_task`), releasing the permit as it ends. `dispatch_tasks` is the
+only caller in production: it takes `next_dispatch` up to
+`max_concurrent_tasks` and hands each `Dispatched` to the `start` it is given.
+In `run` that is `task_spawner`, which spawns `Dispatched::run`, sends the
+completion on `completion_tx` and wakes the loop through `work_notify`.
+
+Admission decisions read the executor's admission clock (`JobExecutor::now`),
+tokio's `Instant::now` in production, once per decision; tests set their own
+with `with_clock` (test builds only), which also starts the admission bucket
+again at the clock's time.
+
+#### The step harness
+
+The executor's rules are tested without its loop running
+(`executor/harness_tests.rs`). The `Harness` holds a `JobExecutor` and its
+`JobSubmitter` on a `TestClock` the test moves (`advance`). A test drives a
+turn as `run` does, with nothing running alongside: it gives the turn's event
+(one of the arms below, or `begin_turn` for the top of the turn), then calls
+`tail`, which is `end_turn`, the function `run` calls. So the steps run in the
+loop's order because there is one statement of it.
+
+- `submit` sends a job and takes it from `job_receiver` with `try_recv` into
+  `on_submission`, as the select arm does; `submit_undecided_change` calls
+  `handle_job_submission` with no catch-up, a decision taken before a change
+  was seen.
+- `notified` is the `work_notify` arm when a notification is pending (one poll
+  of `notified()`): `dispatch_tasks`.
+- `tail` is `end_turn`. Where `run` spawns a dispatched task, the harness keeps
+  it in `started`, in order; `started()` takes the next one. A task the loop
+  has dispatched and the test not yet run is a running task.
+- `finish` runs a `Dispatched` in one poll (`now_or_never`, so a task that
+  would wait fails the test rather than hanging it) and hands its completion to
+  `handle_task_completion`, the completion arm; `run_ready` runs a tail, then
+  each task dispatched, each completion followed by a tail, until nothing is
+  dispatched.
+
+So a test states the executor's state (jobs submitted, tasks dispatched and
+not finished, the clock), takes one step and asserts the outcome: admission,
+the rate's tokens, concurrency group permits, task order and error policies,
+kills, shutdown, child jobs and the completion hook. The tests that run the
+real loop on a runtime (`tests/executor_integration.rs`,
+`tests/job_completion_hook.rs`, `tests/task_panic.rs`) are system tests behind
+the `system-tests` feature (`make test-system`, run by release CI); see
+`docs/dev/design-principles.md` "Testing Strategy".
 
 ### JobHandle
 
@@ -643,6 +737,7 @@ pub struct JobHandle {
     job_id: JobId,
     status: watch::Receiver<JobStatus>,
     signal_sender: mpsc::Sender<Signal>,
+    cancellation: CancellationToken,
 }
 
 impl JobHandle {
@@ -669,23 +764,10 @@ impl JobHandle {
 
     // --- Signalling API ---
 
-    /// Pause the job: no new tasks start, in-flight tasks continue.
-    pub fn pause(&self) {
-        let _ = self.signal_sender.try_send(Signal::Pause);
-    }
-
-    /// Resume from paused state.
-    pub fn resume(&self) {
-        let _ = self.signal_sender.try_send(Signal::Resume);
-    }
-
-    /// Graceful stop: finish current tasks, don't start new ones.
-    pub fn stop(&self) {
-        let _ = self.signal_sender.try_send(Signal::Stop);
-    }
-
-    /// Immediate cancellation: cancel all in-flight tasks.
+    /// Immediate cancellation: cancels the job's token at once (#407), then
+    /// sends `Signal::Kill`, which sets the status on the executor's next turn.
     pub fn kill(&self) {
+        self.cancellation.cancel();
         let _ = self.signal_sender.try_send(Signal::Kill);
     }
 }
@@ -693,14 +775,11 @@ impl JobHandle {
 /// Job execution status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobStatus {
-    /// Waiting for dependencies.
+    /// Submitted and not yet started (waiting for admission).
     Pending,
 
     /// Currently executing.
     Running,
-
-    /// Paused (no new tasks dispatched).
-    Paused,
 
     /// Completed successfully.
     Succeeded,
@@ -710,80 +789,32 @@ pub enum JobStatus {
 
     /// Cancelled before completion.
     Cancelled,
-
-    /// Stopped gracefully (finished current work).
-    Stopped,
 }
 
 impl JobStatus {
     pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled | Self::Stopped)
-    }
-
-    pub fn is_paused(&self) -> bool {
-        matches!(self, Self::Paused)
+        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
     }
 }
 ```
 
 ### Signalling
 
-Jobs can be controlled via signals sent through the `JobHandle`. This enables clean shutdown, burst detection pause, and task cancellation.
+A job is controlled through its `JobHandle` by one signal, `Kill`. `pause`,
+`resume` and a graceful `stop` (with the `Paused` and `Stopped` states) were
+designed for a prefetcher that paused itself during X-Plane's bursts, never had
+a production caller, and were removed in #442: prefetch is held back by the
+prefetch lane's admission gate instead, and shutdown cancels.
 
 ```rust
 /// Signal that can be sent to a running job.
 #[derive(Clone, Copy, Debug)]
 pub enum Signal {
-    /// Pause execution: no new tasks start, in-flight tasks continue.
-    /// Status changes to `Paused`.
-    Pause,
-
-    /// Resume from paused state.
-    /// Status changes back to `Running`.
-    Resume,
-
-    /// Graceful stop: finish current tasks, don't start new ones.
-    /// Status changes to `Stopped` when complete.
-    Stop,
-
     /// Immediate cancellation: cancel all in-flight tasks via CancellationToken.
     /// Status changes to `Cancelled`.
     Kill,
 }
 ```
-
-**Signal Propagation**:
-
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│                      Signal Propagation                              │
-├─────────────────────────────────────────────────────────────────────┤
-│                                                                     │
-│  JobHandle.pause()                                                  │
-│       │                                                             │
-│       ▼                                                             │
-│  Parent Job receives Signal::Pause                                  │
-│       │                                                             │
-│       ├── Sets status = Paused                                      │
-│       ├── Stops dispatching new tasks from its queue                │
-│       └── Propagates pause to all child jobs                        │
-│              │                                                      │
-│              ▼                                                      │
-│       Child jobs pause recursively                                  │
-│                                                                     │
-│  In-flight tasks: Continue until completion (graceful)              │
-│                                                                     │
-└─────────────────────────────────────────────────────────────────────┘
-```
-
-**Use Cases**:
-
-| Signal | Use Case |
-|--------|----------|
-| `Pause` | TileBasedPrefetcher detects X-Plane burst, pauses prefetch jobs |
-| `Resume` | Quiet period detected, resume prefetching |
-| `Stop` | Clean application shutdown |
-| `Kill` | Timeout exceeded, abort immediately |
 
 ### Cancellation versus shutdown
 
@@ -802,14 +833,71 @@ it. A task that must tell the two apart reads `is_cancelled()` first and
 a cancel seen without it is a kill or an error policy. Contexts built outside
 dispatch (`TaskContext::new`, `with_child_sender`) get a token nobody cancels.
 
-`BuildAndCacheDdsTask` uses it: after a successful encode of a complete tile it
-starts the memory and DDS disk writes unless the executor is shutting down,
-then returns `Cancelled` if the job was cancelled. An incomplete tile is never
-written (#180).
+`BuildAndCacheDdsTask` uses it: after a successful encode of a whole tile
+(`TileChunks::is_whole`, #541) it starts the memory and DDS disk writes unless
+the executor is shutting down, then returns `Cancelled` if the job was
+cancelled. A tile that is not whole is never written (#180).
 
-A `Kill` is applied when the executor next runs `process_signals`, at the end
-of a turn of its loop; on an otherwise idle executor that waits for the running
-task to finish (#407).
+A job's token is made at submission and shared with its `JobHandle`, so
+`JobHandle::kill` cancels it directly: running tasks see the kill at once,
+whatever the executor is doing, and a job killed before admission starts its
+tasks with that token already cancelled (#407). Its first task can still be
+dispatched: the `work_notify` arm dispatches before any tail reads the kill
+(see the run loop above; open, #554). The `Kill` signal it also sends sets the job's status to `Cancelled`
+when the executor next runs `process_signals`, which the cancelled tasks'
+completions bring about.
+
+### Job lifecycle
+
+A job reaches a final status, and is told it through its completion hook
+(`Job::on_complete(&self, &JobResult, JobStatus)`), on exactly one of these
+paths (#533):
+
+| Path | Status | Hook |
+|------|--------|------|
+| Its work is done: no task pending, queued or in flight, no child running (`complete_job`) | the error policy's decision | runs |
+| An error policy ends it early (`FailFast` on a failure, `PartialSuccess` below its threshold once no task is pending), once no task of it is in flight | `Failed` | runs |
+| Killed through its handle while running (the FUSE timeout) | `Cancelled` | runs |
+| Killed before admission (#407): admitted, its task discarded at dispatch | `Cancelled` | runs |
+| A child job, on either of the paths above | its own | runs |
+| Running when the executor shuts down (`shutdown`) | `Cancelled` | runs |
+| Still waiting for admission, or still in the submission channel, at shutdown | none (`Pending`) | does not run: it never started |
+| A task of it panics (#540): the panic is that task's failure, so one of the paths above | as for any failed task | runs |
+
+The hook runs once the status is decided and before it is published to the
+job's handle, so a caller woken by `JobHandle::wait` finds the hook's work
+done. `complete_job` takes the job out of `active_jobs` first, so no lock is
+held while the hook runs; `shutdown` calls it for each job it cancels. The
+hook runs on the executor's loop and must be cheap (a log line, a metric); a
+panic in it is caught and logged (`ActiveJob::tell_completion`), and the job
+keeps its status.
+
+Before #533 the executor called `on_complete` only under the `Custom` policy,
+which no job used, so `CacheGcJob`'s hook, which logs `GC completed` and
+reports the bytes freed to `gc_evicted_mb`, never ran. The GC's figure is now
+the job's `GcTally`, to which each batch adds the files it removes by their
+length on disk; the cache's size before less its size after under-reported,
+because tiles written while the GC runs grow it.
+
+Two counts keep a job from completing before its work has run. A job's tasks
+waiting in the task queue count in `queued_tasks` until dispatched, the first
+task of a job and every task of a child job included: before #533 the first
+was not counted, so a job whose only task waited for a pool permit had no
+pending work and was completed, as succeeded, before the task ran.
+
+A task that panics is counted back in like any other (#540). Dispatch runs
+each task's future under `catch_unwind` (`dispatch.rs` `run_task`), so a panic
+at any poll of it is logged at error (`Task panicked`, with the job and the
+task) and becomes `TaskResult::Failed` with the message `task panicked:` and
+the panic's own (`crate::panic::panic_message`), its source an
+`ExecutorError::TaskPanicked`, not transient. The completion is sent as for
+any failure: `tasks_in_flight` falls, the error policy decides (under
+`FailFast` the job fails, under `ContinueOnError` its next task runs) and the
+job completes, releasing its concurrency group permit. Before #540 the panic
+unwound past the completion, so `tasks_in_flight` never fell and the job, its
+`tile_generation` permit and its status were held until shutdown; a kill could
+not free it, because a job ended early completes only once no task of it is
+in flight. Dispatch is the only place a `Task`'s future is run outside tests.
 
 ### Telemetry
 
@@ -982,22 +1070,122 @@ mediate between FUSE and prefetch, and there is no prefetch quota inside a share
 pool (`max_prefetch_fraction` and `prefetch_in_flight` were removed).
 
 Each lane's HTTP semaphore holds `DEFAULT_MAX_CONCURRENT_HTTP` (1024) permits at
-the `network.connections` level (#367): all of them at `max`, 80% at `high`,
-65% at `low` (`NetworkLevel::percent`, rounded up). The demand lane's arrives in
+the `network.connections` level (#367, #353): all of them at `max`, 75% at
+`high`, 50% at `medium` and 25% at `low` (`NetworkLevel::percent`, rounded up). The demand lane's arrives in
 `ServiceConfig::chunk_download_config`, the prefetch lane's through
 `LaneSizing::at_network_level`. The level scales only connections; the CPU,
 network-task and disk pools bound work on this host, not load on the user's
 router, and keep their sizes.
 
+**Permits bound requests, not sockets (#353).** Both lanes share one imagery
+client, and its pool (hyper-util's legacy client) answers a request by racing a
+checkout of an idle connection against opening a new one. When the checkout
+wins, the connect it had started goes on in a background task, to be pooled when
+it completes, and no permit covers it. While connects are quick there are few,
+but once a router answers new connections late they pile up: a flight at 256
+permits per lane reached 26,790 sockets in SYN-SENT in four seconds, and the
+router dropped the house off the internet. So the client's connector is wrapped
+in `provider::connect_limit::ConnectLimitLayer`: every connect, foreground or
+background, holds one of `max_connecting(level)` permits (`DEFAULT_MAX_CONNECTING`,
+1024 at `max`, scaled by the level) until it is established or has failed, and
+gives up after `DEFAULT_CONNECT_TIMEOUT_SECS` (5 s), its wait for a permit
+included (the permit is taken inside the call, where reqwest's
+`connect_timeout` reaches it, never in `poll_ready`). A client's sockets are
+then at most its requests in flight, its idle pool and its connects opening.
+`tests/connection_bound.rs` holds it to that against a loopback server that
+accepts slowly behind a short queue, so the kernel drops SYNs as a struggling
+router does: 3,300 to 3,400 sockets in SYN-SENT without the limit, the limit
+with it. It counts sockets from `/proc/net/tcp`, which the kernel writes a page
+at a time, so one read can count a socket that closed early in it and its
+replacement that opened late in it (270 and 283 SYN-SENT on the CI runner at a
+limit of 256, #514); a peak counts only the sockets two consecutive reads both
+see in the same state (`tests/support/sockets.rs` `agreed`), which were all open
+at one instant.
+
+**Requests in flight, carried on few sockets (HTTP/2).** The imagery client
+(`provider/multiplexed/`) learns each host's protocol from its first answer.
+HTTP/1.1 hosts keep one socket per request under the connect limit above.
+HTTP/2 hosts carry up to 100 requests per connection on at most
+`ceil(both lanes' permits / 100)` connections per host. A new connection opens
+when every live one, still opening or connected, already carries 100 requests,
+so a burst of N requests opens ceil(N / 100) connections and never one per
+request; a retired connection is replaced one at a time. The HTTP permits keep
+bounding requests while sockets fall by about a hundred times (at `high`, 16
+per host against 1,800 to 2,200 on HTTP/1.1 in real-provider runs). Failure
+handling stays with the executor's retries; the client only retires connections
+that keep failing and falls back to HTTP/1.1 for a host whose HTTP/2 path is
+broken.
+
+**A stalled demand chunk is hedged (#491).** A tile X-Plane waits for is
+served as the magenta placeholder after `generation.timeout`, and each chunk
+request may run for `request_timeout_secs`, both 10 s by default: one stalled
+request in 256 used the tile's whole budget, and its retry began after the
+placeholder. So the FUSE handler computes one deadline, `now +
+generation_timeout`, waits on it (`timeout_at`) and passes it down
+(`DdsClient::request_dds`, `JobRequest::deadline`, `DdsJobFactory::create_job`,
+`DdsGenerateJob::with_deadline`, `DownloadChunksTask::with_deadline`). Each
+attempt at a chunk of such a tile asks `hedge_delay(remaining)`
+(`tasks/download_chunks.rs`): with `remaining` the time to the deadline when
+the attempt starts, a request still running after `remaining / 3` gets a second
+request beside it, if that leaves the hedge at least `MIN_HEDGE_WINDOW` (1 s)
+before the deadline. The hedge waits for an HTTP permit like any request (a
+hedge that skipped when permits were taken would almost never fire during a
+scene load, when stalls cost most), the first usable answer wins and the other
+is dropped, and only the winner reaches the chunk cache. The first request is
+never cut short, so a chunk that is slow but arriving is kept, unlike a shorter
+first attempt. A hedge is not a retry: `max_retries` still caps attempts (so at
+most twice as many requests), `request_timeout_secs` still caps each request,
+and a killed job drops both requests (#300). Prefetch, prewarm and manual
+requests carry no deadline and never hedge; past the deadline nothing hedges.
+
+**Admission.** One decision admits a job, new or waiting (`try_admit`, #475),
+the gate aside: a job with no concurrency group, or naming a group that is not
+configured (logged at debug, `Job names a concurrency group that is not
+configured: no limit`), is admitted; a job of a configured group needs one of
+its permits; a tile job needs a token from the admission rate too (below). A job
+the decision refuses is held in `waiting_for_permit` (`hold`, logged at trace,
+`Job held for admission`); each pass over the waiting jobs reads the clock once
+and takes them in priority order, skipping a job it cannot admit and going on
+with the next.
+
 **Admission gate.** `ExecutorConfig::admission_gate` is an optional
 `watch::Receiver<bool>`. While it reads `true`, the executor admits no queued
-job: new submissions go to `waiting_for_permit` and stay there. Jobs already
+job: new submissions go to `waiting_for_permit` and stay there. A new job is
+decided on the gate as the executor last saw it, so an opening no pass has run
+for yet leaves it queued, and that pass takes the waiting jobs first. Jobs already
 admitted run every one of their tasks, so no job is ever parked between download
 and encode (which would hold chunk data in memory). When the gate clears, the
 executor retries admission. The demand lane has no gate (`None`); the prefetch
 lane is gated by demand. The executor sees only a boolean and knows nothing about
 FUSE. The gate's sender must outlive the executor, because a sender dropped
 while paused leaves the gate paused for good.
+
+**Admission rate.** `ExecutorConfig::admission_rate` (#475) is an optional
+`watch::Receiver<Option<f64>>`, tile jobs a second, set by a prefetch
+governor's driver through `AdmissionControl` (`executor/admission_rate.rs`).
+While it reads `Some`, a job of the tile-generation group
+(`TILE_GENERATION_GROUP`, from `Job::concurrency_group()`) is admitted only
+with a token from a `TokenBucket` refilled at that rate; other jobs (cache GC)
+pass. The token is looked at before the group permit is taken and taken after
+it, so a job held for a token takes no permit and a job held for its permit
+spends no token. The bucket holds at most one second of the rate (at least one
+token), starts with none when a rate is set from open, so a cut takes hold at
+once, and treats a rate that is not a positive, finite number as open. Under a
+rate a new tile job queues behind the tile jobs already waiting, so a token
+that comes due goes to the oldest. The executor wakes on a rate change and at
+the instant the next token is due (`admission_token_due`, from
+`TokenBucket::due`; none without a rate, while the gate is paused, with no
+tile job waiting, or when a token was there at the last pass, the job then
+waiting for its permit, whose release wakes the loop), with no polling; the
+wait is rounded up to a whole nanosecond, at least one. At the top of every
+loop and before a submission it catches up with a change of the rate or the
+gate (`catch_up_admission`), so a job submitted in the same turn does not
+overtake the jobs the change lets in.
+`AdmissionControl` sends only a change, and reads `JobCounts::admitted_tiles`,
+the tile jobs the executor has admitted, which is the governor's measure of
+the rate prefetch runs at. The prefetch lane has one; the demand lane has none,
+so demand is never limited. See
+[Adaptive Prefetch Design](adaptive-prefetch-design.md#frame-rate-governor-475).
 
 **Demand count.** `DemandTracker` (`executor/demand.rs`) counts demand jobs in
 flight. The demand lane takes a `DemandGuard` for each job and the guard is
@@ -1219,8 +1407,8 @@ impl Task for DownloadChunksTask {
 ### BuildAndCacheDdsTask
 
 ```rust
-/// Task to assemble the chunks into an image, encode it as DDS and cache it.
-pub struct BuildAndCacheDdsTask<E, M, D, X> { /* tile, encoder, caches, executor */ }
+/// Task to build the DDS from the chunks and cache it.
+pub struct BuildAndCacheDdsTask<E, M, D, X> { /* tile, encoder, caches, executor, build_helpers */ }
 
 impl Task for BuildAndCacheDdsTask<..> {
     fn name(&self) -> &str {
@@ -1232,23 +1420,45 @@ impl Task for BuildAndCacheDdsTask<..> {
     }
 
     async fn execute(&self, ctx: &mut TaskContext) -> TaskResult {
+        // Taken, not cloned (#444); each chunk row's bodies are freed as it
+        // is decoded (#449). This task is never retried.
         let chunks: ChunkResults = ctx
-            .get_output("DownloadChunks", OUTPUT_KEY_CHUNKS)
+            .take_output("DownloadChunks", OUTPUT_KEY_CHUNKS)
             .ok_or_else(|| TaskError::missing_input("chunks"))?;
-        let all_downloaded = chunks.is_complete();
+        let source = Arc::new(TileChunks::new(chunks));
 
-        // Both CPU-bound steps run on the blocking pool
-        let assembled = executor.execute_blocking(move || assemble_chunks(chunks)).await?;
-        // Complete: every chunk downloaded and decoded to 256x256 (#180, #388)
-        let tile_complete = all_downloaded && assembled.rejected.is_empty();
-        spawn_chunk_discards(assembled.rejected); // off the chunk disk tier
-        let dds = executor.execute_blocking(move || encoder.encode(assembled.image)).await?;
+        // Idle CPU permits of the lane, never waited for (#450); only for an
+        // encoder that can use them (`uses_build_helpers`).
+        let helpers = if self.build_helpers > 0 && encoder.uses_build_helpers() {
+            ctx.try_borrow_cpu(self.build_helpers)
+        } else {
+            Vec::new()
+        };
 
-        // Memory and DDS disk cache writes only for complete tiles
-        if tile_complete {
-            spawn_cache_writes(dds.clone());
+        // The encode port (TextureEncoderAsync on DdsEncoder, #446): the
+        // compute scheduler picks the tile's unit (#475); the CPU route
+        // decodes and compresses a chunk row at a time, the owner and the
+        // helpers on blocking threads; the GPU route assembles the canvas
+        // with the same helpers and is awaited (#422, #486).
+        // The executor's shutdown stops the build between rows; a job's
+        // cancel does not (#385).
+        let build = TileBuild { source, helpers, stop: ctx.shutdown_token().clone() };
+        let answer = encoder.encode_tile(build, ctx.cancellation_token(), executor).await;
+
+        // Whole: every chunk the provider has imagery for downloaded (a 404
+        // has none, #301) and decoded to 256x256 (#180, #388, #523, #541)
+        let whole = source.is_whole();
+        spawn_chunk_discards(source.rejected()); // off the chunk disk tier
+
+        // `build_end` decides the rest from the answer, `whole`, the job's
+        // cancel and the shutdown (read in that order): memory and DDS disk
+        // cache writes only for whole tiles, not under a shutdown that
+        // reached the job (#385); `missing_imagery` (#523) is `!whole`.
+        match build_end(&answer, BuildState { whole, cancelled, shutting_down }) {
+            Served { cache, missing_imagery } => { if cache { spawn_cache_writes(dds) } ... }
+            Cancelled { cache } => { if cache { spawn_cache_writes(dds) } TaskResult::Cancelled }
+            Failed(message) => TaskResult::Failed(message),
         }
-        TaskResult::SuccessWithOutput(dds)
     }
 }
 ```
@@ -1257,9 +1467,31 @@ Assembly, encoding and caching were once three tasks (`AssembleImageTask`,
 `EncodeDdsTask`, `CacheWriteTask`). They were fused into `BuildAndCacheDdsTask`
 and the three were deleted in #383.
 
-`assemble_chunks` decodes each chunk through `chunk_image::decode_into` into one
-reusable 256 KiB `ChunkPixels` per tile and copies it onto the 4096×4096 canvas
-row by row; a rejected chunk is filled magenta by row (#390). A 3-component
+The task encodes through the executor's encode port, `TextureEncoderAsync`
+(`executor/traits.rs`), which `DdsEncoder` implements in
+`executor/adapters/dds_encoder.rs` (#446). Nothing sits between the task and the
+encoder: the `texture/` module and its adapter were deleted in #446. See
+`dds-implementation.md`, "Encoder layers". The build task calls `encode_tile`
+(#449). Every encoder the service builds has the compute units (#475), whose scheduler
+decides the tile's unit first (`Scheduler::decide`): the CPU route builds the
+tile a chunk row at a time (`chunk-row-build-design.md`); on the GPU route a
+prefetch tile first waits its turn to be assembled (at most four per GPU, #532),
+then the image is assembled a chunk row at a time with the lent helpers
+(`CanvasAssembly`), and `DdsEncoder::encode_on_gpu`, given the ticket's
+channel (`ComputeUnits::channel`), writes level 0 into an upload slot of that GPU under the task's CPU permit (#486) and awaits the GPU,
+so the wait parks no thread; a prefetch tile whose slot went to a demand tile
+claims one again within the same call. An image the GPU hands back, one whose
+slot is refused or cannot be written, or one the CPU is by then expected to
+finish sooner (checked once the image is assembled) is encoded on the CPU
+(`DdsEncoder::encode`, ISPC) on the task's blocking executor, under its CPU
+permit. A prefetch tile whose GPU fails while it waits its turn is built by
+chunk row instead. See `compute-scheduling-design.md`. An encoder without a
+scheduler (tests and measurements only) builds by chunk row.
+
+`TileChunks` decodes each chunk through `chunk_image::decode_into` into one
+reusable 256 KiB `ChunkPixels` per fill and copies it into the build's buffer
+row by row, a chunk row at a time (#449); a rejected chunk is filled magenta by
+row (#390). A 3-component
 YCbCr or 1-component grayscale JPEG, the imagery providers' usual answer, is
 decoded by `zune-jpeg` straight to RGBA, the decoder the `image` crate runs
 for JPEG, with `image`'s options. Anything else goes to `chunk_image::decode`,
@@ -1270,7 +1502,7 @@ convert whole. zune writes whole rows and every row it converts ends in an
 opaque pixel, so the last alpha byte of each row is cleared before decoding and
 must read 255 after; a truncated JPEG (zune fills the rest with 128, alpha
 included) or one ended early by a stray marker (rows left unwritten, holding
-the previous chunk) fails that check. The canvas and the rejected list are
+the previous chunk) fails that check. The pixels and the rejected list are
 therefore byte for byte what `decode` gives, which the tests check on a corpus
 of subsampling modes, progressive, restart and arithmetic JPEGs, damaged
 variants, PNGs and wrong sizes (`xearthlayer/tests/fixtures/chunks/`). On a
@@ -1291,8 +1523,13 @@ xearthlayer/src/
 │   ├── mod.rs                  # Module exports
 │   ├── job.rs                  # Job trait, JobId, JobResult
 │   ├── task.rs                 # Task trait, TaskResult, TaskOutput
-│   ├── context.rs              # TaskContext for task execution
-│   ├── executor.rs             # JobExecutor and ExecutorSubmitter
+│   ├── context.rs              # TaskContext for task execution (get_output, take_output)
+│   ├── traits.rs               # The ports: ChunkProvider, TextureEncoderAsync, caches, BlockingExecutor
+│   ├── adapters/               # The ports' implementations (dds_encoder.rs: TextureEncoderAsync on DdsEncoder)
+│   ├── core.rs                 # JobExecutor, its run loop and admission clock
+│   ├── dispatch.rs             # next_dispatch, Dispatched::run, run_task
+│   ├── harness_tests.rs        # The step harness: the executor driven one step at a time
+│   ├── submitter.rs            # JobSubmitter
 │   ├── handle.rs               # JobHandle and JobStatus
 │   ├── policy.rs               # ErrorPolicy, RetryPolicy, Priority
 │   ├── client.rs               # DdsClient trait, ChannelDdsClient
@@ -1312,15 +1549,17 @@ xearthlayer/src/
 │   ├── mod.rs
 │   ├── download_chunks.rs      # DownloadChunksTask
 │   ├── build_and_cache_dds.rs  # BuildAndCacheDdsTask (assemble, encode, cache)
+│   ├── tile_chunks.rs          # TileChunks: the chunks as chunk rows (ChunkRowSource)
+│   ├── chunk_image.rs          # What a usable chunk is: check_header, decode, decode_into
 │   ├── cache_gc_batch.rs       # CacheGcBatchTask
 │   └── cached_tile_probe.rs    # CachedTileProbeTask (prefetch lane admission re-check)
 │
-├── fuse/fuse3/
-│   └── shared.rs               # DdsRequestor trait (supports DdsClient)
-│
-└── prefetch/
-    └── radial.rs               # RadialPrefetcher (supports DdsClient)
+└── fuse/fuse3/
+    └── shared.rs               # DdsRequestor trait (supports DdsClient)
 ```
+
+Prefetch submits through `PrefetchLane` (`runtime/lane.rs`); the
+`RadialPrefetcher` of Phase 4 is gone.
 
 ## Migration Path
 
@@ -1348,16 +1587,25 @@ xearthlayer/src/
 4. ✅ Update FUSE `DdsRequestor` trait with optional DdsClient support
 5. ✅ Update `RadialPrefetcher` with optional DdsClient support
 
-### Phase 5: Wire Up & Remove Legacy (Next)
+### Phase 5: Wire Up & Remove Legacy ✅
 
-1. Wire up `XEarthLayerRuntime` in the service layer
-2. Decouple traits from pipeline module (see Technical Debt below)
-3. Remove legacy pipeline stages and DdsHandler
-4. Integration testing with X-Plane
+1. ✅ Wire up `XEarthLayerRuntime` in the service layer (`service/runtime_builder.rs`)
+2. ✅ Decouple traits from pipeline module (see Technical Debt below)
+3. ✅ Remove legacy pipeline stages (the `pipeline/` module is gone; the
+   `DdsHandler` type alias is still exported by `fuse/support/types.rs`)
+4. ✅ Integration testing with X-Plane
 
-### Technical Debt: Pipeline Module Dependencies
+### Technical Debt: Pipeline Module Dependencies (resolved)
 
-The executor/jobs/tasks modules currently depend on traits defined in `pipeline/`:
+Resolved: the `pipeline/` module no longer exists. The core traits
+(`ChunkProvider`, `TextureEncoderAsync`, `MemoryCache`, `DiskCache`,
+`BlockingExecutor`) live in `executor/traits.rs`, `ChunkResults` in
+`executor/chunk_results.rs`, `RequestCoalescer` in `fuse/coalesce.rs` (the
+executor has its own `DaemonCoalescer` in `executor/daemon.rs`), and
+`DiskIoProfile` was removed in v0.4.7 (#227). The record below is what the
+plan was.
+
+The executor/jobs/tasks modules depended on traits defined in `pipeline/`:
 
 | Module | Dependencies |
 |--------|--------------|
@@ -1383,7 +1631,7 @@ The executor/jobs/tasks modules currently depend on traits defined in `pipeline/
 5. Delete remaining `pipeline/` module (stages, runner, control_plane)
 
 **Already Decoupled**:
-- `ExecutorCacheAdapter` in `executor/cache_adapter.rs` (replaces `MemoryCacheAdapter` dependency)
+- The executor's caches are the `CacheLayer` bridges (`MemoryCacheBridge`, `DdsDiskCacheBridge`, `DiskCacheBridge`); `ExecutorCacheAdapter` was removed in #442
 
 ## Success Criteria
 
@@ -1393,7 +1641,7 @@ The executor/jobs/tasks modules currently depend on traits defined in `pipeline/
 - [x] Retry policies work with exponential backoff
 - [x] Resource pools (Network, DiskIO, CPU) limit concurrent tasks by type
 - [x] Priority queue orders tasks correctly (ON_DEMAND > PREFETCH > HOUSEKEEPING)
-- [x] Signalling works (pause/resume/stop/kill)
+- [x] Signalling works (kill; pause, resume and stop removed in #442)
 - [x] Telemetry events emitted via TelemetrySink
 - [x] DDS job coalescing prevents duplicate work (via RequestCoalescer)
 - [x] Progress can be tracked via JobHandle
@@ -1467,12 +1715,15 @@ before using it for work that must respect admission.
 #[derive(Debug, Clone)]
 pub struct ChunkResults { ... }
 
-// In AssembleImageTask (now BuildAndCacheDdsTask)
+// In AssembleImageTask (now BuildAndCacheDdsTask; until #449 through
+// `assemble_chunks`)
 let chunks = ctx.get_output::<ChunkResults>("DownloadChunks", "chunks")?.clone();
 executor.execute_blocking(move || assemble_chunks(chunks)).await
 ```
 
 While cloning ~16MB of chunk data isn't free, it's a one-time cost per tile and maintains clean API boundaries.
+
+**Since #444** the build task takes the chunks instead (`TaskContext::take_output`): the job's copy is moved out, so the chunk bytes are freed when assembly returns rather than when the job ends, and nothing is cloned. The rule that comes with it: only a task that is never retried may take its input, as a retry would find it gone. No production task returns `TaskResult::Retry`. `get_output` still clones, for tasks that only read.
 
 ### Phase 4: Daemon Architecture (January 2026)
 

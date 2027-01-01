@@ -10,7 +10,17 @@
 //! first failure's reason is kept; whoever records it logs the one WARN. From
 //! then on every tile is handed back to its caller, which encodes it on the
 //! CPU (`DdsEncoder`'s fallback compressor, ISPC in the service).
+//!
+//! A GPU can also be failed as **stuck** (#529, [`fail_stuck`]): its oldest
+//! tile in flight has run past `dds::compute::STUCK_AFTER`, so its worker
+//! may never answer again. Besides failing the health, that tells every
+//! caller still waiting for the worker to stop waiting ([`stuck`]): the
+//! worker that would hand their tiles back is the one that is stuck.
+//!
+//! [`fail_stuck`]: SharedGpuHealth::fail_stuck
+//! [`stuck`]: SharedGpuHealth::stuck
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio_util::sync::CancellationToken;
 
@@ -39,6 +49,12 @@ pub struct SharedGpuHealth {
     reason: Arc<OnceLock<String>>,
     /// Cancelled once the reason is set.
     failed: CancellationToken,
+    /// Set once the GPU is found stuck (#529), before the health fails:
+    /// whoever sees the failure that `fail_stuck` makes sees this too.
+    stuck_marked: Arc<AtomicBool>,
+    /// Cancelled once the GPU is found stuck, after the health failed, so
+    /// a caller it wakes reads the reason.
+    stuck: CancellationToken,
 }
 
 impl SharedGpuHealth {
@@ -80,6 +96,37 @@ impl SharedGpuHealth {
         self.fail_with(reason.into())
     }
 
+    /// Records that the GPU is stuck (#529): its worker has held a tile
+    /// past `dds::compute::STUCK_AFTER` and may never answer again. Fails
+    /// the health for `reason` as [`fail`](Self::fail) does (a GPU that had
+    /// already failed keeps its first reason), then wakes every caller
+    /// waiting for the worker ([`stuck`](Self::stuck)). `true` on the call
+    /// that found it stuck first.
+    ///
+    /// The order is load-bearing: stuck is marked first, so a worker that
+    /// sees this failure and then asks [`is_stuck`](Self::is_stuck) is
+    /// told yes and leaks its device rather than drop it on a hung GPU;
+    /// the latch callers await is set last, so they read the reason.
+    pub fn fail_stuck(&self, reason: impl Into<String>) -> bool {
+        let first = !self.stuck_marked.swap(true, Ordering::SeqCst);
+        self.fail_with(reason.into());
+        self.stuck.cancel();
+        first
+    }
+
+    /// Whether the GPU was found stuck (#529): true from the start of
+    /// [`fail_stuck`](Self::fail_stuck), before its failure is visible.
+    pub fn is_stuck(&self) -> bool {
+        self.stuck_marked.load(Ordering::SeqCst)
+    }
+
+    /// Resolves once the GPU is found stuck, at once if it already was.
+    /// Needs no runtime: a caller waiting for its worker's reply under
+    /// `pollster` awaits it too.
+    pub async fn stuck(&self) {
+        self.stuck.cancelled().await
+    }
+
     /// [`fail`](Self::fail), not generic, so the WARN has one callsite.
     fn fail_with(&self, reason: String) -> bool {
         let mut first = false;
@@ -99,7 +146,7 @@ impl SharedGpuHealth {
 }
 
 /// What the device-lost callback registered by
-/// [`create_gpu_resources`](super::create_gpu_resources) does: a device lost
+/// [`create_gpu_device`](super::create_gpu_device) does: a device lost
 /// for [`wgpu::DeviceLostReason::Unknown`] (a driver reset or fault) fails
 /// the GPU with `message`; [`wgpu::DeviceLostReason::Destroyed`] follows only
 /// an explicit `Device::destroy`, which XEarthLayer never calls, and is
@@ -226,6 +273,34 @@ pub(crate) mod tests {
         health.clone().fail("device lost");
         assert!(waiting.as_mut().poll(&mut cx).is_ready());
         pollster::block_on(health.failed());
+    }
+
+    /// A stuck GPU is failed with the stuck reason, once, and wakes
+    /// whoever waits for it to be stuck; a GPU that had failed already
+    /// keeps its first reason and is stuck too. Catches: a stuck GPU left
+    /// healthy, a second WARN, or a waiter not woken because the health had
+    /// already failed.
+    #[test]
+    fn a_stuck_gpu_fails_once_and_wakes_whoever_waits_for_it() {
+        use std::future::Future;
+        let health = SharedGpuHealth::new();
+        let mut waiting = Box::pin(health.stuck());
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(waiting.as_mut().poll(&mut cx).is_pending(), "healthy");
+        let (firsts, events) = capture(|| (health.fail_stuck("stuck"), health.fail_stuck("again")));
+        assert_eq!(firsts, (true, false));
+        assert_eq!(health.failure(), Some("stuck"));
+        assert!(health.is_stuck());
+        assert!(waiting.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(warnings(&events).len(), 1, "{events:?}");
+
+        let lost = SharedGpuHealth::new();
+        assert!(lost.fail("device lost"));
+        assert!(!lost.is_stuck(), "failed is not stuck");
+        assert!(lost.fail_stuck("stuck"));
+        assert_eq!(lost.failure(), Some("device lost"));
+        pollster::block_on(lost.stuck());
     }
 
     #[test]

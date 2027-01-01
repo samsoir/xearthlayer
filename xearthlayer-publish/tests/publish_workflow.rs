@@ -16,7 +16,7 @@
 //!
 //! Or directly:
 //! ```bash
-//! cargo test --test '*' -- --ignored --nocapture
+//! cargo test -p xearthlayer-publish --features system-tests --tests -- --nocapture
 //! ```
 
 use std::fs::{self, File};
@@ -151,7 +151,10 @@ fn assert_success(output: &std::process::Output, context: &str) {
 }
 
 #[test]
-#[ignore = "integration test - run with 'make integration-tests'"]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make test-system"
+)]
 fn test_init_creates_repository_structure() {
     let temp = TempDir::new().expect("Failed to create temp dir");
     let repo_path = temp.path().join("test-repo");
@@ -183,7 +186,10 @@ fn test_init_creates_repository_structure() {
 }
 
 #[test]
-#[ignore = "integration test - run with 'make integration-tests'"]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make test-system"
+)]
 fn test_init_with_custom_part_size() {
     let temp = TempDir::new().expect("Failed to create temp dir");
     let repo_path = temp.path().join("test-repo");
@@ -299,7 +305,10 @@ fn test_full_workflow_init_scan_add() {
 }
 
 #[test]
-#[ignore = "integration test - run with 'make integration-tests'"]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make test-system"
+)]
 fn test_status_shows_package_info() {
     let temp = TempDir::new().expect("Failed to create temp dir");
     let repo_path = temp.path().join("repo");
@@ -341,7 +350,10 @@ fn test_status_shows_package_info() {
 }
 
 #[test]
-#[ignore = "integration test - run with 'make integration-tests'"]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make test-system"
+)]
 fn test_validate_empty_repository() {
     let temp = TempDir::new().expect("Failed to create temp dir");
     let repo_path = temp.path().join("repo");
@@ -355,7 +367,10 @@ fn test_validate_empty_repository() {
 }
 
 #[test]
-#[ignore = "integration test - run with 'make integration-tests'"]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make test-system"
+)]
 fn test_init_fails_on_existing_repository() {
     let temp = TempDir::new().expect("Failed to create temp dir");
     let repo_path = temp.path().join("repo");
@@ -373,7 +388,10 @@ fn test_init_fails_on_existing_repository() {
 }
 
 #[test]
-#[ignore = "integration test - run with 'make integration-tests'"]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make test-system"
+)]
 fn test_add_fails_without_init() {
     let temp = TempDir::new().expect("Failed to create temp dir");
     let repo_path = temp.path().join("repo");
@@ -405,7 +423,10 @@ fn test_add_fails_without_init() {
 }
 
 #[test]
-#[ignore = "integration test - run with 'make integration-tests'"]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make test-system"
+)]
 fn test_scan_fails_on_empty_directory() {
     let temp = TempDir::new().expect("Failed to create temp dir");
     let empty_dir = temp.path().join("empty");
@@ -427,7 +448,10 @@ fn test_scan_fails_on_empty_directory() {
 }
 
 #[test]
-#[ignore = "integration test - run with 'make integration-tests'"]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make test-system"
+)]
 fn test_invalid_version_string_rejected() {
     let temp = TempDir::new().expect("Failed to create temp dir");
     let repo_path = temp.path().join("repo");
@@ -465,7 +489,10 @@ fn test_invalid_version_string_rejected() {
 }
 
 #[test]
-#[ignore = "integration test - run with 'make integration-tests'"]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make test-system"
+)]
 fn test_multiple_packages_in_same_repository() {
     let temp = TempDir::new().expect("Failed to create temp dir");
     let repo_path = temp.path().join("repo");
@@ -545,7 +572,10 @@ fn test_multiple_packages_in_same_repository() {
 }
 
 #[test]
-#[ignore = "integration test - run with 'make integration-tests'"]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make test-system"
+)]
 fn test_version_bump_workflow() {
     let temp = TempDir::new().expect("Failed to create temp dir");
     let repo_path = temp.path().join("repo");

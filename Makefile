@@ -120,35 +120,36 @@ clean: ## Remove build artifacts
 
 ##@ Testing
 
+# Four tiers, see docs/dev/design-principles.md "Testing Strategy". Each tier
+# beyond the unit tests is a feature that stops its tests being ignored. A
+# tier's target runs that tier alone by turning the other tiers' features on and
+# passing --ignored: the tests still ignored are its own. No target runs a test
+# twice.
+SYSTEM_TEST_FEATURES := xearthlayer/system-tests,xearthlayer-cli/system-tests,xearthlayer-publish/system-tests
+EXTERNAL_TEST_FEATURES := xearthlayer/external-tests
+MEASUREMENT_TEST_FEATURES := xearthlayer/measurement-tests
+TEST_ENV := RUST_BACKTRACE=$(RUST_BACKTRACE) RUSTFLAGS="$(STRICT_RUSTFLAGS)"
+
 .PHONY: test
-test: ## Run all tests
-	@echo "$(BLUE)Running all tests...$(NC)"
-	RUST_BACKTRACE=$(RUST_BACKTRACE) $(CARGO) test $(CARGO_FLAGS) -- --nocapture
+test: ## Unit tests: library, tests/ and doc tests, warnings as errors (what CI runs)
+	@echo "$(BLUE)Running the unit tests...$(NC)"
+	$(TEST_ENV) $(CARGO) test $(CARGO_FLAGS) --workspace -- --nocapture
 
-.PHONY: test-strict
-test-strict: ## Run all tests with warnings as errors (matches CI)
-	@echo "$(BLUE)Running all tests (strict mode)...$(NC)"
-	RUST_BACKTRACE=$(RUST_BACKTRACE) RUSTFLAGS="$(STRICT_RUSTFLAGS)" $(CARGO) test $(CARGO_FLAGS) -- --nocapture
+.PHONY: test-system
+test-system: ## System tests only: threads, tasks, sockets, child processes, real waits
+	@echo "$(BLUE)Running the system tests...$(NC)"
+	@# --tests leaves out the doc tests, whose `ignore` examples --ignored would run.
+	$(TEST_ENV) $(CARGO) test $(CARGO_FLAGS) --workspace --tests --features $(EXTERNAL_TEST_FEATURES),$(MEASUREMENT_TEST_FEATURES) -- --ignored --nocapture
 
-.PHONY: test-unit
-test-unit: ## Run unit tests only
-	@echo "$(BLUE)Running unit tests...$(NC)"
-	RUST_BACKTRACE=$(RUST_BACKTRACE) $(CARGO) test $(CARGO_FLAGS) --lib -- --nocapture
+.PHONY: test-external
+test-external: ## External tests only: GPU, internet, X-Plane installation, macFUSE (release, one at a time)
+	@echo "$(BLUE)Running the external tests...$(NC)"
+	$(TEST_ENV) $(CARGO) test $(CARGO_FLAGS) --release --workspace --tests --features $(SYSTEM_TEST_FEATURES),$(MEASUREMENT_TEST_FEATURES) -- --ignored --nocapture --test-threads=1
 
-.PHONY: integration-tests
-integration-tests: build ## Run integration tests only (requires built binary)
-	@echo "$(BLUE)Running integration tests...$(NC)"
-	RUST_BACKTRACE=$(RUST_BACKTRACE) $(CARGO) test $(CARGO_FLAGS) --test '*' -- --ignored --nocapture
-	@echo "$(GREEN)Integration tests complete!$(NC)"
-
-.PHONY: test-doc
-test-doc: ## Run documentation tests
-	@echo "$(BLUE)Running documentation tests...$(NC)"
-	$(CARGO) test $(CARGO_FLAGS) --doc
-
-.PHONY: test-all
-test-all: test test-doc ## Run all tests including doc tests
-	@echo "$(GREEN)All tests complete!$(NC)"
+.PHONY: test-measurements
+test-measurements: ## Measurements only: timing and exhaustive runs (release, one at a time)
+	@echo "$(BLUE)Running the measurements...$(NC)"
+	$(TEST_ENV) $(CARGO) test $(CARGO_FLAGS) --release --workspace --tests --features $(SYSTEM_TEST_FEATURES),$(EXTERNAL_TEST_FEATURES) -- --ignored --nocapture --test-threads=1
 
 # GPU stress test configuration (override with env vars or make args)
 GPU_STRESS_DURATION_SECS ?= 120
@@ -157,15 +158,15 @@ GPU_STRESS_IDLE_MS ?= 3000
 GPU_STRESS_IMAGE_SIZE ?= 4096
 
 .PHONY: test-gpu-stress
-test-gpu-stress: ## Run GPU pipeline stress test (requires GPU hardware)
+test-gpu-stress: ## One external test file: the GPU pipeline stress test, tunable (release)
 	@echo "$(BLUE)Running GPU pipeline stress test...$(NC)"
 	@echo "$(BLUE)  Duration: $(GPU_STRESS_DURATION_SECS)s | Burst: $(GPU_STRESS_BURST_SIZE) | Idle: $(GPU_STRESS_IDLE_MS)ms | Image: $(GPU_STRESS_IMAGE_SIZE)x$(GPU_STRESS_IMAGE_SIZE)$(NC)"
 	GPU_STRESS_DURATION_SECS=$(GPU_STRESS_DURATION_SECS) \
 	GPU_STRESS_BURST_SIZE=$(GPU_STRESS_BURST_SIZE) \
 	GPU_STRESS_IDLE_MS=$(GPU_STRESS_IDLE_MS) \
 	GPU_STRESS_IMAGE_SIZE=$(GPU_STRESS_IMAGE_SIZE) \
-	RUST_BACKTRACE=$(RUST_BACKTRACE) \
-	$(CARGO) test -p xearthlayer --test gpu_pipeline_stress -- --ignored --nocapture
+	$(TEST_ENV) \
+	$(CARGO) test --release -p xearthlayer --features external-tests --test gpu_pipeline_stress -- --nocapture --test-threads=1
 	@echo "$(GREEN)GPU stress test complete!$(NC)"
 
 .PHONY: coverage
@@ -211,8 +212,12 @@ lint-fix: ## Run clippy and automatically fix issues
 	$(CARGO) clippy $(CARGO_FLAGS) --fix --allow-dirty --allow-staged
 
 .PHONY: verify
-verify: format-check lint test-strict test-scripts ## Run all verification checks (format, lint, test)
+verify: format-check lint test test-scripts ## Format, lint, unit tests and script tests (CI, every change)
 	@echo "$(GREEN)All verification checks passed!$(NC)"
+
+.PHONY: verify-release
+verify-release: verify test-system ## verify plus the system tests: release CI runs it on every tag
+	@echo "$(GREEN)Release verification passed!$(NC)"
 
 .PHONY: glibc-floor
 glibc-floor: ## Build the Linux release in ubuntu:22.04 and check the glibc floor (run before tagging)
@@ -231,19 +236,27 @@ test-scripts: ## Run the release script tests (bash, against fake macOS tools)
 check-casks: ## Render the Homebrew casks and run brew style and brew audit on them (macOS only)
 	@scripts/homebrew/check-casks.sh
 
+.PHONY: test-macfuse
+test-macfuse: ## One external test file: the live macFUSE mounts, one at a time (macOS only)
+	@if [ "$$(uname -s)" != "Darwin" ]; then \
+		echo "$(RED)Error: test-macfuse must be run on macOS$(NC)"; exit 1; fi
+	@if [ ! -d /Library/Filesystems/macfuse.fs ]; then \
+		echo "$(RED)Error: macFUSE not installed. See docs/macos.md$(NC)"; exit 1; fi
+	@echo "$(BLUE)Running macFUSE smoke tests (FSKit)...$(NC)"
+	$(TEST_ENV) $(CARGO) test -p xearthlayer --features external-tests --test macfuse_smoke -- --nocapture --test-threads=1
+
 .PHONY: verify-macos
-verify-macos: ## Full macOS verification: verify + live macFUSE smoke tests (macOS only)
+verify-macos: ## verify plus the live macFUSE mounts (macOS only)
 	@if [ "$$(uname -s)" != "Darwin" ]; then \
 		echo "$(RED)Error: verify-macos must be run on macOS$(NC)"; exit 1; fi
 	@if [ ! -d /Library/Filesystems/macfuse.fs ]; then \
 		echo "$(RED)Error: macFUSE not installed. See docs/macos.md$(NC)"; exit 1; fi
 	@$(MAKE) verify
-	@echo "$(BLUE)Running macFUSE smoke tests (FSKit)...$(NC)"
-	RUST_BACKTRACE=$(RUST_BACKTRACE) RUSTFLAGS="$(STRICT_RUSTFLAGS)" $(CARGO) test -p xearthlayer --test macfuse_smoke -- --ignored --nocapture --test-threads=1
+	@$(MAKE) test-macfuse
 	@echo "$(GREEN)macOS verification complete!$(NC)"
 
 .PHONY: pre-commit
-pre-commit: verify ## Run pre-commit checks (format-check + lint + test)
+pre-commit: verify ## Same as verify: run before every push
 	@echo "$(GREEN)Pre-commit checks passed! Ready to commit.$(NC)"
 
 ##@ Documentation
@@ -302,11 +315,11 @@ bench: ## Run benchmarks
 ##@ CI/CD
 
 .PHONY: ci
-ci: verify coverage-check ## Run all CI checks (verify + coverage check)
+ci: format-check lint test-scripts coverage-check ## verify with the unit tests run once, under coverage
 	@echo "$(GREEN)All CI checks passed!$(NC)"
 
 .PHONY: ci-full
-ci-full: verify coverage-check audit deps-check ## Run comprehensive CI checks
+ci-full: ci audit deps-check ## ci plus the security audit and outdated dependencies
 	@echo "$(GREEN)All comprehensive CI checks passed!$(NC)"
 
 ##@ Installation
@@ -571,7 +584,7 @@ bump-version: ## Bump version across all files (VERSION=x.y.z or x.y.z-dev.N)
 release-checklist: ## Show release checklist
 	@echo "$(BLUE)Release Checklist$(NC)"
 	@echo ""
-	@echo "  1. [ ] Ensure all tests pass: make verify"
+	@echo "  1. [ ] Ensure all tests pass: make verify-release (unit and system tests)"
 	@echo "  2. [ ] Update version: make bump-version VERSION=x.y.z"
 	@echo "         (PRE-RELEASE: edit Cargo.toml by hand instead — see below)"
 	@echo "  3. [ ] Compile CHANGELOG.md Unreleased from PRs since the last tag"

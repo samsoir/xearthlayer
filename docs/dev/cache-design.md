@@ -51,7 +51,8 @@ DDS request (FUSE, prefetch or prewarm)
           miss           -> download, then write to chunk disk (spawned)
         BuildAndCacheDdsTask:
           assemble, encode, then write memory + DDS disk (spawned)
-          if every chunk was obtained (#180)
+          if the tile is whole: every chunk the provider has
+          imagery for obtained and decoded (#180, #541)
         -> serve the encoded bytes from the job result
 ```
 
@@ -74,9 +75,12 @@ touching the filesystem.
 Each tier has its own completeness rule.
 
 **Chunk disk.** `DownloadChunksTask` writes a chunk after a successful HTTP
-download, in a spawned task (`spawn_cache_write`), and only when the body's
+download, in a spawned task (`spawn_cache_write`, started by the per-chunk
+download in `download_all_chunks` for a chunk `download_chunk_with_cache` marks
+`downloaded`, never for one read from the chunk cache), and only when the body's
 header is that of a 256×256 image (`tasks/chunk_image.rs` `check_header`, #388;
-any format the `image` crate reads, not JPEG only, and no pixels are decoded).
+JPEG or PNG, the only decoders the `image` crate is built with (#443), and no
+pixels are decoded).
 A body that is not, such as an error page sent with status 200 by the provider
 or by a proxy, CDN or captive portal in between, is a failed attempt, retried
 like a transport error. A chunk that failed every attempt is never written, so
@@ -84,11 +88,32 @@ the next request for that tile retries it. Chunks
 already downloaded when a job is killed keep their writes (#300).
 
 **Memory and DDS disk.** `BuildAndCacheDdsTask` writes both, in two spawned tasks,
-only when the tile is complete: `ChunkResults::is_complete()` (256 chunks
-obtained, no failures) and every chunk decoded to a 256×256 image
-(`assemble_chunks` returns an empty `AssembledTile::rejected`; #388). A tile with
-any failed or rejected chunk has magenta regions. It is served to X-Plane so the
-sim does not stall, and never persisted (#180). Each rejected chunk is also
+only when the tile is whole (`TileChunks::is_whole`, the one statement of the
+rule): every chunk the provider has imagery for obtained
+(`ChunkResults::has_all_available_imagery()`: each of the 256 downloaded, read
+from the chunk disk tier, or answered HTTP 404, which every shipped provider
+sends only for "no imagery here", #301) and every obtained chunk decoded to a
+256×256 image (no `TileChunks::rejected()` chunk; #388). A tile with a chunk
+failed for a reason that may clear (a timeout, a 5xx, a transport error) or
+rejected at decode has magenta regions where the provider has imagery. It is
+served to X-Plane so the sim does not stall, and never persisted (#180). The
+same rule tells the metrics whether X-Plane got a whole tile (#523). A tile the
+GPU failed and the chunk-row build made again from its kept chunks (#531) is
+judged the same way: the second build fills every chunk row again and records
+each row's rejects once more, the same set, replacing the first.
+
+A tile missing only 404 chunks (open water, mostly) is as whole as it will ever
+be, and is cached like a complete tile (#541): before, it was built again, and
+its 404 chunks asked of the provider again, on every read. A later read is a
+memory or DDS disk hit that serves the same bytes X-Plane got the first time,
+magenta where the provider has no imagery, and the daemon counts it a whole
+tile. The 404 chunks themselves are never written to the chunk disk tier (no
+failed chunk is). The DDS disk tier is per provider
+(`{cache_dir}/{provider}/dds/`), so a tile cached with one provider's 404s
+does not stand in for another provider's imagery. Cache GC treats such a tile
+like any other entry, and night lighting never reads the ortho tiers.
+
+Each rejected chunk is also
 removed from the chunk disk tier (`DiskCache::discard`, in the background), so
 the next request downloads it again instead of rebuilding the same magenta
 square. The discard is by key, whether the chunk came from the cache or from a
@@ -366,8 +391,8 @@ environment variables for the cache.
   disk, and the prefetch coordinator's DDS disk filter is not installed;
 - no GC scheduler daemon is spawned;
 - night lighting runs without its disk tier;
-- prefetch does not run (`run.rs` `prefetch_off_reason`, which also applies
-  `--no-prefetch`), because its tiles would reach only the memory tier and be
+- prefetch does not run (`BootstrapContext::prefetch_off`, which also applies
+  `--no-prefetch`, applied through `run.rs` `apply_session`), because its tiles would reach only the memory tier and be
   evicted long before they are flown over, and clap refuses `--airport` with
   `--no-cache` for the same reason.
 
@@ -431,15 +456,16 @@ These remain in `xearthlayer/src/cache/` and `executor/` but are not used by
 
 - `cache::path::cache_path`, `row_directory` and `provider_directory`: the old
   `{provider}/{format}/{zoom}/{row}/` layout.
-- `cache::MemoryCache` and `CacheKey` (`cache/memory.rs`, `cache/types.rs`), with
-  `ExecutorCacheAdapter`, `executor::adapters::DiskCacheAdapter` and
-  `RuntimeBuilder::build`. Production builds the runtime with
-  `RuntimeBuilder::build_with_cache_service`.
-- `MemoryCacheConfig` and `DiskCacheConfig` (including `max_age_days`).
 - `DiskProviderConfig::gc_interval`, filled from
   `ServiceConfig::disk_gc_interval_secs`: logged, but the GC daemons use
   `DEFAULT_CHECK_INTERVAL_SECS`.
 - `DiskCacheProvider::gc`, which returns an empty result.
+
+#442 removed the legacy memory cache (`cache::MemoryCache`, `CacheKey`) with
+the adapters that wrapped it (`MemoryCacheAdapter`, `ExecutorCacheAdapter`,
+`DiskCacheAdapter`), `RuntimeBuilder::build`, and the unused
+`MemoryCacheConfig` and `DiskCacheConfig`: the runtime is built only by
+`RuntimeBuilder::build_with_cache_service`, on the `CacheLayer` bridges.
 
 ## Related Documents
 

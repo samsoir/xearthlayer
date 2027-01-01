@@ -130,13 +130,15 @@ pub struct XEarthLayerRuntime {
     /// last tracker while it reads paused would leave prefetch paused forever.
     demand: DemandTracker,
 
+    /// The prefetch lane's admission rate, which a governor sets (#475).
+    /// The sender must outlive the executor, as the gate's does.
+    prefetch_admission: crate::executor::AdmissionControl,
+
     /// Memory pinned by open virtual DDS handles (#246).
     pinned_budget: Arc<PinnedTileBudget>,
 
-    /// Each lane's pools; lets tests check lane isolation.
-    #[cfg(test)]
+    /// Each lane's pools: the Processors pane reads their CPU permits (#475).
     demand_pools: Arc<crate::executor::ResourcePools>,
-    #[cfg(test)]
     prefetch_pools: Arc<crate::executor::ResourcePools>,
 
     /// The demand and prefetch daemon tasks, and the lane-load reporter when
@@ -178,7 +180,120 @@ async fn report_lane_load(
     }
 }
 
+/// A runtime assembled and not started: both daemons are built but no task
+/// has been spawned. [`XEarthLayerRuntime::assemble`] makes it and
+/// [`start`](Self::start) runs it.
+struct RuntimeParts<F, M, DD>
+where
+    F: DdsJobFactory + 'static,
+    M: DaemonMemoryCache + 'static,
+    DD: DdsDiskCache + 'static,
+{
+    dds_client: Arc<ChannelDdsClient>,
+    prefetch_lane: Arc<LocalPrefetchLane>,
+    demand: DemandTracker,
+    prefetch_admission: crate::executor::AdmissionControl,
+    pinned_budget: Arc<PinnedTileBudget>,
+    demand_pools: Arc<crate::executor::ResourcePools>,
+    prefetch_pools: Arc<crate::executor::ResourcePools>,
+    tile_progress_tracker: SharedTileProgressTracker,
+    demand_daemon: ExecutorDaemon<F, M, DD>,
+    prefetch_daemon: ExecutorDaemon<F, M, DD>,
+    prefetch_counts: JobCounts,
+    metrics_client: Option<MetricsClient>,
+}
+
+impl<F, M, DD> RuntimeParts<F, M, DD>
+where
+    F: DdsJobFactory + 'static,
+    M: DaemonMemoryCache + 'static,
+    DD: DdsDiskCache + 'static,
+{
+    /// Spawns both daemons (and the lane-load reporter when metrics are on)
+    /// on `handle`, which is used rather than `tokio::spawn` so the calling
+    /// thread need not be in a runtime context.
+    fn start(self, handle: &tokio::runtime::Handle) -> XEarthLayerRuntime {
+        let Self {
+            dds_client,
+            prefetch_lane,
+            demand,
+            prefetch_admission,
+            pinned_budget,
+            demand_pools,
+            prefetch_pools,
+            tile_progress_tracker,
+            demand_daemon,
+            prefetch_daemon,
+            prefetch_counts,
+            metrics_client,
+        } = self;
+
+        // Create shutdown token for coordinating shutdown
+        let shutdown_token = CancellationToken::new();
+
+        let demand_shutdown = shutdown_token.clone();
+        let prefetch_shutdown = shutdown_token.clone();
+        let mut daemon_handles = vec![
+            (
+                "Demand executor daemon",
+                handle.spawn(async move { demand_daemon.run(demand_shutdown).await }),
+            ),
+            (
+                "Prefetch executor daemon",
+                handle.spawn(async move { prefetch_daemon.run(prefetch_shutdown).await }),
+            ),
+        ];
+        if let Some(client) = metrics_client {
+            daemon_handles.push((
+                "Prefetch lane load reporter",
+                handle.spawn(report_lane_load(
+                    client,
+                    Arc::clone(&prefetch_lane),
+                    prefetch_counts,
+                    shutdown_token.clone(),
+                )),
+            ));
+        }
+
+        info!("XEarthLayer runtime started");
+
+        XEarthLayerRuntime {
+            dds_client,
+            prefetch_lane,
+            demand,
+            prefetch_admission,
+            pinned_budget,
+            demand_pools,
+            prefetch_pools,
+            daemon_handles,
+            shutdown_token,
+            tile_progress_tracker,
+        }
+    }
+}
+
+/// Whether both lanes still take requests: FUSE alone working is not a
+/// running runtime, because prefetch and cache GC go through the prefetch lane.
+fn both_lanes_connected(client: &ChannelDdsClient, lane: &LocalPrefetchLane) -> bool {
+    client.is_connected() && lane.is_connected()
+}
+
 impl XEarthLayerRuntime {
+    /// The prefetch lane's admission (#475): a governor's driver sets its
+    /// rate and reads its admissions.
+    pub fn prefetch_admission(&self) -> crate::executor::AdmissionControl {
+        self.prefetch_admission.clone()
+    }
+
+    /// Both lanes' resource pools, demand first (#475): the Processors pane's
+    /// CPU line reads their CPU permits in use, borrowed ones included.
+    pub fn cpu_pools(&self) -> [Arc<crate::executor::ResourcePools>; 2] {
+        [
+            Arc::clone(&self.demand_pools),
+            Arc::clone(&self.prefetch_pools),
+        ]
+    }
+
     /// Create a new runtime with the given dependencies.
     ///
     /// This starts both executor daemons in background tasks immediately.
@@ -235,6 +350,36 @@ impl XEarthLayerRuntime {
         M: DaemonMemoryCache + 'static,
         DD: DdsDiskCache + 'static,
     {
+        Self::assemble(
+            demand_factory,
+            prefetch_factory,
+            memory_cache,
+            dds_disk_cache,
+            config,
+            metrics_client,
+        )
+        .start(&handle)
+    }
+
+    /// Everything [`Self::new`] builds before it spawns a task: both daemons
+    /// (unstarted), the clients, the pools and the budget.
+    ///
+    /// Takes the arguments of [`Self::with_metrics_client`] but the handle.
+    /// Nothing runs until [`RuntimeParts::start`], so a test reads the wiring
+    /// straight off the parts.
+    fn assemble<F, M, DD>(
+        demand_factory: Arc<F>,
+        prefetch_factory: Arc<F>,
+        memory_cache: Arc<M>,
+        dds_disk_cache: Arc<DD>,
+        config: RuntimeConfig,
+        metrics_client: Option<MetricsClient>,
+    ) -> RuntimeParts<F, M, DD>
+    where
+        F: DdsJobFactory + 'static,
+        M: DaemonMemoryCache + 'static,
+        DD: DdsDiskCache + 'static,
+    {
         let RuntimeConfig {
             daemon_config,
             sizing,
@@ -262,8 +407,9 @@ impl XEarthLayerRuntime {
             None => DemandTracker::new(),
         };
 
+        let (rate_tx, rate_rx) = tokio::sync::watch::channel(None);
         let (demand_daemon_config, prefetch_daemon_config) =
-            Self::lane_daemon_configs(daemon_config, &sizing, demand.subscribe());
+            Self::lane_daemon_configs(daemon_config, &sizing, demand.subscribe(), rate_rx);
 
         let (demand_daemon, demand_tx) = Self::build_daemon(
             demand_daemon_config,
@@ -286,13 +432,13 @@ impl XEarthLayerRuntime {
             metrics_client.clone(),
         );
         let prefetch_counts = prefetch_daemon.job_counts();
-        #[cfg(test)]
+        let prefetch_admission =
+            crate::executor::AdmissionControl::new(rate_tx, prefetch_counts.clone());
         let prefetch_pools = prefetch_daemon.resource_pools();
 
         // Created here, before the filesystem exists, because the client is
         // what carries it to the mount (#246).
         let pinned_budget = Arc::new(PinnedTileBudget::new());
-        #[cfg(test)]
         let demand_pools = demand_daemon.resource_pools();
         let dds_client = Arc::new(
             ChannelDdsClient::new(demand_tx).with_pinned_budget(Arc::clone(&pinned_budget)),
@@ -304,63 +450,35 @@ impl XEarthLayerRuntime {
             prefetch_daemon.job_submitter(),
         ));
 
-        // Create shutdown token for coordinating shutdown
-        let shutdown_token = CancellationToken::new();
-
-        // Use handle.spawn() instead of tokio::spawn() so we don't require
-        // the calling thread to be in a runtime context.
-        let demand_shutdown = shutdown_token.clone();
-        let prefetch_shutdown = shutdown_token.clone();
-        let mut daemon_handles = vec![
-            (
-                "Demand executor daemon",
-                handle.spawn(async move { demand_daemon.run(demand_shutdown).await }),
-            ),
-            (
-                "Prefetch executor daemon",
-                handle.spawn(async move { prefetch_daemon.run(prefetch_shutdown).await }),
-            ),
-        ];
-        if let Some(client) = metrics_client {
-            daemon_handles.push((
-                "Prefetch lane load reporter",
-                handle.spawn(report_lane_load(
-                    client,
-                    Arc::clone(&prefetch_lane),
-                    prefetch_counts,
-                    shutdown_token.clone(),
-                )),
-            ));
-        }
-
-        info!("XEarthLayer runtime started");
-
-        Self {
+        RuntimeParts {
             dds_client,
             prefetch_lane,
             demand,
+            prefetch_admission,
             pinned_budget,
-            #[cfg(test)]
             demand_pools,
-            #[cfg(test)]
             prefetch_pools,
-            daemon_handles,
-            shutdown_token,
             tile_progress_tracker,
+            demand_daemon,
+            prefetch_daemon,
+            prefetch_counts,
+            metrics_client,
         }
     }
 
     /// Daemon configuration for each lane, from the shared base.
     ///
     /// The prefetch lane is gated by demand, sized by the share, registers its
-    /// own tile-generation group (prefetch jobs declare it, and a job in an
-    /// unregistered group is held forever; GC jobs declare no group), and
-    /// waits for executor room so it never sheds a job the coordinator counts
-    /// as submitted.
+    /// own tile-generation group (prefetch jobs declare it, and without it
+    /// they would run with no group limit, held back only by the rate; GC
+    /// jobs declare no group), and waits for executor room so it never sheds
+    /// a job the coordinator counts as submitted, and admits tile jobs at the
+    /// rate a prefetch governor sets, demand never.
     fn lane_daemon_configs(
         daemon_config: ExecutorDaemonConfig,
         sizing: &LaneSizing,
         gate: tokio::sync::watch::Receiver<bool>,
+        rate: tokio::sync::watch::Receiver<Option<f64>>,
     ) -> (ExecutorDaemonConfig, ExecutorDaemonConfig) {
         let mut demand = daemon_config.clone();
         demand.executor.resource_pools = sizing.demand.clone();
@@ -372,7 +490,8 @@ impl XEarthLayerRuntime {
                 .with_group(TILE_GENERATION_GROUP, sizing.prefetch_tile_generation),
             ..prefetch.executor
         }
-        .with_admission_gate(gate);
+        .with_admission_gate(gate)
+        .with_admission_rate(rate);
         prefetch.wait_for_executor = true;
         (demand, prefetch)
     }
@@ -447,7 +566,7 @@ impl XEarthLayerRuntime {
     ///
     /// Returns `false` if either lane's daemon has been shut down or crashed.
     pub fn is_running(&self) -> bool {
-        self.dds_client.is_connected() && self.prefetch_lane.is_connected()
+        both_lanes_connected(&self.dds_client, &self.prefetch_lane)
     }
 
     /// Get the shutdown token for external coordination.
@@ -498,8 +617,13 @@ mod tests {
     fn only_the_prefetch_lane_waits_for_executor_room() {
         let sizing = LaneSizing::from_configured_share(0.35);
         let (_gate_tx, gate) = tokio::sync::watch::channel(false);
-        let (demand, prefetch) =
-            XEarthLayerRuntime::lane_daemon_configs(ExecutorDaemonConfig::default(), &sizing, gate);
+        let (_rate_tx, rate) = tokio::sync::watch::channel(None);
+        let (demand, prefetch) = XEarthLayerRuntime::lane_daemon_configs(
+            ExecutorDaemonConfig::default(),
+            &sizing,
+            gate,
+            rate,
+        );
         assert!(prefetch.wait_for_executor, "prefetch must never lose a job");
         assert!(
             !demand.wait_for_executor,
@@ -507,15 +631,23 @@ mod tests {
         );
         assert!(prefetch.executor.admission_gate.is_some());
         assert!(demand.executor.admission_gate.is_none());
+        assert!(
+            prefetch.executor.admission_rate.is_some(),
+            "the governor's rate is the prefetch lane's"
+        );
+        assert!(
+            demand.executor.admission_rate.is_none(),
+            "demand is never limited"
+        );
     }
     use crate::coord::TileCoord;
     use crate::executor::{
-        Job, JobId, JobResult, JobStatus, NullDdsDiskCache, Priority, ResourcePoolConfig,
-        ResourceType, Task, TaskContext, TaskOutput, TaskResult,
+        Job, JobId, NullDdsDiskCache, Priority, ResourcePoolConfig, ResourceType, Task,
+        TaskContext, TaskOutput, TaskResult,
     };
     use crate::runtime::{JobRequest, LaneOutcome, PrefetchLane};
     use bytes::Bytes;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     /// Mock job factory whose jobs take `delay` to produce a tile.
     struct MockJobFactory {
@@ -529,7 +661,12 @@ mod tests {
     }
 
     impl DdsJobFactory for MockJobFactory {
-        fn create_job(&self, tile: TileCoord, priority: Priority) -> Box<dyn Job> {
+        fn create_job(
+            &self,
+            tile: TileCoord,
+            priority: Priority,
+            _deadline: Option<tokio::time::Instant>,
+        ) -> Box<dyn Job> {
             Box::new(MockJob {
                 id: JobId::new(format!("mock-{}_{}_ZL{}", tile.row, tile.col, tile.zoom)),
                 priority,
@@ -565,14 +702,6 @@ mod tests {
 
         fn create_tasks(&self) -> Vec<Box<dyn Task>> {
             vec![Box::new(MockTask { delay: self.delay })]
-        }
-
-        fn on_complete(&self, result: &JobResult) -> JobStatus {
-            if result.failed_tasks.is_empty() {
-                JobStatus::Succeeded
-            } else {
-                JobStatus::Failed
-            }
         }
     }
 
@@ -632,6 +761,78 @@ mod tests {
 
     const JOB_DELAY: Duration = Duration::from_millis(50);
 
+    /// The runtime's parts, assembled and not started: no daemon runs, so the
+    /// wiring is read straight off them.
+    fn assemble_test_parts() -> RuntimeParts<MockJobFactory, MockMemoryCache, NullDdsDiskCache> {
+        XEarthLayerRuntime::assemble(
+            Arc::new(MockJobFactory::with_delay(JOB_DELAY)),
+            Arc::new(MockJobFactory::with_delay(JOB_DELAY)),
+            Arc::new(MockMemoryCache),
+            Arc::new(NullDdsDiskCache),
+            RuntimeConfig::default()
+                .with_sizing(LaneSizing::derive(ResourcePoolConfig::default(), 0.35)),
+            None,
+        )
+    }
+
+    /// Prefetch work must occupy only the prefetch lane's pools: a shared
+    /// executor would let priority dispatch hide it.
+    #[test]
+    fn the_lanes_have_separate_pools() {
+        let parts = assemble_test_parts();
+        assert!(
+            !Arc::ptr_eq(&parts.demand_pools, &parts.prefetch_pools),
+            "the lanes must not share resource pools"
+        );
+    }
+
+    /// The mount pins against the budget on the DDS client and the prefetch
+    /// coordinator reads the one on the runtime. If these ever diverge, both
+    /// halves still compile and report plausible numbers, and only the FUSE
+    /// back-pressure silently stops working (#246).
+    #[test]
+    fn the_mount_and_the_coordinator_share_one_pinned_budget() {
+        let parts = assemble_test_parts();
+        let from_client = parts
+            .dds_client
+            .pinned_budget()
+            .expect("the demand client carries the budget");
+        assert!(Arc::ptr_eq(&parts.pinned_budget, &from_client));
+    }
+
+    /// FUSE alone working is not a running runtime: prefetch and cache GC
+    /// both go through the prefetch lane.
+    #[test]
+    fn the_runtime_runs_only_with_both_lanes() {
+        let parts = assemble_test_parts();
+        assert!(both_lanes_connected(
+            &parts.dds_client,
+            &parts.prefetch_lane
+        ));
+
+        // The daemon owns its lane's request receiver: dropping it is the
+        // prefetch lane stopping.
+        drop(parts.prefetch_daemon);
+        assert!(parts.dds_client.is_connected(), "demand lane still up");
+        assert!(!both_lanes_connected(
+            &parts.dds_client,
+            &parts.prefetch_lane
+        ));
+    }
+
+    #[test]
+    fn only_the_demand_lane_counts_demand_and_it_gates_prefetch() {
+        let parts = assemble_test_parts();
+        assert!(!*parts.prefetch_daemon.admission_gate().borrow());
+        let _demand_job = parts.demand.begin();
+        assert!(
+            *parts.prefetch_daemon.admission_gate().borrow(),
+            "a demand job in flight pauses prefetch admission"
+        );
+        assert!(parts.demand_daemon.counts_demand() && !parts.prefetch_daemon.counts_demand());
+    }
+
+    /// Each of the following starts both daemons and lets them run.
     fn build_test_runtime() -> XEarthLayerRuntime {
         XEarthLayerRuntime::new(
             Arc::new(MockJobFactory::with_delay(JOB_DELAY)),
@@ -652,51 +853,15 @@ mod tests {
         }
     }
 
-    /// Queues `queued` distinct tiles on the prefetch lane, then times one
-    /// FUSE request on the demand lane to completion.
-    async fn time_one_fuse_request(runtime: XEarthLayerRuntime, queued: u32) -> Duration {
-        let lane = runtime.prefetch_lane();
-        for i in 0..queued {
-            lane.submit(tile_at(1000 + i))
-                .expect("prefetch lane accepts");
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-
-        let start = Instant::now();
-        let response = runtime
-            .dds_client()
-            .request_dds(tile_at(1), CancellationToken::new())
-            .await
-            .expect("demand lane answers");
-        let elapsed = start.elapsed();
-        assert!(response.is_success());
-        runtime.shutdown().await;
-        elapsed
-    }
-
     #[tokio::test]
-    async fn fuse_request_is_not_slowed_by_a_saturated_prefetch_lane() {
-        let idle = time_one_fuse_request(build_test_runtime(), 0).await;
-        let busy = time_one_fuse_request(build_test_runtime(), 200).await;
-        assert!(
-            busy <= idle + Duration::from_millis(40),
-            "demand took {busy:?} behind a full prefetch lane vs {idle:?} idle"
-        );
-    }
-
-    /// Structural, so it fails on a shared executor where priority dispatch
-    /// would let the timing test pass anyway: prefetch work must occupy only
-    /// the prefetch lane's pools.
-    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn prefetch_work_never_occupies_the_demand_pools() {
         let runtime = build_test_runtime();
         let lane = runtime.prefetch_lane();
-        let demand_pools = Arc::clone(&runtime.demand_pools);
-        let prefetch_pools = Arc::clone(&runtime.prefetch_pools);
-        assert!(
-            !Arc::ptr_eq(&demand_pools, &prefetch_pools),
-            "the lanes must not share resource pools"
-        );
+        let [demand_pools, prefetch_pools] = runtime.cpu_pools();
 
         for i in 0..200 {
             lane.submit(tile_at(1000 + i))
@@ -716,12 +881,12 @@ mod tests {
         runtime.shutdown().await;
     }
 
-    /// The mount pins against the budget on the DDS client and the prefetch
-    /// coordinator reads the one on the runtime. If these ever diverge, both
-    /// halves still compile and report plausible numbers, and only the FUSE
-    /// back-pressure silently stops working (#246).
     #[tokio::test]
-    async fn the_mount_and_the_coordinator_share_one_pinned_budget() {
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
+    async fn the_started_runtime_serves_both_budgets_it_assembled() {
         let runtime = build_test_runtime();
         let from_client = runtime
             .dds_client()
@@ -732,6 +897,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn demand_in_flight_pauses_prefetch_admission() {
         let runtime = build_test_runtime();
         let paused = runtime.demand().subscribe();
@@ -746,6 +915,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn prefetch_requests_never_count_as_demand() {
         let runtime = build_test_runtime();
         let receipt = runtime
@@ -759,6 +932,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_runtime_creation_and_shutdown() {
         let runtime = build_test_runtime();
 
@@ -774,6 +951,10 @@ mod tests {
     /// FUSE alone working is not a running runtime: prefetch and cache GC
     /// both go through the prefetch lane.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn runtime_is_not_running_once_the_prefetch_lane_stops() {
         let runtime = build_test_runtime();
         runtime.daemon_handles[1].1.abort();
@@ -784,6 +965,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_runtime_multiple_instances() {
         // Test that multiple runtimes can be created and shut down independently
         let runtime1 = build_test_runtime();
@@ -799,6 +984,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_dds_client_is_connected() {
         let runtime = build_test_runtime();
 

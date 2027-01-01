@@ -63,6 +63,8 @@ impl UrlVerifier {
         let client = Client::builder()
             .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
             .user_agent("XEarthLayer-Publisher/1.0")
+            // Checksums are of the published bytes, never of a decoded body.
+            .no_gzip()
             .build()
             .expect("failed to create HTTP client");
 
@@ -74,6 +76,8 @@ impl UrlVerifier {
         let client = Client::builder()
             .timeout(timeout)
             .user_agent("XEarthLayer-Publisher/1.0")
+            // Checksums are of the published bytes, never of a decoded body.
+            .no_gzip()
             .build()
             .expect("failed to create HTTP client");
 

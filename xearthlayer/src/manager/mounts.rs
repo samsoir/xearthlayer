@@ -828,6 +828,8 @@ impl MountManager {
         let mut total = TelemetrySnapshot {
             uptime: Duration::ZERO,
             fuse_tiles_served: 0,
+            fuse_tiles_incomplete: 0,
+            fuse_tiles_failed: 0,
             fuse_requests_active: 0,
             fuse_requests_waiting: 0,
             jobs_submitted: 0,
@@ -902,6 +904,8 @@ impl MountManager {
 
             // Sum all counters
             total.fuse_tiles_served += snapshot.fuse_tiles_served;
+            total.fuse_tiles_incomplete += snapshot.fuse_tiles_incomplete;
+            total.fuse_tiles_failed += snapshot.fuse_tiles_failed;
             total.fuse_requests_active += snapshot.fuse_requests_active;
             total.fuse_requests_waiting += snapshot.fuse_requests_waiting;
             total.jobs_submitted += snapshot.jobs_submitted;
@@ -1236,6 +1240,27 @@ mod tests {
     }
 
     #[test]
+    fn dropping_the_manager_signals_its_session_to_unmount() {
+        // #418: a panic on the main thread unwinds through the manager's
+        // drop, which is what ends the mount. The handle has no task, so
+        // the drop only signals; no unmount command runs.
+        let (unmount_tx, mut unmount_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut manager = MountManager::new();
+        manager.consolidated_session = Some(SpawnedMountHandle::signal_only(
+            unmount_tx,
+            PathBuf::from("/xearthlayer-test/never-mounted"),
+        ));
+
+        drop(manager);
+
+        assert!(unmount_rx.try_recv().is_ok());
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn a_panic_unwinding_through_the_manager_signals_its_ortho_session_to_unmount() {
         // #418: the panic hook never unmounts, so a panic on the main thread
         // during `run` relies on the unwind reaching the session. This holds

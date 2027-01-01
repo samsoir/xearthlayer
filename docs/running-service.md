@@ -92,9 +92,15 @@ Press Ctrl+C to stop.
 | Option | Description |
 |--------|-------------|
 | `--airport <ICAO>` | Pre-warm cache around an airport before X-Plane loads (e.g., `KJFK`, `EGLL`) |
-| `--provider <TYPE>` | Override imagery provider: `bing`, `go2`, `google` |
+| `--provider <TYPE>` | Override imagery provider: `apple`, `arcgis`, `bing`, `go2`, `google`, `mapbox`, `usgs` |
+| `--google-api-key <KEY>` | Google Maps API key for this session (default: from config) |
+| `--mapbox-token <TOKEN>` | MapBox access token for this session (default: from config) |
 | `--timeout <SECS>` | Override `executor.request_timeout_secs`, the per-chunk HTTP timeout |
 | `--no-cache` | Do not read or write the disk caches this session; tiles are cached in memory only. Also turns prefetch off, and cannot be combined with `--airport` |
+| `--no-prefetch` | Turn prefetch off this session |
+| `--compressor <NAME>` | Encode with `software`, `ispc`, `gpu` or `auto` this session instead of `texture.compressor` |
+
+`--debug` and `--profile` apply to `run` as to every command that writes a log.
 
 ### No Packages Installed
 
@@ -115,38 +121,14 @@ Example:
 Packages will be installed to: /home/user/.local/share/xearthlayer/packages
 ```
 
-## Advanced: Single Package Mode (`start`)
+## Your Own Ortho4XP Tiles
 
-For advanced users, the `start` command allows mounting a single scenery package manually. This is useful for:
-
-- Testing non-package scenery (e.g., Ortho4XP output)
-- Custom mount configurations
-- Debugging
-
-```bash
-xearthlayer start --source /path/to/scenery
-```
-
-This creates a mount point at `/path/to/scenery_xel`.
-
-### Options
-
-| Option | Description |
-|--------|-------------|
-| `--source <PATH>` | Source scenery folder to overlay (required) |
-| `--mountpoint <PATH>` | Custom mount point (default: `<source>_xel`) |
-| `--provider <TYPE>` | Imagery provider: `bing`, `go2`, `google` |
-| `--no-cache` | Do not read or write the disk caches this session; tiles are cached in memory only |
-
-### Example
-
-```bash
-xearthlayer start \
-  --source "/home/user/Ortho4XP/Tiles/zOrtho4XP_+37-122" \
-  --provider go2
-```
-
-When using `start`, you must manually add the `_xel` mount point to X-Plane's `scenery_packs.ini`.
+There is no command to mount a single scenery folder: `xearthlayer run` mounts
+every installed package and every tile patch as one filesystem, `zzXEL_ortho`.
+To fly over tiles you built with Ortho4XP (for example with an airport
+addon's elevation data), add them as a tile patch: XEarthLayer then mounts
+their mesh ahead of the packages and generates their textures from your
+provider. See [Tile Patches](patches.md).
 
 ## Cold Start Pre-warming
 
@@ -238,19 +220,13 @@ Subsequent visits load instantly from cache:
 
 XEarthLayer downloads and encodes multiple tiles in parallel:
 
-- Default: 8 worker threads
+- Tiles encoded at once: about 1.25 per logical core (at least the core count plus 2)
 - Each tile: 256 chunk downloads
 
-Configure in `~/.config/xearthlayer/config.ini`:
-
-```ini
-[generation]
-threads = 8
-```
-
 How many chunks and tiles run at once is derived from the host's logical core
-count and is not configurable. See the `[executor]` section of
-[configuration.md](configuration.md) for what is.
+count and is not configurable (the old `[generation] threads` setting was never
+read and is removed by `xearthlayer config upgrade`). See the `[executor]`
+section of [configuration.md](configuration.md) for what is.
 
 ## Caching
 

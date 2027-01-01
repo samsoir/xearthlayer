@@ -17,6 +17,10 @@ pub const MAX_ZOOM: u8 = 18;
 /// Number of chunks along each side of a tile (16×16 = 256 chunks per tile).
 pub const CHUNKS_PER_TILE_SIDE: u32 = 16;
 
+/// Width and height of every chunk, in pixels: a tile is
+/// [`CHUNKS_PER_TILE_SIDE`] x `CHUNK_PIXELS` = 4096 pixels a side.
+pub const CHUNK_PIXELS: u32 = 256;
+
 /// Zoom level offset between tile zoom and chunk zoom (log₂(CHUNKS_PER_TILE_SIDE)).
 ///
 /// A tile at zoom Z is composed of chunks at zoom Z+4, because 2⁴ = 16.
@@ -229,3 +233,13 @@ impl fmt::Display for CoordError {
 }
 
 impl std::error::Error for CoordError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tile_is_4096_pixels_a_side() {
+        assert_eq!(CHUNKS_PER_TILE_SIDE * CHUNK_PIXELS, 4096);
+    }
+}

@@ -30,15 +30,18 @@ use crossterm::{
 use ratatui::{backend::CrosstermBackend, Terminal};
 use xearthlayer::aircraft_position::web_api::SharedSimState;
 use xearthlayer::aircraft_position::{AircraftPositionProvider, SharedAircraftPosition};
-use xearthlayer::dds::gpu_health::SharedGpuHealth;
+use xearthlayer::dds::compute::ComputeSnapshot;
 use xearthlayer::metrics::TelemetrySnapshot;
+use xearthlayer::prefetch::governor::GovernorReading;
 use xearthlayer::prefetch::SharedPrefetchStatus;
+use xearthlayer::provider::ProtocolReader;
 use xearthlayer::runtime::{SharedRuntimeHealth, SharedTileProgressTracker};
 use xearthlayer::update::UpdateInfo;
 
 use crate::ui::symbols::{self, SymbolSet, SystemTerminal};
 use crate::ui::widgets::{
-    CacheConfig, DiskHistory, FeatureStatus, LaneHistory, NetworkHistory, SceneryHistory,
+    CacheConfig, ComputeHistory, DiskHistory, FeatureStatus, LaneHistory, NetworkHistory,
+    SceneryHistory,
 };
 
 // Re-export public types from state module
@@ -57,6 +60,8 @@ pub struct Dashboard {
     network_history: NetworkHistory,
     /// History for scenery system sparklines (new v0.3.0 layout).
     scenery_history: SceneryHistory,
+    /// The compute units, one window a second (#475).
+    compute: ComputeHistory,
     /// History for disk I/O sparklines (new v0.3.0 layout).
     disk_history: DiskHistory,
     /// Prefetch lane utilization, one cell per second, for its sparkline.
@@ -86,9 +91,9 @@ pub struct Dashboard {
     feature_status: Option<FeatureStatus>,
     /// X-Plane sim state from the Web API, for the live frame rate.
     sim_state: Option<SharedSimState>,
-    /// The GPU encoder's health, read every tick for the encoder line
-    /// (#420); `None` with a CPU encoder.
-    gpu_health: Option<SharedGpuHealth>,
+    /// Which protocol the imagery hosts speak, read every tick for the
+    /// Provider line; `None` until services start.
+    imagery_protocol: Option<ProtocolReader>,
     /// Emoji or plain marks on the Status pane, resolved once at start.
     symbols: SymbolSet,
 }
@@ -117,7 +122,8 @@ impl Dashboard {
             config,
             network_history: NetworkHistory::new(60), // 60 samples for sparkline
             scenery_history: SceneryHistory::new(12), // 12 samples for scenery sparklines
-            disk_history: DiskHistory::new(12),       // 12 samples for disk I/O sparkline
+            compute: ComputeHistory::new(),
+            disk_history: DiskHistory::new(12), // 12 samples for disk I/O sparkline
             lane_history: LaneHistory::new(),
             shutdown,
             start_time: now,
@@ -133,7 +139,7 @@ impl Dashboard {
             update_info: None,
             feature_status: None,
             sim_state: None,
-            gpu_health: None,
+            imagery_protocol: None,
             symbols,
         })
     }
@@ -168,10 +174,9 @@ impl Dashboard {
         self
     }
 
-    /// Set the GPU encoder's health, read on every tick so the Status pane
-    /// shows a GPU that failed during the session (#420).
-    pub fn with_gpu_health(mut self, health: SharedGpuHealth) -> Self {
-        self.gpu_health = Some(health);
+    /// Read the imagery hosts' protocol every tick for the Provider line.
+    pub fn with_imagery_protocol(mut self, reader: ProtocolReader) -> Self {
+        self.imagery_protocol = Some(reader);
         self
     }
 
@@ -240,11 +245,8 @@ impl Dashboard {
             sample_interval,
         );
 
-        // Record the prefetch lane's utilization for its sparkline
-        self.lane_history.record(
-            render::lane_view(snapshot, self.config.prefetch_lane.group),
-            now,
-        );
+        // Record the prefetch lane's backlog for its burn-down
+        self.lane_history.record(render::lane_view(snapshot), now);
 
         let uptime = self.start_time.elapsed();
         let cache_config = CacheConfig {
@@ -267,7 +269,12 @@ impl Dashboard {
         // Clone histories for use in closure
         let scenery_history = self.scenery_history.clone();
         let disk_history = self.disk_history.clone();
-        let provider_name = self.config.provider_name.clone();
+        let provider_name = render::provider_label(
+            &self.config.provider_name,
+            self.imagery_protocol
+                .as_ref()
+                .and_then(ProtocolReader::current),
+        );
 
         // Calculate confirmation remaining time for display
         let confirmation_remaining = self.confirmation_remaining();
@@ -304,11 +311,11 @@ impl Dashboard {
             .and_then(|s| s.read().ok().map(|guard| *guard));
         let frame_rate =
             render::displayed_frame_rate(aircraft_position_status.telemetry_status, sim.as_ref());
-        let gpu_health = self.gpu_health.as_ref().map(SharedGpuHealth::health);
+        let failed_gpus = self.compute.failed_gpus();
         let feature_status = self
             .feature_status
             .as_ref()
-            .map(|status| status.with_gpu_health(gpu_health.as_ref()));
+            .map(|status| status.with_failed_gpus(failed_gpus));
 
         self.terminal.draw(|frame| {
             render::render_ui(
@@ -333,10 +340,24 @@ impl Dashboard {
                 feature_status.as_deref(),
                 self.symbols,
                 frame_rate,
+                &self.compute,
             );
         })?;
 
         Ok(())
+    }
+
+    /// Records the prefetch governor, read from the service every tick
+    /// (#475).
+    pub fn record_governor(&mut self, reading: Option<GovernorReading>) {
+        self.compute.set_governor(reading);
+    }
+
+    /// Records the compute units, read from the service every tick (#475).
+    pub fn record_compute(&mut self, snapshot: Option<ComputeSnapshot>, now: Instant) {
+        if let Some(snapshot) = snapshot {
+            self.compute.record(snapshot, now);
+        }
     }
 
     /// Check for events (non-blocking).

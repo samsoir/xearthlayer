@@ -194,3 +194,35 @@ test_installer_pages_link_to_the_website_docs() {
         esac
     done <<<"$links"
 }
+
+test_names_the_keychain_when_one_is_set() {
+    setup_fakes
+    make_exe "$FAKE_DIR/bin/xearthlayer"
+    : >"$FAKE_DIR/signing.keychain-db"
+    local kc="$FAKE_DIR/signing.keychain-db" log
+    FAKE_IDENTITIES="$(ids)" MACOS_KEYCHAIN="$kc" MACOS_SKIP_NOTARIZE=1 \
+        "$SCRIPT" xearthlayer "$FAKE_DIR/bin/xearthlayer" 0.5.0 "$FAKE_DIR/out/x.pkg" >/dev/null 2>&1 || fail "build failed"
+    log=$(cat "$FAKE_LOG")
+    assert_contains "$log" "security find-identity -v -p basic $kc"
+    assert_contains "$log" "--timestamp --keychain $kc --sign Developer ID Installer: Sam de Freyssinet (Y7DVMR5MEX) $FAKE_DIR/out/x.pkg"
+}
+
+test_does_not_name_a_keychain_when_none_is_set() {
+    setup_fakes
+    make_exe "$FAKE_DIR/bin/xearthlayer"
+    FAKE_IDENTITIES="$(ids)" MACOS_SKIP_NOTARIZE=1 \
+        "$SCRIPT" xearthlayer "$FAKE_DIR/bin/xearthlayer" 0.5.0 "$FAKE_DIR/out/x.pkg" >/dev/null 2>&1 || fail "build failed"
+    assert_not_contains "$(cat "$FAKE_LOG")" "--keychain "
+    assert_contains "$(cat "$FAKE_LOG")" "security find-identity -v -p basic"$'\n'
+}
+
+test_refuses_a_keychain_that_is_not_a_file() {
+    setup_fakes
+    make_exe "$FAKE_DIR/bin/xearthlayer"
+    local err rc=0
+    err=$(FAKE_IDENTITIES="$(ids)" MACOS_KEYCHAIN="$FAKE_DIR/missing.keychain-db" MACOS_SKIP_NOTARIZE=1 \
+        "$SCRIPT" xearthlayer "$FAKE_DIR/bin/xearthlayer" 0.5.0 "$FAKE_DIR/out/x.pkg" 2>&1) || rc=$?
+    assert_eq "$rc" 1
+    assert_contains "$err" "MACOS_KEYCHAIN"
+    assert_not_contains "$(cat "$FAKE_LOG")" "productbuild"
+}

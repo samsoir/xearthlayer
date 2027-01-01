@@ -7,6 +7,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-31
+
+### Added
+
+#### Network
+
+- **Imagery over HTTP/2** ([#504](https://github.com/samsoir/xearthlayer/issues/504), [#506](https://github.com/samsoir/xearthlayer/issues/506)): imagery now downloads over HTTP/2 from every provider whose servers offer it (Bing, Google, GO2, Mapbox, USGS and Apple), up to 100 requests on each connection. `network.connections` still sets how many requests are in flight, but they now travel on a handful of connections per server: at `high`, at most 16 sockets per server where HTTP/1.1 used about 2,000, which spares routers that drop out when their connection table fills ([#353](https://github.com/samsoir/xearthlayer/issues/353)). The protocol is learnt from each server's first answer, so ArcGIS, on HTTP/1.1 today, keeps the existing limits. GO2 now downloads over `https`, and Apple from Apple's own satellite servers; both serve the same bytes as before, so existing caches stay valid. If Apple's own servers refuse XEarthLayer's key or cannot be reached, it uses the MapKit JS servers and tries Apple's again later. Apple's access key is now renewed before it expires, so Apple downloads no longer fail together every half hour. Package downloads share one client too. The dashboard's Provider line reads `bing (http/2)` while the provider answers over HTTP/2.
+
+#### Textures
+
+- **`texture.compressor = auto`: each tile to whichever of the CPU and the GPUs finishes it first** ([#475](https://github.com/samsoir/xearthlayer/issues/475), [#502](https://github.com/samsoir/xearthlayer/pull/502), [#464](https://github.com/samsoir/xearthlayer/issues/464)): `auto` sends each tile X-Plane is waiting for to the CPU or to one of XEarthLayer's GPUs, whichever is expected to finish it first, from figures measured at startup and refreshed as tiles finish, so they follow X-Plane's load, the temperature and the driver. Prefetch tiles go to a GPU whenever one is ready. A GPU that fails leaves the schedule, and its tiles are encoded on the CPU with the same bytes `ispc` makes. This builds on @mmaechtel's overflow to the CPU ([#502](https://github.com/samsoir/xearthlayer/pull/502)), which at EDDK on a small integrated GPU cut X-Plane's median wait for a tile from 319 ms to 161 ms. `gpu` sends every tile to a GPU, as in 0.5.1, for comparison. `ispc` stays the default, and on macOS `auto` encodes on the CPU. `xearthlayer run --compressor auto` (or `ispc`, `gpu`, `software`) picks the encoder for one session ([#487](https://github.com/samsoir/xearthlayer/issues/487)).
+- **Each GPU uses its faster compression kernel** ([#484](https://github.com/samsoir/xearthlayer/issues/484), [#477](https://github.com/samsoir/xearthlayer/issues/477)): XEarthLayer now carries its own GPU compression kernel, written and measured by @mmaechtel, beside the library kernel it used until now. Which is faster depends on the GPU and its driver, so each GPU times both on a synthetic tile at startup and keeps the faster; the figures are in the log, and `xearthlayer diagnostics` measures them again. Both are as close to the imagery as the CPU encoder.
+- **Several GPUs, with X-Plane's left alone** ([#487](https://github.com/samsoir/xearthlayer/issues/487)): a new `[gpu]` section names the GPU X-Plane renders with (`gpu.xplane_device`) and the GPUs XEarthLayer encodes on (`gpu.devices`; the default, `auto`, is every GPU except X-Plane's), each with its own worker. Left empty, X-Plane's GPU is taken to be the one discrete GPU, else the integrated one; with several discrete GPUs, `auto` leaves them all alone until you say which renders X-Plane. A GPU can be named by kind, by name or by PCI address (`pci:01:00.0`), so two identical cards can be told apart. `xearthlayer config gpu`, and `xearthlayer setup` on a machine with two GPUs or more, list the GPUs and ask. The settings are checked at startup, before anything is mounted: one that matches no GPU stops the run with the list of GPUs found. macOS has no `[gpu]` section.
+
+#### Prefetch
+
+- **Prefetch steps back when X-Plane drops below 30 fps** ([#475](https://github.com/samsoir/xearthlayer/issues/475)): fully open, prefetch has cost up to 10 fps. When X-Plane runs below 30 fps for two seconds, XEarthLayer now limits how fast prefetch tiles start, to half the highest rate prefetch has kept up this session, then to half the rate it actually ran every two seconds the frame rate stays low, never below a tenth of that highest rate. It raises the limit again a step every ten seconds X-Plane holds 30 fps. A simulator that never reaches 30 fps (VR, heavy scenery) is judged against its own frame rate after 30 seconds at the floor. The tiles X-Plane is waiting for are never limited; the prewarm of `run --airport` is. It reads the frame rate from the X-Plane Web API and does nothing while X-Plane is paused, in replay or loading scenery. There is no setting.
+
+#### Dashboard
+
+- **A Processors pane, and the prefetch backlog** ([#475](https://github.com/samsoir/xearthlayer/issues/475)): the new Processors pane has a line for the CPU and for each GPU: its load split between the tiles X-Plane is waiting for and prefetch, a sparkline, tiles per second and tiles waiting. A failed GPU keeps its line, in red, with the reason. Its Frame Rate Governor column shows the governor's light and what it is doing, and the Prefetch line reads `Throttled (frame rate)` while it limits. The Status pane's Encoding line reads `auto: CPU + 2 GPUs`, `ispc` or `gpu: Radeon 890M`. The Prefetch System pane's second line now shows the prefetch `Backlog:` with a two-minute sparkline, in grey, instead of the utilization the Processors pane shows unit by unit.
+
+### Changed
+
+#### Network
+
+- **Lower connection levels, a new `medium`, and connections being opened counted** ([#353](https://github.com/samsoir/xearthlayer/issues/353)): `network.connections` has four levels: `high` (still the default) opens 75% of `max`, the new `medium` 50% and `low` 25%, where 0.5.1 opened 80% and 65%. For the tiles X-Plane is waiting for that is 768, 512 and 256 requests in flight, and as many again for prefetch. **After upgrading, `high` opens a little fewer connections and `low` far fewer; choose `max` for at least as many as 0.5.1 opened.** Connections still being opened now count against the limit too, and are given up after 5 seconds: on one flight a struggling router had 26,000 of them pending with the limit at 256, and the household lost its internet. `xearthlayer setup` explains the setting before it asks. Thanks to @Fshrink for the flight logs and test runs.
+
+#### Textures
+
+- **`texture.gpu_device` is now `gpu.devices`** ([#487](https://github.com/samsoir/xearthlayer/issues/487)): a 0.5.1 configuration loads unchanged and selects the same GPU; `xearthlayer config upgrade` moves the setting and suggests `xearthlayer config gpu`. 0.5.1's default, `integrated`, becomes `auto`. What differs: with `gpu` on a PC whose only GPU is discrete, XEarthLayer now encodes on it with a warning instead of refusing to start; a name now prefers the GPU named exactly (`RTX 4070` over an `RTX 4070 Ti`); an old value holding a comma is dropped, and `config upgrade` says so. The warning for a GPU that is, or may be, X-Plane's now says what to do in the mode in use. On macOS the old setting is dropped.
+- **The GPU encoder is kept busier, with less memory** ([#486](https://github.com/samsoir/xearthlayer/issues/486), [#532](https://github.com/samsoir/xearthlayer/issues/532), [#475](https://github.com/samsoir/xearthlayer/issues/475)): each tile's 64 MB copy into GPU memory now happens on the thread that built it, not on the GPU's one worker, and prefetch copies its next tile while the GPU works on the one before, lending that memory to a tile X-Plane is waiting for when it needs it. Prefetch tiles bound for a GPU now wait with only their downloaded imagery, at most four put together ahead of each GPU: a KPDX scene load with `auto` held 14 such images, about 850 MB, where a GPU now holds at most five (320 MB). The `GPU encode sample` log line names its GPU and counts the tiles moved to the CPU at the hand-off (`rerouted`) and the prefetch tiles that gave way to a tile X-Plane was waiting for (`yielded`).
+- **CPU tiles are built a chunk row at a time, and a lone tile on several cores** ([#449](https://github.com/samsoir/xearthlayer/issues/449), [#450](https://github.com/samsoir/xearthlayer/issues/450)): with `ispc` and `software`, a tile is no longer put together as one 4096 by 4096 image: each of its 16 rows of chunks is decoded, compressed and shrunk on its own, so a tile being built holds about 16 MiB instead of about 75, and its bytes are unchanged. When X-Plane waits for a single tile and cores are idle, up to four of them help build it, about 3.8 times faster in a synthetic measurement; prefetch never borrows. With every core busy, throughput is not lower (126 tiles per second against 114).
+- **The software encoder chooses colours as GPUs decode them** ([#448](https://github.com/samsoir/xearthlayer/issues/448)): textures from `texture.compressor = software` change slightly and are a little closer to the imagery. `ispc` and `gpu` are not affected.
+- **Smaller texture levels are built a little faster** (a follow-up to [#458](https://github.com/samsoir/xearthlayer/pull/458)): every tile built from imagery is opaque, so its smaller levels no longer average its transparency, with the same bytes: on one core a 4096 tile's levels took 12.1 ms instead of 12.9. Thanks to @mmaechtel, who found and measured it.
+
+### Removed
+
+- **Settings that did nothing or are now computed** ([#442](https://github.com/samsoir/xearthlayer/issues/442), [#508](https://github.com/samsoir/xearthlayer/issues/508)): `generation.threads` was never read (how many tiles are generated at once follows the CPU core count), and `prewarm.grid_rows` and `prewarm.grid_cols` give way to the computed prewarm area (below). `xearthlayer config upgrade` removes them, and a file that still sets them loads as before.
+- **`Job::dependencies`, which nothing read** ([#542](https://github.com/samsoir/xearthlayer/issues/542)): the job trait promised that the executor would wait for a job's dependencies and cancel it if one failed, but the executor never read the list and no job declared one. No job needs ordering between jobs (a tile's order is its tasks'), so the method is removed rather than built, and the executor design document no longer describes dependency scheduling. Nothing changes at run time.
+
+### Fixed
+
+#### Network
+
+- **One stalled download no longer turns a tile magenta** ([#491](https://github.com/samsoir/xearthlayer/issues/491)): for the tiles X-Plane is waiting for, an image still downloading a third of the way to the tile's deadline now gets a second request, and the first answer is used. On a degraded line, retries that started after X-Plane already had the placeholder gave @mmaechtel 94 magenta tiles in an hour. The first request is never cut short, a healthy line answers before a second request goes out, and prefetch is unchanged. Thanks to @mmaechtel for the log that showed it.
+- **A tile X-Plane has given up on stops downloading at once** ([#407](https://github.com/samsoir/xearthlayer/issues/407)): its cancel waited for the executor's next event, so at a quiet moment a timed-out tile kept downloading until it finished.
+
+#### Textures
+
+- **A tile the GPU fails is encoded on the CPU, not served magenta** ([#531](https://github.com/samsoir/xearthlayer/issues/531)): with `gpu` or `auto`, a tile the GPU took and then failed (a failed submission or readback, an error from the driver) reached X-Plane as the magenta placeholder, because its image had gone to the GPU with it. XEarthLayer now keeps each GPU tile's downloaded imagery until the tile is done, about 1.6 MB a tile, and builds a failed tile again on the CPU, with the same bytes `ispc` makes. It counts as a fallback in the `GPU encode sample` line, and three failures in a row still take the GPU out of use for the session.
+- **A GPU stuck in its driver no longer holds tiles until they turn magenta** ([#529](https://github.com/samsoir/xearthlayer/issues/529)): with `gpu` or `auto`, a GPU whose driver never returned from a tile stayed in use, and every tile waiting for it, X-Plane's included, waited until X-Plane gave up on it. XEarthLayer now watches each GPU's oldest tile. A tile X-Plane is waiting for that has waited 2 seconds behind a late one is encoded on the CPU instead, and once one tile has run 6 seconds the GPU is taken out of use for the session, with the reason on its Processors line, and every tile still waiting for it is encoded on the CPU. A GPU that stalls once for 6 seconds is now taken out of use even if it would have recovered.
+
+#### Cache
+
+- **A tile over water is cached, not built again on every read** ([#541](https://github.com/samsoir/xearthlayer/issues/541)): a tile whose only missing images are ones the provider has none of (it answers "not found", over open water mostly) was never cached, so each time X-Plane read it, it was built again and those images were asked for again. Such a tile is as complete as it will ever be, so it is now cached like a complete one, magenta where the provider has no imagery, exactly as X-Plane got it the first time. A tile missing an image for any other reason (a timeout, a server error, an image that does not decode) is still served but never cached, so it is downloaded again next time.
+
+#### Prewarm
+
+- **Prewarm covers everything X-Plane loads at startup** ([#508](https://github.com/samsoir/xearthlayer/issues/508)): `run --airport` now prepares X-Plane's scenery window centred on the airport, plus half a degree on every side, instead of a fixed 3 by 4 grid that missed a column at KSFO, where about 520 tiles were downloaded while the simulator waited. At KSFO that is 5 by 6 one-degree areas; ocean costs nothing.
+
+#### Prefetch
+
+- **Prefetch comes back after telemetry stops during takeoff** ([#552](https://github.com/samsoir/xearthlayer/issues/552)): prefetch is held for a while after takeoff. If telemetry stopped for more than 5 seconds during that hold (on the reported flight, a weather plugin froze the simulator for 13 seconds), prefetch submitted no tile for the rest of the session, 2 hours 24 minutes on that flight, landing included. Telemetry coming back moved the flight phase to cruise without telling the hold, and while tiles were waiting to be submitted no later phase change reached it either. Every phase change now reaches the hold, which then ends as it would have without the gap, and the dashboard's Prefetch line shows the hold while tiles are waiting to be submitted, where it kept the state before it. Found, diagnosed and fixed by @mmaechtel.
+
+#### Tiles
+
+- **A tile whose work crashes no longer holds a place for the rest of the session** ([#540](https://github.com/samsoir/xearthlayer/issues/540)): when a step of a tile's work panicked, the tile never finished: it kept one of the places that limit how many tiles are generated at once until XEarthLayer stopped, and X-Plane got the magenta placeholder at the timeout. The panic now fails that tile like any other error, logged with the tile's job and step, and its place goes to the next tile.
+
+#### Packages
+
+- **A package cancelled as its download finishes is no longer queued for install** ([#500](https://github.com/samsoir/xearthlayer/issues/500)): it ends as Cancelled at once, its downloaded parts deleted, instead of when the installer reached it.
+
+#### Logs and dashboard
+
+- **The tile requests error rate counts the requests that did not get a usable tile** ([#523](https://github.com/samsoir/xearthlayer/issues/523)): the Scenery System pane's error rate divided failed chunks, prefetch's included, by the tiles X-Plane was served, so it read over 70% on a GO2 scene load at KSFO where 0.19% of chunks failed (all over the ocean, where GO2 has no imagery) and 0.7% of tiles were incomplete, and it climbed in cruise, where prefetch downloads a lot and X-Plane asks for little. It now shows the share of X-Plane's tile requests answered with the magenta placeholder or with a tile missing imagery: that load reads 0.7%. A chunk the provider has no imagery for can never be served, so a tile missing only such chunks, over water mostly, is not counted as incomplete. The flight log's `Prefetch sample` carries the counts (`fuse_tiles_served`, `fuse_tiles_incomplete`, `fuse_tiles_failed`). Failed chunks keep their own rate in the Input/Output pane.
+- **Figures that went stale, and a line that repeated itself** ([#475](https://github.com/samsoir/xearthlayer/issues/475), [#446](https://github.com/samsoir/xearthlayer/issues/446)): the Caches pane and the flight log's disk cache sizes now drop as soon as GC frees space, not at the next write (339 GB was shown against about 294 GB on disk after X-Plane quit). Telemetry coming back is logged (`Telemetry back, marking as connected`, with `gap_ms`), so a short gap can be told from a lost connection. A failed encode reads "Encoding failed" once.
+- **The disk cache's GC reports what it freed** ([#533](https://github.com/samsoir/xearthlayer/issues/533)): GC freed space, but the flight log never had a `GC completed` line and `gc_evicted_mb` read 0 on every flight, because the step that logs and counts a finished GC was only ever run for a kind of job nothing uses. Every job's completion is now reported once it ends, and the GC counts the bytes of the files it deleted rather than how far the cache shrank, which the tiles written during a GC hid. A GC small enough for one batch could also end without deleting anything while the disk was busy; it now waits its turn.
+
+### Security
+
+- **Keys stay out of the flight log** ([#475](https://github.com/samsoir/xearthlayer/issues/475)): a failed download's warning named the full address, with Apple's access key, Google Maps' API key and session, or MapBox's token in it, and the flight log is the file people attach to bug reports. These values now read `REDACTED`, with the rest of the address kept, and an unreadable answer from Google's or Apple's session service is no longer copied into the error.
+- **Imagery is decoded as JPEG or PNG only** ([#443](https://github.com/samsoir/xearthlayer/issues/443)): a downloaded body in any other format, from a provider or anything between, is refused before a decoder sees it and retried like an error page. 48 libraries leave the build. Imagery from every provider decodes as before.
+
 ## [0.5.1] - 2026-12-04
 
 ### Added
@@ -1445,7 +1529,7 @@ Run `xearthlayer config upgrade` to automatically add new settings with defaults
 - Reduced memory usage through request coalescing
 - Faster cache lookups with async I/O
 
-## [0.1.0] - 2025-01-01
+## [0.1.0] - 2025-12-07
 
 ### Added
 
@@ -1464,7 +1548,8 @@ Run `xearthlayer config upgrade` to automatically add new settings with defaults
 - Linux support only (Windows and macOS planned for future releases)
 - Requires FUSE3 for filesystem mounting
 
-[Unreleased]: https://github.com/samsoir/xearthlayer/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/samsoir/xearthlayer/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/samsoir/xearthlayer/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/samsoir/xearthlayer/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/samsoir/xearthlayer/compare/v0.4.8...v0.5.0
 [0.4.8]: https://github.com/samsoir/xearthlayer/compare/v0.4.7...v0.4.8

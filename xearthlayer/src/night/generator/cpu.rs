@@ -20,6 +20,7 @@ use tracing::debug;
 
 use super::field::{FieldSampler, RecipeField, TexelAxes};
 use super::led::{self, LedRegion, TonePath};
+use super::srgb;
 use super::tiling::{sample_cached, CornerCache};
 use super::{gain, LitGenerator, LitRequest};
 use crate::night::footprint::{Footprint, TexelCentres};
@@ -236,7 +237,7 @@ fn opaque([r, g, b]: [u8; 3]) -> Rgba<u8> {
 struct RoadLight<'r> {
     request: &'r LitRequest<'r>,
     linear: &'static [f32; 256],
-    encoder: &'static led::ByteEncoder,
+    encoder: &'static srgb::ByteEncoder,
     /// The road sodium, toned and at luminance 1: fixed per request.
     sodium: [f32; 3],
     /// The last 1 degree tile looked up and its region.
@@ -263,14 +264,14 @@ struct RoadTexel {
 
 impl<'r> RoadLight<'r> {
     fn new(request: &'r LitRequest<'r>) -> Self {
-        let sodium = led::decode(led::desaturate(
+        let sodium = srgb::decode(led::desaturate(
             request.road_model.sodium,
             &request.led.sodium,
         ));
         Self {
             request,
-            linear: led::linear_table(),
-            encoder: led::ByteEncoder::get(),
+            linear: srgb::linear_table(),
+            encoder: srgb::ByteEncoder::get(),
             sodium: unit_luminance(sodium),
             region: None,
             patches: led::PatchCache::default(),
@@ -988,14 +989,14 @@ mod tests {
         let mut colour = if is_led {
             led::white(led::patch_kelvin(tone.kelvin, &patch))
         } else {
-            led::decode(led::desaturate(m.sodium, &r.led.sodium))
+            srgb::decode(led::desaturate(m.sodium, &r.led.sodium))
         };
         let l = led::luminance(colour);
         if l > 0.0 {
             colour = colour.map(|c| c / l);
         }
-        let base = led::decode(below.map(f32::from));
-        let out = led::encode([0, 1, 2].map(|k| base[k] + colour[k] * level));
+        let base = srgb::decode(below.map(f32::from));
+        let out = srgb::encode([0, 1, 2].map(|k| base[k] + colour[k] * level));
         (out.map(|v| v.round().clamp(0.0, 255.0) as u8), is_led)
     }
 
@@ -1292,7 +1293,7 @@ mod tests {
     }
 
     fn lum(p: &image::Rgba<u8>) -> f32 {
-        let l = |v: u8| (f32::from(v) / 255.0).powf(crate::night::generator::SRGB_GAMMA);
+        let l = |v: u8| (f32::from(v) / 255.0).powf(srgb::SRGB_GAMMA);
         0.2126 * l(p[0]) + 0.7152 * l(p[1]) + 0.0722 * l(p[2])
     }
 
@@ -1663,9 +1664,12 @@ mod tests {
     /// Release-build timing of one Mexico City ZL16 texture at 1024 px on
     /// the installation [`real_install`] names; skipped elsewhere. Run with
     /// `XEL_NIGHT_PACKAGES=... XEL_LAMINAR_ART=... cargo test --release -p
-    /// xearthlayer --lib time_a_real_zl16_texture -- --ignored --nocapture`.
+    /// xearthlayer --features external-tests --lib time_a_real_zl16_texture -- --nocapture`.
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs an X-Plane installation: make test-external"
+    )]
     fn time_a_real_zl16_texture() {
         let Some((packages, art)) = real_install() else {
             return;
@@ -1714,10 +1718,13 @@ mod tests {
     /// Release-build timing of road light on the installation
     /// [`real_install`] names (Geneva, ZL16 at 1024 px, eu-west night
     /// recipes); skipped elsewhere. Run with `XEL_NIGHT_PACKAGES=...
-    /// XEL_LAMINAR_ART=... cargo test --release -p xearthlayer --lib
-    /// time_road_light_on_a_real_zl16_texture -- --ignored --nocapture`.
+    /// XEL_LAMINAR_ART=... cargo test --release -p xearthlayer --features external-tests --lib
+    /// time_road_light_on_a_real_zl16_texture -- --nocapture`.
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs an X-Plane installation: make test-external"
+    )]
     fn time_road_light_on_a_real_zl16_texture() {
         use crate::night::roads::field::tests::{crossing, street_grid_over};
         let Some((packages, art)) = real_install() else {
@@ -1791,10 +1798,13 @@ mod tests {
     /// names; the X-Plane installation the road service reads is
     /// `roads::service::real`'s. Skipped without any of them. Run with
     /// `XEL_NIGHT_PACKAGES=... XEL_LAMINAR_ART=... cargo test --release -p
-    /// xearthlayer --lib time_real_roads_on_real_zl16_textures -- --ignored
+    /// xearthlayer --features external-tests --lib time_real_roads_on_real_zl16_textures --
     /// --nocapture`.
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs an X-Plane installation: make test-external"
+    )]
     fn time_real_roads_on_real_zl16_textures() {
         use crate::night::roads::service::real;
         let Some((packages, art)) = real_install() else {
@@ -1933,10 +1943,13 @@ mod tests {
     /// reach the tone path and times both paths over them alone. Skipped,
     /// saying so on stderr, without the installation. Run with
     /// `XEL_NIGHT_PACKAGES=... XEL_LAMINAR_ART=... cargo test --release -p
-    /// xearthlayer --lib time_the_tone_path_on_real_zl16_textures --
-    /// --ignored --nocapture`.
+    /// xearthlayer --features external-tests --lib time_the_tone_path_on_real_zl16_textures --
+    /// --nocapture`.
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "external-tests"),
+        ignore = "external test, needs an X-Plane installation: make test-external"
+    )]
     fn time_the_tone_path_on_real_zl16_textures() {
         use std::hint::black_box;
         use std::time::Instant;

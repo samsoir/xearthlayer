@@ -18,7 +18,7 @@ pub const DEFAULT_GC_INTERVAL_SECS: u64 = 60;
 /// use xearthlayer::dds::DdsFormat;
 ///
 /// let config = ServiceConfig::builder()
-///     .texture(TextureConfig::new(DdsFormat::BC1).with_mipmap_count(5))
+///     .texture(TextureConfig::new(DdsFormat::BC1))
 ///     .chunk_request_timeout_secs(10)
 ///     .disk_cache_enabled(true)
 ///     .build();
@@ -43,8 +43,6 @@ pub struct ServiceConfig {
     cache_dds_disk_ratio: Option<f64>,
     /// Disk GC interval in seconds
     disk_gc_interval_secs: u64,
-    /// Number of threads for parallel tile generation
-    generation_threads: Option<usize>,
     /// Timeout in seconds for generating a single tile
     generation_timeout: Option<u64>,
     /// Quiet mode - disables periodic stats logging (for TUI mode)
@@ -70,6 +68,9 @@ pub struct ServiceConfig {
     ///
     /// From `network.connections` (#367).
     network_level: crate::config::NetworkLevel,
+    /// The GPUs preflight detected and the plan it chose, as one value
+    /// (#475, #487); `None` unless the compressor encodes on compute units.
+    gpus: Option<SessionGpus>,
 }
 
 impl ServiceConfig {
@@ -123,6 +124,16 @@ impl ServiceConfig {
         )
     }
 
+    /// Imagery requests both lanes may have in flight at once: the demand
+    /// lane's HTTP permits and the prefetch lane's, each `network.connections`
+    /// of [`DEFAULT_MAX_CONCURRENT_HTTP`](crate::executor::DEFAULT_MAX_CONCURRENT_HTTP).
+    /// The imagery client sizes its HTTP/2 connections per host from it.
+    pub fn imagery_requests_in_flight(&self) -> usize {
+        2 * self
+            .network_level
+            .scale(crate::executor::DEFAULT_MAX_CONCURRENT_HTTP)
+    }
+
     /// Whether the disk cache tiers (DDS, chunk and lit) run this session.
     ///
     /// `false` is `run --no-cache`: no disk tier is created, read, written
@@ -168,11 +179,6 @@ impl ServiceConfig {
         self.disk_gc_interval_secs
     }
 
-    /// Get the number of threads for parallel tile generation, if configured.
-    pub fn generation_threads(&self) -> Option<usize> {
-        self.generation_threads
-    }
-
     /// Get the timeout in seconds for generating a single tile, if configured.
     pub fn generation_timeout(&self) -> Option<u64> {
         self.generation_timeout
@@ -186,6 +192,53 @@ impl ServiceConfig {
     /// Get the control plane configuration for job management and health monitoring.
     pub fn control_plane(&self) -> &ControlPlaneSettings {
         &self.control_plane
+    }
+
+    /// The GPUs preflight detected and chose (#475, #487), when the
+    /// compressor needs them.
+    pub fn gpus(&self) -> Option<&SessionGpus> {
+        self.gpus.as_ref()
+    }
+}
+
+/// The session's GPUs (#475, #487): the plan the `gpu-selection` preflight
+/// check chose, with the adapters `gpu-detect` found, which its entries
+/// index. Made only where every planned adapter is in the inventory, so the
+/// builder opens the planned GPUs without enumerating or selecting, and
+/// never finds the two disagreeing.
+#[derive(Debug, Clone)]
+pub struct SessionGpus {
+    inventory: crate::system::GpuInventory,
+    plan: crate::system::UnitPlan,
+}
+
+impl SessionGpus {
+    /// `plan` on `inventory`, or why not: a planned adapter the inventory
+    /// does not hold, named. A plan of no GPU needs no adapter (`auto` on a
+    /// Mac, where nothing is enumerated).
+    pub fn new(
+        inventory: crate::system::GpuInventory,
+        plan: crate::system::UnitPlan,
+    ) -> Result<Self, String> {
+        let detected = inventory.adapters().len();
+        if let Some(planned) = plan.gpus.iter().find(|planned| planned.index >= detected) {
+            return Err(format!(
+                "the GPU plan names adapter {}, which the gpu-detect preflight check did not \
+                 find ({detected} detected)",
+                planned.index
+            ));
+        }
+        Ok(Self { inventory, plan })
+    }
+
+    /// The adapters the plan's entries index.
+    pub fn inventory(&self) -> &crate::system::GpuInventory {
+        &self.inventory
+    }
+
+    /// X-Plane's GPU and XEarthLayer's.
+    pub fn plan(&self) -> &crate::system::UnitPlan {
+        &self.plan
     }
 }
 
@@ -206,7 +259,6 @@ impl Default for ServiceConfig {
             cache_disk_size: None,
             cache_dds_disk_ratio: None,
             disk_gc_interval_secs: DEFAULT_GC_INTERVAL_SECS,
-            generation_threads: None,
             generation_timeout: None,
             quiet_mode: false,
             night_enabled: false,
@@ -219,6 +271,7 @@ impl Default for ServiceConfig {
             chunk_max_retries: DEFAULT_MAX_RETRIES,
             prefetch_capacity_share: DEFAULT_PREFETCH_CAPACITY_SHARE,
             network_level: crate::config::NetworkLevel::default(),
+            gpus: None,
         }
     }
 }
@@ -236,7 +289,6 @@ pub struct ServiceConfigBuilder {
     cache_disk_size: Option<usize>,
     cache_dds_disk_ratio: Option<f64>,
     disk_gc_interval_secs: Option<u64>,
-    generation_threads: Option<usize>,
     generation_timeout: Option<u64>,
     quiet_mode: Option<bool>,
     night_enabled: Option<bool>,
@@ -245,6 +297,7 @@ pub struct ServiceConfigBuilder {
     prefetch_capacity_share: Option<f64>,
     network_level: Option<crate::config::NetworkLevel>,
     control_plane: Option<ControlPlaneSettings>,
+    gpus: Option<SessionGpus>,
 }
 
 impl ServiceConfigBuilder {
@@ -327,12 +380,6 @@ impl ServiceConfigBuilder {
         self
     }
 
-    /// Set the number of threads for parallel tile generation.
-    pub fn generation_threads(mut self, threads: usize) -> Self {
-        self.generation_threads = Some(threads);
-        self
-    }
-
     /// Set the timeout in seconds for generating a single tile.
     pub fn generation_timeout(mut self, timeout: u64) -> Self {
         self.generation_timeout = Some(timeout);
@@ -348,6 +395,13 @@ impl ServiceConfigBuilder {
     /// Set the control plane configuration for job management and health monitoring.
     pub fn control_plane(mut self, settings: ControlPlaneSettings) -> Self {
         self.control_plane = Some(settings);
+        self
+    }
+
+    /// The GPUs preflight detected and chose (#475, #487); `None` leaves
+    /// them unset.
+    pub fn gpus(mut self, gpus: Option<SessionGpus>) -> Self {
+        self.gpus = gpus;
         self
     }
 
@@ -370,7 +424,6 @@ impl ServiceConfigBuilder {
             disk_gc_interval_secs: self
                 .disk_gc_interval_secs
                 .unwrap_or(DEFAULT_GC_INTERVAL_SECS),
-            generation_threads: self.generation_threads,
             generation_timeout: self.generation_timeout,
             quiet_mode: self.quiet_mode.unwrap_or(false),
             night_enabled: self.night_enabled.unwrap_or(false),
@@ -387,6 +440,7 @@ impl ServiceConfigBuilder {
                 .prefetch_capacity_share
                 .unwrap_or(crate::config::DEFAULT_PREFETCH_CAPACITY_SHARE),
             network_level: self.network_level.unwrap_or_default(),
+            gpus: self.gpus,
         }
     }
 }
@@ -395,6 +449,76 @@ impl ServiceConfigBuilder {
 mod tests {
     use super::*;
     use crate::dds::DdsFormat;
+
+    /// A PC with an integrated and a discrete GPU, described only.
+    fn two_gpus() -> crate::system::GpuInventory {
+        use crate::system::{GpuAdapter, GpuInventory, GpuKind, HardwareProfile};
+        let gpu = |name: &str, kind| GpuAdapter {
+            name: name.to_string(),
+            kind,
+            backend: "vulkan".to_string(),
+            pci_bus: String::new(),
+        };
+        GpuInventory::described(HardwareProfile::new(vec![
+            gpu("AMD Radeon 780M", GpuKind::Integrated),
+            gpu("NVIDIA GeForce RTX 4070", GpuKind::Discrete),
+        ]))
+    }
+
+    /// A plan of the GPUs at `indices`, nothing to say.
+    fn plan_of(indices: &[usize]) -> crate::system::UnitPlan {
+        use crate::system::{PlannedGpu, UnitPlan, XplaneGpu};
+        UnitPlan {
+            xplane: XplaneGpu::NotFound,
+            gpus: indices
+                .iter()
+                .map(|&index| PlannedGpu {
+                    index,
+                    warning: None,
+                })
+                .collect(),
+            note: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    /// The GPUs preflight detected and the plan it chose travel with the
+    /// service's configuration as one value, clones included:
+    /// `OrchestratorConfig` carries a clone to the builder (#475).
+    #[test]
+    fn the_gpus_preflight_chose_travel_with_the_configuration() {
+        assert!(ServiceConfig::builder().build().gpus().is_none());
+        assert!(ServiceConfig::default().gpus().is_none());
+        let plan = plan_of(&[1, 0]);
+        let gpus = SessionGpus::new(two_gpus(), plan.clone()).expect("every GPU detected");
+        let carried = ServiceConfig::builder().gpus(Some(gpus)).build().clone();
+        let carried = carried.gpus().expect("set");
+        assert_eq!(carried.plan(), &plan);
+        assert_eq!(carried.inventory().adapters().len(), 2);
+    }
+
+    /// A plan naming an adapter its inventory does not hold is refused,
+    /// naming the adapter and the check that detects them: the two cannot
+    /// disagree once paired (#475).
+    #[test]
+    fn a_plan_naming_an_adapter_its_inventory_lacks_is_refused() {
+        let error = SessionGpus::new(two_gpus(), plan_of(&[0, 2])).expect_err("adapter 2");
+        assert!(error.contains("adapter 2"), "{error}");
+        assert!(error.contains("gpu-detect"), "{error}");
+        let error = SessionGpus::new(crate::system::GpuInventory::default(), plan_of(&[0]))
+            .expect_err("nothing detected");
+        assert!(error.contains("adapter 0"), "{error}");
+    }
+
+    /// A plan of no GPU needs no adapter: `auto` on a Mac, where nothing
+    /// is enumerated, or `gpu.devices` matching none (#487).
+    #[test]
+    fn a_plan_of_no_gpu_needs_no_adapter() {
+        let gpus = SessionGpus::new(crate::system::GpuInventory::default(), plan_of(&[]))
+            .expect("nothing to open");
+        assert!(gpus.plan().gpus.is_empty());
+        assert!(gpus.inventory().adapters().is_empty());
+    }
 
     #[test]
     fn night_enabled_defaults_off_and_round_trips() {
@@ -430,14 +554,32 @@ mod tests {
     }
 
     #[test]
+    fn imagery_requests_in_flight_are_both_lanes_http_permits() {
+        use crate::config::{NetworkLevel, DEFAULT_PREFETCH_CAPACITY_SHARE};
+        use crate::executor::LaneSizing;
+        for level in NetworkLevel::ALL {
+            let config = ServiceConfig::builder().network_level(level).build();
+            let prefetch = LaneSizing::from_configured_share(DEFAULT_PREFETCH_CAPACITY_SHARE)
+                .at_network_level(level)
+                .prefetch_http_permits;
+            assert_eq!(
+                config.imagery_requests_in_flight(),
+                config.chunk_download_config().http_capacity() + prefetch,
+                "{level}"
+            );
+        }
+    }
+
+    #[test]
     fn chunk_download_config_permits_follow_the_network_level() {
         use crate::config::NetworkLevel;
         use crate::executor::DEFAULT_MAX_CONCURRENT_HTTP;
         assert_eq!(ServiceConfig::default().network_level(), NetworkLevel::High);
         for (level, permits) in [
             (NetworkLevel::Max, DEFAULT_MAX_CONCURRENT_HTTP),
-            (NetworkLevel::High, 820),
-            (NetworkLevel::Low, 666),
+            (NetworkLevel::High, 768),
+            (NetworkLevel::Medium, 512),
+            (NetworkLevel::Low, 256),
         ] {
             let config = ServiceConfig::builder().network_level(level).build();
             assert_eq!(config.network_level(), level);
@@ -466,11 +608,10 @@ mod tests {
 
     #[test]
     fn test_builder_with_texture() {
-        let texture = TextureConfig::new(DdsFormat::BC3).with_mipmap_count(3);
+        let texture = TextureConfig::new(DdsFormat::BC3);
         let config = ServiceConfig::builder().texture(texture).build();
 
         assert_eq!(config.texture().format(), DdsFormat::BC3);
-        assert_eq!(config.texture().mipmap_count(), Some(3));
     }
 
     #[test]
@@ -500,14 +641,13 @@ mod tests {
     #[test]
     fn test_builder_full_chain() {
         let config = ServiceConfig::builder()
-            .texture(TextureConfig::new(DdsFormat::BC1).with_mipmap_count(5))
+            .texture(TextureConfig::new(DdsFormat::BC1))
             .chunk_request_timeout_secs(45)
             .disk_cache_enabled(true)
             .mountpoint("/mnt/test")
             .build();
 
         assert_eq!(config.texture().format(), DdsFormat::BC1);
-        assert_eq!(config.texture().mipmap_count(), Some(5));
         assert_eq!(config.chunk_request_timeout_secs(), 45);
         assert!(config.disk_cache_enabled());
         assert_eq!(config.mountpoint(), Some("/mnt/test"));

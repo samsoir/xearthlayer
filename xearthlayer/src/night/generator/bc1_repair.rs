@@ -14,8 +14,10 @@
 use image::RgbaImage;
 
 use super::BC1_FLOOR;
+use crate::dds::bc1::{
+    endpoints, expand5, expand6, index, pack, palette, unpack, Endpoint, BLOCK_BYTES,
+};
 use crate::dds::layout::BLOCK_DIM;
-use crate::dds::DdsFormat;
 
 /// Stored-value margin of a tint: green when G exceeds both R and B by more
 /// than this, purple when R and B both exceed G by more. A margin of 4 misses
@@ -37,17 +39,11 @@ const TINT_PENALTY: f32 = 1000.0;
 /// bounds its cost. Over the flight 9 probe's 25 encodes it never bound.
 const MAX_SWEEPS: usize = 64;
 
-/// Bytes of one BC1 block.
-const BLOCK_BYTES: usize = DdsFormat::BC1.block_bytes();
-
 /// Rec.709 luminance weights, applied to stored-value differences.
 const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
 /// One block's source texels, row by row; `None` past a level's edge.
 type Texels = [Option<[u8; 3]>; 16];
-
-/// A 565 endpoint as its three channels: red 0..32, green 0..64, blue 0..32.
-type Endpoint = [i32; 3];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tint {
@@ -190,63 +186,6 @@ fn fit(c0: u16, c1: u16, texels: &Texels) -> (f32, u32) {
     (total, indices)
 }
 
-/// The two endpoints of a block.
-fn endpoints(block: &[u8; BLOCK_BYTES]) -> (u16, u16) {
-    (
-        u16::from_le_bytes([block[0], block[1]]),
-        u16::from_le_bytes([block[2], block[3]]),
-    )
-}
-
-/// The palette index of texel `i`.
-fn index(block: &[u8; BLOCK_BYTES], i: usize) -> usize {
-    let indices = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
-    ((indices >> (2 * i)) & 3) as usize
-}
-
-fn unpack(c: u16) -> Endpoint {
-    let c = i32::from(c);
-    [(c >> 11) & 31, (c >> 5) & 63, c & 31]
-}
-
-fn pack([r, g, b]: Endpoint) -> u16 {
-    ((r << 11) | (g << 5) | b) as u16
-}
-
-/// The four colours a block with endpoints `c0` and `c1` decodes to, with
-/// a D3D-exact decoder's arithmetic (bcdec's): interpolated in 565 units.
-/// In three-colour mode the fourth is transparent black.
-fn palette(c0: u16, c1: u16) -> [[u8; 3]; 4] {
-    let (a, b) = (unpack(c0), unpack(c1));
-    let expand = |e: Endpoint| [expand5(e[0]), expand6(e[1]), expand5(e[2])];
-    if c0 > c1 {
-        // Two thirds of `p` and one of `q`.
-        let third = |p: Endpoint, q: Endpoint| {
-            [
-                (((2 * p[0] + q[0]) * 351 + 61) >> 7) as u8,
-                (((2 * p[1] + q[1]) * 2763 + 1039) >> 11) as u8,
-                (((2 * p[2] + q[2]) * 351 + 61) >> 7) as u8,
-            ]
-        };
-        [expand(a), expand(b), third(a, b), third(b, a)]
-    } else {
-        let half = [
-            (((a[0] + b[0]) * 1053 + 125) >> 8) as u8,
-            (((a[1] + b[1]) * 4145 + 1019) >> 11) as u8,
-            (((a[2] + b[2]) * 1053 + 125) >> 8) as u8,
-        ];
-        [expand(a), expand(b), half, [0; 3]]
-    }
-}
-
-fn expand5(v: i32) -> u8 {
-    ((v * 527 + 23) >> 6) as u8
-}
-
-fn expand6(v: i32) -> u8 {
-    ((v * 259 + 33) >> 6) as u8
-}
-
 /// The error of `decoded` standing for `source` (see the module constants).
 fn texel_error(decoded: [u8; 3], source: [u8; 3]) -> f32 {
     let d: [f32; 3] = std::array::from_fn(|c| f32::from(decoded[c]) - f32::from(source[c]));
@@ -339,25 +278,6 @@ pub(crate) mod tests {
 
     fn some(texels: &[[u8; 3]; 16]) -> Texels {
         texels.map(Some)
-    }
-
-    #[test]
-    fn the_palette_is_the_decoders() {
-        for step in 0..4096u32 {
-            let h = super::super::noise::mix(u64::from(step));
-            let (c0, c1) = (h as u16, (h >> 16) as u16);
-            let mut block = [0u8; BLOCK_BYTES];
-            block[..2].copy_from_slice(&c0.to_le_bytes());
-            block[2..4].copy_from_slice(&c1.to_le_bytes());
-            block[4..].copy_from_slice(&0b11_10_01_00u32.to_le_bytes());
-            let got = palette(c0, c1);
-            let want = decode(&block);
-            assert_eq!(
-                got,
-                [want[0], want[1], want[2], want[3]],
-                "{c0:04x} {c1:04x}"
-            );
-        }
     }
 
     #[test]

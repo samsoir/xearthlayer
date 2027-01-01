@@ -21,7 +21,11 @@
 # Environment:
 #   MACOS_INSTALLER_IDENTITY  "Developer ID Installer: ..." identity to sign with.
 #                             Default: the one such identity in the keychain
-#                             search list. Zero or several is an error.
+#                             search list, or in MACOS_KEYCHAIN when set. Zero or
+#                             several is an error.
+#   MACOS_KEYCHAIN            Optional path to the keychain holding the identity,
+#                             named to find-identity and productbuild as for
+#                             sign-and-notarize.sh; unset, the search list is used.
 #   MACOS_NOTARY_*            Notary credentials, as for sign-and-notarize.sh.
 #   MACOS_SKIP_NOTARIZE       Set to 1 to sign only (local smoke tests).
 #   MACOS_STAPLE_RETRY_DELAY  Seconds between stapling attempts (default 15; 3
@@ -52,6 +56,8 @@ case "$out" in
     *) echo "error: $out must end in .pkg" >&2; exit 2 ;;
 esac
 
+set_keychain_args
+
 # Credentials are checked before anything is built, so a missing secret
 # fails in seconds rather than after the package exists.
 if [ "${MACOS_SKIP_NOTARIZE:-0}" != "1" ]; then
@@ -64,7 +70,7 @@ identity="${MACOS_INSTALLER_IDENTITY:-}"
 if [ -z "$identity" ]; then
     # `-p basic`, not `-p codesigning`: an Installer certificate has no code
     # signing purpose, so the codesigning policy never lists it.
-    selected=$(security find-identity -v -p basic | select_identity "Developer ID Installer" MACOS_INSTALLER_IDENTITY)
+    selected=$(security find-identity -v -p basic ${KEYCHAIN_LOOKUP_ARGS[@]+"${KEYCHAIN_LOOKUP_ARGS[@]}"} | select_identity "Developer ID Installer" MACOS_INSTALLER_IDENTITY)
     # productbuild takes the identity's name; it does not accept a SHA-1.
     identity=$(printf '%s' "$selected" | cut -f2)
 fi
@@ -93,7 +99,7 @@ pkgbuild --root "$work/root" --identifier "net.defreyssi.$product" --version "$v
 echo "==> productbuild $(basename "$out")"
 mkdir -p "$(dirname "$out")"
 productbuild --distribution "$work/distribution.xml" --resources "$work/resources" \
-    --package-path "$work/components" --timestamp --sign "$identity" "$out"
+    --package-path "$work/components" --timestamp ${KEYCHAIN_SIGN_ARGS[@]+"${KEYCHAIN_SIGN_ARGS[@]}"} --sign "$identity" "$out"
 pkgutil --check-signature "$out"
 
 if [ "${MACOS_SKIP_NOTARIZE:-0}" = "1" ]; then

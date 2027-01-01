@@ -38,7 +38,7 @@ use super::semaphore::CountingSemaphore;
 use super::state::DownloadState;
 use crate::manager::cancel::CancelToken;
 use crate::manager::error::{ManagerError, ManagerResult};
-use crate::manager::traits::{PackageDownloader, ProgressCallback};
+use crate::manager::traits::ProgressCallback;
 
 /// Maximum number of attempts per part.
 ///
@@ -77,20 +77,163 @@ enum SleepResult {
     Aborted,
 }
 
+/// What an interruptible sleep does next.
+#[derive(Debug, PartialEq, Eq)]
+enum SleepStep {
+    /// The abort flag is set: stop now.
+    Aborted,
+    /// The whole duration has passed.
+    Completed,
+    /// Sleep this long, then look again.
+    Nap(Duration),
+}
+
+/// The next step of a sleep of `total` that has run for `elapsed`: an
+/// abort wins, then a sleep that is done, else a nap of at most
+/// [`ABORT_CHECK_GRANULARITY`].
+fn sleep_step(elapsed: Duration, total: Duration, aborted: bool) -> SleepStep {
+    if aborted {
+        SleepStep::Aborted
+    } else if elapsed >= total {
+        SleepStep::Completed
+    } else {
+        SleepStep::Nap(ABORT_CHECK_GRANULARITY.min(total - elapsed))
+    }
+}
+
 /// Sleep up to `total`, waking every [`ABORT_CHECK_GRANULARITY`] to
 /// check `abort`. Returns immediately if `abort` is already set.
 fn interruptible_sleep(total: Duration, abort: &AtomicBool) -> SleepResult {
     let start = Instant::now();
     loop {
-        if abort.load(Ordering::SeqCst) {
-            return SleepResult::Aborted;
+        let aborted = abort.load(Ordering::SeqCst);
+        match sleep_step(start.elapsed(), total, aborted) {
+            SleepStep::Aborted => return SleepResult::Aborted,
+            SleepStep::Completed => return SleepResult::Completed,
+            SleepStep::Nap(nap) => thread::sleep(nap),
         }
-        let elapsed = start.elapsed();
-        if elapsed >= total {
-            return SleepResult::Completed;
+    }
+}
+
+/// What a part's worker does after one attempt.
+#[derive(Debug, PartialEq, Eq)]
+enum AttemptStep {
+    /// The part is downloaded; carries the byte count.
+    Done(u64),
+    /// The download was stopped: not a failed attempt, so no retry and no
+    /// Failed state.
+    Abort,
+    /// The attempt failed: try attempt `next` after `delay`.
+    Retry { next: u8, delay: Duration },
+    /// The last attempt failed.
+    GiveUp,
+}
+
+/// The step after attempt `attempt` (1-based) ended with `result`.
+fn after_attempt(attempt: u8, result: &ManagerResult<u64>) -> AttemptStep {
+    match result {
+        Ok(bytes) => AttemptStep::Done(*bytes),
+        Err(ManagerError::Cancelled) => AttemptStep::Abort,
+        Err(_) if attempt < MAX_RETRIES => AttemptStep::Retry {
+            next: attempt + 1,
+            delay: retry_delay(attempt + 1),
+        },
+        Err(_) => AttemptStep::GiveUp,
+    }
+}
+
+/// The backoff before attempt `attempt` (2 or more): 2 s, then 4 s.
+fn retry_delay(attempt: u8) -> Duration {
+    BASE_RETRY_DELAY * 2u32.pow(attempt as u32 - 2)
+}
+
+/// Whether attempt `attempt` gets a client, and so a connection, of its
+/// own: every retry does, in case the shared connection is what failed
+/// (see `HttpDownloader::for_retry`); a first attempt shares the client.
+fn uses_fresh_client(attempt: u8) -> bool {
+    attempt > 1
+}
+
+/// The parts' outcomes as the main loop receives them.
+#[derive(Debug, Default, Clone)]
+struct Tally {
+    total_bytes: u64,
+    completed: usize,
+    failed_parts: Vec<usize>,
+    /// The first hard failure: (filename, error).
+    first_failure: Option<(String, String)>,
+}
+
+impl Tally {
+    /// Record part `index`'s outcome. Returns true for the first hard
+    /// failure, which raises the abort for every other part.
+    fn record(&mut self, index: usize, outcome: WorkerOutcome) -> bool {
+        match outcome {
+            WorkerOutcome::Success { bytes } => {
+                debug!(part_index = index, bytes, "part download completed");
+                self.total_bytes += bytes;
+                self.completed += 1;
+                false
+            }
+            WorkerOutcome::Failed { error, filename } => {
+                error!(
+                    part_index = index,
+                    filename = %filename,
+                    attempts = MAX_RETRIES,
+                    error = %error,
+                    "part download failed (retries exhausted)"
+                );
+                self.failed_parts.push(index);
+                if self.first_failure.is_none() {
+                    self.first_failure = Some((filename, error));
+                    true
+                } else {
+                    false
+                }
+            }
+            WorkerOutcome::Aborted => {
+                debug!(
+                    part_index = index,
+                    "part download aborted (sibling failed first)"
+                );
+                self.failed_parts.push(index);
+                false
+            }
         }
-        let remaining = total - elapsed;
-        thread::sleep(ABORT_CHECK_GRANULARITY.min(remaining));
+    }
+
+    /// Write the tally into `state` and decide the download's result: a
+    /// cancel wins, then the first failure, naming how many other parts
+    /// also failed, else success.
+    fn result(mut self, state: &mut DownloadState, cancelled: bool) -> ManagerResult<()> {
+        // Sort failed_parts so the displayed list is deterministic across
+        // runs (channel receive order is not guaranteed).
+        self.failed_parts.sort_unstable();
+        state.downloaded_parts = self.completed;
+        state.bytes_downloaded = self.total_bytes;
+        state.failed = self.failed_parts;
+
+        // An external cancel ends with aborted parts and no failure of its
+        // own. Without this it would look like a success.
+        if cancelled {
+            return Err(ManagerError::Cancelled);
+        }
+
+        // Surface a first-failure-specific error if anything failed.
+        if let Some((filename, error)) = self.first_failure {
+            let other_failures = state.failed.len().saturating_sub(1);
+            let suffix = match other_failures {
+                0 => String::new(),
+                1 => " (1 other part also failed)".to_string(),
+                n => format!(" ({} other parts also failed)", n),
+            };
+            return Err(ManagerError::DownloadFailed {
+                url: filename,
+                reason: format!("{}{}", error, suffix),
+            });
+        }
+
+        Ok(())
     }
 }
 
@@ -129,6 +272,17 @@ impl MultiPartDownloader {
         }
     }
 
+    /// A multi-part downloader over `downloader`. For tests that trust a
+    /// loopback server's certificate; the application builds through `new`
+    /// and `with_settings`.
+    #[doc(hidden)]
+    pub fn from_downloader(downloader: HttpDownloader, parallel_downloads: usize) -> Self {
+        Self {
+            downloader,
+            parallel_downloads: parallel_downloads.max(1),
+        }
+    }
+
     /// Get the number of parallel downloads.
     pub fn parallel_downloads(&self) -> usize {
         self.parallel_downloads
@@ -150,15 +304,11 @@ impl MultiPartDownloader {
 
         // Query sizes in parallel using threads
         let urls = state.urls.clone();
-        let timeout = self.downloader.timeout;
-
         let handles: Vec<_> = urls
             .into_iter()
             .map(|url| {
-                thread::spawn(move || {
-                    let downloader = HttpDownloader::with_timeout(timeout);
-                    downloader.get_file_size(&url)
-                })
+                let downloader = self.downloader.clone();
+                thread::spawn(move || downloader.get_file_size(&url))
             })
             .collect();
 
@@ -244,7 +394,7 @@ impl MultiPartDownloader {
             let counters = Arc::clone(&counters);
             let semaphore = Arc::clone(&semaphore);
             let should_abort = Arc::clone(&should_abort);
-            let timeout = self.downloader.timeout;
+            let downloader = self.downloader.clone();
             let tx = result_tx.clone();
 
             let handle = thread::spawn(move || {
@@ -254,7 +404,7 @@ impl MultiPartDownloader {
                     checksum,
                     dest,
                     filename,
-                    timeout,
+                    downloader,
                     counters,
                     semaphore,
                     should_abort,
@@ -269,10 +419,7 @@ impl MultiPartDownloader {
         // Receive results until the channel closes. On the first hard
         // failure, set the abort flag; subsequent workers will exit
         // promptly via their next abort check.
-        let mut total_bytes = 0u64;
-        let mut completed = 0usize;
-        let mut failed_parts: Vec<usize> = Vec::new();
-        let mut first_failure: Option<(String, String)> = None; // (filename, error)
+        let mut tally = Tally::default();
         loop {
             let (index, outcome) = match result_rx.recv_timeout(ABORT_CHECK_GRANULARITY) {
                 Ok(message) => message,
@@ -284,33 +431,8 @@ impl MultiPartDownloader {
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
-            match outcome {
-                WorkerOutcome::Success { bytes } => {
-                    debug!(part_index = index, bytes, "part download completed");
-                    total_bytes += bytes;
-                    completed += 1;
-                }
-                WorkerOutcome::Failed { error, filename } => {
-                    error!(
-                        part_index = index,
-                        filename = %filename,
-                        attempts = MAX_RETRIES,
-                        error = %error,
-                        "part download failed (retries exhausted)"
-                    );
-                    failed_parts.push(index);
-                    if first_failure.is_none() {
-                        first_failure = Some((filename, error));
-                        should_abort.store(true, Ordering::SeqCst);
-                    }
-                }
-                WorkerOutcome::Aborted => {
-                    debug!(
-                        part_index = index,
-                        "part download aborted (sibling failed first)"
-                    );
-                    failed_parts.push(index);
-                }
+            if tally.record(index, outcome) {
+                should_abort.store(true, Ordering::SeqCst);
             }
         }
 
@@ -325,66 +447,7 @@ impl MultiPartDownloader {
         // Tell the progress reporter to emit a final snapshot and exit.
         counters.signal_done();
 
-        // Update state with results. Sort failed_parts so the displayed
-        // list is deterministic across runs (channel receive order is
-        // not guaranteed).
-        failed_parts.sort_unstable();
-        state.downloaded_parts = completed;
-        state.bytes_downloaded = total_bytes;
-        state.failed = failed_parts;
-
-        // An external cancel ends with aborted parts and no failure of its
-        // own. Without this it would look like a success.
-        if cancel.is_cancelled() {
-            return Err(ManagerError::Cancelled);
-        }
-
-        // Surface a first-failure-specific error if anything failed.
-        if let Some((filename, error)) = first_failure {
-            let other_failures = state.failed.len().saturating_sub(1);
-            let suffix = match other_failures {
-                0 => String::new(),
-                1 => " (1 other part also failed)".to_string(),
-                n => format!(" ({} other parts also failed)", n),
-            };
-            return Err(ManagerError::DownloadFailed {
-                url: filename,
-                reason: format!("{}{}", error, suffix),
-            });
-        }
-
-        Ok(())
-    }
-
-    /// Retry failed downloads.
-    ///
-    /// Attempts to re-download any parts that failed in a previous attempt.
-    pub fn retry_failed(&self, state: &mut DownloadState) -> ManagerResult<()> {
-        let failed_indices = state.take_failures();
-
-        for i in failed_indices {
-            let url = &state.urls[i];
-            let checksum = &state.checksums[i];
-            let dest = &state.destinations[i];
-
-            match self.downloader.download(url, dest, Some(checksum)) {
-                Ok(bytes) => {
-                    state.record_success(bytes);
-                }
-                Err(_) => {
-                    state.record_failure(i);
-                }
-            }
-        }
-
-        if state.has_failures() {
-            Err(ManagerError::DownloadFailed {
-                url: format!("{} parts still failed", state.failure_count()),
-                reason: format!("Parts {:?} failed to download after retry", state.failed),
-            })
-        } else {
-            Ok(())
-        }
+        tally.result(state, cancel.is_cancelled())
     }
 }
 
@@ -398,7 +461,7 @@ fn run_part_worker(
     checksum: String,
     dest: std::path::PathBuf,
     filename: String,
-    timeout: Duration,
+    downloader: HttpDownloader,
     counters: Arc<ProgressCounters>,
     semaphore: Arc<CountingSemaphore>,
     should_abort: Arc<AtomicBool>,
@@ -418,9 +481,12 @@ fn run_part_worker(
     debug!(part_index = i, filename = %filename, url = %url, "part download started");
 
     let mut last_error = String::new();
+    let mut attempt = 1;
+    // The backoff before this attempt; none before the first.
+    let mut backoff: Option<Duration> = None;
 
-    for attempt in 1..=MAX_RETRIES {
-        if attempt > 1 {
+    loop {
+        if let Some(delay) = backoff {
             warn!(
                 part_index = i,
                 filename = %filename,
@@ -432,8 +498,7 @@ fn run_part_worker(
             counters.set_part_attempt(i, attempt);
             counters.update_part(i, 0); // Reset byte counter for retry
 
-            // Exponential backoff: 2s, 4s, 8s — but interruptible.
-            let delay = BASE_RETRY_DELAY * 2u32.pow(attempt as u32 - 2);
+            // Exponential backoff (`retry_delay`), but interruptible.
             if interruptible_sleep(delay, &should_abort) == SleepResult::Aborted {
                 std::fs::remove_file(&dest).ok();
                 return WorkerOutcome::Aborted;
@@ -449,15 +514,18 @@ fn run_part_worker(
             return WorkerOutcome::Aborted;
         }
 
-        let downloader = HttpDownloader::with_timeout(timeout);
-
         // Per-download progress callback updates the shared counter.
         let counters_clone = Arc::clone(&counters);
         let progress_cb: ProgressCallback = Box::new(move |downloaded: u64, _total: u64| {
             counters_clone.update_part(i, downloaded);
         });
 
-        let result = downloader.download_cancellable(
+        let attempt_downloader = if uses_fresh_client(attempt) {
+            downloader.for_retry()
+        } else {
+            downloader.clone()
+        };
+        let result = attempt_downloader.download_cancellable(
             &url,
             &dest,
             Some(checksum.as_str()),
@@ -465,20 +533,26 @@ fn run_part_worker(
             &|| should_abort.load(Ordering::SeqCst),
         );
 
-        match result {
-            Ok(bytes) => {
+        match after_attempt(attempt, &result) {
+            AttemptStep::Done(bytes) => {
                 counters.mark_completed(i, bytes);
                 counters.set_part_state(i, 2); // Done
                 return WorkerOutcome::Success { bytes };
             }
-            // A stop is not a failed attempt: no retry, no Failed state.
-            Err(ManagerError::Cancelled) => {
+            AttemptStep::Abort => {
                 std::fs::remove_file(&dest).ok();
                 return WorkerOutcome::Aborted;
             }
-            Err(e) => {
-                last_error = e.to_string();
+            AttemptStep::Retry { next, delay } => {
+                last_error = result.err().map(|e| e.to_string()).unwrap_or_default();
                 std::fs::remove_file(&dest).ok();
+                attempt = next;
+                backoff = Some(delay);
+            }
+            AttemptStep::GiveUp => {
+                last_error = result.err().map(|e| e.to_string()).unwrap_or_default();
+                std::fs::remove_file(&dest).ok();
+                break;
             }
         }
     }
@@ -540,7 +614,153 @@ mod tests {
         assert!(!state.is_complete());
     }
 
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
     #[test]
+    fn an_interruptible_sleep_naps_until_done_or_aborted() {
+        assert_eq!(sleep_step(ms(0), secs(10), true), SleepStep::Aborted);
+        assert_eq!(sleep_step(ms(300), ms(200), true), SleepStep::Aborted);
+        assert_eq!(sleep_step(ms(200), ms(200), false), SleepStep::Completed);
+        assert_eq!(sleep_step(ms(250), ms(200), false), SleepStep::Completed);
+        assert_eq!(
+            sleep_step(ms(50), secs(10), false),
+            SleepStep::Nap(ABORT_CHECK_GRANULARITY)
+        );
+        assert_eq!(sleep_step(ms(170), ms(200), false), SleepStep::Nap(ms(30)));
+    }
+
+    fn failed_attempt() -> ManagerError {
+        ManagerError::DownloadFailed {
+            url: "p.aa".to_string(),
+            reason: "Read error: connection reset".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_stop_aborts_a_part_and_a_failure_retries_with_backoff_on_a_fresh_client() {
+        assert_eq!(after_attempt(1, &Ok(42)), AttemptStep::Done(42));
+        assert_eq!(
+            after_attempt(1, &Err(ManagerError::Cancelled)),
+            AttemptStep::Abort
+        );
+        assert_eq!(
+            after_attempt(MAX_RETRIES, &Err(ManagerError::Cancelled)),
+            AttemptStep::Abort
+        );
+        assert_eq!(
+            after_attempt(1, &Err(failed_attempt())),
+            AttemptStep::Retry {
+                next: 2,
+                delay: secs(2)
+            }
+        );
+        assert_eq!(
+            after_attempt(2, &Err(failed_attempt())),
+            AttemptStep::Retry {
+                next: 3,
+                delay: secs(4)
+            }
+        );
+        assert_eq!(
+            after_attempt(MAX_RETRIES, &Err(failed_attempt())),
+            AttemptStep::GiveUp
+        );
+        assert!(!uses_fresh_client(1));
+        assert!(uses_fresh_client(2));
+        assert!(uses_fresh_client(MAX_RETRIES));
+    }
+
+    #[test]
+    fn production_retry_delay_is_the_backoff() {
+        assert_eq!(MAX_RETRIES, 3);
+        assert_eq!(BASE_RETRY_DELAY, secs(2));
+        assert_eq!(retry_delay(2), secs(2));
+        assert_eq!(retry_delay(3), secs(4));
+    }
+
+    fn part_failed(filename: &str, error: &str) -> WorkerOutcome {
+        WorkerOutcome::Failed {
+            error: error.to_string(),
+            filename: filename.to_string(),
+        }
+    }
+
+    fn three_parts() -> DownloadState {
+        DownloadState::new(
+            vec!["u0".into(), "u1".into(), "u2".into()],
+            vec!["c0".into(), "c1".into(), "c2".into()],
+            vec!["/a".into(), "/b".into(), "/c".into()],
+        )
+    }
+
+    #[test]
+    fn a_cancel_wins_and_the_first_failure_names_the_others() {
+        let mut tally = Tally::default();
+        assert!(tally.record(2, part_failed("a.ac", "reset")));
+        assert!(!tally.record(0, WorkerOutcome::Aborted));
+        assert!(!tally.record(1, part_failed("a.ab", "timeout")));
+
+        let mut state = three_parts();
+        let result = tally.clone().result(&mut state, false);
+        assert!(
+            matches!(&result, Err(ManagerError::DownloadFailed { url, reason })
+                if url == "a.ac" && reason == "reset (2 other parts also failed)"),
+            "{result:?}"
+        );
+        assert_eq!(state.failed, vec![0, 1, 2]);
+
+        let mut state = three_parts();
+        let result = tally.result(&mut state, true);
+        assert!(matches!(result, Err(ManagerError::Cancelled)), "{result:?}");
+        assert_eq!(state.failed, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn a_first_failure_counts_one_other_part_in_the_singular_and_none_bare() {
+        let mut one_other = Tally::default();
+        one_other.record(0, part_failed("a.aa", "reset"));
+        one_other.record(1, WorkerOutcome::Aborted);
+        let result = one_other.result(&mut three_parts(), false);
+        assert!(
+            matches!(&result, Err(ManagerError::DownloadFailed { reason, .. })
+                if reason == "reset (1 other part also failed)"),
+            "{result:?}"
+        );
+
+        let mut alone = Tally::default();
+        alone.record(0, part_failed("a.aa", "reset"));
+        let result = alone.result(&mut three_parts(), false);
+        assert!(
+            matches!(&result, Err(ManagerError::DownloadFailed { reason, .. }) if reason == "reset"),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn every_part_done_is_a_success_that_counts_its_bytes() {
+        let mut tally = Tally::default();
+        assert!(!tally.record(1, WorkerOutcome::Success { bytes: 10 }));
+        assert!(!tally.record(0, WorkerOutcome::Success { bytes: 5 }));
+        let mut state = three_parts();
+
+        tally.result(&mut state, false).unwrap();
+
+        assert_eq!(state.downloaded_parts, 2);
+        assert_eq!(state.bytes_downloaded, 15);
+        assert!(state.failed.is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn interruptible_sleep_completes_when_not_aborted() {
         let abort = AtomicBool::new(false);
         let start = Instant::now();
@@ -562,6 +782,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn interruptible_sleep_returns_aborted_when_flag_set_upfront() {
         let abort = AtomicBool::new(true);
         let start = Instant::now();
@@ -577,6 +801,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn interruptible_sleep_returns_aborted_when_flag_set_during_sleep() {
         let abort = Arc::new(AtomicBool::new(false));
         let abort_clone = Arc::clone(&abort);
@@ -603,31 +831,10 @@ mod tests {
     }
 
     #[test]
-    fn first_failure_error_message_singular_other_failures() {
-        // Hand-construct the error to verify the message format used
-        // by run_downloads's first-failure branch. We don't run
-        // workers here; that's a manual integration concern.
-        let err = ManagerError::DownloadFailed {
-            url: "zzXEL_eu_ortho-0.1.1.tar.gz.aa".to_string(),
-            reason: "Read error: connection reset (1 other part also failed)".to_string(),
-        };
-        let display = err.to_string();
-        assert!(display.contains("zzXEL_eu_ortho-0.1.1.tar.gz.aa"));
-        assert!(display.contains("Read error: connection reset"));
-        assert!(display.contains("(1 other part also failed)"));
-    }
-
-    #[test]
-    fn first_failure_error_message_plural_other_failures() {
-        let err = ManagerError::DownloadFailed {
-            url: "zzXEL_eu_ortho-0.1.1.tar.gz.aa".to_string(),
-            reason: "timeout (5 other parts also failed)".to_string(),
-        };
-        let display = err.to_string();
-        assert!(display.contains("(5 other parts also failed)"));
-    }
-
-    #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn an_external_cancel_stops_every_part_and_reports_cancelled() {
         let base = crate::manager::download::test_server::slow_server();
         let temp = tempfile::TempDir::new().unwrap();
@@ -656,6 +863,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn a_stop_mid_stream_aborts_the_part_without_a_retry_or_a_failure() {
         let base = crate::manager::download::test_server::slow_server();
         let temp = tempfile::TempDir::new().unwrap();
@@ -675,7 +886,7 @@ mod tests {
             "0".repeat(64),
             dest.clone(),
             "p.aa".to_string(),
-            Duration::from_secs(30),
+            HttpDownloader::with_timeout(Duration::from_secs(30)),
             Arc::clone(&counters),
             Arc::new(CountingSemaphore::new(1)),
             should_abort,

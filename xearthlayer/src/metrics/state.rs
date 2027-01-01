@@ -239,8 +239,14 @@ pub struct AggregatedState {
     // =========================================================================
     // FUSE Metrics
     // =========================================================================
-    /// Total FUSE tiles served (from any source: memory, DDS disk, or job).
+    /// Total FUSE tiles served (from any source: memory, DDS disk, or job),
+    /// placeholders for failed jobs included, timeouts not.
     pub fuse_tiles_served: u64,
+    /// FUSE tiles served lacking imagery the provider has (#523).
+    pub fuse_tiles_incomplete: u64,
+    /// FUSE requests answered with the placeholder because the job failed
+    /// or was shed (#523). Timeouts are `fuse_session_timeouts`.
+    pub fuse_tiles_failed: u64,
     /// Currently active FUSE requests.
     pub fuse_requests_active: u64,
     /// FUSE requests waiting in queue.
@@ -340,6 +346,10 @@ pub struct AggregatedState {
     pub prefetch_lane_running: usize,
     /// Prefetch lane jobs held waiting for admission (gauge, #296).
     pub prefetch_lane_queued: usize,
+    /// The prefetch governor's state, `none` without one (#475).
+    pub prefetch_governor: &'static str,
+    /// Its limit, tiles a second, 0 while open (#475).
+    pub prefetch_governor_limit: f64,
     /// FUSE demand over the last few samples, filled when the state is
     /// published. The TUI's latency line shows it (#481).
     pub fuse_recent: RecentFuseDemand,
@@ -403,6 +413,8 @@ impl AggregatedState {
             encode_time_us: 0,
             assembly_time_us: 0,
             fuse_tiles_served: 0,
+            fuse_tiles_incomplete: 0,
+            fuse_tiles_failed: 0,
             fuse_requests_active: 0,
             fuse_requests_waiting: 0,
             fuse_file_reads: 0,
@@ -433,6 +445,8 @@ impl AggregatedState {
             prefetch_lane_load: 0.0,
             prefetch_lane_running: 0,
             prefetch_lane_queued: 0,
+            prefetch_governor: "none",
+            prefetch_governor_limit: 0.0,
             fuse_recent: RecentFuseDemand::default(),
             fuse_session_timeouts: 0,
             prefetch_promotions_normal: 0,
@@ -551,7 +565,8 @@ mod tests {
         let state = AggregatedState::default();
         assert_eq!(state.chunks_downloaded, 0);
         assert_eq!(state.jobs_submitted, 0);
-        assert!(state.uptime().as_secs() < 1);
+        // A new state starts counting from now, never from the future.
+        assert!(state.uptime_start <= Instant::now());
     }
 
     #[test]

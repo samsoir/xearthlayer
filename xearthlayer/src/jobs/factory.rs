@@ -15,13 +15,14 @@
 //! use xearthlayer::jobs::{DdsJobFactory, DefaultDdsJobFactory};
 //!
 //! // Create factory once at startup with all dependencies
-//! let factory = DefaultDdsJobFactory::new(
-//!     provider, encoder, memory_cache, disk_cache, executor
+//! let factory = DefaultDdsJobFactory::with_config(
+//!     provider, encoder, memory_cache, dds_disk_cache, disk_cache, executor,
+//!     download_config,
 //! );
 //!
 //! // Use factory to create jobs without knowing dependency details
 //! // All jobs share the same HTTP semaphore for concurrency control
-//! let job = factory.create_job(tile, Priority::PREFETCH);
+//! let job = factory.create_job(tile, Priority::PREFETCH, None);
 //! ```
 
 use crate::coord::TileCoord;
@@ -52,11 +53,19 @@ pub trait DdsJobFactory: Send + Sync + 'static {
     ///
     /// * `tile` - The tile coordinates to generate
     /// * `priority` - Priority for the job (affects scheduling order)
+    /// * `deadline` - When the requester stops waiting, for a tile X-Plane
+    ///   waits for (`JobRequest::deadline`); its stalled chunk downloads
+    ///   are hedged while it is ahead (#491)
     ///
     /// # Returns
     ///
     /// A boxed Job that can be submitted to the executor.
-    fn create_job(&self, tile: TileCoord, priority: Priority) -> Box<dyn Job>;
+    fn create_job(
+        &self,
+        tile: TileCoord,
+        priority: Priority,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Box<dyn Job>;
 }
 
 /// Default factory implementation that creates `DdsGenerateJob` instances.
@@ -112,6 +121,9 @@ where
 
     /// Whether jobs re-check the cache when they start (prefetch lane, #296)
     probe_cache: bool,
+
+    /// Idle CPU permits each job's build may borrow for helpers (#450)
+    build_helpers: usize,
 }
 
 impl<P, E, M, DD, D, X> DefaultDdsJobFactory<P, E, M, DD, D, X>
@@ -123,42 +135,8 @@ where
     D: DiskCache,
     X: BlockingExecutor,
 {
-    /// Creates a new factory with the given dependencies.
-    ///
-    /// Uses default `DownloadConfig` which creates a shared HTTP semaphore
-    /// with 256 permits for global HTTP concurrency limiting.
-    ///
-    /// # Arguments
-    ///
-    /// * `provider` - Chunk provider for downloading satellite imagery
-    /// * `encoder` - Texture encoder for DDS compression
-    /// * `memory_cache` - Memory cache for storing completed tiles
-    /// * `dds_disk_cache` - DDS disk cache for persistent tiles
-    /// * `disk_cache` - Disk cache for storing chunks
-    /// * `executor` - Executor for blocking operations
-    pub fn new(
-        provider: Arc<P>,
-        encoder: Arc<E>,
-        memory_cache: Arc<M>,
-        dds_disk_cache: Arc<DD>,
-        disk_cache: Arc<D>,
-        executor: Arc<X>,
-    ) -> Self {
-        Self {
-            provider,
-            encoder,
-            memory_cache,
-            dds_disk_cache,
-            disk_cache,
-            executor,
-            download_config: DownloadConfig::default(),
-            probe_cache: false,
-        }
-    }
-
-    /// Creates a new factory with custom download configuration.
-    ///
-    /// Use this to configure custom timeout, retries, or HTTP concurrency.
+    /// Creates a factory whose jobs download with `download_config`: its
+    /// timeout, retries and HTTP semaphore, shared by every job.
     #[allow(clippy::too_many_arguments)]
     pub fn with_config(
         provider: Arc<P>,
@@ -178,7 +156,21 @@ where
             executor,
             download_config,
             probe_cache: false,
+            build_helpers: 0,
         }
+    }
+
+    /// Lets every job's build borrow up to `helpers` idle CPU permits of
+    /// its lane (#450). Only the demand lane does.
+    pub fn with_build_helpers(mut self, helpers: usize) -> Self {
+        self.build_helpers = helpers;
+        self
+    }
+
+    /// The helpers each job's build may borrow.
+    #[cfg(test)]
+    pub(crate) fn build_helpers(&self) -> usize {
+        self.build_helpers
     }
 
     /// Makes every job re-check the cache when it starts, so a tile cached
@@ -215,8 +207,40 @@ where
     D: DiskCache,
     X: BlockingExecutor,
 {
-    fn create_job(&self, tile: TileCoord, priority: Priority) -> Box<dyn Job> {
-        let job = DdsGenerateJob::new(
+    fn create_job(
+        &self,
+        tile: TileCoord,
+        priority: Priority,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Box<dyn Job> {
+        let job = self.dds_job(tile, priority, deadline);
+        if self.probe_cache {
+            Box::new(job.with_cache_probe())
+        } else {
+            Box::new(job)
+        }
+    }
+}
+
+impl<P, E, M, DD, D, X> DefaultDdsJobFactory<P, E, M, DD, D, X>
+where
+    P: ChunkProvider,
+    E: TextureEncoderAsync,
+    M: MemoryCache,
+    DD: DdsDiskCache,
+    D: DiskCache,
+    X: BlockingExecutor,
+{
+    /// The tile's job as this factory configures it: its deadline when it
+    /// has one and the build helpers it lends. `create_job` boxes it, after
+    /// the cache probe when the factory has one.
+    fn dds_job(
+        &self,
+        tile: TileCoord,
+        priority: Priority,
+        deadline: Option<tokio::time::Instant>,
+    ) -> DdsGenerateJob<P, E, M, DD, D, X> {
+        let mut job = DdsGenerateJob::new(
             tile,
             priority,
             Arc::clone(&self.provider),
@@ -227,18 +251,16 @@ where
             Arc::clone(&self.executor),
             self.download_config.clone(), // Clone shares the Arc<Semaphore>
         );
-        if self.probe_cache {
-            Box::new(job.with_cache_probe())
-        } else {
-            Box::new(job)
+        if let Some(deadline) = deadline {
+            job = job.with_deadline(deadline);
         }
+        job.with_build_helpers(self.build_helpers)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::{JobResult, JobStatus};
 
     /// Mock factory for testing that creates minimal test jobs.
     struct MockDdsJobFactory {
@@ -283,18 +305,15 @@ mod tests {
         fn create_tasks(&self) -> Vec<Box<dyn crate::executor::Task>> {
             vec![] // No tasks - this is just for testing factory pattern
         }
-
-        fn on_complete(&self, result: &JobResult) -> JobStatus {
-            if result.failed_tasks.is_empty() {
-                JobStatus::Succeeded
-            } else {
-                JobStatus::Failed
-            }
-        }
     }
 
     impl DdsJobFactory for MockDdsJobFactory {
-        fn create_job(&self, tile: TileCoord, priority: Priority) -> Box<dyn Job> {
+        fn create_job(
+            &self,
+            tile: TileCoord,
+            priority: Priority,
+            _deadline: Option<tokio::time::Instant>,
+        ) -> Box<dyn Job> {
             self.jobs_created
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::new(MockJob {
@@ -317,7 +336,7 @@ mod tests {
             zoom: 14,
         };
 
-        let job = factory.create_job(tile, Priority::PREFETCH);
+        let job = factory.create_job(tile, Priority::PREFETCH, None);
 
         assert_eq!(job.name(), "MockDdsGenerate");
         assert_eq!(job.priority(), Priority::PREFETCH);
@@ -334,7 +353,7 @@ mod tests {
                 col: i * 2,
                 zoom: 14,
             };
-            factory.create_job(tile, Priority::PREFETCH);
+            factory.create_job(tile, Priority::PREFETCH, None);
         }
 
         assert_eq!(factory.jobs_created(), 10);
@@ -350,7 +369,7 @@ mod tests {
             zoom: 16,
         };
 
-        let job = factory.create_job(tile, Priority::ON_DEMAND);
+        let job = factory.create_job(tile, Priority::ON_DEMAND, None);
 
         let id = job.id();
         assert!(id.as_str().contains("12345"), "Job ID should contain row");
@@ -368,13 +387,157 @@ mod tests {
             zoom: 10,
         };
 
-        let prefetch_job = factory.create_job(tile, Priority::PREFETCH);
+        let prefetch_job = factory.create_job(tile, Priority::PREFETCH, None);
         assert_eq!(prefetch_job.priority(), Priority::PREFETCH);
 
-        let on_demand_job = factory.create_job(tile, Priority::ON_DEMAND);
+        let on_demand_job = factory.create_job(tile, Priority::ON_DEMAND, None);
         assert_eq!(on_demand_job.priority(), Priority::ON_DEMAND);
 
-        let housekeeping_job = factory.create_job(tile, Priority::HOUSEKEEPING);
+        let housekeeping_job = factory.create_job(tile, Priority::HOUSEKEEPING, None);
         assert_eq!(housekeeping_job.priority(), Priority::HOUSEKEEPING);
+    }
+
+    // ------------------------------------------------------------------
+    // The build helpers reach the build task (#450)
+    // ------------------------------------------------------------------
+
+    use crate::executor::{
+        encode_canvas, EncodedTile, ExecutorError, ResourcePoolConfig, ResourcePools, TaskContext,
+        TaskOutput, TaskResult, TextureEncodeError, TileBuild,
+    };
+    use crate::jobs::dds_generate::tests::{
+        StubDdsDisk, StubDisk, StubExecutor, StubMemory, StubProvider,
+    };
+    use crate::tasks::chunk_image::test_chunks::jpeg;
+    use std::sync::Mutex;
+    use tokio_util::sync::CancellationToken;
+
+    /// Records how many helpers `encode_tile` was lent, then encodes as the
+    /// default does.
+    struct HelperProbe {
+        lent: Mutex<Option<usize>>,
+    }
+    impl TextureEncoderAsync for HelperProbe {
+        fn encode_blocking(&self, _image: image::RgbaImage) -> Result<Vec<u8>, TextureEncodeError> {
+            Ok(vec![0u8; 128])
+        }
+        fn uses_build_helpers(&self) -> bool {
+            true
+        }
+        async fn encode_tile<X: BlockingExecutor>(
+            self: &Arc<Self>,
+            tile: TileBuild,
+            cancel: &CancellationToken,
+            blocking: &X,
+        ) -> Result<Result<EncodedTile, TextureEncodeError>, ExecutorError> {
+            *self.lent.lock().unwrap() = Some(tile.helpers.len());
+            encode_canvas(self, tile, cancel, blocking).await
+        }
+    }
+
+    /// Runs the build task of a job the factory made (`helpers` as given,
+    /// or the factory's default when `None`) on a lane with eight idle CPU
+    /// permits and returns how many helpers the encoder was lent.
+    async fn helpers_lent_to_a_factory_job(helpers: Option<usize>) -> usize {
+        let probe = Arc::new(HelperProbe {
+            lent: Mutex::new(None),
+        });
+        let mut factory = DefaultDdsJobFactory::with_config(
+            Arc::new(StubProvider),
+            Arc::clone(&probe),
+            Arc::new(StubMemory),
+            Arc::new(StubDdsDisk),
+            Arc::new(StubDisk),
+            Arc::new(StubExecutor),
+            DownloadConfig::default(),
+        );
+        if let Some(helpers) = helpers {
+            factory = factory.with_build_helpers(helpers);
+        }
+        let tile = TileCoord {
+            row: 100,
+            col: 200,
+            zoom: 15,
+        };
+        let job = factory.create_job(tile, Priority::ON_DEMAND, None);
+        let build = job.create_tasks().pop().expect("the build task is last");
+        assert_eq!(build.name(), "BuildAndCacheDds");
+
+        let mut chunks = crate::executor::ChunkResults::new();
+        for row in 0..16u8 {
+            for col in 0..16u8 {
+                chunks.add_success(row, col, jpeg());
+            }
+        }
+        let pools = Arc::new(ResourcePools::new(ResourcePoolConfig::new(1, 1, 8)));
+        let mut ctx = TaskContext::new(
+            crate::executor::JobId::new("factory-test"),
+            CancellationToken::new(),
+        )
+        .with_resource_pools(pools);
+        let mut output = TaskOutput::new();
+        output.set("chunks", chunks);
+        ctx.add_task_output("DownloadChunks".to_string(), output);
+
+        let result = build.execute(&mut ctx).await;
+        assert!(
+            matches!(result, TaskResult::SuccessWithOutput(_)),
+            "got {result:?}"
+        );
+        let lent = probe.lent.lock().unwrap().expect("the build encoded");
+        lent
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
+    async fn a_factory_job_lends_its_build_the_configured_helpers() {
+        assert_eq!(helpers_lent_to_a_factory_job(Some(3)).await, 3);
+        assert_eq!(
+            helpers_lent_to_a_factory_job(None).await,
+            0,
+            "a factory not told to lend lends none (the prefetch lane)"
+        );
+    }
+
+    fn stub_factory() -> DefaultDdsJobFactory<
+        StubProvider,
+        HelperProbe,
+        StubMemory,
+        StubDdsDisk,
+        StubDisk,
+        StubExecutor,
+    > {
+        DefaultDdsJobFactory::with_config(
+            Arc::new(StubProvider),
+            Arc::new(HelperProbe {
+                lent: Mutex::new(None),
+            }),
+            Arc::new(StubMemory),
+            Arc::new(StubDdsDisk),
+            Arc::new(StubDisk),
+            Arc::new(StubExecutor),
+            DownloadConfig::default(),
+        )
+    }
+
+    #[test]
+    fn a_factory_gives_its_jobs_the_configured_helpers() {
+        let tile = TileCoord {
+            row: 100,
+            col: 200,
+            zoom: 15,
+        };
+
+        let configured =
+            stub_factory()
+                .with_build_helpers(3)
+                .dds_job(tile, Priority::ON_DEMAND, None);
+        let unset = stub_factory().dds_job(tile, Priority::PREFETCH, None);
+
+        assert_eq!(configured.build_helpers(), 3);
+        assert_eq!(unset.build_helpers(), 0);
     }
 }
