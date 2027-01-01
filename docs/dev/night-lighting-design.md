@@ -742,7 +742,8 @@ Inside:
   40% of the share and 192 MiB, the head the rest. Below about 1.67 GiB,
   where 15% is under 256 MiB, night lighting keeps the floor (192 MiB tail,
   about 1,150 ZL16 tails, and 64 MiB head) on top and ortho keeps all of
-  `cache.memory_size`. Both parts only grow with `cache.memory_size`. A
+  `cache.memory_size`. Both parts only grow with `cache.memory_size`, and the
+  split is logged at startup (`Memory budgets: ...`). A
   fixed 256 MiB was too small: over the Bay Area on 2026-11-27 X-Plane read
   the head of 623 of 1,197 lit textures and returned to 20 to 47 distinct
   heads a minute in cruise; the 64 MiB head budget held about 150 (53% head
@@ -913,6 +914,13 @@ brightness = 1.0
 With `enabled = false`, every lit texture is the minimal black DDS. The
 `.ter` files' `LUMINANCE` is fixed by OXO at build time and is not XEL's
 to change.
+
+The service turns night lighting on from `night.enabled`
+(`MountManager::set_night_lighting`). Once the ortho mount is built, the
+outcome is recorded as `night::NightLighting`: `Off` (disabled), `Lit`
+(generating from recipes and the user's Laminar art) or `Dark` (enabled, but
+the X-Plane installation was not found, so every lit texture stays black). The
+dashboard's Status pane shows it through `ServiceOrchestrator::night_lighting()`.
 
 ## LED lighting
 
