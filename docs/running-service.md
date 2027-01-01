@@ -29,7 +29,7 @@ The result is cached so subsequent requests are instant.
 
 ## Prerequisites
 
-- **Linux** with FUSE support (most distributions have this built-in)
+- **Linux** with FUSE support, or **macOS** with [macFUSE](https://macfuse.io) (see the [macOS guide](macos.md))
 - **Configuration completed** (run `xearthlayer setup` for first-time setup)
 - **At least one ortho package installed** (use `xearthlayer packages install <region>`)
 - **Internet connection** for downloading satellite imagery
@@ -45,14 +45,15 @@ xearthlayer      # Same as 'xearthlayer run'
 xearthlayer run  # Explicit form
 ```
 
-Output:
+In a terminal, `run` opens its dashboard. Without one (a service, or output redirected to a file) it prints:
 ```
-XEarthLayer v0.2.11
+XEarthLayer v0.5.2
 ========================================
 
 Packages:       /home/user/.local/share/xearthlayer/packages
 Custom Scenery: /home/user/X-Plane 12/Custom Scenery
 DDS Format:     BC1
+Encoding:       ispc
 Provider:       Bing Maps
 FUSE Backend:   fuse3 (async multi-threaded)
 
@@ -60,19 +61,14 @@ Installed ortho packages (2):
   EU v1.0.0
   NA v2.1.0
 
-Cache: 2 GB memory, 20 GB disk
+Cache: 512 MB memory, 20 GB disk
 
-Mounting consolidated ortho scenery...
+Initializing services...
+  ...
+  ✓ All services initialized
+
   ✓ zzXEL_ortho → /home/user/X-Plane 12/Custom Scenery/zzXEL_ortho
     Sources: 2 (0 patches, 2 packages)
-    Files: 15234
-    Packages:
-      • EU
-      • NA
-
-  ✓ yzXEL_overlay → /home/user/X-Plane 12/Custom Scenery/yzXEL_overlay (2456 DSF files from 2 packages)
-
-Ready! Consolidated ortho mount active (2 sources)
 
 Start X-Plane to use XEarthLayer scenery.
 Press Ctrl+C to stop.
@@ -80,7 +76,7 @@ Press Ctrl+C to stop.
 
 ### What `run` Does
 
-1. Reads your configuration from `~/.config/xearthlayer/config.ini`
+1. Reads your configuration (`xearthlayer config path` shows where)
 2. Discovers installed ortho packages from `install_location`
 3. Creates a single consolidated FUSE mount (`zzXEL_ortho`) combining patches and all ortho packages
 4. Creates consolidated overlay symlinks (`yzXEL_overlay`) for all overlay packages
@@ -100,7 +96,7 @@ Press Ctrl+C to stop.
 | `--no-prefetch` | Turn prefetch off this session |
 | `--compressor <NAME>` | Encode with `software`, `ispc`, `gpu` or `auto` this session instead of `texture.compressor` |
 
-`--debug` and `--profile` apply to `run` as to every command that writes a log.
+`--debug` writes a debug-level log for XEarthLayer, the same as `RUST_LOG=info,xearthlayer=debug`; use it when reporting a problem. `--profile` writes a Chrome Trace file beside the log and needs a build with the `profiling` feature. Both apply to `run` and the `packages` commands, the commands that write a log; the others ignore them.
 
 ### No Packages Installed
 
@@ -140,21 +136,12 @@ xearthlayer run --airport KJFK
 
 ### How It Works
 
-1. XEarthLayer parses X-Plane's airport database (`apt.dat`) to find the airport coordinates
-2. Scans the SceneryIndex for all tiles within the configured radius (default: 100nm)
-3. Downloads and caches tiles at both ZL12 and ZL14 zoom levels
-4. Shows progress in the dashboard, then transitions to normal operation
+1. XEarthLayer looks the airport up in X-Plane's airport database (`apt.dat`). An unknown code stops `run` before anything is mounted.
+2. It takes the area X-Plane loads around an aircraft, about 3° of latitude by 3/cos(latitude)° of longitude, centred on the airport, and grows it by half a degree on every side ([#508](https://github.com/samsoir/xearthlayer/issues/508)). At KSFO that is 5 × 6 DSF tiles; see [Configuration](configuration.md#prewarm) for other latitudes.
+3. It prepares every texture the terrain files of your installed packages name in those DSF tiles, whatever its zoom level. It skips textures already cached or already on disk, and the 1° regions a tile patch covers.
+4. The dashboard shows its progress. Pre-warm runs in the background like prefetch: it waits while X-Plane is waiting for tiles, and the frame-rate governor slows it when X-Plane's frame rate drops. Until X-Plane reports a position, prefetch starts from the airport.
 
-### Why 100nm?
-
-The default 100nm radius is optimized to match X-Plane's DSF loading behavior:
-
-| X-Plane Setting | DSF Tiles Loaded | Approximate Radius |
-|-----------------|------------------|-------------------|
-| Standard | 3×2 = 6 tiles | ~90nm |
-| Extended DSFs | 4×3 = 12 tiles | ~120nm |
-
-X-Plane loads terrain in 1° × 1° DSF tiles centered on the aircraft. With standard settings, only 6 tiles are loaded initially—pre-warming beyond this radius wastes bandwidth on tiles X-Plane won't request until you fly further.
+Pre-warm runs only with the dashboard. Without a terminal (a service, or output redirected to a file), `--airport` is checked and then ignored.
 
 ### Examples
 
@@ -171,30 +158,17 @@ xearthlayer run --airport LSZH
 
 ### Cancelling Pre-warm
 
-Press `c` during pre-warm to cancel and proceed directly to normal operation. Pre-warm is also automatically cancelled if X-Plane makes a FUSE request (flight started).
+Press `c` on the dashboard while pre-warm runs to cancel it and go straight to normal operation. X-Plane's own requests do not cancel it; they take priority, and pre-warm waits while X-Plane is waiting for tiles.
 
 ### Configuration
 
-The pre-warm radius can be adjusted in `~/.config/xearthlayer/config.ini`:
-
-```ini
-[prewarm]
-radius_nm = 100  ; Default: covers standard DSF loading
-; radius_nm = 150  ; Use for Extended DSFs
-```
-
-See [Configuration](configuration.md#prewarm) for more details on X-Plane's DSF loading behavior.
+Pre-warm has no settings. The `[prewarm]` settings of earlier versions (`radius_nm`, `grid_size`, `grid_rows`, `grid_cols`) are ignored, and `xearthlayer config upgrade` removes them. See [Configuration](configuration.md#prewarm).
 
 ## Stopping the Service
 
-Press `Ctrl+C` to stop the service cleanly:
+Press `Ctrl+C` to stop the service cleanly. The session summary follows, then `All packages unmounted. Goodbye!`.
 
-```
-^C
-Shutting down...
-```
-
-SIGTERM (a system shutdown, `kill`, or a service manager stopping XEarthLayer) and SIGHUP (closing the terminal) stop it the same way: the mount comes down and the caches are flushed. The exit status names the signal, as a shell does: 130 for Ctrl+C, 143 for SIGTERM, 129 for SIGHUP. Pressing `q` on the dashboard exits 0.
+SIGTERM (a system shutdown, `kill`, or a service manager stopping XEarthLayer) and SIGHUP (closing the terminal) stop it the same way: the mount comes down. Nothing is left to flush, because each tile is written to the disk cache as it finishes. The exit status names the signal, as a shell does: 130 for Ctrl+C, 143 for SIGTERM, 129 for SIGHUP. Quitting from the dashboard (`q`, then `q` or `y` to confirm) exits 0.
 
 **Important:** Always stop the service properly before:
 - Shutting down your computer
@@ -291,7 +265,7 @@ xearthlayer scenery-index clear
 
 ## Imagery Providers
 
-Configure the default provider in `~/.config/xearthlayer/config.ini` or override at runtime:
+Configure the default provider with `provider.type` in your configuration file (`xearthlayer config path` shows where), or override it at runtime:
 
 ### Bing Maps (Default)
 
@@ -320,7 +294,7 @@ xearthlayer run --provider google --google-api-key YOUR_API_KEY
 ```
 
 - Requires paid API key
-- Rate limited (15,000 requests/day)
+- Has usage limits
 - Not recommended for regular use
 
 ## Timeout and Placeholders
@@ -331,7 +305,8 @@ Configure timeout in config:
 
 ```ini
 [generation]
-timeout = 10  # seconds
+; seconds
+timeout = 10
 ```
 
 Placeholder tiles are not cached and will be retried on next request.
@@ -376,6 +351,8 @@ pgrep -x xearthlayer > /dev/null || xearthlayer run &
 
 ## Upgrading from v0.2.10 or Earlier
 
+Skip this section unless you are upgrading from 0.2.10 or earlier.
+
 Version 0.2.11 introduces **consolidated mounting**, which changes how scenery is presented to X-Plane.
 
 ### What Changed
@@ -419,7 +396,7 @@ Version 0.2.11 introduces **consolidated mounting**, which changes how scenery i
 
 ### Automatic Cleanup
 
-The first time you run v0.2.11+, XEarthLayer will attempt to clean up old mount points automatically. If cleanup fails (e.g., permission issues), you may need to remove them manually as shown above.
+XEarthLayer removes the old per-region overlay links (`yzXEL_<region>_overlay`) when it builds `yzXEL_overlay`. Remove the old ortho mount folders yourself, as in step 2.
 
 ## Logging
 
@@ -429,12 +406,18 @@ View logs in real-time:
 tail -f ~/.local/state/xearthlayer/xearthlayer.log
 ```
 
+On macOS the log is `~/Library/Logs/XEarthLayer/xearthlayer.log`.
+
 Log location can be configured:
 
 ```ini
 [logging]
 file = ~/.local/state/xearthlayer/xearthlayer.log
 ```
+
+## Diagnostics
+
+`xearthlayer diagnostics` prints a report to attach to bug reports: operating system, hardware, GPUs and the adapters XEarthLayer can encode on, disk space, network, your XEarthLayer configuration and, on macOS, macFUSE. It reads the system, not the running service, so it also works while `xearthlayer run` is up.
 
 ## Common Issues
 
@@ -447,8 +430,10 @@ Error: Mount point is busy or already mounted
 Solution: Stop any existing XEarthLayer instance or unmount manually:
 
 ```bash
-fusermount -u /path/to/mount_xel
+fusermount3 -u "/path/to/X-Plane 12/Custom Scenery/zzXEL_ortho"
 ```
+
+Use `fusermount -u` on systems with only the FUSE 2 tools, and `umount` on macOS.
 
 ### Permission denied
 
