@@ -6,8 +6,9 @@ Thanks for your interest in contributing to XEarthLayer! This guide covers every
 
 ### Prerequisites
 
-- **Rust** (stable, latest) via [rustup](https://rustup.rs/)
-- **Linux** with FUSE3 support (`libfuse3-dev` on Debian/Ubuntu, `fuse3` on Arch)
+- **Rust** via [rustup](https://rustup.rs/). The toolchain is pinned in `rust-toolchain.toml` (1.97.1 today); rustup installs it, with rustfmt and clippy, the first time you build in the checkout.
+- **Linux** with FUSE3 support (`libfuse3-dev` on Debian/Ubuntu, `fuse3` on Arch), and a C++ toolchain (`build-essential` on Debian/Ubuntu, `gcc-c++` on Fedora)
+- **or macOS** on Apple Silicon with the Xcode Command Line Tools; [macFUSE](https://macfuse.io) is needed only to run a mount, see [macOS](docs/macos.md)
 - **X-Plane 12** (for integration testing)
 
 ### Setup
@@ -66,35 +67,46 @@ branch model and per-channel release procedures.
 **Pre-commit checks run automatically** via the git hook installed by `make init`. They also run manually:
 
 ```bash
-make pre-commit   # fmt + clippy + tests (required)
+make pre-commit   # format check, clippy, unit tests, script tests (required)
 ```
 
-This runs:
-1. `cargo fmt` — code formatting
-2. `cargo clippy -- -D warnings` — lint with warnings as errors
-3. `cargo test` — full test suite with strict mode
+Run it before every push. It runs `make verify`:
+1. `make format-check`: `cargo fmt -- --check` (`make format` fixes what it reports)
+2. `make lint`: `cargo clippy -- -D warnings`
+3. `make test`: the unit tests, warnings as errors (the other tiers: [Testing Strategy](docs/dev/design-principles.md#testing-strategy))
+4. `make test-scripts`: the release script tests, and shellcheck when it is installed
 
-The hook skips checks for documentation-only commits (no `.rs`, `.toml`, or `Makefile` changes). To bypass the hook in exceptional cases: `git commit --no-verify`.
+The hook runs only when a commit stages a `.rs` or `.toml` file, `Cargo.lock` or the `Makefile`, and skips every other commit, so a change to documentation alone needs no `make pre-commit`. Run it yourself after changing a script under `scripts/` or a `.wgsl` shader. To bypass the hook in exceptional cases: `git commit --no-verify`.
 
 CI will reject PRs that haven't passed these checks.
 
-**Every PR must pass two status checks:** `Verify` (Linux) and `Verify (macOS)`. Both
-are required by design — macOS is a Tier 1 platform, and every release is gated on both
-passing before publish. You do not need a Mac to contribute; CI builds and verifies
-macOS for you.
+**Every PR runs two status checks:** `Verify` (Linux) and `Verify (macOS)`. Treat both
+as required: macOS is a Tier 1 platform and every release is gated on both passing
+before publish, although branch protection on `main` enforces only `Verify` today. You
+do not need a Mac to contribute; CI builds and verifies macOS for you.
+
+**Documentation is part of the change.** A PR that changes behaviour, a setting, a
+command or a component updates what describes it in the same PR: the user guides in
+`docs/`, `docs/configuration.md` for a setting, `docs/dev/architecture.md` and the
+component's design document under `docs/dev/`, and the rustdoc of the items it changes.
+Documents describe the code as it is now; history belongs in `CHANGELOG.md` and the
+issues.
 
 See [CI/CD Pipeline](docs/dev/cicd.md) for the full pipeline description, including how
 merge-blocking and release-blocking currently differ per platform.
 
 ### Writing Code
 
-XEarthLayer follows **SOLID principles** and **Test-Driven Development (TDD)**:
+XEarthLayer follows **SOLID principles** and **Test-Driven Development (TDD)**; [Design Principles](docs/dev/design-principles.md) states both:
 
 - **Test unit conditions, not durations** — see the rule in `docs/dev/design-principles.md` (Testing Strategy); tests that spawn, wait or use sockets are system tests (`make test-system`)
 - **Write tests first** — new features and bug fixes should have tests before implementation
 - **Use traits for abstraction** — dependency injection over concrete types
 - **Keep it testable** — every component should work in isolation with mocks
 - **Target 80%+ test coverage** (90%+ preferred)
+- **Paths come from `xearthlayer::paths`.** Get every file location from its role accessors (`paths::config_file()`, `paths::packages_dir()`, `paths::log_file()`, ...); never build one from `home_dir()` or a literal such as `~/.config/xearthlayer`. The platforms differ in shape, not only in values (macOS keeps config and data in one directory): see [Directory Layout](docs/directory-layout.md). Users find the config file with `xearthlayer config path`.
+- **Dead code is removed, not hidden.** `#[allow(dead_code)]` is a temporary exception: each one carries a comment saying what will use the item and when. The attributes are reviewed at every release cut, and where the reason has gone the item is deleted, or the code is refactored so the attribute is not needed.
+- **Retiring or renaming a setting** follows [Configuration Design](docs/dev/configuration-design.md): the key goes into `DEPRECATED_KEYS` (with a `FoldedValue` or `MovedKey` when its value still changes behaviour) so `xearthlayer config upgrade` cleans users' files.
 
 Refer to the [developer documentation](docs/dev/) for architecture details and design decisions.
 
@@ -106,7 +118,7 @@ Follow the conventional commit format:
 type(scope): description (#issue)
 ```
 
-**Types:** `feat`, `fix`, `chore`, `docs`, `refactor`, `test`, `perf`
+**Types:** `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `ci` (workflows), `build` (build system, dependencies), `chore`
 
 **Examples:**
 ```
@@ -119,7 +131,8 @@ chore(logs): demote per-request log messages from INFO to DEBUG
 
 - Keep PRs focused — one logical change per PR
 - Include a clear description of what changed and why
-- Reference related issues with `Fixes #N` or `Related: #N`
+- Put the closing keyword (`Closes #N`, `Fixes #N`) in a commit message, not only in the PR body: PRs target a develop line, and the workflow that closes issues there reads commit messages (see [CI/CD Pipeline](docs/dev/cicd.md#issue-closing-on-develop-merges)). Use `Related: #N` for an issue the PR does not finish.
+- A change a user will notice, or a framework or subsystem worth reconstructing later, adds its entry under `## [Unreleased]` in `CHANGELOG.md` in the same PR; a follow-up PR edits that entry rather than adding a second one ([CHANGELOG Convention](docs/dev/app-release-runbook.md#changelog-convention)). Typo and lint fixes need none.
 - Add a test plan section describing how to verify the change
 - Respond to review feedback constructively
 
@@ -146,4 +159,6 @@ All contributors are expected to follow our [Code of Conduct](CODE_OF_CONDUCT.md
 
 By contributing, you agree that your contributions will be licensed under the [GNU General Public License, version 3 or later](LICENSE) (GPL-3.0-or-later).
 
-New dependencies must be under a license compatible with GPLv3. `make licenses` checks them against the list in `deny.toml`, and CI runs the same check.
+New dependencies must be under a license compatible with GPLv3. `make licenses` checks them against the list in `deny.toml`, and CI runs the same check. To allow a license not yet in `deny.toml`, first check it against the FSF's [list of GPL-compatible licenses](https://www.gnu.org/licenses/license-list.html), and say so in the PR.
+
+The copyright years appear in five places: `LONG_VERSION` in `xearthlayer-cli/src/main.rs` and `xearthlayer-publish/src/main.rs` (printed by `--version` with the GPL notice), the README's License section, and the `copyright` field of `[package.metadata.deb]` in `xearthlayer-cli/Cargo.toml` and `xearthlayer-publish/Cargo.toml`. Change all five together.
