@@ -1,19 +1,26 @@
 # Airport Scenery Integration (Dynamic Patch Textures)
 
-**Status**: Planned (0.3.x) — temporarily removed, will return with GeoIndex integration
+**Status**: Partly implemented (0.3.1, #51). Built: the patches folder and
+`[patches]` settings, `patches list|validate|path`, patch priority over packages
+in the ortho union index, and on-demand generation, with XEL's provider, of any
+texture a patch does not hold (`ortho_union_fs.rs` `lookup`; a `.png` mask of
+the same name wins, #68). A texture the patch holds is served as it is, not
+regenerated. Patches are served by the single mount `zzXEL_ortho`
+(`Fuse3OrthoUnionFS`); the separate `zzyXEL_patches_ortho` mount designed here
+gave way to the consolidated mount, and `Fuse3UnionFS` was deleted in #233. Not
+built: prefetch and prewarm of patch textures (both skip patched regions), seam
+handling, hot reload, the wider validation tool.
 **Created**: 2026-01-07
-**Last Updated**: 2026-02-17
+**Last Updated**: 2027-01-01
 
-> **Note**: This feature was previously implemented and functional (v0.2.x). It has been
-> temporarily removed in favor of the simpler [Scenery Patches](scenery-patches.md)
-> (bring-your-own-scenery) model introduced with [GeoIndex](geo-index-design.md) in
-> issue #51. When this feature returns in a later 0.3.x release, it will use GeoIndex
-> as its region ownership layer, replacing the previous `patched_regions` HashSet
-> approach. See [Scenery Patches](scenery-patches.md) for the current patch behavior.
->
-> **Note (#233)**: the `Fuse3UnionFS` this document proposes was deleted once it became
-> unreachable. When this feature returns it should build on `Fuse3OrthoUnionFS`, which is
-> now the only FUSE implementation.
+> **History**: the feature was first built in 0.2.x with its own union mount and a
+> `patched_regions` HashSet. Issue #51 replaced it with the
+> [Scenery Patches](scenery-patches.md) model on [GeoIndex](geo-index-design.md),
+> which at first served patched regions as passthrough only; the two fixes of the
+> same day (67c625cc, 4eddc2a2, released in 0.3.1) let packages fill gaps there and
+> generate any texture no source holds. See [Scenery Patches](scenery-patches.md)
+> for the current behaviour. The Architecture, Configuration, Module Structure,
+> Implementation Plan and Loading Order sections below are the 0.2 design.
 
 ## Overview
 
@@ -67,7 +74,7 @@ Airport addons like SFD KLAX or X-Codr KDEN include custom DSF files with correc
 
 **Patch structure:**
 ```
-~/.xearthlayer/patches/
+<patches.directory>/
 └── KLAX_Mesh/                        # User-named folder
     ├── Earth nav data/
     │   └── +30-120/
@@ -95,6 +102,10 @@ Airport addons like SFD KLAX or X-Codr KDEN include custom DSF files with correc
 - User doesn't need to pre-generate textures
 - Patch provides mesh, XEL provides imagery
 
+**As built:** XEL generates only the textures the patch does not hold; a `.dds`
+in the patch is served as it is, so a patch built with its own textures keeps
+them.
+
 ### D3: Patches Have Highest Priority
 
 **Decision**: Patches ALWAYS have higher priority than any regional package.
@@ -109,6 +120,9 @@ Airport addons like SFD KLAX or X-Codr KDEN include custom DSF files with correc
 - Ensures addon elevation data is used
 - Simple, predictable behavior
 
+**As built:** patches sort before packages inside the one `zzXEL_ortho` mount
+(`_patches/<name>` keys), rather than in a mount of their own.
+
 ### D4: Union Filesystem for Patches
 
 **Decision**: Present all patches as a **single unified scenery package** via FUSE, merging contents from all patch folders non-destructively.
@@ -122,6 +136,10 @@ Airport addons like SFD KLAX or X-Codr KDEN include custom DSF files with correc
 ---
 
 ## Architecture
+
+> **0.2 design.** As built today, patches are sources of the one
+> `Fuse3OrthoUnionFS` mount, `zzXEL_ortho`, sorted before packages by their
+> `_patches/<name>` key; see [fuse-filesystem.md](fuse-filesystem.md).
 
 ### Union Filesystem Pattern
 
@@ -299,8 +317,8 @@ impl Fuse3UnionFS {
 ; Enable/disable patches functionality (default: true)
 enabled = true
 
-; Directory containing patch tiles (default: ~/.xearthlayer/patches)
-directory = ~/.xearthlayer/patches
+; Directory containing patch tiles (default: paths::patches_dir())
+directory =
 ```
 
 ### New ConfigKeys
@@ -308,11 +326,15 @@ directory = ~/.xearthlayer/patches
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `patches.enabled` | bool | `true` | Enable patches folder mounting |
-| `patches.directory` | path | `~/.xearthlayer/patches` | Location of patch tiles |
+| `patches.directory` | path | `paths::patches_dir()`: `~/.local/share/xearthlayer/patches` (Linux), `~/Library/Application Support/XEarthLayer/patches` (macOS) | Location of patch tiles |
 
 ---
 
 ## Module Structure
+
+> **0.2 design.** `fuse/fuse3/union_fs.rs` was deleted in #233; the
+> `patches/` module and `xearthlayer-cli/src/commands/patches.rs` exist as
+> listed.
 
 ### New Files
 
@@ -349,6 +371,9 @@ docs/
 ---
 
 ## Implementation Plan
+
+> **0.2 design.** Phases 3 and 4 (`Fuse3UnionFS` and the
+> `zzyXEL_patches_ortho` mount) were superseded by the consolidated mount.
 
 ### Phase 1: Configuration
 
@@ -437,7 +462,7 @@ docs/
 
 4. **Install patch**
    ```bash
-   mv ~/Ortho4XP/Tiles/+33-119/ ~/.xearthlayer/patches/KLAX_Mesh/
+   mv ~/Ortho4XP/Tiles/+33-119/ "$(xearthlayer patches path)/KLAX_Mesh/"
    ```
 
 5. **Restart XEL**
@@ -471,13 +496,17 @@ xearthlayer patches validate [--name <patch_name>]
 # Show patches directory location
 xearthlayer patches path
 
-# Example output:
-# ~/.xearthlayer/patches
+# Example output (Linux default):
+# /home/user/.local/share/xearthlayer/patches
 ```
 
 ---
 
 ## X-Plane Scenery Loading Order
+
+> **0.2 design.** There is no `zzyXEL_patches_ortho` mount today: patches
+> sort first inside `zzXEL_ortho` (`_patches/<name>` keys), and overlays
+> are linked into one `yzXEL_overlay` folder.
 
 XEL mount points are prefixed to control X-Plane's loading order:
 
@@ -518,19 +547,21 @@ This ensures patches override regional ortho tiles, while overlays remain on top
 
 ---
 
-## Re-implementation with GeoIndex
+## What Remains
 
-When this feature returns, it will build on the infrastructure introduced in #51:
+The feature is built on the infrastructure introduced in #51:
 
 - **GeoIndex** (`PatchCoverage` layer) provides region ownership — replaces the removed `patched_regions` HashSet
 - **`resolve_lazy_filtered()`** on `OrthoUnionIndex` enables source-aware file resolution
-- **FUSE composition** (`is_geo_filtered()` + `resolve_lazy_geo()`) already handles the geospatial filtering
+- **FUSE composition** (`is_geo_filtered()` + `resolve_lazy_geo()`): patches first, packages fill gaps
 
-The main new work will be:
+Of the work this section once listed:
 
-1. **DDS generation for patched regions** — Currently FUSE operates in pure passthrough mode for patched regions (no DDS generation). This feature re-enables generation using XEL's configured imagery provider when a `.dds` file is requested but doesn't exist on disk.
-2. **A new GeoIndex layer** (e.g., `DynamicTextureCoverage`) to distinguish regions where XEL should generate textures from regions where it should only pass through.
-3. **Texture seam handling** — Ensuring generated textures match adjacent XEL tiles.
+1. **DDS generation for patched regions** — done (4eddc2a2, 0.3.1): `lookup` generates any `.dds` no source holds, in patched regions as everywhere else, unless a `.png` of the same name resolves (#68).
+2. **A new GeoIndex layer** (e.g., `DynamicTextureCoverage`) — not needed for generation as built, since every region generates what no source holds.
+3. **Texture seam handling** — open: ensuring generated textures match adjacent XEL tiles.
+
+Also open: prefetch and prewarm of patch textures (both skip patched regions, so a patch's missing textures are generated only on demand).
 
 ## Future Considerations
 
@@ -555,3 +586,4 @@ A more comprehensive validation tool could:
 | 2026-01-07 | Initial design document |
 | 2026-02-08 | Add region-level ownership: patches with DSF files own the 1x1 region, FUSE/prewarm/prefetch skip generation (#51) |
 | 2026-02-17 | Renamed from `tile-patches.md`. Marked as planned — feature temporarily removed in favor of BYOS model with GeoIndex. Added re-implementation notes. |
+| 2027-01-01 | Status brought up to the code: generation of textures a patch lacks has run since 0.3.1 (#51); 0.2 sections marked; "What Remains" replaces the re-implementation notes |
