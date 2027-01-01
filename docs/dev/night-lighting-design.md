@@ -2,7 +2,7 @@
 
 **Status**: Phase 1, phase 2a and phase 2b implemented (packaging, black serving, real lit sizes, the `LitGenerator` trait with its CPU implementation, bilinear world fields, warped soft class edges, hex stochastic tiling, and a coalesced service), plus the lit disk cache, LED lighting and road lights; tuning continues by flight
 **Created**: 2026-10-17
-**Branch**: `blackmarble`, proposed for `develop/0.5.0` so others can test it
+**Shipped**: 0.5.0 (on by default, `night.enabled`)
 
 ## Overview
 
@@ -98,13 +98,13 @@ Established in the simulator (X-Plane 12 beta, 2026-10-16), not inferred:
                                      │ _LIT.dds
                                      ▼
                            ┌───────────────────┐  has_light  ┌──────────────┐
-                           │ LitTextureService │◀───────────▶│ RecipeStore  │
+                           │  NightLitSource   │◀───────────▶│ RecipeStore  │
                            │ coalesce, cache,  │             └──────────────┘
                            │ own CPU budget    │  patterns   ┌──────────────┐
                            └─────────┬─────────┘◀───────────▶│ LaminarArt   │
                                      │ generate              └──────────────┘
                                      ▼                       ┌──────────────┐
-                            LitGenerator (trait) ◀───────────│ XPlanePrefs  │
+                            LitGenerator (trait) ◀───────────│ Tex. setting │
                             CPU implementation now           └──────────────┘
                                      ▲                       ┌──────────────┐
                                      └── road glow ──────────│ RoadService  │◀── DSF hints (FUSE)
@@ -126,7 +126,7 @@ branch on a bool, see Trigger). Everything else is new code in
 | `night/laminar/art.rs` | `LaminarArt`: name to decoded lit pattern, cached |
 | `night/footprint.rs` | A lit texture's ground footprint |
 | `night/layout.rs` | The lit DDS layout: sizes, the black levels above the payload (those X-Plane drops and the top it uploads), where the payload sits, and whether a read reaches it |
-| `night/prefs.rs` | `XPlanePrefs`: the texture quality setting |
+| `night/prefs.rs` | `TextureSettingSource`, `StartupTextureSetting`: the texture quality setting, read once at start |
 | `night/generator/mod.rs` | The `LitGenerator` trait, `LitRequest` and `encode_visible` |
 | `night/generator/bc1_repair.rs` | The BC1 endpoint repair of blocks that tint dim texels green or purple |
 | `night/generator/gain.rs` | The gain curve |
@@ -134,7 +134,16 @@ branch on a bool, see Trigger). Everything else is new code in
 | `night/generator/field.rs` | `RecipeField`: recipe layers as continuous functions of world position |
 | `night/generator/tiling.rs` | Hex-grid stochastic tiling in Web Mercator metres |
 | `night/generator/cpu.rs` | `CpuLitGenerator`, the CPU implementation |
-| `night/service.rs` | `LitTextureService`: the FUSE-facing entry point |
+| `night/generator/led.rs` | The LED model: which patches are LED, their colour temperature, the sodium tone |
+| `night/generator/srgb.rs` | The sRGB transfer: byte tables, `ByteEncoder`, luminance of written bytes |
+| `night/laminar/pattern.rs` | Laminar lit textures decoded to pixels for the generator to sample |
+| `night/math.rs` | Numeric helpers shared by the art reader and the generator |
+| `night/service.rs` | `LitTextureSource`, `BlackLitSource` and `NightLitSource`: the FUSE-facing entry point |
+| `night/payloads.rs` | `PayloadMemory`: generated payloads in memory as head and tail (#432) |
+| `night/admission.rs` | Generation permits admitted by priority (#433) |
+| `night/pregen.rs` | The queue of pre-generations (#433) |
+| `night/retry.rs` | The retry policy of recipe and Laminar art reads |
+| `night/stats.rs` | `LitStats`: counters and the `Night lighting: summary` line (#426) |
 | `night/disk.rs` | Lit disk entries and the fingerprint of a payload's inputs |
 | `night/roads/` | Road lights: the simulator's road network as chains of lamps (see Road lights) |
 
@@ -441,8 +450,8 @@ The levels X-Plane drops are never stored. A lit texture's bytes are
 levels X-Plane drops and the uploaded top) is answered with zeros and
 generates nothing; `LitLayout::reaches_payload` says whether a read
 reaches the payload, which is generated only then. `LitLayout::read_lit`
-composes the bytes from the payload it is given; a payload that is
-absent or of the wrong length
+composes the bytes from the parts of the payload it is given (`LitParts`:
+head and tail, #432); a part that is absent or of the wrong length
 reads as zeros, and any split of a read gives the same bytes as one whole
 read. A read wholly inside the zero region, up to 1 MiB, is a slice of one
 static zero buffer (`Bytes::from_static`), so the most common lit read
@@ -451,13 +460,11 @@ into its own buffer (#434). The payload (the visible levels, about 0.7 MB for an
 texture) is cached in memory and on disk. The uploaded top is part of the zero
 region, so nothing generates or caches it.
 
-**Risk.** At `t = 0` the top level would be 32768 px. Whether X-Plane
-accepts a header that large, even though it only uploads from level 4
-onward, is unverified. The fallback is to cap the top level at 16384 px
-and accept a 512 px first visible level at the lowest setting. The tuning
-flight settles this.
+**Top level cap.** At `t = 0` the top level would be 32768 px. The layout
+caps it at 16384 px (`MAX_TOP_LEVEL`) and shrinks the first visible level
+instead, to 512 px at ZL16 at the lowest setting.
 
-### XPlanePrefs (`night/prefs.rs`)
+### Texture setting (`night/prefs.rs`)
 
 The texture setting comes from a `TextureSettingSource` trait, so where it
 comes from can change without touching the layout, the service or FUSE:
@@ -633,7 +640,7 @@ Determinism (R13): hashes use fixed seeds and integer inputs, and the
 generator holds no state between calls, so the same recipe, art and
 settings give the same bytes on the same build.
 
-### LitTextureService (`night/service.rs`)
+### NightLitSource (`night/service.rs`)
 
 The entry point FUSE calls. `NightLitSource` is the phase 2b service (the
 phase 2a name is kept) behind the `LitTextureSource` trait. It answers
@@ -866,7 +873,7 @@ filename:
 - Virtual inodes carry a kind bit, so a lit texture and its ortho texture
   never share an inode (R8).
 - `lookup`, `getattr`, `open` and `read` route lit inodes to the
-  `LitTextureSource` (phase 1: `BlackLitSource`; phase 2a: `NightLitSource`; phase 2b's `LitTextureService` replaces it). Ortho inodes take the existing path unchanged.
+  `LitTextureSource` (phase 1: `BlackLitSource`; phases 2a and 2b: `NightLitSource`). Ortho inodes take the existing path unchanged.
 - A real `*_LIT.dds` file on disk in a package still wins: real files
   resolve before virtual ones, as today.
 - Lit sizes are read once: the texture setting is read at start and held
@@ -1806,12 +1813,14 @@ texture (zero blocks under the announced header), never the 152-byte file.
 ## Phases
 
 **Phase 1: packaging and black serving.** Recipe reader, `RecipeStore`,
-publisher, FUSE texture kind, and a `LitTextureService` that always serves
+publisher, FUSE texture kind, and a lit texture service (built as
+`BlackLitSource`) that always serves
 the minimal black DDS. This satisfies R1 to R8 and makes OXO night
 packages publishable: X-Plane finds every lit texture the `.ter` files
 name, and they draw nothing.
 
-**Phase 2: the generator.** `LaminarArt`, `XPlanePrefs`, the layout's
+**Phase 2: the generator.** `LaminarArt`, the texture setting (built as
+`StartupTextureSetting`), the layout's
 blank levels, `LitGenerator` and its CPU implementation, the lit cache, and
 the tuning flight that sets the gain constants and confirms `LUMINANCE 150`.
 The LED stage (`led.rs`) turns neighbourhood patches LED white by class,
@@ -1975,7 +1984,7 @@ Feature: Night lighting on ortho scenery
     Then white and orange patches are mixed
     And downtown reads whiter than the suburbs
     And no LED patch reads dimmer than the sodium next to it
-    And LED_ENERGY is tuned by eye
+    And `LedModel::energy` is tuned by eye
 
   Scenario: In the simulator
     Given a night flight over a lit city on generated textures
@@ -1990,7 +1999,7 @@ Feature: Night lighting on ortho scenery
 |---|---|
 | R1, R3 | Publisher |
 | R2 | Publisher; union index root allowlist |
-| R4 | Error handling; `LitTextureService` |
+| R4 | Error handling; `NightLitSource` |
 | R5 | Footprint |
 | R6 | Lit DDS layout (minimal black DDS) |
 | R7 | Footprint `has_light`; size invariant |
@@ -2000,7 +2009,7 @@ Feature: Night lighting on ortho scenery
 | R11, R12 | Stochastic tiling; class weighting |
 | R13 | Determinism |
 | R14 | Texel density decision (fixed at 1024 px, not configurable) |
-| R15, R16 | Lit DDS layout; XPlanePrefs |
+| R15, R16 | Lit DDS layout; texture setting |
 | R17 | `LitGenerator` trait; lit CPU budget |
 | R18 | RecipeStore and LaminarArt caches |
 | R19 | Error handling |
@@ -2030,8 +2039,8 @@ from the user's own X-Plane installation and never redistributed.
   between them. One serving cause is now removed: the probe used to look
   only at the brightness cell under each lit class cell, so it could
   answer dark beside light the generator spreads bilinearly.
-- Whether X-Plane accepts a 32768 px header at texture setting 0 (see the
-  layout's risk).
+- Whether X-Plane would accept a 32768 px header at texture setting 0
+  (moot while `MAX_TOP_LEVEL` caps the top level).
 - Whether X-Plane re-reads lit textures after a mid-session change to the
   texture setting, which decides whether a watching
   `TextureSettingSource` is worth building.
