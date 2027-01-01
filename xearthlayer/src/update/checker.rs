@@ -44,8 +44,10 @@ pub trait UpdateChecker: Send + Sync {
 
 /// Production update checker that fetches `version.json` from a remote URL.
 ///
-/// Implements a 24-hour disk cache at `~/.xearthlayer/version_check.json`
-/// to avoid unnecessary network requests on every startup.
+/// Implements a 24-hour disk cache at `paths::version_check_file()`, in the
+/// state directory, to avoid unnecessary network requests on every startup.
+/// `check` blocks (an HTTP request with a 10 s timeout when the cache is
+/// stale), so callers run it in the background.
 pub struct RemoteUpdateChecker {
     url: String,
     cache_path: PathBuf,
