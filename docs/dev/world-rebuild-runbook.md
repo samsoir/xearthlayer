@@ -1,5 +1,10 @@
 # World Rebuild Runbook
 
+**Status:** complete. Generation v2 was promoted to stable for 0.5.0 (#333, #334,
+#335) and holds 17 regions. This runbook is kept as the record of the decisions and
+for a future generation (v3); its per region procedure still applies to additions to
+v2.
+
 This runbook covers the campaign to rebuild the entire XEarthLayer regional
 scenery library: a new world of regional packages, published through a staging
 channel and promoted to stable as library generation `v2`, while the packages
@@ -36,17 +41,17 @@ fresh.
 names the dominant territories the region covers:
 
 ```
-NA-USA-MX-CENTRAL
-NA-CANADA-GREENLAND
+NA-MEXICO-CENTRAL
+NA-CANADA-EAST
 ```
 
 The lowercase form is both the CLI argument and the Custom Scenery folder name
 that users end up with:
 
 ```
-xearthlayer-publish add --region na-usa-mx-central --type ortho ...
-  -> packages/zzXEL_na-usa-mx-central_ortho
-  -> Custom Scenery/zzXEL_na-usa-mx-central_ortho
+xearthlayer-publish add --region na-mexico-central --type ortho ...
+  -> v2/packages/zzXEL_na-mexico-central_ortho
+  -> Custom Scenery/zzXEL_na-mexico-central_ortho
 ```
 
 These descriptive codes replace the older short ones (`NA`, `EU2`, `AS1`) as
@@ -55,9 +60,11 @@ the campaign: some entries carry old codes and some carry new ones. That is
 expected and is why the old and new regions coexist in
 `region_metadata.json`, linked by `supersedes` and `replaced_by`.
 
-Only the two North American codes above are settled. The remaining eleven are
-named as their regions come up, because the naming follows from what the merged
-source actually covers.
+v2 has 17 regions: AF-NORTH, AF-SOUTH, AS-ASIA-PACIFIC, AS-CHINA-MONGOLIA,
+AS-INDIA-MIDDLE-EAST-HIMALAYAN, AS-RUSSIA-CENTRAL, AS-RUSSIA-EAST, EU-EAST, EU-WEST,
+NA-CANADA-EAST, NA-CANADA-WEST, NA-GREENLAND, NA-MEXICO-CENTRAL,
+NA-USA-BERMUDA-BAHAMAS, OC-AUSTRALIA-NZ-PACIFIC, SA-EAST and SA-WEST. A region's
+code follows from what its merged source covers.
 
 ## Preparing the Source
 
@@ -66,7 +73,7 @@ Merge those instance trees into one source tree, placed in the repository's own
 `staging/` directory, which `publish init` creates for exactly this purpose:
 
 ```
-<repo>/staging/na-usa-mx-central/
+<repo>/staging/na-mexico-central/
 ```
 
 Keeping the merge inside the repository keeps the working set in one place, so
@@ -99,7 +106,7 @@ produces a package with no water boundaries.
    for both types. This is the procedure in
    [Publishing Packages via GitHub Releases](github-releases-publishing.md).
 8. Commit the generation's library index and `region_metadata.json` (under
-   `v2/` once the repository is upgraded) on the `staging` branch and push.
+   `v2/`) on the `staging` branch and push.
 9. Test the staging channel end to end as a user would.
 10. Open the promotion pull request from `staging` to `main`.
 11. Leave the region it supersedes alone: it belongs to the frozen v1 world (see
@@ -149,8 +156,8 @@ reaches GitHub. That means serving the repository over HTTP:
 python3 -m http.server 8000
 
 # In another shell
-xearthlayer packages install na-usa-mx-central \
-  --library-url http://localhost:8000/xearthlayer_package_library.txt
+xearthlayer packages install na-mexico-central \
+  --library-url http://localhost:8000/v2/xearthlayer_package_library.txt
 ```
 
 A `file://` URL will not work. The package manager fetches the library index
@@ -198,8 +205,9 @@ is therefore frozen, and nothing supersedes or retires the old world in it.
 
 ### Promoting v2
 
-This happens once, before beta.1 (#335). On a clean checkout of `main`, with
-the generation-aware `xearthlayer-publish`:
+This was done once, before 0.5.0-beta.1 (#335), as follows. It is kept as the
+procedure for a future generation. On a clean checkout of `main`, with the
+generation-aware `xearthlayer-publish`:
 
 ```bash
 # main's root library is the old world: copy it into v1/, leave the root as it is
