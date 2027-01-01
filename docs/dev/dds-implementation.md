@@ -59,6 +59,9 @@ of the GPU's upload slots (#486) before it is sent. A prefetch tile routed to
 a GPU first waits its turn to be assembled (at most four per GPU, #532). A
 tile the GPU hands back, or that the check at the send moves to the CPU, is
 encoded whole with the encoder's CPU compressor, ISPC (`DdsEncoder::encode`).
+A tile the GPU took and failed, or holds in a stuck worker (#529), has lost its
+image and is built again by the chunk-row build from the chunks the port kept
+(#531).
 See [Compute Scheduling](compute-scheduling-design.md).
 
 `dds::bc1` (#448) holds the BC1 primitives the crate shares: `endpoints` and
@@ -336,8 +339,8 @@ opaque.
 The whole 4096×4096 chain takes 12.91 to 13.08 ms in place on one core
 (release build, Ryzen 7 9800X3D, `time_the_4096_mip_chain`, glibc's default
 malloc; the table below), against 4.7 ms for the stored-value average and
-about 42 ms for the
-ISPC encode of the tile. The chunk-row build calls it a chunk row at a time
+37.5 to 38.2 ms for the
+ISPC encode of the tile (see Figures). The chunk-row build calls it a chunk row at a time
 (`downsample_box_2x_into`) down to level 6 and builds levels 7 to 12 through
 `MipmapStream`; a whole-image encode (`DdsEncoder::encode`, which takes a GPU
 tile that falls back to ISPC) uses `MipmapStream` for the whole chain.
