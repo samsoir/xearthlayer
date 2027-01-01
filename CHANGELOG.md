@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-31
+
 ### Added
 
 #### Network
@@ -39,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The GPU encoder is kept busier, with less memory** ([#486](https://github.com/samsoir/xearthlayer/issues/486), [#532](https://github.com/samsoir/xearthlayer/issues/532), [#475](https://github.com/samsoir/xearthlayer/issues/475)): each tile's 64 MB copy into GPU memory now happens on the thread that built it, not on the GPU's one worker, and prefetch copies its next tile while the GPU works on the one before, lending that memory to a tile X-Plane is waiting for when it needs it. Prefetch tiles bound for a GPU now wait with only their downloaded imagery, at most four put together ahead of each GPU: a KPDX scene load with `auto` held 14 such images, about 850 MB, where a GPU now holds at most five (320 MB). The `GPU encode sample` log line names its GPU and counts the tiles moved to the CPU at the hand-off (`rerouted`) and the prefetch tiles that gave way to a tile X-Plane was waiting for (`yielded`).
 - **CPU tiles are built a chunk row at a time, and a lone tile on several cores** ([#449](https://github.com/samsoir/xearthlayer/issues/449), [#450](https://github.com/samsoir/xearthlayer/issues/450)): with `ispc` and `software`, a tile is no longer put together as one 4096 by 4096 image: each of its 16 rows of chunks is decoded, compressed and shrunk on its own, so a tile being built holds about 16 MiB instead of about 75, and its bytes are unchanged. When X-Plane waits for a single tile and cores are idle, up to four of them help build it, about 3.8 times faster in a synthetic measurement; prefetch never borrows. With every core busy, throughput is not lower (126 tiles per second against 114).
 - **The software encoder chooses colours as GPUs decode them** ([#448](https://github.com/samsoir/xearthlayer/issues/448)): textures from `texture.compressor = software` change slightly and are a little closer to the imagery. `ispc` and `gpu` are not affected.
+- **Smaller texture levels are built a little faster** (a follow-up to [#458](https://github.com/samsoir/xearthlayer/pull/458)): every tile built from imagery is opaque, so its smaller levels no longer average its transparency, with the same bytes: on one core a 4096 tile's levels took 12.1 ms instead of 12.9. Thanks to @mmaechtel, who found and measured it.
 
 ### Removed
 
@@ -67,7 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Prefetch
 
-- **Prefetch comes back after telemetry stops during takeoff** ([#552](https://github.com/samsoir/xearthlayer/issues/552)): prefetch is held for a while after takeoff. If telemetry stopped for more than 5 seconds during that hold (on the reported flight, a weather plugin froze the simulator for 13 seconds), prefetch submitted no tile for the rest of the session, 2 hours 24 minutes on that flight, landing included. Telemetry coming back moved the flight phase to cruise without telling the hold, and while tiles were waiting to be submitted no later phase change reached it either. Every phase change now reaches the hold, which then ends as it would have without the gap. Found, diagnosed and fixed by @mmaechtel.
+- **Prefetch comes back after telemetry stops during takeoff** ([#552](https://github.com/samsoir/xearthlayer/issues/552)): prefetch is held for a while after takeoff. If telemetry stopped for more than 5 seconds during that hold (on the reported flight, a weather plugin froze the simulator for 13 seconds), prefetch submitted no tile for the rest of the session, 2 hours 24 minutes on that flight, landing included. Telemetry coming back moved the flight phase to cruise without telling the hold, and while tiles were waiting to be submitted no later phase change reached it either. Every phase change now reaches the hold, which then ends as it would have without the gap, and the dashboard's Prefetch line shows the hold while tiles are waiting to be submitted, where it kept the state before it. Found, diagnosed and fixed by @mmaechtel.
 
 #### Tiles
 
@@ -1545,7 +1548,8 @@ Run `xearthlayer config upgrade` to automatically add new settings with defaults
 - Linux support only (Windows and macOS planned for future releases)
 - Requires FUSE3 for filesystem mounting
 
-[Unreleased]: https://github.com/samsoir/xearthlayer/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/samsoir/xearthlayer/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/samsoir/xearthlayer/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/samsoir/xearthlayer/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/samsoir/xearthlayer/compare/v0.4.8...v0.5.0
 [0.4.8]: https://github.com/samsoir/xearthlayer/compare/v0.4.7...v0.4.8
