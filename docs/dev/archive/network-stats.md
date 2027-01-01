@@ -1,5 +1,15 @@
 # XEarthLayer Network Statistics
 
+> **Removed in v0.3.0** (commit 27f81db1, "refactor: remove legacy sync
+> download pipeline"): this describes the legacy download pipeline's
+> statistics (`NetworkStats`, `NetworkStatsLogger`), which no longer exist;
+> `CacheStatsLogger` went earlier, in v0.2.8.
+> Download metrics now go through the metrics system (`MetricsClient` and the
+> metrics daemon) to the dashboard's Input/Output pane and the flight log's
+> `Memory sample`; see
+> [Imagery Downloads and Providers](../imagery-download-design.md#metrics) and
+> [Memory Telemetry](../memory-telemetry.md).
+
 ## Overview
 
 XEarthLayer tracks network download statistics in real-time, providing visibility into bandwidth usage, download performance, and error rates during operation. Statistics are logged periodically and can help diagnose performance issues or monitor network health during flight simulation sessions.
