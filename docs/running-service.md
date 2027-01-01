@@ -267,6 +267,8 @@ xearthlayer scenery-index clear
 
 Configure the default provider with `provider.type` in your configuration file (`xearthlayer config path` shows where), or override it at runtime:
 
+The dashboard's Provider line reads `bing (http/2)` while every imagery server that has answered uses HTTP/2, and the bare name otherwise. A provider with several servers (GO2 has four) drops the suffix if any one falls back to HTTP/1.1. For Apple the suffix follows the server in use: Apple's CDN speaks HTTP/2, the MapKit server it can switch to HTTP/1.1.
+
 ### Bing Maps (Default)
 
 ```bash
