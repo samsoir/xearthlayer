@@ -9,7 +9,7 @@
 > `OnlineNetwork` variant remains with no producer. `PositionSource` has no
 > `SceneInference` variant. The Scene Tracker sections stay as the record of a
 > design that was built and then removed. Module 2 and the code mapping below
-> are the plan as written in 2025 and are not current: prefetch status is
+> are the plan as written in January 2026 and are not current: prefetch status is
 > `PrefetchState` (`prefetch/state.rs`), and submission goes through the
 > prefetch lane (`PrefetchLane`).
 
