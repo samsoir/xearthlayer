@@ -8,9 +8,9 @@ Releases are automated via GitHub Actions when a version tag (`v*`) is pushed. T
 1. Runs `make verify-release` (format, lint, the unit tests, the script tests and the system tests) on Linux and macOS
 2. Builds the release binaries once (`xearthlayer` and `xearthlayer-publish`, which
    ships as its own artifact on every channel; see #284)
-3. Packages for multiple platforms (Linux tarball, macOS tarball, Debian, RPM, AUR) —
-   the Debian/RPM/AUR packages are **stable releases only**; pre-release tags ship the
-   Linux and macOS tarballs alone
+3. Packages for multiple platforms (Linux tarball, macOS tarball and installer package,
+   Debian, RPM, AUR) — the Debian/RPM/AUR packages are **stable releases only**;
+   pre-release tags ship the tarballs and the macOS installer packages
 4. Creates a GitHub Release with all assets — a **pre-release** (not marked "Latest")
    for unstable tags (`-dev.N` / `-alpha.N` / `-beta.N` / `-rc.N`), a normal release
    for stable `X.Y.Z` tags
@@ -32,9 +32,9 @@ XEarthLayer has three long-lived branches on two channels:
 
 | Channel | Branch | Version | Example | GitHub Release | Assets | version.json / website |
 |---------|--------|---------|---------|----------------|--------|------------------------|
-| **Stable** | `main` | `X.Y.Z` | `0.5.2` | Latest | Linux + macOS tarballs + `.deb` + `.rpm` + AUR | ✅ updated |
-| **Unstable**, maintenance | `develop/0.5.3` | `X.Y.Z-dev.N` | `0.5.3-dev.0` | Pre-release (`--latest=false`) | Linux + macOS tarballs | ❌ skipped |
-| **Unstable**, next minor | `develop/0.6.0` | `X.Y.Z-dev.N` | `0.6.0-dev.0` | Pre-release (`--latest=false`) | Linux + macOS tarballs | ❌ skipped |
+| **Stable** | `main` | `X.Y.Z` | `0.5.2` | Latest | Linux + macOS tarballs, macOS `.pkg`, `.deb`, `.rpm`, AUR; each for `xearthlayer` and `xearthlayer-publish`; Homebrew casks updated | ✅ updated |
+| **Unstable**, maintenance | `develop/0.5.3` | `X.Y.Z-dev.N` | `0.5.3-dev.0` | Pre-release (`--latest=false`) | Linux + macOS tarballs and macOS `.pkg`, for both binaries; the `@prerelease` casks updated | ❌ skipped |
+| **Unstable**, next minor | `develop/0.6.0` | `X.Y.Z-dev.N` | `0.6.0-dev.0` | Pre-release (`--latest=false`) | Linux + macOS tarballs and macOS `.pkg`, for both binaries; the `@prerelease` casks updated | ❌ skipped |
 
 The maintenance line takes fixes and minor updates to the current release. The next-minor
 line takes new features and breaking changes. The milestone on an issue names its line.
@@ -42,8 +42,8 @@ line takes new features and breaking changes. The milestone on an issue names it
 As a develop line matures toward release, the pre-release identifier progresses
 `-dev.N` → `-alpha.N` → `-beta.N` → `-rc.N`, and finally drops the suffix when the branch
 is promoted to a stable `X.Y.Z` on `main`. All four pre-release forms are treated
-identically by the release workflow (published as GitHub pre-releases, Linux and macOS
-tarballs only).
+identically by the release workflow (published as GitHub pre-releases, with the
+tarballs and the macOS installer packages only).
 
 ```
 main (stable, v0.5.x)
@@ -65,15 +65,16 @@ main (stable, v0.5.x)
 **Changes flow forward.** A fix lands on the maintenance line, reaches `main` through a
 `release/*` branch, and is then forward-merged from `main` into the next-minor line:
 
-- `develop/0.6.0` is **never** merged into `develop/0.5.1` or `main`. It reaches `main`
-  only by promotion through a `release/*` branch (see **Promoting a Develop Line to
-  Stable**). This keeps `main` releasable at any moment and keeps unfinished features out
-  of a patch release.
+- `develop/0.6.0` is **never** merged into the maintenance line (`develop/0.5.3`) or
+  `main`. It reaches `main` only by promotion through a `release/*` branch (see
+  **Promoting a Develop Line to Stable**). This keeps `main` releasable at any moment
+  and keeps unfinished features out of a patch release.
 - A develop line is never merged directly into `main`, because `website-sync.yml` needs a
   `release/*` merge.
 - A fix that the next-minor line needs before the next patch ships may be merged from
-  `develop/0.5.1` into `develop/0.6.0` early, keeping `develop/0.6.0`'s side of every
-  version-carrying file. Never cherry-pick it, so the later forward-merge stays clean.
+  the maintenance line (`develop/0.5.3`) into `develop/0.6.0` early, keeping
+  `develop/0.6.0`'s side of every version-carrying file. Never cherry-pick it, so the
+  later forward-merge stays clean.
 
 **After every stable release:**
 
@@ -116,8 +117,8 @@ main (stable, v0.5.x)
 git checkout main
 git pull origin main
 
-# Verify everything passes
-make pre-commit
+# Verify everything passes: verify plus the system tests, as release CI runs them
+make verify-release
 
 # Build the Linux release the way release.yml does (ubuntu:22.04 container)
 # and check its glibc floor. PR CI builds on a newer glibc and never runs this.
@@ -344,8 +345,9 @@ software, and why it matters — not a restatement of the diff.
 
 Preview releases are cut from either develop line and published as GitHub **pre-releases**.
 They deliberately skip the stable end-user surfaces: no change to `version.json` on `main`, no website
-notification, no package library, and no `.deb`/`.rpm`/AUR artifacts. Only the Linux and
-macOS tarballs are published, so testers grab the binary directly from the release. The
+notification, no package library, and no `.deb`/`.rpm`/AUR artifacts. Only the tarballs
+and the macOS installer packages are published, for both binaries, so testers grab the
+binary directly from the release (or the `@prerelease` Homebrew cask). The
 stable line on `main` stays authoritative for everything user-facing.
 
 ### What differs from a stable release
@@ -354,7 +356,7 @@ stable line on `main` stays authoritative for everything user-facing.
 |---|--------|---------|
 | Branch | `main` | `develop/0.5.3` or `develop/0.6.0` |
 | Version | `X.Y.Z` | `X.Y.Z-dev.N` (`-alpha`/`-beta`/`-rc`) |
-| Assets | Linux + macOS tarballs + `.deb` + `.rpm` + AUR | Linux + macOS tarballs |
+| Assets | Linux + macOS tarballs, macOS `.pkg`, `.deb`, `.rpm`, AUR; each for `xearthlayer` and `xearthlayer-publish`; Homebrew casks updated | Linux + macOS tarballs and macOS `.pkg`, for both binaries; the `@prerelease` casks updated |
 | GitHub Release | Latest | Pre-release, `--latest=false` |
 | `version.json` / website | updated | untouched |
 | Release PR / merge | yes (`release/*` → `main`) | none — lives on `develop` |
@@ -417,10 +419,12 @@ A stable release may ship a notes file or fall through to the CHANGELOG extracti
 git checkout develop/0.6.0
 git pull origin develop/0.6.0
 
-# 2. Bump every version-carrying file to the preview identifier
-#    (increment N per stage: alpha.1, alpha.2, ...; advance to -beta/-rc as the
-#    line matures)
-make bump-version VERSION=0.6.0-alpha.N
+# 2. Verify Cargo.toml already carries the identifier being cut (the line is bumped
+#    after each preview ships, see When the identifier is bumped); if not, bump every
+#    version-carrying file to it (increment N per stage: alpha.1, alpha.2, ...;
+#    advance to -beta/-rc as the line matures)
+grep '^version' Cargo.toml
+make bump-version VERSION=0.6.0-alpha.N   # only if it does not
 ```
 
 `make bump-version` is safe for a preview. It writes the full version to
@@ -454,6 +458,12 @@ git push origin develop/0.6.0
 # 6. Tag from develop and push — this triggers the release workflow
 git tag v0.6.0-alpha.N
 git push origin v0.6.0-alpha.N
+
+# 7. Once the release is published, move the line to the next identifier
+make bump-version VERSION=0.6.0-alpha.M   # M = N + 1
+git add Cargo.toml Cargo.lock version.json
+git commit -m "chore: bump version to 0.6.0-alpha.M"
+git push origin develop/0.6.0
 ```
 
 There is no release PR and no merge step: the preview lives entirely on its develop line.
@@ -485,8 +495,8 @@ gh release view v0.6.0-dev.N --json isPrerelease
 # Confirm the stable release is still "Latest"
 gh release list --limit 5
 
-# Confirm only the four tarballs were attached (no .deb/.rpm/AUR):
-# xearthlayer and xearthlayer-publish, each for x86_64-linux and arm64-macos
+# Confirm six assets were attached (no .deb/.rpm/AUR): a tarball for x86_64-linux
+# and arm64-macos and an arm64-macos .pkg, for xearthlayer and xearthlayer-publish
 gh release view v0.6.0-dev.N --json assets --jq '.assets[].name'
 
 # Confirm the notes file was used, not the one-line fallback
@@ -813,18 +823,21 @@ Update the comparison links at the bottom of CHANGELOG.md:
 
 ### Release Checklist
 
-- [ ] Working tree clean, on `main`, up to date
-- [ ] `make pre-commit` passes
+- [ ] Working tree clean and up to date on the branch being released: the develop line for a promotion, `main` for a hotfix
+- [ ] `make verify-release` passes (the unit and system tests; release CI runs it again on the tag)
 - [ ] `make glibc-floor` passes (Linux release build in ubuntu:22.04, glibc floor 2.34)
+- [ ] `#[allow(dead_code)]` reviewed (`git grep -n 'allow(dead_code)' -- '*.rs'`): each one still has a reason, or is removed
+- [ ] First release of a year: copyright years bumped in all five places (see [CONTRIBUTING.md](../../CONTRIBUTING.md#license))
 - [ ] `make bump-version VERSION=X.Y.Z` run — updates `Cargo.toml`, `Cargo.lock`, `version.json`, `pkg/rpm/xearthlayer.spec`, `pkg/arch/PKGBUILD`
 - [ ] `version.json` `release_date` set by hand (`bump-version` deliberately leaves it)
 - [ ] CHANGELOG.md updated with all changes
 - [ ] Release branch created and PR opened
 - [ ] CI passes on PR
 - [ ] **macOS verification (required for stable promotion).** CI compiles the macFUSE
-      smoke tests but cannot run them: hosted runners cannot approve macFUSE's FSKit
-      extension. A maintainer with Apple Silicon hardware must run `make verify-macos`
-      and post the output on the release PR. See
+      smoke tests but never runs them: GitHub's hosted runners cannot approve macFUSE's
+      FSKit extension, and no workflow runs the external tests on the house Macs. A
+      maintainer with Apple Silicon hardware must run `make verify-macos` and post the
+      output on the release PR. See
       [CI/CD Pipeline](cicd.md#what-ci-cannot-verify) for why this gap exists.
 - [ ] Tag created and pushed (BEFORE merging PR)
 - [ ] Release workflow completes successfully
@@ -861,11 +874,14 @@ gh release delete vX.Y.Z --yes
 
 ## Workflow Files
 
+The workflows and their triggers are listed in [CI/CD Pipeline](cicd.md#workflows).
+The files a release depends on:
+
 | File | Purpose |
 |------|---------|
-| `.github/workflows/release.yml` | Main release workflow. Detects pre-release tags (`-dev`/`-alpha`/`-beta`/`-rc`) → GitHub pre-release, Linux + macOS tarballs only; stable tags → full packaging |
+| `.github/workflows/release.yml` | Runs on the tag. Detects pre-release tags (`-dev`/`-alpha`/`-beta`/`-rc`) → GitHub pre-release, tarballs and macOS packages; stable tags → every package |
+| `.github/workflows/release-test.yml` | The checks on pushes to a `release/*` branch |
 | `.github/workflows/website-sync.yml` | Website notification (triggers on `release/*` merge to `main` — stable only) |
-| `.github/workflows/ci.yml` | PR/push CI checks (runs on `main` and `develop/**`, push and PR) |
 | `version.json` | Current version metadata for website |
 | `CHANGELOG.md` | Release notes history |
 
