@@ -40,8 +40,6 @@ impl TileCacheClient {
 
     /// Get a tile from the cache.
     ///
-    /// Reports cache hit/miss to metrics if configured.
-    ///
     /// # Arguments
     ///
     /// * `tile` - The tile coordinates

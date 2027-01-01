@@ -68,7 +68,8 @@ impl CacheService {
     /// Start a new cache service with the given configuration.
     ///
     /// This creates and starts the appropriate cache provider based on
-    /// the configuration. For disk caches, this also starts the GC daemon.
+    /// the configuration. Garbage collection is not started here: disk tiers
+    /// are collected by `GcSchedulerDaemon` through `CacheGcJob`.
     ///
     /// # Arguments
     ///
@@ -153,9 +154,8 @@ impl CacheService {
 
     /// Shutdown the cache service gracefully.
     ///
-    /// For disk caches, this stops the GC daemon and waits for any
-    /// in-progress operations to complete. For memory caches, this
-    /// is a no-op (moka handles cleanup automatically).
+    /// For disk caches, this cancels the provider's shutdown token. For
+    /// memory caches, this is a no-op (moka handles cleanup automatically).
     ///
     /// This method consumes the service to prevent further use after shutdown.
     pub async fn shutdown(self) {

@@ -101,7 +101,8 @@ const ALLOWED_ROOT_DIRECTORIES: &[&str] = &["Earth nav data", "terrain", "textur
 ///
 /// - Fully scans `Earth nav data/` (DSF files need priority resolution)
 /// - Marks `terrain/` and `textures/` as lazy (don't scan contents)
-/// - Other directories are scanned normally
+/// - Other root directories are filtered out and root files skipped (only
+///   `ALLOWED_ROOT_DIRECTORIES` are exposed)
 pub fn scan_source_optimized(
     source_idx: usize,
     source: &OrthoSource,

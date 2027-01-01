@@ -284,7 +284,7 @@ pub struct AggregatedState {
     /// Opens refused a memoising handle for want of pinned-tile budget
     /// (counter, cumulative since process start, #236).
     ///
-    /// Any non-zero value means `MAX_PINNED_TILE_BYTES` engaged and those
+    /// Any non-zero value means `DEFAULT_PINNED_TILE_CEILING` engaged and those
     /// opens fell back to resolving their tile once per read -- the pre-#234
     /// cost. Read it alongside `dds_pinned_peak_mb`: a climbing
     /// `fuse_dds_alloc_mb` with this at zero is a different fault entirely.

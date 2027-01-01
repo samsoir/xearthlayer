@@ -18,16 +18,16 @@ pub fn length_ceiling(file: &File) -> io::Result<u64> {
 ///
 /// Creates the parent directory if it does not already exist, then writes to
 /// a sibling temp file, flushes, fsyncs, then renames — and removes the temp
-/// file on any failure. Without the fsync, a crash can persist the rename
-/// while the data blocks are still in flight, promoting a half-written file
-/// to the live path.
+/// file on any failure before the rename. A failed rename leaves it, and the
+/// next write to the same path overwrites it. Without the fsync, a crash can
+/// persist the rename while the data blocks are still in flight, promoting a
+/// half-written file to the live path.
 ///
 /// Owning `create_dir_all` here (rather than leaving it to callers) is load-
-/// bearing, not a convenience: the one thing that reliably creates
-/// `~/.xearthlayer` is `logging.rs`, keyed off the user-settable
-/// `logging.file` config value. A caller that assumed some other code path
-/// had already created the directory would fail `ENOENT` on a fresh install
-/// with a non-default log path.
+/// bearing, not a convenience: the caches live in the platform cache
+/// directory (the cache role of `crate::paths`), and nothing guarantees that
+/// another code path created it first. A caller that assumed so would fail `ENOENT` on a
+/// fresh install.
 pub fn write_atomic<F>(path: &Path, write: F) -> io::Result<()>
 where
     F: FnOnce(&mut BufWriter<File>) -> io::Result<()>,

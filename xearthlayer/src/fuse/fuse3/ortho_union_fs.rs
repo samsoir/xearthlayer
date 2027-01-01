@@ -2352,7 +2352,7 @@ mod tests {
     /// The live counts are sampled on open, on tile production and on release,
     /// so a periodic reader almost always catches them just after a release and
     /// sees zero -- which is exactly what the first KDEN run reported while 31
-    /// files were open. `MAX_PINNED_TILE_BYTES` has to be sized against the
+    /// files were open. `DEFAULT_PINNED_TILE_CEILING` has to be sized against the
     /// ceiling, so the ceiling is tracked separately.
     #[tokio::test]
     async fn test_virtual_dds_handle_peaks_outlive_the_current_gauges() {
