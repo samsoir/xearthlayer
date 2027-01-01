@@ -12,11 +12,11 @@
 //! # Architecture
 //!
 //! ```text
-//! ~/.xearthlayer/patches/
+//! patches/                   # patches.directory, default paths::patches_dir()
 //! ├── A_KDEN_Mesh/           # Patch folder (alphabetically-first = highest priority)
 //! │   ├── Earth nav data/    # Contains DSF files with custom mesh
 //! │   ├── terrain/           # Terrain definition files (.ter)
-//! │   └── textures/          # Optional - XEL generates these on-demand
+//! │   └── textures/          # Optional: served as they are, missing ones generated
 //! └── B_KLAX_Mesh/           # Second priority patch folder
 //!     └── ...
 //! ```
@@ -32,7 +32,7 @@
 //! use std::path::Path;
 //!
 //! // Discover patches in the default directory
-//! let patches_dir = Path::new("~/.xearthlayer/patches");
+//! let patches_dir = xearthlayer::paths::patches_dir();
 //! let discovery = PatchDiscovery::new(patches_dir);
 //! let patches = discovery.find_patches()?;
 //!

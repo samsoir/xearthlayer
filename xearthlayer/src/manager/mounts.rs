@@ -811,7 +811,7 @@ impl MountManager {
     /// Get a reference to a mounted service (if any).
     ///
     /// This returns a reference to the first available service, useful for
-    /// accessing shared components like the DdsHandler for prefetch.
+    /// accessing shared components such as the DDS client for prefetch.
     pub fn get_service(&self) -> Option<&XEarthLayerService> {
         // Prefer consolidated service, then patches, then per-region services
         self.consolidated_service

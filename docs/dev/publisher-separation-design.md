@@ -86,6 +86,11 @@ exist yet. Once it does, and once the multi-package release pipeline (#146)
 enumerates the binaries, this becomes a property of a shipped service rather
 than an artifact of a single crate.
 
+**Since then:** `staticmap` was replaced by a basemap the publisher draws
+itself from vendored Natural Earth data (#289), and the runtime links
+`sevenz-rust2` again, decode only (`default-features = false`), to read the
+DSFs X-Plane loads for night road lights.
+
 ## Goals
 
 1. The publishing domain lives in its own library crate with its own
@@ -136,7 +141,7 @@ convention.
 
 `xearthlayer-publish` keeps the existing subcommand tree (`init`, `scan`, `add`,
 `list`, `build`, `urls`, `version`, `release`, `status`, `validate`, `coverage`,
-`dedupe`, `gaps`).
+`dedupe`, `gaps`), since joined by `delete`, `upgrade` and `library` (#333).
 
 Those subcommands operate on shared repository state discovered from one
 repository root. Splitting them across executables would duplicate discovery
@@ -163,10 +168,13 @@ of what a publisher does with a repository. The separation is recorded here so
 that a later decision to extract it does not have to rediscover that it is
 separable.
 
-### `xearthlayer-publish` is not in the meta-package
+### `xearthlayer-publish` is not in the `xearthlayer` package
 
-The `xearthlayer` meta-package depends on the daemon, the CLI and the TUI. It
-does not depend on `xearthlayer-publish`.
+As built there is no daemon crate (#142) and no meta-package: the `xearthlayer`
+package (deb, rpm, Arch and Homebrew cask) is the CLI binary, which carries the
+dashboard. It does not include `xearthlayer-publish`, which ships as its own
+package (`xearthlayer/tests/packaging_metadata.rs` checks the deb, rpm and Arch
+definitions for this).
 
 `apt install xearthlayer` is a flight simulator user installing a streaming
 service. Publishing tools are for the handful of people building regional
@@ -180,9 +188,10 @@ install, which is the point of the whole exercise.
 installation. It stays in `xearthlayer`. Only `publisher/archive.rs`, which
 writes and splits them, moves.
 
-Both sides shell out to `tar` today, and #274 replaces both with pure Rust.
-That work straddles this boundary, so the sequencing matters. See Relationship
-to Other 0.5.0 Work.
+Both sides shelled out to `tar` when this was written; #274 has since replaced
+both with in-process `tar` and `flate2` (0.5.0, after the split). That work
+straddled this boundary, so the sequencing mattered. See Relationship to Other
+0.5.0 Work.
 
 ## Design
 
@@ -218,10 +227,13 @@ The on-disk contract for scenery packages. Moved wholesale from
 | `spec` | `CURRENT_SPEC_VERSION`, `SUPPORTED_SPEC_MAJOR`, `is_supported_spec_major` |
 | `library` | `xearthlayer_package_library.txt` parse and serialize |
 | `metadata` | `xearthlayer_scenery_package.txt` parse, serialize, validate |
-| `naming` | `archive_filename`, `archive_part_filename`, `package_mountpoint`, `update_archive_version` |
+| `naming` | `archive_filename`, `archive_part_filename`, `package_mountpoint`, `update_archive_version`, `continent_name`, `validate_region` and `InvalidRegion` |
+| `night` | Where night recipes live, for the publisher and the runtime: `PACKAGE_DIR`, `SOURCE_DIR`, `MAGIC_V1`, `tile_name`, `block_name`, `recipe_relative_path` |
 
-Dependencies: `semver` (re-exported as `package::Version`), `serde`,
-`thiserror`. Nothing else, and in particular nothing from XEL.
+Dependencies: `semver` (re-exported as `Version`) and `chrono`, for the
+format's timestamps. Nothing else, and in particular nothing from XEL; the
+test `manifest_declares_only_format_dependencies` (`src/lib.rs`) asserts the
+list.
 
 Two rules govern what may be added later. It holds **format knowledge only**:
 no I/O beyond parsing bytes it is handed, no network, no path discovery. And
@@ -245,7 +257,7 @@ analysis tools.
 
 Depends on `xearthlayer-package` plus its own third party set, which now
 includes the four crates that were library-wide: `staticmap`, `tiny-skia`,
-`csscolorparser`, `sevenz-rust2`.
+`csscolorparser`, `sevenz-rust2` (`staticmap` since removed, #289).
 
 It keeps its own `config.rs`, a repository configuration unrelated to XEL's
 `config.ini`. That this already exists is evidence the domain was always
@@ -353,9 +365,12 @@ Three things need tests that do not exist today:
 
 **The boundary itself.** `xearthlayer-package` must not acquire XEL
 dependencies and `xearthlayer` must not acquire publishing ones. Cargo enforces
-the cycle but not the taste, so the guard is a check over the manifests rather
-than a unit test: the contract crate's dependency list is short enough to
-assert exactly.
+the cycle but not the taste, so the guard is a check over the manifests: the
+contract crate's dependency list is short enough to assert exactly.
+
+As built, the guard is a unit test in the contract crate that reads its own
+manifest (`manifest_declares_only_format_dependencies`). Nothing asserts that
+`xearthlayer` lacks publishing dependencies.
 
 **The new binary's entry point.** `xearthlayer-publish` needs the smoke
 coverage the subcommands inherited from the CLI crate: that it parses, that
@@ -387,7 +402,9 @@ and continue to cover the command layer.
 touches `publisher/`, `package/` and `commands/publish/`. They share no file,
 so the order between them is a scheduling choice.
 
-**#274 straddles the boundary.** Replacing the `tar` and `split` shell-outs
+**#274 straddles the boundary.** (It has since shipped in 0.5.0, after the
+move, replacing both sides with in-process `tar` and `flate2`.) Replacing the
+`tar` and `split` shell-outs
 covers `manager/extractor.rs` (read side, stays) and `publisher/archive.rs`
 (write side, moves). If #274 remains the designated slip candidate to 0.6.0,
 this design makes it two independent pieces of work in two crates, which is

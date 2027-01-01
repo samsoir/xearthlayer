@@ -30,7 +30,7 @@ pub type PackageKey = (String, PackageType);
 // Data
 // ============================================================================
 
-/// The three tabs, in order.
+/// The four tabs, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Local,

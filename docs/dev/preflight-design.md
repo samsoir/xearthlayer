@@ -86,7 +86,12 @@ xearthlayer-cli/src/preflight/
     paths.rs      PackagesInstalled, ResolveCustomScenery, CustomSceneryExists
     system.rs     LogStartup, FdLimit, AirportIcao, MacFuseAvailable,
                   MountVolumeOwnership, NoRunningInstance
+    migrate.rs    LayoutMigration, ConfirmLayout
+    proposal.rs   The migration's decision table and guidance (pure)
+    xworld.rs     XWorldProDetect, XWorldProOrder, XWorldProSetup,
+                  ConfirmOrder (#213)
     gpu.rs        GpuDetect, GpuSelect (#475, #487)
+    governor.rs   PrefetchGovernorCheck (#475)
 ```
 
 The trait is public and unsealed in the library crate. A trait declared in a
@@ -270,10 +275,12 @@ Prefer this wherever the cost is a branch rather than a genuinely absent API.
 ### 7. Prefer injection over ambient state
 
 Every check that touches the environment takes its source as a constructor
-parameter: `FirstRun::with_paths`, `LoadConfig::with_path`,
+parameter: `LayoutMigration::automatic` (the legacy directory and the target
+layout), `FirstRun::with_paths`, `LoadConfig::with_path`,
 `ResolveCustomScenery::with_detector`, `FdLimit::with_limits`,
+`XWorldProOrder::new` (a `ConfirmOrder` and the accepted-order file),
 `MacFuseAvailable::with_probe`, `MountVolumeOwnership::with_probe`,
-`NoRunningInstance::with_liveness`.
+`NoRunningInstance::with_liveness` and `GpuDetect::new` (the detector).
 
 No test reads a real `$HOME`, probes for a real X-Plane installation, or
 depends on which PIDs happen to exist on the machine running it. Two of these
@@ -287,27 +294,29 @@ would otherwise depend on PID reuse.
 what `run.rs` did inline, and the first four entries carry the ordering
 constraints described above.
 
-| # | Check | Purpose |
-|---|-------|---------|
-| 1 | `layout-migration` | Moves a pre-0.5.0 installation onto the platform-native layout (copies `config.ini`, pins the rest); first, because `first-run` reads the configuration at the resolver's path |
-| 2 | `first-run` | No configuration and no packages means a fresh install |
-| 3 | `load-config` | Loads the configuration, contributes it |
-| 4 | `log-startup` | Writes the version banner to the log |
-| 5 | `fd-limit` | Raises the soft file descriptor limit to the hard limit; best effort, never fatal |
-| 6 | `config-upgrade` | Warns when settings are missing or deprecated |
-| 7 | `packages-installed` | Resolves the install location, requires it exists |
-| 8 | `resolve-custom-scenery` | Resolves X-Plane's Custom Scenery path |
-| 9 | `custom-scenery-exists` | Requires that path to exist |
-| 10 | `xworld-pro-detect` | `run` only. Contributes the X-World Pro detection to the context when `packages.xworld_pro` is on; with it off, hints when X-World Pro is installed |
-| 11 | `xworld-pro-order` | Setting on: every enabled XEL entry that will load must come after every enabled X-World Pro layer that resolves (the topmost XEL entry and the lowest layer are named); reads the detection |
-| 12 | `xworld-pro-setup` | Setting on: warnings only (ortho library, mesh variants, install links, broken entries); reads the detection |
-| 13 | `airport-icao` | Validates `--airport`, only when one was given |
-| 14 | `macfuse-available` | Requires macFUSE, macOS only |
-| 15 | `mount-volume-ownership` | Refuses a Custom Scenery drive that ignores ownership, where fskitd cannot mount; macOS only (#369) |
-| 16 | `no-running-instance` | Refuses a second concurrent instance |
-| 17 | `gpu-detect` | Enumerates the GPU adapters once and contributes them (`GpuInventory`); `run` when the session's compressor is `gpu` or `auto` (on macOS only `gpu`), `setup` and `config gpu` except on macOS, and `diagnostics` (#475) |
-| 18 | `gpu-selection` | `run` with `gpu` or `auto`: plans X-Plane's GPU and the GPUs XEarthLayer encodes on (`UnitPlan`), contributes it and logs the startup line; stops the run on what cannot run, warns on the rest (#475, #487) |
-| 19 | `prefetch-governor` | `run` while prefetch runs: chooses the prefetch governor (`GovernorChoice::FrameRate`) and contributes it; never warns, a frame rate not yet arrived being the governor's normal state (#475) |
+The "Applies to" column is each check's `applies()`.
+
+| # | Check | Applies to | Purpose |
+|---|-------|------------|---------|
+| 1 | `layout-migration` | Every command except `migrate` | Moves a pre-0.5.0 installation onto the platform-native layout (copies `config.ini`, pins the rest); first, because `first-run` reads the configuration at the resolver's path |
+| 2 | `first-run` | `run` | No configuration and no packages means a fresh install |
+| 3 | `load-config` | `run` | Loads the configuration, contributes it |
+| 4 | `log-startup` | `run` | Writes the version banner to the log |
+| 5 | `fd-limit` | `run` | Raises the soft file descriptor limit to the hard limit; best effort, never fatal |
+| 6 | `config-upgrade` | `run` | Warns when settings are missing or deprecated |
+| 7 | `packages-installed` | `run` | Resolves the install location, requires it exists |
+| 8 | `resolve-custom-scenery` | `run` | Resolves X-Plane's Custom Scenery path |
+| 9 | `custom-scenery-exists` | `run` | Requires that path to exist |
+| 10 | `xworld-pro-detect` | `run` | Contributes the X-World Pro detection to the context when `packages.xworld_pro` is on; with it off, hints when X-World Pro is installed |
+| 11 | `xworld-pro-order` | `run` with `packages.xworld_pro` on | Every enabled XEL entry that will load must come after every enabled X-World Pro layer that resolves (the topmost XEL entry and the lowest layer are named); reads the detection |
+| 12 | `xworld-pro-setup` | `run` with `packages.xworld_pro` on | Warnings only (ortho library, mesh variants, install links, broken entries); reads the detection |
+| 13 | `airport-icao` | `run` with `--airport` | Validates `--airport` |
+| 14 | `macfuse-available` | `run`, macOS only | Requires macFUSE |
+| 15 | `mount-volume-ownership` | `run`, macOS only | Refuses a Custom Scenery drive that ignores ownership, where fskitd cannot mount (#369) |
+| 16 | `no-running-instance` | `run` | Refuses a second concurrent instance |
+| 17 | `gpu-detect` | `run` when the session's compressor is `gpu` or `auto` (on macOS only `gpu`); `setup` and `config gpu` except on macOS; `diagnostics` | Enumerates the GPU adapters once and contributes them (`GpuInventory`) (#475) |
+| 18 | `gpu-selection` | `run` with `gpu` or `auto` | Plans X-Plane's GPU and the GPUs XEarthLayer encodes on (`UnitPlan`), contributes it and logs the startup line; stops the run on what cannot run, warns on the rest (#475, #487) |
+| 19 | `prefetch-governor` | `run` while prefetch runs (`BootstrapContext::prefetch_off()` is `None`) | Chooses the prefetch governor (`GovernorChoice::FrameRate`) and contributes it; never warns, a frame rate not yet arrived being the governor's normal state (#475) |
 
 Two positions are themselves load-bearing.
 

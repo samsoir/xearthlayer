@@ -30,7 +30,7 @@ The Package Publisher creates distributable XEarthLayer Scenery Packages from Or
 │  │              │  │              │  │                      │  │
 │  │ Init repo    │  │ Parse output │  │ Create tar.gz        │  │
 │  │ Track state  │  │ Filter files │  │ Split into parts     │  │
-│  │ Publish ver  │  │ Organize     │  │ Generate checksums   │  │
+│  │ Generations  │  │ Organize     │  │ Generate checksums   │  │
 │  └──────────────┘  └──────────────┘  └──────────────────────┘  │
 │                                                                  │
 │  ┌──────────────┐  ┌──────────────┐  ┌──────────────────────┐  │
@@ -39,7 +39,7 @@ The Package Publisher creates distributable XEarthLayer Scenery Packages from Or
 │  │              │  │              │  │                      │  │
 │  │ Package meta │  │ Add/remove   │  │ Semver handling      │  │
 │  │ Checksums    │  │ Update refs  │  │ Sequence numbers     │  │
-│  │ URLs         │  │ Publish      │  │ Changelog            │  │
+│  │ URLs         │  │ Publish      │  │                      │  │
 │  └──────────────┘  └──────────────┘  └──────────────────────┘  │
 │                                                                  │
 │  ┌──────────────────────────────────────────────────────────┐  │
@@ -87,7 +87,7 @@ xearthlayer-packages/
 │   └── dist/                            # Published archives
 │       └── na/                          # Region subdirectory
 │           └── ortho/                   # Type subdirectory
-│               ├── zzXEL_na-1.0.0.tar.gz.aa
+│               ├── zzXEL_na_ortho-1.0.0.tar.gz.aa
 │               └── ...
 └── v2/                                  # Library generation v2, same shape
 ```
@@ -125,19 +125,24 @@ XEARTHLAYER PACKAGE REPOSITORY
 current v1
 
 [config]
-part_size = 500000000
+part_size = 1073741824
 ```
 
 Rewriting the marker (`library use`, `upgrade`) replaces the header lines only
 and keeps every section after them.
 
-The `[config]` section is optional and stores repository-wide settings:
+The `[config]` section is optional and stores repository-wide settings.
+`init` writes it only when `--part-size` is not the default (the example is
+`init --part-size 1G`):
 
 | Key | Description | Default |
 |-----|-------------|---------|
-| `part_size` | Archive split size in bytes | 500MB |
+| `part_size` | Archive split size in bytes | 524288000 (500 MiB, `DEFAULT_PART_SIZE`) |
 
-Part size can be specified with units: `500MB`, `1GB`, `10 MB`, etc.
+A part size is from 10 MiB to 2 GiB (`MIN_PART_SIZE`, `MAX_PART_SIZE`).
+`parse_size` (`config.rs`) reads a number of bytes, or a number followed by
+`K`, `M` or `G` in either case, in multiples of 1024: `500M`, `1G`. A trailing
+`B`, as in `500MB`, is refused.
 
 ## Workflow
 
@@ -172,13 +177,15 @@ xearthlayer-publish add \
 
 Processing steps:
 
-1. **Scan source**: Find all tile directories
-2. **Validate structure**: Ensure proper DSF/ter/texture layout
-3. **Filter files**:
-   - Keep: DSF files, .ter files, water mask PNGs
-   - Remove: DDS textures (XEarthLayer generates these)
-4. **Organize**: Place files in correct package structure
-5. **Generate metadata**: Create `xearthlayer_scenery_package.txt` (without URLs yet)
+1. **Scan source**: Find the tile directories (a folder named for a tile,
+   such as `zOrtho4XP_+37-118`, holding at least one DSF; other folders are
+   passed over, and no tile at all is an error)
+2. **Filter files**:
+   - Copy: DSF files (7z-compressed), `terrain/*.ter`, `textures/*.png`
+     (water masks) and the tile's night recipe
+   - Skip: DDS textures (XEarthLayer generates these)
+3. **Organize**: Place files in correct package structure
+4. **Generate metadata**: Create `xearthlayer_scenery_package.txt` (without URLs yet)
 
 ### 3. Build Archives
 
@@ -219,18 +226,25 @@ Updates metadata file with actual download URLs.
 Finalize and update library index:
 
 ```bash
-xearthlayer-publish release
+xearthlayer-publish release \
+  --region na \
+  --type ortho \
+  --metadata-url https://dl.example.com/packages/na/ortho/xearthlayer_scenery_package.txt
 ```
 
-Steps:
+`release` releases one package (`release.rs` `release_package`):
 
-1. Validate all packages have URLs configured
-2. Update `xearthlayer_package_library.txt`:
-   - Increment sequence number
-   - Update timestamp
-   - Add/update package entries
-3. Generate checksums for metadata files
-4. Mark repository as published
+1. Validate the region code
+2. Check the package's metadata for release (`ValidationContext::Release`):
+   at least one part, and every part has a checksum and a URL
+3. Validate the metadata URL (`validate_url`)
+4. Add or update the package's entry in `xearthlayer_package_library.txt`,
+   with the SHA-256 of the metadata file (`LibraryManager::add_or_update`)
+5. Save the index, which increments the sequence number and sets the
+   publication time (`LibraryManager::save`)
+6. Record the sizes (below)
+
+Nothing else marks the repository as published.
 
 `release` also measures the package and records the result in
 `region_metadata.json`, under the region's `size.ortho` or `size.overlay` block:
@@ -251,10 +265,10 @@ The Publisher creates files but doesn't upload. User uploads:
 
 ```bash
 # Example using rclone
-rclone sync dist/ remote:bucket/packages/
+rclone sync v1/dist/ remote:bucket/packages/
 
 # Or rsync
-rsync -avz dist/ user@server:/var/www/packages/
+rsync -avz v1/dist/ user@server:/var/www/packages/
 
 # Or any other method
 ```
@@ -339,18 +353,19 @@ zzXEL_na_ortho/
 | `*.dsf` | Keep, compressed | Terrain mesh, written as a single-entry 7z container (see DSF Compression) |
 | `*.ter` | Keep | Terrain definitions |
 | `textures/*.png` | Keep | Water masks. Every PNG under a tile's `textures/` is a mask, named `{x}_{y}_ZL{n}.png` with nothing marking it as a mask, so the processor matches on the extension and keeps all of them |
-| `*.dds` | Remove | Generated on-demand |
-| `*.pol` | Keep if present | Polygon definitions |
-| `*.net` | Keep if present | Network definitions |
-| `*.obj` | Keep if present | Object definitions |
+| `*.dds` | Skip (counted as `DDS skipped`) | Generated on-demand |
+| `yOrtho4XP_Night/<block>/<tile>.oxn` | Keep | Night recipes (see Night Recipes) |
+
+Nothing else is copied: a file of any other type in the tile folder is left
+behind. The source is read only; a skipped file is not deleted.
 
 ### Night Recipes
 
-The processor also carries OXO night recipes from `yOrtho4XP_Night/<block>/<tile>.oxn` beside the tile folders into the package at `night/<block>/<tile>.oxn`, where `<tile>` is the Ortho4XP tile name (`+37-118`) and `<block>` its 10 degree block (`+30-120`). It checks only the `OXN1` magic, because the publisher does not link the runtime; XEL validates the rest. A recipe of another version, or one with no matching tile, produces a warning and is not copied. A source without the night tree publishes exactly as before. See [night-lighting-design.md](night-lighting-design.md).
+The processor also carries OXO night recipes from `yOrtho4XP_Night/<block>/<tile>.oxn` beside the tile folders into the package at `night/<block>/<tile>.oxn`, where `<tile>` is the Ortho4XP tile name (`+37-118`) and `<block>` its 10 degree block (`+30-120`). It checks only the `OXN1` magic, because the publisher does not link the runtime; XEL validates the rest. A recipe of another version, or one with no matching tile, is not copied; the processor records a warning in its `ProcessSummary`, which `add` does not print today. A source without the night tree publishes exactly as before. See [night-lighting-design.md](night-lighting-design.md).
 
 ### DSF Compression
 
-`DsfCompressor` (`publisher/dsf_compress.rs`) writes each DSF as a 7z archive with one entry named after the file, using LZMA with a 16 MiB dictionary and a plain header. That is the profile of Laminar's own Global Scenery DSF files, and X-Plane has decoded it natively since version 10. The dictionary size is chosen for the consumer rather than the producer: X-Plane allocates the dictionary for every DSF it decodes, so matching Laminar keeps packages inside a memory budget the sim already carries.
+`DsfCompressor` (`xearthlayer-publisher/src/dsf_compress.rs`) writes each DSF as a 7z archive with one entry named after the file, using LZMA with a 16 MiB dictionary and a plain header. That is the profile of Laminar's own Global Scenery DSF files, and X-Plane has decoded it natively since version 10. The dictionary size is chosen for the consumer rather than the producer: X-Plane allocates the dictionary for every DSF it decodes, so matching Laminar keeps packages inside a memory budget the sim already carries.
 
 Both processors queue their DSF copies and hand the list to `compress_dsf_files`, which runs the batch across rayon's pool because LZMA at this dictionary size is CPU bound and a region holds around two thousand files. A source that already begins with the 7z signature is copied unchanged, so processing a directory twice is a no-op. `ProcessSummary` reports raw and stored bytes, which `publish add` prints as a percentage.
 
@@ -358,7 +373,9 @@ The tar.gz archive around the package is unchanged. Once the DSF files are compr
 
 ### Region Assignment
 
-Tiles are assigned to regions based on latitude/longitude:
+`add --region` decides the region. `scan` only suggests one, a continent from
+the tiles' positions (`region.rs` `SuggestedRegion`, printed as `AFR`, `ANT`,
+`ASIA`, `AUS`, `EUR`, `NA` or `SA`), using these boxes:
 
 | Region | Latitude Range | Longitude Range |
 |--------|---------------|-----------------|
@@ -370,7 +387,11 @@ Tiles are assigned to regions based on latitude/longitude:
 | North America | 15 to 85 | -170 to -50 |
 | South America | -60 to 15 | -90 to -30 |
 
-Note: Boundaries are approximate and may overlap. Publisher should warn if a tile doesn't clearly fit one region.
+Boundaries are approximate and overlap. When the tiles fall in more than one
+box, `scan` lists them all and suggests processing them separately. Published
+region codes follow `<CONTINENT>-<TERRITORIES>` (see
+[Selecting Packages by Region Code](../package-management.md#selecting-packages-by-region-code));
+the single-segment codes in this document's examples are accepted too.
 
 ## Version Management
 
@@ -392,24 +413,31 @@ xearthlayer-publish version --region na --type ortho --set 2.0.0
 
 ### Library Sequence
 
-The library index has a sequence number that increments with every publish:
+The library index has a sequence number that increments with every save of
+the index (`release`, and `delete` when it removes an entry):
 
 ```
 Sequence: 1 → 2 → 3 → ...
 ```
 
-Clients can quickly check `sequence > cached_sequence` to know if updates exist.
+No client reads it: the package manager compares each package's version.
 
 ## CLI Interface
 
 ### Commands
 
+From `xearthlayer-publish/src/args.rs`. `--type` is `ortho` or `overlay`,
+default `ortho` wherever it is optional. `--repo` and the positional
+`<repo_path>` default to the current directory. The global
+`--library <gen>`, before or after the command, runs it in that library
+generation instead of the current one.
+
 ```bash
-# Initialize repository
+# Initialize repository (part size default 500M)
 xearthlayer-publish init [<path>] [--part-size <size>]
 
-# Scan Ortho4XP output and report tile information
-xearthlayer-publish scan --source <ortho4xp_tiles_path>
+# Scan Ortho4XP output and report tiles, a suggested region and zoom overlaps
+xearthlayer-publish scan --source <ortho4xp_tiles_path> [--type <ortho|overlay>]
 
 # Add Ortho4XP output to a package
 xearthlayer-publish add \
@@ -417,18 +445,20 @@ xearthlayer-publish add \
   --region <region_code> \
   [--type <ortho|overlay>] \
   [--version <semver>] \
+  [--dedupe] [--priority <highest|lowest|zl##>] \
   [--repo <path>]
 
 # List packages in repository
-xearthlayer-publish list [<repo_path>] [--verbose]
+xearthlayer-publish list [<repo_path>] [-v|--verbose]
 
 # Build archives for a package
 xearthlayer-publish build \
   --region <region_code> \
   [--type <ortho|overlay>] \
+  [--dedupe] [--priority <highest|lowest|zl##>] \
   [--repo <path>]
 
-# Set download URLs
+# Set download URLs (--verify downloads each part and checks its SHA-256)
 xearthlayer-publish urls \
   --region <region_code> \
   [--type <ortho|overlay>] \
@@ -443,7 +473,7 @@ xearthlayer-publish version \
   <--bump major|minor|patch | --set <version>> \
   [--repo <path>]
 
-# Finalize and update library index
+# Release one package to the library index
 xearthlayer-publish release \
   --region <region_code> \
   [--type <ortho|overlay>] \
@@ -456,17 +486,25 @@ xearthlayer-publish status \
   [--type <ortho|overlay>] \
   [<repo_path>]
 
-# Validate repository integrity
+# Check that the generation's packages/ and dist/ directories exist
 xearthlayer-publish validate [<repo_path>]
+
+# Draw the coverage map (PNG, or GeoJSON with --geojson)
+xearthlayer-publish coverage \
+  [-o|--output <file>] \
+  [--width <px>] [--height <px>] \
+  [--dark] [--geojson] \
+  [--metadata <region_metadata.json>] \
+  [<repo_path>]
 
 # Analyze coverage gaps (incomplete ZL18 coverage over ZL16)
 xearthlayer-publish gaps \
   --region <region_code> \
   [--type <ortho|overlay>] \
   [--tile <lat,lon>] \
-  [--format <text|json|ortho4xp|summary>] \
-  [--output <file>] \
-  [<repo_path>]
+  [--report <file>] \
+  [--report-format <text|json|ortho4xp|summary>] \
+  [--repo <path>]
 
 # Remove overlapping zoom level tiles
 xearthlayer-publish dedupe \
@@ -475,15 +513,27 @@ xearthlayer-publish dedupe \
   [--priority <highest|lowest|zl##>] \
   [--tile <lat,lon>] \
   [--dry-run] \
-  [<repo_path>]
+  [--report <file>] \
+  [--report-format <text|json>] \
+  [--repo <path>]
 
 # Delete a package: index entry, working directory and archives
+# (both types when --type is left out)
 xearthlayer-publish delete \
   --region <region_code> \
   [--type <ortho|overlay>] \
   [--dry-run] \
   [--yes] \
   [--repo <path>]
+
+# Upgrade a format 1.x repository to library generations
+xearthlayer-publish upgrade --root-as <gen> [--dry-run] [--repo <path>]
+
+# Library generations (#333)
+xearthlayer-publish library list [--repo <path>]
+xearthlayer-publish library new <gen> [--repo <path>]
+xearthlayer-publish library use <gen> [--repo <path>]
+xearthlayer-publish library import <gen> --from <dir> [--dry-run] [--repo <path>]
 ```
 
 ### CLI Architecture
@@ -499,7 +549,9 @@ xearthlayer-publish/src/
 ├── services.rs   # Concrete implementations wrapping xearthlayer-publisher
 ├── args.rs       # CLI argument types and parsing (clap-derived)
 ├── handlers.rs   # Command handlers implementing business logic
-└── output.rs     # Shared output formatting utilities
+├── output.rs     # Shared output formatting utilities
+├── error.rs      # CliError
+└── tests.rs      # Handler tests with mock implementations
 ```
 
 The binary was split out of `xearthlayer-cli` in #284 so the runtime does not
@@ -574,43 +626,78 @@ assert!(output.contains("Initialized"));
 
 ### Output Examples
 
+From the handlers' print statements (`xearthlayer-publish/src/handlers.rs`,
+`output.rs`); counts, sizes and paths are examples, and `...` marks lines left
+out.
+
 ```
-$ xearthlayer-publish init ~/scenery-repo
-Initialized XEarthLayer package repository at /home/user/scenery-repo
-
 $ xearthlayer-publish add --source ~/Ortho4XP/Tiles --region na --type ortho --version 1.0.0
-Scanning Ortho4XP output...
-Found 45 tiles in /home/user/Ortho4XP/Tiles
+Processing Ortho4XP tiles output...
+  Source: /home/user/Ortho4XP/Tiles
+  Region: NA
+  Type:   ortho
+  Version: 1.0.0
 
-Processing tiles:
-  +37-118: OK (DSF: 1, TER: 256, masks: 128)
-  +37-119: OK (DSF: 1, TER: 312, masks: 156)
-  ...
+Scanning...
+Found 45 tiles
 
-Removed 12,456 DDS files (saving 45.2 GB in package)
-Created package: zzXEL_na_ortho v1.0.0
+Processing into package...
+Processing Summary
+------------------
+Tiles processed: 45
+DSF files:       45
+DSF compressed:  3.1 GB -> 1.2 GB (38%)
+TER files:       12456
+Mask files:      3120
+DDS skipped:     12456
+
+Generating metadata...
+
+Package created successfully!
+  Location: /home/user/scenery-repo/v1/packages/zzXEL_na_ortho
+...
 
 $ xearthlayer-publish build --region na --type ortho
-Creating archive...
-  Compressing: 2.3 GB → 1.8 GB (22% reduction)
-  Splitting into 2 parts (1 GB each)
+Building archive for NA ortho...
+  Part size: 500 MB
 
-Generated:
-  dist/zzXEL_na-1.0.0.tar.gz.aa (1.0 GB) SHA256: 55e772c1...
-  dist/zzXEL_na-1.0.0.tar.gz.ab (0.8 GB) SHA256: b91f75f9...
+Archive created successfully!
 
-$ xearthlayer-publish urls --region na --type ortho --base-url https://dl.example.com/na/
-Updated URLs in zzXEL_na_ortho metadata
+  Archive: zzXEL_na_ortho-1.0.0.tar.gz
+  Parts:   2
+  Size:    812.4 MB
 
-$ xearthlayer-publish release
-Updating library index...
-  Sequence: 0 → 1
-  Packages: 1
-  Published: 2025-12-20T15:30:00Z
+Archive parts:
+  zzXEL_na_ortho-1.0.0.tar.gz.aa (500 MB)
+  zzXEL_na_ortho-1.0.0.tar.gz.ab (312.4 MB)
+...
 
-Repository published successfully.
-Upload dist/ contents to your hosting provider.
+$ xearthlayer-publish urls --region na --type ortho --base-url https://dl.example.com/na/ortho/
+Configuring URLs for NA ortho...
+  Base URL: https://dl.example.com/na/ortho/
+
+Generated URLs:
+  https://dl.example.com/na/ortho/zzXEL_na_ortho-1.0.0.tar.gz.aa
+  https://dl.example.com/na/ortho/zzXEL_na_ortho-1.0.0.tar.gz.ab
+
+URLs configured successfully!
+...
+
+$ xearthlayer-publish release --region na --type ortho --metadata-url https://dl.example.com/na/ortho/xearthlayer_scenery_package.txt
+Releasing NA ortho to library index...
+
+Package released successfully!
+
+  Region:    NA
+  Type:      ortho
+  Version:   1.0.0
+  Sequence:  1
+  Download:  812.4 MB
+  Installed: 2.3 GB
+...
 ```
+
+The archive parts are in `v1/dist/na/ortho/`.
 
 ## Package Release States
 
@@ -665,98 +752,72 @@ After `release`:
 ### Workflow Example
 
 ```
-1. add --region na      → packages/zzXEL_na_ortho/ created
-2. add --region eur     → packages/zzXEL_eur_ortho/ created
-3. build --region na    → dist/zzXEL_na-*.tar.gz.* created
-4. build --region eur   → dist/zzXEL_eur-*.tar.gz.* created
-5. urls --region na     → metadata updated
-6. urls --region eur    → metadata updated
-7. release              → library index updated, seq++
-8. (manual upload)
+1. add --region na       → packages/zzXEL_na_ortho/ created
+2. add --region eur      → packages/zzXEL_eur_ortho/ created
+3. build --region na     → dist/na/ortho/zzXEL_na_ortho-*.tar.gz.* created
+4. build --region eur    → dist/eur/ortho/zzXEL_eur_ortho-*.tar.gz.* created
+5. urls --region na      → metadata updated
+6. urls --region eur     → metadata updated
+7. (manual upload of the parts and metadata files)
+8. release --region na   → library index updated, seq++
+9. release --region eur  → library index updated, seq++
+10. (manual upload of the library index)
 ```
 
 ## Library Interface
 
-```rust
-pub trait PackagePublisher {
-    /// Initialize a new repository
-    fn init_repository(&self, path: &Path) -> Result<(), PublishError>;
+There is no single publisher trait. `xearthlayer-publisher` exposes free
+functions and types, re-exported from `lib.rs`:
 
-    /// Add Ortho4XP output to a package
-    fn add_package(
-        &self,
-        source: &Path,
-        region: Region,
-        package_type: PackageType,
-        version: Version,
-    ) -> Result<PackageSummary, PublishError>;
+- Repository: `Repository` (`init`, `open`, `create_generation`,
+  `use_generation`, `generations`, `package_dir`, `dist_dir`), and the
+  `generation` module's `upgrade` and `import`
+- Processing: the `SceneryProcessor` trait (`scan`, `process`) with
+  `Ortho4XPProcessor` and `OverlayProcessor`; `analyze_tiles` and
+  `suggest_region` for `scan`'s suggestion
+- Metadata: `generate_initial_metadata`, `read_metadata`, `write_metadata`,
+  `bump_package_version`, `update_version`
+- Release workflow (`release.rs`): `build_package`, `configure_urls`,
+  `release_package`, `get_release_status`, `validate_repository`
+- Deletion: `plan_deletion`, `execute_deletion`
+- `LibraryManager` (the library index), and the `dedupe` and `coverage`
+  modules
 
-    /// Build archives for a package
-    fn build_archives(
-        &self,
-        region: Region,
-        package_type: PackageType,
-        part_size: usize,
-    ) -> Result<Vec<ArchivePart>, PublishError>;
-
-    /// Set download URLs for a package
-    fn set_urls(
-        &self,
-        region: Region,
-        package_type: PackageType,
-        base_url: &str,
-    ) -> Result<(), PublishError>;
-
-    /// Update version for a package
-    fn set_version(
-        &self,
-        region: Region,
-        package_type: PackageType,
-        version: Version,
-    ) -> Result<(), PublishError>;
-
-    /// Publish all pending changes
-    fn release(&self) -> Result<ReleaseInfo, PublishError>;
-
-    /// List packages in repository
-    fn list_packages(&self) -> Result<Vec<PackageInfo>, PublishError>;
-
-    /// Remove a package
-    fn remove_package(
-        &self,
-        region: Region,
-        package_type: PackageType,
-    ) -> Result<(), PublishError>;
-
-    /// Validate repository integrity
-    fn validate(&self) -> Result<ValidationReport, PublishError>;
-}
-```
+The binary's seam for its handlers and their tests is `PublisherService`
+(`xearthlayer-publish/src/traits.rs`, above), which wraps these one method
+each.
 
 ## Error Handling
 
 ### Source Validation
 
-- Warn if Ortho4XP structure not recognized
-- Error if no valid tiles found
-- Warn if tiles don't match expected region
+- A source path that does not exist or is not a directory is an error
+- A folder that is not a tile (no tile name, or no DSF) is passed over without
+  a warning; no tile at all is an error (`NoTilesFound`)
+- Tiles are not checked against the region given to `add`; `scan`'s
+  suggestion is the only hint
 
 ### Archive Building
 
-- Check disk space before building
-- Handle compression failures gracefully
-- Validate checksums after split
+- There is no disk space check before building
+- Each part is hashed with SHA-256 as it is written and not read back
 
 ### URL Configuration
 
-- Validate URL format
-- Warn if URLs not HTTPS (but allow for local testing)
+- `validate_url` (`urls.rs`) refuses an empty URL, one that does not start
+  with `http://` or `https://`, and one containing a space; `http://` is
+  accepted without a warning
+- The number of URLs must equal the number of parts
+- `urls --verify` downloads each part and compares its SHA-256 with the
+  metadata, the only check against the hosted files. A part that fails is
+  reported, and the URLs are written to the metadata all the same
 
 ### Release Validation
 
-- Ensure all packages have URLs
-- Ensure all archives exist
-- Validate all checksums
+- The metadata must have at least one part, and every part a checksum and a
+  URL (`ValidationContext::Release`); the metadata URL goes through
+  `validate_url`
+- Whether the archives exist is not checked
 
 ## Version Control Integration
 
@@ -769,7 +830,7 @@ git add .
 git commit -m "Initial repository"
 
 # After changes
-xearthlayer-publish release
+xearthlayer-publish release --region na --type ortho --metadata-url <url>
 git add .
 git commit -m "Release: NA ortho 1.0.0"
 git push
@@ -783,9 +844,12 @@ Benefits:
 
 ## Security Considerations
 
-- Validate all input paths (no directory traversal)
+- `build`, `release` and `delete` check the region code before building a
+  path from it (`xearthlayer_package::validate_region`: not empty, no path
+  separator, not `.` or `..`); `add`, `urls`, `version`, `dedupe` and `gaps`
+  do not
 - Generate checksums for integrity, not security
-- HTTPS recommended for download URLs
+- HTTPS recommended for download URLs (not enforced)
 - No secrets stored in repository (URLs are public)
 
 ## Related Documentation

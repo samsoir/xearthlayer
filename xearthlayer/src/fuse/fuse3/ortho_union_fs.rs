@@ -7,14 +7,13 @@
 //! # Architecture
 //!
 //! ```text
-//! ~/.xearthlayer/
-//! ├── patches/                  ─┐
-//! │   ├── A_KDEN_Mesh/           │
-//! │   └── B_KLAX_Mesh/           │
-//! └── packages/                  │   OrthoUnionIndex
-//!     ├── na_ortho/              ├────────────────────► Fuse3OrthoUnionFS
-//!     ├── eu_ortho/              │                              │
-//!     └── sa_ortho/             ─┘                              ▼
+//! patches.directory                 ─┐
+//! ├── A_KDEN_Mesh/                   │
+//! └── B_KLAX_Mesh/                   │
+//! packages.install_location          │   OrthoUnionIndex
+//! ├── zzXEL_af-south_ortho/          ├────────────────► Fuse3OrthoUnionFS
+//! ├── zzXEL_eu-west_ortho/           │                          │
+//! └── zzXEL_na-canada-west_ortho/   ─┘                          ▼
 //!                                                     FUSE Mount Point
 //!                                                Custom Scenery/zzXEL_ortho/
 //! ```
@@ -23,7 +22,7 @@
 //!
 //! Sources are sorted alphabetically by `sort_key`:
 //! 1. Patches: `_patches/{folder_name}` (underscore sorts first)
-//! 2. Packages: `{region}` (e.g., "eu", "na", "sa")
+//! 2. Packages: `{region}`, lower case (e.g., "af-south", "eu-west")
 //!
 //! First source wins on collision.
 //!
@@ -31,7 +30,10 @@
 //!
 //! When X-Plane requests a DDS texture:
 //! 1. Check if the texture exists in any source → passthrough read
-//! 2. If not, parse the filename for coordinates → generate via DdsHandler
+//! 2. If a `.png` of the same name exists (a water mask), answer ENOENT so
+//!    X-Plane reads the mask (#68)
+//! 3. Otherwise, parse the filename for coordinates → generate via the
+//!    [`DdsClient`] (the demand lane)
 //!
 //! This ensures sources can include pre-built textures, but XEL generates
 //! missing textures dynamically using its configured imagery provider.
@@ -130,11 +132,11 @@ const VIRTUAL_DDS_OPEN_FLAGS: u32 = 0;
 /// use xearthlayer::ortho_union::OrthoUnionIndexBuilder;
 ///
 /// let index = OrthoUnionIndexBuilder::new()
-///     .with_patches_dir("/home/user/.xearthlayer/patches")
+///     .with_patches_dir("/home/user/.local/share/xearthlayer/patches")
 ///     .add_packages(installed_packages)
 ///     .build()?;
 ///
-/// let fs = Fuse3OrthoUnionFS::new(index, dds_handler, expected_dds_size);
+/// let fs = Fuse3OrthoUnionFS::new(index, dds_client, expected_dds_size);
 /// fs.mount_spawned("/path/to/mountpoint").await?;
 /// ```
 pub struct Fuse3OrthoUnionFS {
@@ -143,8 +145,8 @@ pub struct Fuse3OrthoUnionFS {
     /// Geospatial reference database for region-level ownership queries.
     ///
     /// Used to determine if a scenery file falls within a patch-owned region.
-    /// When set, FUSE filters lazy resolution to only serve patch sources in
-    /// those regions, hiding package files that would cause X-Plane conflicts.
+    /// When set, lazy resolution searches patch sources first in those
+    /// regions, and packages fill the gaps (`resolve_lazy_geo`, #51).
     geo_index: Option<Arc<GeoIndex>>,
     /// Observer for prefetch state divergence (#176).
     state_observer: Option<Arc<PrefetchStateObserver>>,

@@ -38,8 +38,8 @@ XEarthLayer Scenery Packages are pre-built X-Plane 12 scenery containers that wo
                                               ┌─────────────────────────┐
                                               │   XEarthLayer FUSE      │
                                               │                         │
-                                              │ Mounts ortho packages   │
-                                              │ Symlinks overlay pkgs   │
+                                              │ Mounts zzXEL_ortho      │
+                                              │ Links yzXEL_overlay     │
                                               └────────────┬────────────┘
                                                            │
                                                            ▼
@@ -53,7 +53,7 @@ XEarthLayer Scenery Packages are pre-built X-Plane 12 scenery containers that wo
 
 - **XEarthLayer Application**: The XEarthLayer binary providing streaming orthophoto scenery for X-Plane 12. Requires one or more regional scenery packages to operate.
 
-- **Regional Scenery Package**: A container encapsulating X-Plane 12 scenery files for a specific region. Regions align with the 7 continents: Africa, Antarctica, Asia, Australia, Europe, North America, and South America.
+- **Regional Scenery Package**: A container encapsulating X-Plane 12 scenery files for a specific region. A region is part of a continent, named by a code such as `EU-WEST` (see Region Codes).
 
 - **Package Manager**: Component responsible for discovering, downloading, installing, updating, and removing scenery packages on the user's system.
 
@@ -61,9 +61,9 @@ XEarthLayer Scenery Packages are pre-built X-Plane 12 scenery containers that wo
 
 - **Package Library**: A remote index file listing all available packages, their versions, and download locations.
 
-- **Ortho Package**: Contains orthophoto scenery (satellite imagery textures). Mounted via FUSE for on-demand texture generation.
+- **Ortho Package**: Contains orthophoto scenery (satellite imagery textures). Served, with every other ortho package and patch, through XEarthLayer's one FUSE mount, `zzXEL_ortho`, for on-demand texture generation.
 
-- **Overlay Package**: Contains roads, railways, powerlines, and other objects that render above orthophoto scenery. Installed via symlink (no FUSE needed).
+- **Overlay Package**: Contains roads, railways, powerlines, and other objects that render above orthophoto scenery. Linked into `yzXEL_overlay` in Custom Scenery, one symlink per DSF (no FUSE needed).
 
 ## Package Types
 
@@ -76,9 +76,9 @@ Orthophoto packages contain:
 
 The actual DDS textures are NOT included - XEarthLayer generates them on-demand via the FUSE filesystem when X-Plane requests them.
 
-**Naming**: `zzXEL_<region>_ortho` (e.g., `zzXEL_eur_ortho`)
+**Naming**: `zzXEL_<region>_ortho` (e.g., `zzXEL_eu-west_ortho`)
 
-**Installation**: FUSE mount from package library to Custom Scenery
+**Installation**: installed under `packages.install_location`; X-Plane sees it through `Custom Scenery/zzXEL_ortho`, the one FUSE mount of every ortho package and patch
 
 ### Overlay Packages (Type: Y)
 
@@ -88,21 +88,17 @@ Overlay packages contain:
 
 No dynamic generation needed - these are purely static files.
 
-**Naming**: `yzXEL_<region>_overlay` (e.g., `yzXEL_eur_overlay`)
+**Naming**: `yzXEL_<region>_overlay` (e.g., `yzXEL_eu-west_overlay`)
 
-**Installation**: Symlink from package library to Custom Scenery
+**Installation**: installed under `packages.install_location`; its DSFs are linked into `Custom Scenery/yzXEL_overlay`, real 10° folders holding one symlink per DSF, rebuilt at each start (the first package by region code wins a DSF both hold)
 
 ## Region Codes
 
-| Region | Code | Ortho Folder | Overlay Folder |
-|--------|------|--------------|----------------|
-| Africa | afr | zzXEL_afr_ortho | yzXEL_afr_overlay |
-| Antarctica | ant | zzXEL_ant_ortho | yzXEL_ant_overlay |
-| Asia | asi | zzXEL_asi_ortho | yzXEL_asi_overlay |
-| Australia | aus | zzXEL_aus_ortho | yzXEL_aus_overlay |
-| Europe | eur | zzXEL_eur_ortho | yzXEL_eur_overlay |
-| North America | na | zzXEL_na_ortho | yzXEL_na_overlay |
-| South America | sa | zzXEL_sa_ortho | yzXEL_sa_overlay |
+A region code is `<CONTINENT>-<TERRITORIES>`, for example `EU-WEST` or
+`NA-CANADA-WEST`, the continent one of `AF`, `AN`, `AS`, `EU`, `NA`, `OC`
+(Oceania) and `SA`. Folders use the code in lower case: `zzXEL_eu-west_ortho`,
+`yzXEL_eu-west_overlay`. See [Scenery Package Specification](scenery-packages.md#region-codes)
+and [Selecting Packages by Region Code](../package-management.md#selecting-packages-by-region-code).
 
 ## Data Flow
 
@@ -110,8 +106,8 @@ No dynamic generation needed - these are purely static files.
 
 1. User runs Ortho4XP to generate scenery tiles
 2. Publisher processes Ortho4XP output:
-   - Organizes tiles into regional packages
-   - Removes DDS textures (kept: DSF, .ter, water masks)
+   - Packages the tiles `--source` names into the package `--region` names
+   - Copies DSF (7z-compressed), `.ter`, water masks and night recipes; DDS textures are not copied (the source is not changed)
    - Generates package metadata
    - Splits into downloadable parts with checksums
 3. Publisher updates library index
@@ -119,17 +115,17 @@ No dynamic generation needed - these are purely static files.
 
 ### Package Installation (Manager)
 
-1. Manager fetches library index from configured `library_root`
+1. Manager fetches library index from `packages.library_url`
 2. User selects region to install
-3. Manager downloads package parts (parallel; an interrupted part resumes within the run)
+3. Manager downloads package parts in parallel; a failed part is deleted and downloaded again from its first byte, at most 3 attempts
 4. Each part verified via SHA256 checksum
-5. Parts extracted in order straight into the package library location
-6. For ortho: registered for FUSE mounting
-7. For overlay: symlink created in Custom Scenery
+5. Parts extracted in order into a `.xel-staging-*` folder beside the destination under `packages.install_location`, then swapped into place
+6. For ortho: nothing to register; `xearthlayer run` serves the package from its next start
+7. For overlay: the CLI or the package manager TUI rebuilds `yzXEL_overlay`
 
 ### Runtime (FUSE)
 
-1. XEarthLayer mounts each installed ortho package
+1. XEarthLayer mounts `zzXEL_ortho`, one union of every installed ortho package and patch, and rebuilds `yzXEL_overlay`
 2. X-Plane starts and indexes Custom Scenery
 3. X-Plane requests texture file (e.g., `101424_42144_BI18.dds`)
 4. FUSE intercepts request, XEarthLayer generates texture on-demand
@@ -149,25 +145,26 @@ X-Plane automatically discovers and indexes mounted folders on startup.
 
 - **Spec Version**: Version of the file format specification (e.g., `1.0.0`)
 - **Package Version**: Semantic version of a specific regional package (e.g., `1.2.0`)
-- **Library Sequence**: Integer that increments with each library update, enabling quick change detection
+- **Library Sequence**: Integer that increments with each library update; not read by clients, which compare package versions
 
 ## Configuration
 
-Key settings in `~/.xearthlayer/config.ini`:
+Key settings in `config.ini` (find it with `xearthlayer config path`):
 
 ```ini
 [packages]
-# Remote library index URL
-library_url = https://packages.xearthlayer.org/xearthlayer_package_library.txt
+; Remote library index URL (default shown)
+library_url = https://xearthlayer.app/packages/v2/xearthlayer_package_library.txt
 
-# Local package storage location
-install_location = ~/.xearthlayer/packages
+; Local package storage location (empty: paths::packages_dir())
+install_location =
 
-# X-Plane Custom Scenery path for overlay symlinks
-custom_scenery_path = /path/to/X-Plane 12/Custom Scenery
+; X-Plane Custom Scenery path, where yzXEL_overlay is built
+; (empty: xplane.scenery_dir, else detected)
+custom_scenery_path =
 
-# Automatically install matching overlay when installing ortho
-auto_install_overlays = true
+; Install the matching overlay with an ortho package (default false)
+auto_install_overlays = false
 ```
 
 Configuration can also be managed via CLI:

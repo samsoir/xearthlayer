@@ -1,8 +1,19 @@
 # Consolidated FUSE Mounting Design
 
-**Status**: Speclet
+**Status**: Implemented in v0.2.12. Kept as the design record; the current mount is described in [fuse-filesystem.md](fuse-filesystem.md).
 **Created**: 2026-01-08
 **Last Updated**: 2026-01-08
+
+### As Built
+
+What shipped differs from this speclet in these ways:
+
+- **No legacy mode.** Consolidated mounting is the only mode. There is no `[mounting] consolidated` key, no per-package fallback and no `mount_packages()` (goal 5 was not built). `MountManager` still carries per-region fields from before (`sessions`, `services`, `mounts`, `patches_session`, `patches_mount`, `patches_service`); nothing fills them, though `mount_count`, `has_mounts`, `list_mounts`, `is_mounted`, `has_patches`, `patches_mount`, `unmount(region)`, `get_service` and `unmount_all` still read them (a code clean-up to make).
+- **Executor and caches.** FUSE submits demand tiles through `DdsClient` (`executor/client.rs`), not a `DdsHandler` (the name survives only as an unused alias, `fuse/support/types.rs`). Demand and prefetch run on two executor lanes since #296, sharing the caches. The memory tier is moka with TinyLFU eviction, 512 MB by default (`cache.memory_size`). See [job-executor-design.md](job-executor-design.md) and [cache-design.md](cache-design.md).
+- **Overlays.** `yzXEL_overlay` holds real 10° folders with one symlink per DSF, not a symlink per 10° folder, and is deleted and rebuilt at every start (see [Overlay Consolidation](#overlay-consolidation)).
+- **Lookups added since.** `terrain/` and `textures/` are resolved lazily, in a 1° region a patch covers the patch sources are tried first (GeoIndex `PatchCoverage`), and a `.dds` whose `.png` twin exists answers ENOENT (#68). See [fuse-filesystem.md, Request Routing](fuse-filesystem.md#request-routing).
+- **Module paths.** `Package` and `InstalledPackage` live in the `xearthlayer-package` crate (`xearthlayer-package/src/core.rs`, `installed.rs`), not `xearthlayer/src/package/`. The `RadialPrefetcher` was replaced by `AdaptivePrefetchCoordinator`, which reads the `OrthoUnionIndex` to skip tiles installed packages hold.
+- **Paths.** Packages are under `packages.install_location` (default `{data}/packages`) and patches under `patches.directory` (default `{data}/patches`), not `~/.xearthlayer` ([directory-layout.md](../directory-layout.md)).
 
 ## Overview
 
@@ -14,7 +25,7 @@ This document describes the design for consolidating XEarthLayer's FUSE mounts i
 2. **Resource efficiency** - Shared `XEarthLayerService`, memory cache, disk cache, concurrency limiters
 3. **Simpler X-Plane setup** - Only two scenery entries: `yzXEL_overlay` and `zzXEL_ortho`
 4. **Clear precedence** - Alphabetical ordering determines tile priority (patches first)
-5. **Backward compatibility** - Legacy per-package mounting available via config flag
+5. **Backward compatibility** - Legacy per-package mounting available via config flag (not built)
 
 ### Non-Goals
 
@@ -40,7 +51,7 @@ This document describes the design for consolidating XEarthLayer's FUSE mounts i
 │                                                                                │
 │  Operations:                                                                   │
 │    lookup() → OrthoUnionIndex.resolve_file()                                   │
-│    read()   → Passthrough for .ter/.dsf, DdsHandler for .dds                   │
+│    read()   → Passthrough for .ter/.dsf, DdsClient for .dds                    │
 │    readdir() → OrthoUnionIndex.list_directory()                                │
 └───────────────────────────────────────┬────────────────────────────────────────┘
                                         │
@@ -63,12 +74,12 @@ This document describes the design for consolidating XEarthLayer's FUSE mounts i
                                         │
                                         ▼
 ┌────────────────────────────────────────────────────────────────────────────────┐
-│                      Shared Job Executor Daemon                                │
+│                      Shared Job Executor Daemons                               │
 │                                                                                │
-│  Single executor instance serving all sources:                                 │
-│    - DdsClient for job submission                                              │
-│    - Shared memory cache (LRU, ~2GB)                                           │
-│    - Shared disk cache (LRU, ~20GB)                                            │
+│  Two executor lanes (demand and prefetch, #296) serving all sources:           │
+│    - DdsClient for FUSE's demand job submission                                │
+│    - Shared memory cache (moka TinyLFU, 512 MB default)                        │
+│    - Shared disk caches (DDS and chunks, 20 GB default)                        │
 │    - Resource pools (Network, CPU, DiskIO concurrency limiting)                │
 └────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -131,7 +142,7 @@ impl fmt::Display for Package {
 }
 ```
 
-**Location**: `xearthlayer/src/package/core.rs`
+**Location**: `xearthlayer-package/src/core.rs` (as built)
 
 ### InstalledPackage (Composition Extension)
 
@@ -210,7 +221,7 @@ impl From<InstalledPackage> for Package {
 }
 ```
 
-**Location**: `xearthlayer/src/package/installed.rs`
+**Location**: `xearthlayer-package/src/installed.rs` (as built)
 
 ### Relationship to Existing Types
 
@@ -228,7 +239,7 @@ Represents a single source of ortho tiles (either a patch or regional package). 
 /// Type of ortho source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceType {
-    /// User-provided mesh from ~/.xearthlayer/patches/
+    /// User-provided mesh from `patches.directory`
     Patch,
     /// Installed regional package (na, eu, sa, etc.)
     RegionalPackage,
@@ -337,6 +348,8 @@ When multiple sources contain the same file path (e.g., same 1° tile in differe
 
 ### New Files
 
+As built, `Package` and `InstalledPackage` went into the `xearthlayer-package` crate (`core.rs`, `installed.rs`) instead of `xearthlayer/src/package/`.
+
 ```
 xearthlayer/src/
 ├── package/
@@ -425,22 +438,22 @@ impl Default for OrthoUnionIndexBuilder {
 
 ```rust
 use xearthlayer::ortho_union::OrthoUnionIndexBuilder;
-use xearthlayer::package::{Package, InstalledPackage, PackageType};
+use xearthlayer_package::{Package, InstalledPackage, PackageType};
 use semver::Version;
 
-// Create installed packages
+// Create installed packages (folders under packages.install_location)
 let na = InstalledPackage::new(
     Package::new("na", PackageType::Ortho, Version::new(1, 0, 0)),
-    "/home/user/.xearthlayer/packages/na_ortho",
+    install_location.join("zzXEL_na_ortho"),
 );
 let eu = InstalledPackage::new(
     Package::new("eu", PackageType::Ortho, Version::new(1, 0, 0)),
-    "/home/user/.xearthlayer/packages/eu_ortho",
+    install_location.join("zzXEL_eu_ortho"),
 );
 
 // Build the index
 let index = OrthoUnionIndexBuilder::new()
-    .with_patches_dir("/home/user/.xearthlayer/patches")
+    .with_patches_dir(patches_directory) // patches.directory
     .add_package(na)
     .add_package(eu)
     .build()?;
@@ -503,15 +516,15 @@ impl OrthoUnionIndex {
 
 ### Fuse3OrthoUnionFS
 
-New FUSE filesystem that wraps `OrthoUnionIndex` and `DdsHandler`.
+New FUSE filesystem that wraps `OrthoUnionIndex` and a `DdsClient` (the design's `DdsHandler`).
 
 ```rust
 pub struct Fuse3OrthoUnionFS {
     /// Union index for file resolution
     index: Arc<OrthoUnionIndex>,
 
-    /// DDS handler for on-demand texture generation
-    dds_handler: Arc<DdsHandler>,
+    /// Client for on-demand texture generation (demand executor lane)
+    dds_client: Arc<dyn DdsClient>,
 
     /// Inode management
     inodes: InodeManager,
@@ -524,7 +537,7 @@ pub struct Fuse3OrthoUnionFS {
 |-----------|----------|
 | `lookup(parent, name)` | Resolve via `index.resolve()`, return file attributes |
 | `getattr(ino)` | Get attributes for inode |
-| `read(ino, offset, size)` | If `.dds`: generate via `DdsHandler`. Else: passthrough read |
+| `read(ino, offset, size)` | If `.dds`: generate via `DdsClient`. Else: passthrough read |
 | `readdir(ino)` | Return `index.list_directory()` entries |
 | `open(ino)` | Track open file handles |
 | `release(ino)` | Close file handles |
@@ -539,7 +552,7 @@ textures/12345_67890_ZL16.dds
          row   col   zoom
 ```
 
-The `DdsHandler` generates the texture using:
+The executor's `DdsGenerateJob`, submitted through `DdsClient`, generates the texture using:
 1. Parse (row, col, zoom) from filename
 2. Download 256 imagery chunks from provider
 3. Assemble into 4096×4096 image
@@ -552,7 +565,7 @@ The `DdsHandler` generates the texture using:
 
 Overlays remain symlink-based but are consolidated into a single folder.
 
-### Current Structure
+### Structure Before v0.2.12
 
 ```
 Custom Scenery/
@@ -563,71 +576,54 @@ Custom Scenery/
 
 ### Consolidated Structure
 
+As built (`manager/symlinks.rs` `create_consolidated_overlay_except`), the 10° folders are real directories and each DSF is linked on its own, so two packages can share a 10° folder:
+
 ```
 Custom Scenery/
 └── yzXEL_overlay/
+    ├── (marker file)
     └── Earth nav data/
-        ├── +30-090/  -> ~/.xearthlayer/packages/na_overlay/Earth nav data/+30-090/
-        ├── +40-010/  -> ~/.xearthlayer/packages/eu_overlay/Earth nav data/+40-010/
-        └── -10-070/  -> ~/.xearthlayer/packages/sa_overlay/Earth nav data/-10-070/
+        ├── +30-090/                  <- real folder
+        │   └── +33-085.dsf -> {install_location}/yzXEL_na_overlay/Earth nav data/+30-090/+33-085.dsf
+        ├── +40-010/
+        │   └── +48-005.dsf -> {install_location}/yzXEL_eu_overlay/Earth nav data/+40-010/+48-005.dsf
+        └── -10-070/
+            └── -08-064.dsf -> {install_location}/yzXEL_sa_overlay/Earth nav data/-10-070/-08-064.dsf
 ```
 
-Each 10° grid directory is symlinked individually. On collision (same grid in multiple packages), first package alphabetically wins.
+- The folder (`CONSOLIDATED_OVERLAY_NAME`) is removed and created again at every start, and after the package commands change an overlay.
+- Packages are taken in lower-case region order; on collision (the same DSF in several packages) the first wins.
+- Overlay packages of continents X-World Pro covers are left out (`packages.xworld_pro`), and `packages.disable_overlays = true` removes the folder instead.
+- Leftover per-region `yzXEL_<region>_overlay` symlinks from before are removed.
 
 ---
 
 ## Configuration
 
-### New Config Section
-
-```ini
-[mounting]
-; Use consolidated FUSE mount (default: true)
-; Set to false for legacy per-package mounting
-consolidated = true
-```
-
-### ConfigKey Addition
-
-```rust
-// config/keys.rs
-pub enum ConfigKey {
-    // ... existing keys
-
-    /// Whether to use consolidated mounting (default: true)
-    MountingConsolidated,
-}
-```
+The `[mounting] consolidated` key this speclet proposed was not built: consolidated mounting is the only mode, with no setting and no legacy fallback.
 
 ---
 
 ## Migration Path
 
-### New Installations
-
-- `mounting.consolidated = true` by default
-- Single `zzXEL_ortho` mount created
-- Single `yzXEL_overlay` folder created
-
-### Existing Installations
-
-1. `xearthlayer config upgrade` adds `[mounting]` section
-2. Old mount points cleaned up on startup if consolidated enabled
-3. Users can set `consolidated = false` for legacy behavior
+Every installation gets a single `zzXEL_ortho` mount and a single `yzXEL_overlay` folder; there is no configuration step.
 
 ### Cleanup Logic
 
-On startup with `consolidated = true`:
-1. Unmount any existing `zzXEL_*_ortho` mounts
-2. Remove any existing `zzyXEL_patches_ortho` mount
-3. Remove any existing `yzXEL_*_overlay` symlinks
-4. Create consolidated mount/folder
+As built, at every start:
+1. Clear a stale mount left on `zzXEL_ortho` by an earlier run that died (`recover_stale_fuse_mount`)
+2. Remove leftover per-region `yzXEL_*_overlay` symlinks
+3. Create the consolidated mount and folder
+
+Nothing unmounts old `zzXEL_*_ortho` mounts or a `zzyXEL_patches_ortho` mount.
 
 ---
 
 ## Integration Points
 
 ### MountManager Changes
+
+As built, `mount_consolidated_ortho(patches_dir, store, service_builder, ...)` takes the `LocalPackageStore` and builds the service itself, and the overlay folder is made by the free function `create_consolidated_overlay_except` in `manager/symlinks.rs`, called by `ServiceOrchestrator`. The proposed signatures:
 
 ```rust
 impl MountManager {
@@ -650,7 +646,7 @@ impl MountManager {
 
 ### Prefetch System Changes
 
-The `RadialPrefetcher` needs access to `OrthoUnionIndex` to:
+The `RadialPrefetcher` (since replaced by `AdaptivePrefetchCoordinator`, which reads the index in `prefetch/adaptive/coordinator/filtering.rs`) needs access to `OrthoUnionIndex` to:
 1. Check if a tile coordinate belongs to any installed package
 2. Skip prefetch for tiles not owned by any source
 
@@ -694,14 +690,14 @@ impl RadialPrefetcher {
 
 | Component | Status |
 |-----------|--------|
-| `patches/` module | Integrate into `ortho_union/` |
+| `patches/` module | Still separate (`discovery.rs`, `union_index.rs`) |
 | `Fuse3UnionFS` | Superseded by `Fuse3OrthoUnionFS`; deleted in #233 |
-| Per-package mounting in `MountManager` | Keep as fallback |
-| `mount_packages()` method | Keep for `consolidated = false` |
+| Per-package mounting in `MountManager` | Not kept as a fallback; only its unused fields remain (see As Built) |
+| `mount_packages()` method | Does not exist |
 
 ### Timeline
 
-1. **v0.2.11**: Implement consolidated mounting (default enabled)
+1. **v0.2.12** (v0.2.11 was never released): Implement consolidated mounting (the only mode)
 2. **v0.3.0**: Evaluate removing legacy code based on user feedback
 3. **v1.0.0**: Consider removing legacy per-package mounting
 

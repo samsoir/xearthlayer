@@ -56,7 +56,7 @@ fn load_config() -> Result<ConfigFile, CliError> {
 ///
 /// Priority:
 /// 1. packages.install_location from config
-/// 2. ~/.xearthlayer/packages (default)
+/// 2. `paths::packages_dir()` (default)
 pub(crate) fn default_install_dir(config: &ConfigFile) -> PathBuf {
     config
         .packages
