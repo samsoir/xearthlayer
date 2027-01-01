@@ -141,7 +141,7 @@ impl FileSource {
 /// use xearthlayer::ortho_union::OrthoUnionIndexBuilder;
 ///
 /// let index = OrthoUnionIndexBuilder::new()
-///     .with_patches_dir("/home/user/.xearthlayer/patches")
+///     .with_patches_dir("/home/user/.local/share/xearthlayer/patches")
 ///     .add_package(na_installed)
 ///     .build()?;
 ///

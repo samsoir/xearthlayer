@@ -1,4 +1,4 @@
-//! Configuration file handling for ~/.xearthlayer/config.ini.
+//! Configuration file handling for `config.ini`, at `paths::config_file()`.
 //!
 //! Loads and saves user configuration with sensible defaults.
 //! Settings structs live in [`super::settings`], constants in [`super::defaults`],
@@ -42,9 +42,9 @@ pub enum ConfigFileError {
 }
 
 impl ConfigFile {
-    /// Load configuration from the default path (~/.xearthlayer/config.ini).
+    /// Load configuration from the default path, `paths::config_file()`.
     ///
-    /// If the file doesn't exist, creates it with defaults.
+    /// If the file doesn't exist, returns defaults.
     pub fn load() -> Result<Self, ConfigFileError> {
         let path = config_file_path();
         Self::load_from(&path)
@@ -67,7 +67,7 @@ impl ConfigFile {
         super::parser::parse_ini(&ini, apple)
     }
 
-    /// Save configuration to the default path (~/.xearthlayer/config.ini).
+    /// Save configuration to the default path, `paths::config_file()`.
     pub fn save(&self) -> Result<(), ConfigFileError> {
         let path = config_file_path();
         self.save_to(&path)

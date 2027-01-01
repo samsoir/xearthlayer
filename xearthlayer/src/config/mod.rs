@@ -9,7 +9,9 @@
 //!
 //! # Configuration File
 //!
-//! XEarthLayer uses a configuration file at `~/.xearthlayer/config.ini`.
+//! XEarthLayer uses one configuration file, `config.ini`, at
+//! `paths::config_file()` (`xearthlayer config path` prints it). How it is
+//! read, checked and upgraded: `docs/dev/configuration-design.md`.
 //! Use [`ConfigFile::load()`] to load settings or [`ConfigFile::ensure_exists()`]
 //! to create a default config file.
 //!

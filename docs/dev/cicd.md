@@ -41,8 +41,9 @@ procedure is in the [runbook](app-release-runbook.md#branch-model--release-chann
 | `ci.yml` | push to `main`, `develop/**`, `feature/**`, `bugfix/**`, `hotfix/**`, `chore/**`; PRs to `main` and `develop/**` | Verification on every change |
 | `release-test.yml` | push and PRs on `release/*` | Same verification for release-prep branches |
 | `release.yml` | push of a `v*` tag; manual dispatch | Build, package, publish a GitHub Release |
-| `website-sync.yml` | push to `main` touching `version.json` | Notify the website repo of a new release |
+| `website-sync.yml` | push to `main` touching `version.json`, when the head commit merges a `release/*` PR | Notify the website repo of a new release |
 | `close-issues-on-develop-merge.yml` | a push to `develop/**` | Close the issues the pushed commits say they close |
+| `homelab-probe.yml` | manual dispatch | Probe the house runners: identity, runner version, LAN isolation, container jobs, and on the Mac slots the cask check and signing |
 
 `ci.yml` and `release-test.yml` each run two jobs — `Verify` (Linux) and
 `Verify (macOS)`. `ci.yml` also runs `Licenses`: `cargo deny check licenses`
@@ -199,7 +200,8 @@ if: >-
   && needs.package-macos.result == 'success'
   && needs.package-deb.result != 'failure'
   && needs.build-rpm.result != 'failure'
-  && needs.prepare-aur.result != 'failure' }}
+  && needs.prepare-aur.result != 'failure'
+  && inputs.dry_run != true }}
 ```
 
 A **skipped** dependency would otherwise skip `publish` too, and the stable-only jobs
@@ -292,6 +294,16 @@ format constraint. RPM uses `-` to delimit `Version` from `Release`, so
 can represent a pre-release version at all. Tarballs have no such constraint, which is
 why both ship on every channel.
 
+**Portability of the release binaries.** The Linux binaries must run on glibc 2.34
+(`GLIBC_FLOOR` in `release.yml`: Ubuntu 22.04, Debian 12, RHEL 9) and on every x86_64
+CPU. PR CI builds on a newer glibc, so two rules hold the line before `make glibc-floor`
+and release CI do. `clippy.toml` disallows `f64::hypot` and `f32::hypot`, which link
+`hypot@GLIBC_2.35` and `hypotf@GLIBC_2.35` (0.5.1-beta.1's first tag failed the floor
+on it): write `(dx * dx + dy * dy).sqrt()`, and add any other method that links a newer
+symbol there.
+Never set `target-cpu` (in `RUSTFLAGS` or `.cargo/config.toml`): flate2's `zlib-rs`
+picks AVX2, SSE or NEON at run time, and the packaged binary must run on every CPU.
+
 ## Status Checks and Branch Protection
 
 `main` requires the status check context **`Verify`** — an exact string match.
@@ -313,15 +325,15 @@ Required contexts:
 
 ## What CI Cannot Verify
 
-Some behaviour is structurally untestable on hosted runners. Know the gaps.
+Some behaviour CI does not test. Know the gaps.
 
 **macFUSE mounts.** macFUSE mounts through its FSKit extension, which a user must
-turn on in System Settings (File System Extensions, "macFUSE (local)"). Hosted runners
-permit no such approval.
-
-`xearthlayer/tests/macfuse_smoke.rs` is an external test for exactly this reason: CI
-**compiles** it, which catches API and type breakage under `-Dwarnings`, but never
-**runs** it. `make verify-macos` runs it on a maintainer's Mac, one test at a time.
+turn on in System Settings (File System Extensions, "macFUSE (local)"). GitHub's
+hosted runners permit no such approval, and no workflow runs the external tests on
+the house Macs either, so CI **compiles** `xearthlayer/tests/macfuse_smoke.rs`, which
+catches API and type breakage under `-Dwarnings`, but never **runs** it. It is an
+external test for this reason. `make verify-macos` runs it on a maintainer's Mac, one
+test at a time.
 
 **Live FUSE mounts on Linux** are equally uncovered: `make verify` runs the unit
 tests only, so every test of another tier is skipped on both platforms. Release CI
@@ -332,7 +344,7 @@ The human gates that close these holes:
 
 | Command | Covers | When |
 |---------|--------|------|
-| `make verify` | fmt, clippy, the unit tests (library, `tests/`, doc tests), the release script tests | Every commit; both CI platforms |
+| `make verify` | format check, clippy, the unit tests (library, `tests/`, doc tests), the release script tests | Every commit; both CI platforms |
 | `make verify-release` | `make verify` plus the system tests | Every release tag, pre-release and final; both CI platforms (`release.yml`) |
 | `make verify-macos` | `make verify` plus live macFUSE mount tests | Before promoting a release to stable, on real Apple Silicon |
 | `make check-casks` | The four Homebrew casks through `brew style` and `brew audit --strict` (CI runs it too) | After changing a cask template, on a Mac with Homebrew |
@@ -374,18 +386,18 @@ make bump-version VERSION=$(grep '^version' Cargo.toml | cut -d'"' -f2)
 git diff --stat   # empty == all layers agree
 ```
 
-On `develop`, the preview-release path (see the runbook's **Unstable / Preview
-Release**) deliberately hand-edits only `Cargo.toml`, so `version.json` intentionally
-lags behind it between preview bumps — the drift check is therefore meaningful on
-`main` and on `release/*` branches, not on `develop` itself.
+Previews are bumped with `make bump-version` too (see the runbook's **Unstable /
+Preview Release**), so every layer agrees on every branch and the drift check is
+meaningful everywhere. `version.json` on a develop line is not user-facing: the update
+checker and the website read the copy on `main`.
 
-**Why drift used to go unnoticed.** `release.yml` rewrites the RPM `Version:` at build
-time and generates the AUR `PKGBUILD` from a heredoc, ignoring `pkg/arch/PKGBUILD`
-entirely. Both files are inert in CI while remaining live in the Makefile path — so
-`pkg/rpm/xearthlayer.spec` sat at `0.2.5` and `pkg/arch/PKGBUILD` at `0.2.0` while CI
-published correct artifacts, and `make pkg-rpm` quietly produced an RPM labelled
-`0.2.5`. Both files have since been swept to `0.5.0`; `make bump-version` and its
-idempotence check above exist to keep it from recurring.
+**Why drift once went unnoticed.** `release.yml` used to rewrite the RPM `Version:` at
+build time and generate the AUR `PKGBUILD` from a heredoc, ignoring
+`pkg/arch/PKGBUILD`, so `pkg/rpm/xearthlayer.spec` sat at `0.2.5` and
+`pkg/arch/PKGBUILD` at `0.2.0` while CI published correct artifacts, and `make pkg-rpm`
+quietly produced an RPM labelled `0.2.5`. Today the AUR job renders the PKGBUILD from
+`pkg/arch/PKGBUILD` with `sed` (#222) and the RPM job builds from the spec, rewriting
+only `Version:`; `make bump-version` and its idempotence check above keep both current.
 
 ## Homebrew Tap
 
@@ -460,9 +472,7 @@ the tap it also runs rubocop's Markdown plugin over `README.md`, and its autocor
 has rewritten that file with its own markers. The tap's audit styles `Casks/*.rb`
 alone for the same reason.
 
-The first cask appears in the tap with the first tag published after this step
-landed; there is no stable cask until `v0.5.0`, since the `0.4.x` line has no macOS
-build.
+The stable casks start at `v0.5.0`; the `0.4.x` line had no macOS build.
 
 ## Secrets and External Repositories
 

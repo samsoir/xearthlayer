@@ -34,7 +34,7 @@ use super::source::OrthoSource;
 /// );
 ///
 /// let index = OrthoUnionIndexBuilder::new()
-///     .with_patches_dir("/home/user/.xearthlayer/patches")
+///     .with_patches_dir("/home/user/.local/share/xearthlayer/patches")
 ///     .add_package(na)
 ///     .build()?;
 ///
@@ -74,7 +74,7 @@ impl OrthoUnionIndexBuilder {
     /// use xearthlayer::ortho_union::OrthoUnionIndexBuilder;
     ///
     /// let builder = OrthoUnionIndexBuilder::new()
-    ///     .with_patches_dir("/home/user/.xearthlayer/patches");
+    ///     .with_patches_dir("/home/user/.local/share/xearthlayer/patches");
     /// ```
     pub fn with_patches_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.patches_dir = Some(dir.into());

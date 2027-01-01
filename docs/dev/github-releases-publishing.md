@@ -17,43 +17,39 @@ GitHub Releases provides free hosting for package archives with these benefits:
 - GitHub CLI (`gh`) installed and authenticated
 - Ortho4XP source tiles ready
 
+Every file a command writes is in the current library generation's folder,
+`<repo>/v2/` today (`xearthlayer-publish library list`; `--library <gen>` to work
+in another). The commands below run from the repository root, so the paths they
+name start with `v2/`.
+
 ## Workflow Summary
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                        Publishing Workflow                               │
+│                           Publishing Workflow                           │
 ├─────────────────────────────────────────────────────────────────────────┤
 │                                                                         │
-│  1. Process Tiles ──► 2. Set Version ──► 3. Build Archives              │
-│                                                │                        │
-│                                                ▼                        │
-│                              4. Generate Coverage Maps                  │
-│                                                │                        │
-│                                                ▼                        │
-│                              5. Update README & Commit                  │
-│                                                │                        │
-│                                                ▼                        │
-│           6. Create Draft Release ──► 7. Upload Archives                │
-│                                                │                        │
-│                                                ▼                        │
-│                                       8. Configure URLs                 │
-│                                                │                        │
-│                                                ▼                        │
-│                              9. Upload Metadata Files  ◄── IMPORTANT!   │
-│                                                │                        │
-│                                                ▼                        │
-│              10. Release to Library ──► 11. Push Changes                │
-│                                                │                        │
-│                                                ▼                        │
-│                              12. Publish Draft Release                  │
+│  1. Prepare ──► 2. Part Size ──► 3. Ortho Tiles ──► 4. Overlay Tiles    │
+│                                                          │              │
+│                                                          ▼              │
+│  8. README & Commit ◄── 7. Coverage Maps ◄── 6. Build ◄── 5. Version    │
+│         │                                                               │
+│         ▼                                                               │
+│  9. Create Release ──► 10. Upload Archives ──► 11. Verify Upload        │
+│                                                          │              │
+│                                                          ▼              │
+│  14. Release to Library ◄── 13. Upload Metadata ◄── 12. Configure URLs  │
+│         │                      ▲ IMPORTANT!                             │
+│         ▼                                                               │
+│  15. Commit Library Index ──► 16. Verify Release                        │
 │                                                                         │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
 **Important Notes:**
-- Steps 4-5 (coverage maps and README) must be committed BEFORE creating the GitHub release tag
-- Step 9 (metadata upload) is critical - the `publish release` command needs the metadata URLs to be accessible
-- Use draft releases to allow fixing issues before publishing
+- Steps 7-8 (coverage maps and README) must be committed BEFORE creating the GitHub release tag
+- Step 13 (metadata upload) is critical: `publish release` records the metadata URL and the checksum of the local file without fetching it, so nothing warns when the upload is missing, and every install of the package then fails. Check the URL with `curl -sfI` before Step 14.
+- A draft release serves no downloads: if you create it as a draft (`--draft`) to check the assets, publish it before configuring URLs (Step 12) and releasing to the library (Step 14). A tag once used by a published release cannot be reused (see Troubleshooting).
 
 ## Complete Step-by-Step Guide
 
@@ -115,7 +111,7 @@ Mask files:      190354
 DDS skipped:     27599
 
 Package created successfully!
-  Location: ./packages/zzXEL_na_ortho
+  Location: ./v2/packages/zzXEL_na_ortho
 ```
 
 **Note:** DDS files are intentionally skipped - XEarthLayer generates these on-demand.
@@ -191,7 +187,7 @@ Mask files:      0
 DDS skipped:     0
 
 Package created successfully!
-  Location: ./packages/yzXEL_na_overlay
+  Location: ./v2/packages/yzXEL_na_overlay
 ```
 
 ### Step 5: Set Package Version
@@ -236,7 +232,7 @@ Archive parts:
   zzXEL_na_ortho-0.2.0.tar.gz.bj (965.5 MB)
 ```
 
-Archives are stored in `dist/<region>/<type>/`.
+Archives are stored in `v2/dist/<region>/<type>/`.
 
 ### Step 7: Generate Coverage Maps
 
@@ -244,10 +240,10 @@ Generate both static PNG and interactive GeoJSON coverage maps:
 
 ```bash
 # Dark theme PNG (recommended for GitHub READMEs)
-xearthlayer-publish coverage --dark --output coverage.png
+xearthlayer-publish coverage --dark --output v2/coverage.png
 
 # Interactive GeoJSON (GitHub renders these automatically)
-xearthlayer-publish coverage --geojson --output coverage.geojson
+xearthlayer-publish coverage --geojson --output v2/coverage.geojson
 ```
 
 ### Step 8: Update README and Commit
@@ -261,7 +257,7 @@ Update the repository README with the new region information, then commit all ch
 # - Coverage Details section
 
 # Commit everything BEFORE creating the release tag
-git add xearthlayer_package_library.txt coverage.png coverage.geojson README.md
+git add v2/xearthlayer_package_library.txt v2/coverage.png v2/coverage.geojson README.md
 git commit -m "Release XX v1.0.0 - add coverage and docs"
 git push origin main
 ```
@@ -293,12 +289,12 @@ gh release create na-v0.2.0 \
 # Upload overlay parts (smaller, faster)
 gh release upload na-v0.2.0 \
   --repo owner/repo-name \
-  dist/na/overlay/yzXEL_na_overlay-0.2.0.tar.gz.*
+  v2/dist/na/overlay/yzXEL_na_overlay-0.2.0.tar.gz.*
 
 # Upload ortho parts (larger, takes longer)
 gh release upload na-v0.2.0 \
   --repo owner/repo-name \
-  dist/na/ortho/zzXEL_na_ortho-0.2.0.tar.gz.*
+  v2/dist/na/ortho/zzXEL_na_ortho-0.2.0.tar.gz.*
 ```
 
 **Tip:** For very large uploads, you can run these in parallel or use `--clobber` to retry failed uploads.
@@ -334,9 +330,9 @@ xearthlayer-publish urls \
 
 ```bash
 # Copy metadata files with proper names
-cp packages/zzXEL_na_ortho/xearthlayer_scenery_package.txt \
+cp v2/packages/zzXEL_na_ortho/xearthlayer_scenery_package.txt \
    /tmp/zzXEL_na_ortho-metadata.txt
-cp packages/yzXEL_na_overlay/xearthlayer_scenery_package.txt \
+cp v2/packages/yzXEL_na_overlay/xearthlayer_scenery_package.txt \
    /tmp/yzXEL_na_overlay-metadata.txt
 
 # Upload to release
@@ -364,7 +360,7 @@ xearthlayer-publish release \
 
 `release` also measures the package and records the result in
 `region_metadata.json`, under the region's `size.ortho` or `size.overlay` block:
-`download_bytes` from the archive parts in `dist/`, and `installed_bytes` from
+`download_bytes` from the archive parts in `v2/dist/`, and `installed_bytes` from
 the package working directory. Commit that file along with the library index.
 
 Updating the library index is the release. The sizes are a description
@@ -379,7 +375,7 @@ again for a release that already happened.
 The `publish release` command updates the library index file. Commit and push this change:
 
 ```bash
-git add xearthlayer_package_library.txt
+git add v2/xearthlayer_package_library.txt v2/region_metadata.json
 git commit -m "Update library index for NA v0.2.0
 
 - Ortho: 1,950 tiles, 36 parts, 35.9 GB
@@ -395,7 +391,7 @@ curl -sI "https://github.com/owner/repo-name/releases/download/na-v0.2.0/zzXEL_n
 # Expected: HTTP/2 302 (redirect to CDN)
 
 # Verify library index
-curl -sL "https://raw.githubusercontent.com/owner/repo-name/main/xearthlayer_package_library.txt" | head -15
+curl -sL "https://raw.githubusercontent.com/owner/repo-name/main/v2/xearthlayer_package_library.txt" | head -15
 ```
 
 ## Troubleshooting
@@ -435,7 +431,7 @@ gh release edit na-v0.2.0 --draft=false
 gh release view na-v0.2.0 --json assets --jq '.assets[].name' | sort
 
 # Upload missing parts individually
-gh release upload na-v0.2.0 dist/na/ortho/zzXEL_na_ortho-0.2.0.tar.gz.bj
+gh release upload na-v0.2.0 v2/dist/na/ortho/zzXEL_na_ortho-0.2.0.tar.gz.bj
 ```
 
 ### Issue: "Cannot create ref due to creations being restricted"
@@ -460,10 +456,11 @@ gh release edit na-v0.2.0 --repo owner/repo-name --draft=false
 
 | File | Location | Purpose |
 |------|----------|---------|
-| Repository config | `.xearthlayer-repo` | Part size, repo settings |
-| Package metadata | `packages/<name>/xearthlayer_scenery_package.txt` | Package info, checksums, URLs |
-| Library index | `xearthlayer_package_library.txt` | Master list of all packages |
-| Archive parts | `dist/<region>/<type>/*.tar.gz.*` | Distributable archives |
+| Repository config | `.xearthlayer-repo` | Part size, repo settings, the current generation |
+| Package metadata | `v2/packages/<name>/xearthlayer_scenery_package.txt` | Package info, checksums, URLs |
+| Library index | `v2/xearthlayer_package_library.txt` | Master list of all packages |
+| Region metadata | `v2/region_metadata.json` | Region names, colours, sizes |
+| Archive parts | `v2/dist/<region>/<type>/*.tar.gz.*` | Distributable archives |
 
 ## URL Patterns
 
@@ -473,14 +470,14 @@ For GitHub Releases:
 |------------|-------------|
 | Archive part | `https://github.com/{owner}/{repo}/releases/download/{tag}/{filename}` |
 | Metadata | `https://github.com/{owner}/{repo}/releases/download/{tag}/{package}-metadata.txt` |
-| Library index | `https://raw.githubusercontent.com/{owner}/{repo}/main/xearthlayer_package_library.txt` |
+| Library index | `https://raw.githubusercontent.com/{owner}/{repo}/main/{generation}/xearthlayer_package_library.txt` |
 
 ## Quick Reference Commands
 
 ```bash
 # Full workflow for a new region
 
-# 1-6. Process tiles, set version, build archives
+# 3-6. Process tiles, set version, build archives
 xearthlayer-publish add --source /tiles --region xx --type ortho
 xearthlayer-publish add --source /overlays --region xx --type overlay
 xearthlayer-publish version --region xx --type ortho --set 1.0.0
@@ -489,31 +486,31 @@ xearthlayer-publish build --region xx --type ortho
 xearthlayer-publish build --region xx --type overlay
 
 # 7-8. Generate coverage maps and update README BEFORE creating release
-xearthlayer-publish coverage --dark --output coverage.png
-xearthlayer-publish coverage --geojson --output coverage.geojson
+xearthlayer-publish coverage --dark --output v2/coverage.png
+xearthlayer-publish coverage --geojson --output v2/coverage.geojson
 # Edit README.md to add new region info
-git add coverage.png coverage.geojson README.md
+git add v2/coverage.png v2/coverage.geojson README.md
 git commit -m "Add XX region coverage maps and docs"
 git push origin main
 
 # 9-11. Create release and upload archives
 gh release create xx-v1.0.0 --repo owner/repo --title "Region XX v1.0.0" --notes "..."
-gh release upload xx-v1.0.0 --repo owner/repo dist/xx/ortho/*.tar.gz.*
-gh release upload xx-v1.0.0 --repo owner/repo dist/xx/overlay/*.tar.gz.*
+gh release upload xx-v1.0.0 --repo owner/repo v2/dist/xx/ortho/*.tar.gz.*
+gh release upload xx-v1.0.0 --repo owner/repo v2/dist/xx/overlay/*.tar.gz.*
 
 # 12-14. Configure URLs, upload metadata, release to library
 xearthlayer-publish urls --region xx --type ortho --base-url https://github.com/owner/repo/releases/download/xx-v1.0.0/
 xearthlayer-publish urls --region xx --type overlay --base-url https://github.com/owner/repo/releases/download/xx-v1.0.0/
 
-cp packages/zzXEL_xx_ortho/xearthlayer_scenery_package.txt /tmp/zzXEL_xx_ortho-metadata.txt
-cp packages/yzXEL_xx_overlay/xearthlayer_scenery_package.txt /tmp/yzXEL_xx_overlay-metadata.txt
+cp v2/packages/zzXEL_xx_ortho/xearthlayer_scenery_package.txt /tmp/zzXEL_xx_ortho-metadata.txt
+cp v2/packages/yzXEL_xx_overlay/xearthlayer_scenery_package.txt /tmp/yzXEL_xx_overlay-metadata.txt
 gh release upload xx-v1.0.0 --repo owner/repo /tmp/*-metadata.txt
 
 xearthlayer-publish release --region xx --type ortho --metadata-url https://github.com/owner/repo/releases/download/xx-v1.0.0/zzXEL_xx_ortho-metadata.txt
 xearthlayer-publish release --region xx --type overlay --metadata-url https://github.com/owner/repo/releases/download/xx-v1.0.0/yzXEL_xx_overlay-metadata.txt
 
 # 15-16. Commit library index update and verify
-git add xearthlayer_package_library.txt && git commit -m "Release XX v1.0.0" && git push
+git add v2/xearthlayer_package_library.txt v2/region_metadata.json && git commit -m "Release XX v1.0.0" && git push
 ```
 
 Removing a package later, once nobody is installing it:
@@ -547,7 +544,7 @@ xearthlayer-publish build --region na --type ortho
 
 # 4. Create new release and upload
 gh release create na-v0.3.0 ...
-gh release upload na-v0.3.0 dist/na/ortho/*.tar.gz.*
+gh release upload na-v0.3.0 v2/dist/na/ortho/*.tar.gz.*
 
 # 5. Configure URLs, upload metadata, release to library
 # (same steps as initial release)
@@ -578,13 +575,13 @@ After publishing packages, generate visual coverage maps for your repository REA
 
 ```bash
 # Light theme
-xearthlayer-publish coverage --output coverage.png
+xearthlayer-publish coverage --output v2/coverage.png
 
 # Dark theme, recommended for GitHub READMEs
-xearthlayer-publish coverage --dark --output coverage.png
+xearthlayer-publish coverage --dark --output v2/coverage.png
 
 # Custom dimensions
-xearthlayer-publish coverage --dark --width 1600 --height 800 --output coverage.png
+xearthlayer-publish coverage --dark --width 1600 --height 800 --output v2/coverage.png
 ```
 
 ### Interactive GeoJSON Map
@@ -592,7 +589,7 @@ xearthlayer-publish coverage --dark --width 1600 --height 800 --output coverage.
 GitHub automatically renders `.geojson` files with an interactive map viewer:
 
 ```bash
-xearthlayer-publish coverage --geojson --output coverage.geojson
+xearthlayer-publish coverage --geojson --output v2/coverage.geojson
 ```
 
 ### Embedding in README
@@ -600,21 +597,21 @@ xearthlayer-publish coverage --geojson --output coverage.geojson
 ```markdown
 ## Coverage Map
 
-![Tile Coverage Map](coverage.png)
+![Tile Coverage Map](v2/coverage.png)
 
-*NA tiles shown in blue, EU tiles in orange. [View interactive map](coverage.geojson) for exact tile boundaries.*
+*NA tiles shown in blue, EU tiles in orange. [View interactive map](v2/coverage.geojson) for exact tile boundaries.*
 ```
 
 ### Coverage Command Options
 
 | Option | Description |
 |--------|-------------|
-| `--output, -o` | Output file path (default: coverage.png) |
+| `--output, -o` | Output file path, relative to the working directory (default: coverage.png) |
 | `--width` | Image width in pixels (PNG only, default: 1200) |
 | `--height` | Image height in pixels (PNG only, default: 600) |
 | `--dark` | Use the dark theme (PNG only) |
 | `--geojson` | Generate GeoJSON instead of PNG |
-| `--metadata` | Path to region_metadata.json (default: `<repo>/region_metadata.json`) |
+| `--metadata` | Path to region_metadata.json (default: `<repo>/<generation>/region_metadata.json`) |
 
 ## Staging Channel
 
@@ -631,14 +628,14 @@ ref differs:
 The root index, `https://xearthlayer.app/packages/xearthlayer_package_library.txt`,
 is the pre-0.5 library and is frozen. The staging branch's root index was the
 0.5.0 alpha channel; clients reading it are moved to the stable v2 library
-(#334), and the staging branch takes the generation layout at the v2
+(#334), and the staging branch has the generation layout since the v2
 promotion (#335).
 
 Testers point at the staging index with the existing override, either per
 command or in their config file:
 
 ```bash
-xearthlayer packages install na-usa-mx-central \
+xearthlayer packages install na-canada-east \
   --library-url https://raw.githubusercontent.com/samsoir/xearthlayer-regional-scenery/staging/v2/xearthlayer_package_library.txt
 ```
 
@@ -653,12 +650,13 @@ A `xearthlayer_package_library-staging.txt` file on `main` would have been
 simpler to set up, and it was rejected for three reasons.
 
 **The website cannot see a branch.** `notify-website.yml` triggers on pushes to
-`main` whose changed paths match `xearthlayer_package_library.txt` exactly. A
-staging branch is invisible to that workflow structurally: there is no push to
-`main` at all. A suffixed file on `main` escapes the trigger only because the
-path filter happens to be written as an exact name, and the day someone
-broadens it to `*.txt` for a good reason, staging starts publishing itself to
-the website with no warning.
+`main` that change a library index (the root one or a generation's,
+`v*/xearthlayer_package_library.txt`), a generation's `region_metadata.json` or
+its `coverage.png`. A staging branch is invisible to that workflow
+structurally: there is no push to `main` at all. A suffixed file on `main`
+escapes the trigger only because the path filter happens to be written as
+exact names, and the day someone broadens it to `*.txt` for a good reason,
+staging starts publishing itself to the website with no warning.
 
 **Promotion becomes a pull request.** Moving the staging index to stable is a
 merge from `staging` into `main`, which means it is reviewed, discussed and
@@ -698,7 +696,7 @@ When you push library index updates to the regional-scenery repository, the publ
 │  (library updated)    repository        │                               │
 │                       dispatch          ▼                               │
 │                                    Fetch library                        │
-│                                    Update packages.md                   │
+│                                    Update data files                    │
 │                                    Commit changes                       │
 │                                         │                               │
 │                                         ▼                               │
@@ -714,16 +712,15 @@ When you push library index updates to the regional-scenery repository, the publ
 
 | Website File | Source | Description |
 |--------------|--------|-------------|
-| `/packages/xearthlayer_package_library.txt` | Regional scenery repo | Package index for CLI |
-| `/images/coverage.png` | Regional scenery repo | Coverage map image |
-| `/docs/packages/` (Available Regions table) | Generated from library | Region list with versions |
-| `/docs/packages/` (Coverage map + legend) | Generated from metadata | Visual coverage display |
+| `/packages/xearthlayer_package_library.txt` | The root library, frozen | Read by pre-0.5 clients |
+| `/packages/v<N>/xearthlayer_package_library.txt` | Every generation on `main` | Read by 0.5 clients (v2 by default) |
+| `data/regions.json`, `/images/coverage.png`, `/data/regions.geojson` | The generation named by `sceneryGeneration` in the website's `hugo.toml` | The packages page |
 
 ### Region Metadata File
 
 The `region_metadata.json` file in the regional-scenery repo is a **required input to `xearthlayer-publish coverage`**, not just a website artefact: it supplies the region names, coverage descriptions, and colors used both by the coverage map generator and the website:
 
-`publish coverage` reads it from the repository root by default (`<repo>/region_metadata.json`), overridable with `--metadata <path>`. The `color` field for each region accepts either a CSS colour name (e.g. `"orange"`) or a hex string (e.g. `"#ffaa00"`). An unresolvable colour or a missing metadata file is a **hard error**: the command exits non-zero and writes no map. This is deliberate — a silently grey region is how a wrong map shipped once already (issue #200). Dark mode colours are derived automatically by blending toward white, so there is no separate dark palette to maintain.
+`publish coverage` reads it from the current generation by default (`<repo>/<generation>/region_metadata.json`), overridable with `--metadata <path>`. The `color` field for each region accepts either a CSS colour name (e.g. `"orange"`) or a hex string (e.g. `"#ffaa00"`). An unresolvable colour or a missing metadata file is a **hard error**: the command exits non-zero and writes no map. This is deliberate — a silently grey region is how a wrong map shipped once already (issue #200). Dark mode colours are derived automatically by blending toward white, so there is no separate dark palette to maintain.
 
 ```json
 {
@@ -742,10 +739,7 @@ The `region_metadata.json` file in the regional-scenery repo is a **required inp
 }
 ```
 
-**When to update:** Add/modify entries when releasing new regions or updating coverage areas. The website sync workflow automatically:
-1. Fetches `region_metadata.json`
-2. Generates the Available Regions table with correct descriptions
-3. Builds the coverage map legend dynamically (e.g., "NA in blue, EU in orange")
+**When to update:** Add/modify entries when releasing new regions or updating coverage areas. The website's `sync-packages.yml` takes `region_metadata.json` (written to `data/regions.json`), `coverage.png` and `coverage.geojson` (dissolved to `static/data/regions.geojson`) from the generation named by `sceneryGeneration` in its `hugo.toml`.
 
 #### Version 2 Fields
 
@@ -861,79 +855,23 @@ In addition to package sync, the website automatically updates download links wh
 
 ### Version File
 
-The `version.json` file in the main xearthlayer repo tracks the current release:
-
-```json
-{
-  "version": "0.2.9",
-  "tag": "v0.2.9",
-  "release_date": "2025-12-28",
-  "homepage": "https://xearthlayer.app",
-  "assets": {
-    "deb": {
-      "filename": "xearthlayer_0.2.9-1_amd64.deb",
-      "description": "Debian/Ubuntu package"
-    },
-    "rpm": {
-      "filename": "xearthlayer-0.2.9-1.fc43.x86_64.rpm",
-      "description": "Fedora/RHEL package"
-    },
-    "tarball": {
-      "filename": "xearthlayer-v0.2.9-x86_64-linux.tar.gz",
-      "description": "Linux binary tarball"
-    }
-  },
-  "download_base_url": "https://github.com/samsoir/xearthlayer/releases/download/v0.2.9"
-}
-```
+`version.json` at the root of the xearthlayer repository tracks the current release.
+Its asset keys, and which of them the website reads, are the contract in
+[CI/CD Pipeline](cicd.md#the-versionjson-contract); the files that carry the version
+are in [Version Propagation](cicd.md#version-propagation).
 
 ### Automation Flow
 
-```
-┌─────────────────────────────────────────────────────────────────────────┐
-│                     App Version Sync Automation                          │
-├─────────────────────────────────────────────────────────────────────────┤
-│                                                                         │
-│  XEarthLayer Repo                      Website Repo                     │
-│  ────────────────                      ────────────                     │
-│                                                                         │
-│  1. Tag v0.x.x pushed                                                   │
-│        │                                                                │
-│        ▼                                                                │
-│  2. release.yml builds packages                                         │
-│        │                                                                │
-│        ▼                                                                │
-│  3. Publish release                                                     │
-│        │                                                                │
-│        ▼                                                                │
-│  4. Update version.json (auto)  ─────►  sync-version.yml               │
-│        │                         repo        │                          │
-│        ▼                         dispatch    ▼                          │
-│  5. Notify website                      Fetch version.json              │
-│                                              │                          │
-│                                              ▼                          │
-│                                         Update getting-started.md       │
-│                                         (download links)                │
-│                                              │                          │
-│                                              ▼                          │
-│                                         Deploy site                     │
-│                                                                         │
-└─────────────────────────────────────────────────────────────────────────┘
-```
-
-### What Gets Updated
-
-The `sync-version.yml` workflow updates download links in `/docs/getting-started/`:
-
-| Pattern | Example |
-|---------|---------|
-| DEB filename | `xearthlayer_0.2.9-1_amd64.deb` → `xearthlayer_0.3.0-1_amd64.deb` |
-| RPM filename | `xearthlayer-0.2.9-1.fc43.x86_64.rpm` → `xearthlayer-0.3.0-1.fc43.x86_64.rpm` |
-| Tarball filename | `xearthlayer-v0.2.9-x86_64-linux.tar.gz` → `xearthlayer-v0.3.0-x86_64-linux.tar.gz` |
+1. `make bump-version` and `release_date` on the `release/*` branch.
+2. Tag; `release.yml` builds and publishes.
+3. The release PR merges to `main`.
+4. `website-sync.yml` sends `app-version-updated`.
+5. The website's `sync-version.yml` reads `version.json` and writes
+   `data/release.json` and `hugo.toml`; it also runs daily at 01:00.
 
 ### Required Token
 
-The xearthlayer main repo needs the same `WEBSITE_DISPATCH_TOKEN` secret to trigger website updates on release. See [Token Configuration](#required-token-website_dispatch_token) above.
+The xearthlayer main repo needs the same `WEBSITE_DISPATCH_TOKEN` secret to notify the website when a `release/*` PR merges to `main`. See [Token Configuration](#required-token-website_dispatch_token) above.
 
 ### Manual Version Sync
 

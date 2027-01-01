@@ -64,12 +64,18 @@ impl std::fmt::Display for SourceType {
 /// use xearthlayer::ortho_union::{OrthoSource, SourceType};
 ///
 /// // Create a patch source
-/// let patch = OrthoSource::new_patch("KLAX_Mesh", "/home/user/.xearthlayer/patches/KLAX_Mesh");
+/// let patch = OrthoSource::new_patch(
+///     "KLAX_Mesh",
+///     "/home/user/.local/share/xearthlayer/patches/KLAX_Mesh",
+/// );
 /// assert_eq!(patch.sort_key, "_patches/KLAX_Mesh");
 /// assert!(patch.source_type.is_patch());
 ///
 /// // Create a regional package source
-/// let package = OrthoSource::new_package("na", "/home/user/.xearthlayer/packages/na_ortho");
+/// let package = OrthoSource::new_package(
+///     "na",
+///     "/home/user/.local/share/xearthlayer/packages/zzXEL_na_ortho",
+/// );
 /// assert_eq!(package.sort_key, "na");
 /// assert!(package.source_type.is_regional_package());
 ///

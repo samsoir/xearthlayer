@@ -47,8 +47,8 @@ All developers must use these Make targets instead of running commands directly:
 - `make coverage` - Generate coverage report
 
 **Release:**
-- `make release` - Build production release
-- `make ci` - Run all CI checks
+- `make release` - Build the release binaries. It runs no checks: run `make verify` first.
+- `make ci` - `verify` with the unit tests run under coverage, failing below 80% (CI itself runs `make verify`)
 
 **Documentation:**
 - `make doc` - Generate documentation
@@ -56,9 +56,10 @@ All developers must use these Make targets instead of running commands directly:
 
 ### Enforcement
 
-- **Never run `cargo` commands directly** in documentation or scripts
-- **Always add new operations as Make targets** with help documentation
-- **CI/CD must use Make targets** to ensure consistency
+- **Everyday operations go through Make targets**: build, test, lint, format, verify, release.
+- **A direct `cargo` command is written only where no target fits**: one test or one tier's test binary (the Testing Strategy gives each tier's direct form), or a packaging step in a release job's container.
+- **Add a Make target**, with its `##` help text, for any operation done more than once.
+- **CI gates run Make targets** (`make verify`, `make verify-release`).
 - **README must reference Make targets** for getting started
 
 ### Example
@@ -90,28 +91,15 @@ All core functionality resides in a library crate (`xearthlayer`) that can be st
 
 ### Project Structure
 
-```
-xearthlayer/                    # Workspace root
-├── Cargo.toml                  # Workspace manifest
-├── xearthlayer/                # Core library crate
-│   ├── Cargo.toml
-│   └── src/
-│       ├── lib.rs              # Public API
-│       ├── fuse/               # FUSE filesystem operations
-│       ├── tile/               # Tile/chunk management
-│       ├── imagery/            # Satellite imagery providers
-│       ├── coord/              # Coordinate conversion
-│       ├── dds/                # DDS encoding
-│       └── config/             # Configuration management
-├── xearthlayer-cli/            # CLI binary (Phase 1)
-│   ├── Cargo.toml
-│   └── src/
-│       └── main.rs
-└── xearthlayer-gtk/            # GTK4 GUI (Phase 2)
-    ├── Cargo.toml
-    └── src/
-        └── main.rs
-```
+The workspace has five crates:
+
+- `xearthlayer/`: the core library.
+- `xearthlayer-cli/`: the `xearthlayer` binary (commands, preflight checks, the dashboard, the package manager).
+- `xearthlayer-package/`: the scenery package format.
+- `xearthlayer-publisher/`: the publishing library.
+- `xearthlayer-publish/`: the publisher's binary.
+
+The library's modules and how they depend on each other are in [Architecture](architecture.md).
 
 ### Library Crate (`xearthlayer`)
 
@@ -131,51 +119,26 @@ xearthlayer/                    # Workspace root
 - Presentation formatting
 
 **Public API:**
-The library exposes a clean, minimal API that presentation layers consume:
-
-```rust
-// Example public API (to be designed)
-pub struct XEarthLayer {
-    // ...
-}
-
-impl XEarthLayer {
-    pub fn new(config: Config) -> Result<Self>;
-    pub fn mount(&mut self, mount_points: Vec<MountPoint>) -> Result<()>;
-    pub fn unmount(&mut self) -> Result<()>;
-    pub fn cache_stats(&self) -> CacheStats;
-}
-```
+`run` starts the service through `ServiceOrchestrator` (`service/orchestrator/`), which owns the mounts (`MountManager`, holding the `XEarthLayerService` in `service/facade.rs`, started by `XEarthLayerService::start`) and prefetch. See [Architecture](architecture.md).
 
 ### Binary Crates (Presentation Layer)
 
-#### CLI Binary (`xearthlayer-cli`) - Phase 1
+#### CLI Binary (`xearthlayer-cli`)
 
-**Purpose**: Command-line interface for immediate functionality
+**Purpose**: The `xearthlayer` binary's commands and terminal interfaces
 
 **Responsibilities:**
-- Argument parsing (using `clap` or `argh`)
+- Argument parsing (`clap`)
 - Configuration file handling
 - Terminal output formatting
-- Signal handling (SIGINT, SIGTERM)
+- Signal handling (SIGINT, SIGTERM, SIGHUP)
 - Error display
 
 **Does NOT contain**: Domain logic (delegates to library)
 
-#### GTK4 GUI (`xearthlayer-gtk`) - Phase 2
+#### Interfaces
 
-**Purpose**: Native Linux graphical interface
-
-**Responsibilities:**
-- GTK4 widgets and windows
-- User interaction handling
-- Settings UI
-- Status display and monitoring
-- System tray integration
-
-**Framework**: GTK4 with `gtk4-rs` bindings
-
-**Does NOT contain**: Domain logic (delegates to library)
+The `xearthlayer` binary is the user's one interface: commands, the `run` dashboard and the package manager TUI. Publishers use `xearthlayer-publish`. A separate service with its own clients is proposed in [Service-UI Decoupling](service-ui-decoupling-design.md).
 
 ### Static vs Dynamic Linking
 
@@ -186,7 +149,6 @@ XEarthLayer uses **static linking** for all Rust binaries:
 **Rationale:**
 - ✅ **Simple deployment** - Single binary per interface
 - ✅ **No dependency conflicts** - Each binary is self-contained
-- ✅ **Better optimization** - Link-Time Optimization (LTO) across crate boundaries
 - ✅ **Rust idiomatic** - Default and recommended approach
 - ✅ **No ABI compatibility issues** - Pure Rust types throughout
 
@@ -202,46 +164,7 @@ If a C-compatible dynamic library is needed (e.g., for Objective-C AppKit integr
 
 ### Platform Support Strategy
 
-#### Primary Target: Linux
-
-- Native FUSE support
-- Primary development platform
-- Best testing coverage
-- CLI and GTK4 interfaces
-
-#### Secondary Target: macOS
-
-- FUSE via macFUSE (third-party)
-- CLI interface (Phase 1)
-- GTK4 GUI works on macOS (Phase 2)
-- Native AppKit wrapper possible (Phase 3)
-
-#### Not Supported: Windows
-
-- Other projects (AutoOrtho) already provide Windows support
-- FUSE requires third-party drivers (Dokan/WinFSP)
-- Different filesystem semantics
-- Out of scope for initial development
-
-### Interface Evolution
-
-**Phase 1: CLI** (Current)
-- Basic functionality
-- Configuration management
-- Mount/unmount operations
-- Status reporting
-
-**Phase 2: GTK4 GUI** (Future)
-- Visual configuration
-- Real-time status display
-- Cache statistics visualization
-- System tray integration
-- Native Linux experience
-
-**Phase 3: macOS Native** (Optional)
-- AppKit wrapper around library
-- macOS Human Interface Guidelines
-- System integration (menu bar, notifications)
+Linux and macOS (Apple Silicon, macFUSE) are both Tier 1: every release is verified and built on each (see [CI/CD Pipeline](cicd.md)). Windows is planned with a WinFSP backend (#346).
 
 ### Benefits of This Architecture
 
@@ -261,26 +184,26 @@ xearthlayer (lib.rs)
     ↓ (uses)
 fuse3, reqwest, tokio, image, etc.
 
-xearthlayer-gtk (main.rs)
+xearthlayer-publish (main.rs)
     ↓ (depends on)
-xearthlayer (lib.rs) + gtk4
-    ↓ (uses)
-fuse3, reqwest, tokio, image, gtk4, etc.
+xearthlayer-publisher (lib.rs) + xearthlayer-package
 ```
 
 The library crate is always the source of truth for functionality. Binaries are thin wrappers that provide user interaction.
 
 ## SOLID Principles in Rust
 
+The code examples below are illustrative. For the real interfaces see `AsyncProvider` (`provider/types.rs`), the executor's ports (`executor/traits.rs`: `ChunkProvider`, `TextureEncoderAsync`, `MemoryCache`, `DdsDiskCache` and its read-only `DdsDiskCacheChecker`) and `DdsEncoder` (`dds/encoder.rs`).
+
 ### 1. Single Responsibility Principle (SRP)
 
 Each module, struct, and function has one clear responsibility and one reason to change.
 
 **Examples:**
-- `TileCache` - Only manages tile lifecycle and memory limits
-- `ChunkDownloader` - Only fetches chunks via HTTP
-- `FuseFilesystem` - Only handles FUSE filesystem operations
-- `CoordinateConverter` - Only converts between coordinate systems
+- `MemoryCacheProvider` - Only holds encoded tiles in memory, within its byte budget
+- `DownloadChunksTask` - Only downloads a tile's chunks
+- `Fuse3OrthoUnionFS` - Only handles FUSE filesystem operations
+- `coord::to_tile_coords` - Only converts a position to tile coordinates
 - `DdsEncoder` - Only handles DDS compression and mipmap generation
 
 **Anti-pattern to avoid:**
@@ -447,8 +370,8 @@ mod tests {
         let converter = CoordinateConverter::new();
         let result = converter.to_tile_coords(40.7128, -74.0060, 16);
 
-        assert_eq!(result.row, 24341);
-        assert_eq!(result.col, 19298);
+        assert_eq!(result.row, 24640);
+        assert_eq!(result.col, 19295);
     }
 }
 ```
@@ -683,22 +606,14 @@ Run coverage with `make coverage` (an HTML report) or `make coverage-check` (fai
 
 ### Module Structure
 
+A module's `mod.rs` is its public interface: it declares the submodules, keeps the implementation private and re-exports what callers use. For example, `xearthlayer/src/fuse/`:
+
 ```
-src/
-├── main.rs              # Minimal, only setup and dependency injection
-├── lib.rs               # Public API, re-exports
-├── fuse/                # FUSE filesystem layer
-│   ├── mod.rs           # Public interface
-│   └── operations.rs    # Implementation (private)
-├── tile/
-│   ├── mod.rs           # Public traits and types
-│   ├── cache.rs         # TileCache implementation
-│   ├── tile.rs          # Tile struct
-│   └── chunk.rs         # Chunk downloader
-├── config/
-│   ├── mod.rs
-│   └── settings.rs
-└── ...
+fuse/
+├── mod.rs           # Public interface, re-exports
+├── fuse3/           # The async filesystem, Fuse3OrthoUnionFS
+├── coalesce.rs      # Request coalescing
+└── placeholder.rs   # Magenta placeholder and the DDS read gate
 ```
 
 ### Dependency Flow
@@ -713,6 +628,10 @@ BuildAndCacheDdsTask<E: TextureEncoderAsync, ...>
 ChunkProvider trait   ← AsyncProviderAdapter (Bing, GO2, Google, Apple, ...)
 ImageCompressor trait ← IspcCompressor, SoftwareCompressor
 ```
+
+### Dead Code
+
+Dead code is removed, not hidden. `#[allow(dead_code)]` is a temporary exception: each one carries a comment saying what will use the item and when. The attributes are reviewed at every release cut (the runbook's [Release Checklist](app-release-runbook.md#release-checklist)), and where the reason has gone the item is deleted, or the code is refactored so the attribute is not needed.
 
 ### Public vs Private
 
@@ -787,9 +706,9 @@ fn get_cached_tile(&self, key: &TileCoord) -> Arc<Tile> {
 
 ### Memory Management
 
-- Use `Arc<Tile>` for shared ownership in cache
-- Implement LRU eviction before allocation
-- Monitor memory usage with configurable limits
+- Share payloads as `bytes::Bytes`: a clone is a reference count, and a read slices rather than copies (#237).
+- Bound every cache by bytes, and choose the eviction policy for the access pattern (the memory tier is TinyLFU, #405).
+- See [Architecture](architecture.md) "Process memory management" and [Memory Telemetry](memory-telemetry.md).
 
 ### Zero-Copy Where Possible
 
@@ -1019,7 +938,7 @@ For simple commands with 1-2 subcommands and minimal logic, a simpler approach m
 
 ### Reference Implementation
 
-See `xearthlayer-cli/src/commands/publish/` for the complete reference implementation used by the Publisher CLI.
+See `xearthlayer-publish/src/` (the publisher binary) and `xearthlayer-cli/src/commands/packages/` for implementations of this pattern.
 
 ## Summary
 

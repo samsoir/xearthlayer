@@ -149,7 +149,8 @@ pub struct PackagesSettings {
     /// `run`, overlays are left out of `yzXEL_overlay/` for the continents
     /// X-World Pro covers, and the scenery order and setup are checked.
     pub xworld_pro: bool,
-    /// Temporary directory for downloads (default: ~/.xearthlayer/tmp).
+    /// Temporary directory for downloads (unset: `paths::temp_dir()`, the `tmp`
+    /// folder in the cache directory).
     pub temp_dir: Option<PathBuf>,
     /// Number of concurrent part downloads (1-10, default: 5).
     pub concurrent_downloads: usize,
@@ -241,7 +242,7 @@ pub struct PatchesSettings {
     pub enabled: bool,
     /// Directory containing patch tiles.
     /// Each subdirectory should be a complete Ortho4XP tile with Earth nav data/, terrain/, etc.
-    /// Default: ~/.xearthlayer/patches
+    /// Default: `paths::patches_dir()`.
     pub directory: Option<PathBuf>,
 }
 
