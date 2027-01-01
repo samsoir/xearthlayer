@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+#### Packages
+
+- **`run` finds packages installed with an empty `install_location`**: `xearthlayer init` writes `packages.install_location` empty, and the package commands then install into the default packages directory (`~/.local/share/xearthlayer/packages` on Linux), but `run` looked in the pre-0.5.0 `~/.xearthlayer/packages`, stopped with "No ortho packages are installed" and named that directory as where packages would go. `run`, the package commands and manager, `scenery-index` and `diagnostics` now read one rule.
+
 ## [0.5.2] - 2026-12-31
 
 ### Added

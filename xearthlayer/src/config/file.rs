@@ -94,6 +94,18 @@ impl ConfigFile {
         .map_err(|e| ConfigFileError::WriteError(e.to_string()))
     }
 
+    /// Where packages are installed: `packages.install_location`, or
+    /// [`crate::paths::packages_dir`] when it is unset (`init` writes it
+    /// empty). The one statement of the rule: `run`, the package commands and
+    /// manager, `scenery-index` and `diagnostics` all read it here, so they
+    /// cannot look in different places.
+    pub fn packages_dir(&self) -> PathBuf {
+        self.packages
+            .install_location
+            .clone()
+            .unwrap_or_else(crate::paths::packages_dir)
+    }
+
     /// Create the default config file if it doesn't exist.
     ///
     /// Returns the path to the config file.
@@ -122,6 +134,23 @@ pub fn config_file_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packages_dir_is_the_configured_install_location() {
+        let mut config = ConfigFile::default();
+        config.packages.install_location = Some(PathBuf::from("/media/FlightSim/Packages"));
+        assert_eq!(
+            config.packages_dir(),
+            PathBuf::from("/media/FlightSim/Packages")
+        );
+    }
+
+    #[test]
+    fn packages_dir_without_an_install_location_is_the_resolvers() {
+        let mut config = ConfigFile::default();
+        config.packages.install_location = None;
+        assert_eq!(config.packages_dir(), crate::paths::packages_dir());
+    }
 
     #[test]
     fn test_default_config() {

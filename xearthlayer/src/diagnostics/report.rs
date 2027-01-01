@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -78,8 +78,8 @@ pub struct DiskInfo {
     pub cache_dir_size: Option<String>,
     /// Bytes available on the filesystem holding the cache directory.
     pub cache_dir_available: Option<String>,
-    /// Resolved package install location (`packages.install_location`
-    /// from config, or [`crate::paths::packages_dir`] when unset).
+    /// Resolved package install location
+    /// ([`ConfigFile::packages_dir`](crate::config::ConfigFile::packages_dir)).
     pub install_location_path: Option<String>,
     /// Bytes available on the filesystem holding the install location.
     pub install_location_available: Option<String>,
@@ -398,9 +398,9 @@ impl DiskInfo {
     }
 
     /// Collect disk info using the provided config. The cache directory
-    /// and package install location are read from the config (with the
-    /// install location falling back to [`crate::paths::packages_dir`]
-    /// when unset, matching the rest of the CLI).
+    /// and package install location are read from the config, the install
+    /// location through [`ConfigFile::packages_dir`](crate::config::ConfigFile::packages_dir),
+    /// as `run` and the package commands read it.
     fn from_config(config: &crate::config::ConfigFile) -> Self {
         let mut info = Self::default();
 
@@ -441,13 +441,7 @@ impl DiskInfo {
                 Some(crate::config::format_size(fs.available_bytes as usize));
         }
 
-        // Package install location: same priority as the CLI
-        // (config value > paths::packages_dir()).
-        let install_location = config
-            .packages
-            .install_location
-            .clone()
-            .unwrap_or_else(default_install_location);
+        let install_location = config.packages_dir();
         info.install_location_path = Some(install_location.display().to_string());
         if let Ok(fs) = crate::system::fs_info(cache_dir_for_statvfs(&install_location)) {
             info.install_location_available =
@@ -476,12 +470,6 @@ fn cache_dir_for_statvfs(path: &Path) -> &Path {
             _ => return Path::new("/"),
         }
     }
-}
-
-/// Default package install location when `packages.install_location`
-/// is unset, mirroring the priority used by the packages CLI subcommands.
-fn default_install_location() -> PathBuf {
-    crate::paths::packages_dir()
 }
 
 impl NetworkInfo {
@@ -1005,6 +993,7 @@ mod macos_tests {
 mod tests {
     use super::*;
     use crate::config::ConfigFile;
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     /// Build a ConfigFile pointing cache and install location at the
@@ -1130,7 +1119,7 @@ mod tests {
 
         let info = DiskInfo::from_config(&config);
 
-        let expected = default_install_location();
+        let expected = crate::paths::packages_dir();
         assert_eq!(
             info.install_location_path.as_deref(),
             Some(expected.display().to_string().as_str()),

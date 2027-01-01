@@ -203,14 +203,7 @@ fn layout_rows(config: &ConfigFile) -> Vec<(&'static str, PathBuf)> {
     vec![
         ("Configuration", config_file_path()),
         ("Tile cache", config.cache.directory.clone()),
-        (
-            "Scenery packages",
-            config
-                .packages
-                .install_location
-                .clone()
-                .unwrap_or_else(xearthlayer::paths::packages_dir),
-        ),
+        ("Scenery packages", config.packages_dir()),
         ("Log file", config.logging.file.clone()),
     ]
 }

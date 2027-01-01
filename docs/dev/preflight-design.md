@@ -304,7 +304,7 @@ The "Applies to" column is each check's `applies()`.
 | 4 | `log-startup` | `run` | Writes the version banner to the log |
 | 5 | `fd-limit` | `run` | Raises the soft file descriptor limit to the hard limit; best effort, never fatal |
 | 6 | `config-upgrade` | `run` | Warns when settings are missing or deprecated |
-| 7 | `packages-installed` | `run` | Resolves the install location, requires it exists |
+| 7 | `packages-installed` | `run` | Resolves the install location (`ConfigFile::packages_dir`, as the package commands do), requires it exists |
 | 8 | `resolve-custom-scenery` | `run` | Resolves X-Plane's Custom Scenery path |
 | 9 | `custom-scenery-exists` | `run` | Requires that path to exist |
 | 10 | `xworld-pro-detect` | `run` | Contributes the X-World Pro detection to the context when `packages.xworld_pro` is on; with it off, hints when X-World Pro is installed |

@@ -131,7 +131,9 @@ pub struct PackagesSettings {
     /// URL to the package library index.
     /// This is where the package manager fetches the list of available packages.
     pub library_url: Option<String>,
-    /// Local directory for installed packages (default: ~/.xearthlayer/packages).
+    /// Local directory for installed packages. Unset (`init` writes it empty)
+    /// means `paths::packages_dir()`: code that needs the directory asks
+    /// [`ConfigFile::packages_dir`], which applies that rule.
     pub install_location: Option<PathBuf>,
     /// X-Plane Custom Scenery directory for overlay symlinks.
     /// If None, auto-detects from xplane.scenery_dir or the platform's
