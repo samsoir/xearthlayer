@@ -27,7 +27,7 @@ The Package Manager is responsible for discovering, downloading, installing, upd
 │  │   Client     │  │   Scanner    │  │      Manager         │   │
 │  │              │  │              │  │                      │   │
 │  │ Fetch remote │  │ Scan local   │  │ Parallel downloads   │   │
-│  │ library idx  │  │ packages     │  │ Resume support       │   │
+│  │ library idx  │  │ packages     │  │ Per-part retry       │   │
 │  │ Parse meta   │  │ Build state  │  │ Checksum verify      │   │
 │  └──────────────┘  └──────────────┘  └──────────────────────┘   │
 │                                                                 │
@@ -36,7 +36,7 @@ The Package Manager is responsible for discovering, downloading, installing, upd
 │  │              │  │   Check      │  │      Checker         │   │
 │  │ Extract pkg  │  │              │  │                      │   │
 │  │ Create links │  │ Read the lock│  │ Compare local/remote │   │
-│  │ Verify files │  │ Refuse edits │  │ Notify user          │   │
+│  │ Verify files │  │ Refuse edits │  │ Status per package   │   │
 │  └──────────────┘  └──────────────┘  └──────────────────────┘   │
 │                                                                 │
 └─────────────────────────────────────────────────────────────────┘
@@ -44,25 +44,36 @@ The Package Manager is responsible for discovering, downloading, installing, upd
 
 ## Configuration
 
-Settings in `~/.xearthlayer/config.ini`:
+The `[packages]` section of `config.ini` (`xearthlayer config path` prints where it is), with its defaults:
 
 ```ini
 [packages]
-# URL to the package library index
-library_url = https://packages.xearthlayer.org/xearthlayer_package_library.txt
+# URL to the package library index (DEFAULT_LIBRARY_URL; http:// or https://)
+library_url = https://xearthlayer.app/packages/v2/xearthlayer_package_library.txt
 
-# Local directory for package storage
-install_location = ~/.xearthlayer/packages
+# Local directory for package storage (empty: paths::packages_dir(), {data}/packages)
+install_location =
 
-# X-Plane Custom Scenery path for overlay symlinks
-custom_scenery_path = /path/to/X-Plane 12/Custom Scenery
+# X-Plane Custom Scenery path for overlay symlinks (empty: detected)
+custom_scenery_path =
 
 # Automatically install matching overlay when installing ortho
-auto_install_overlays = true
+auto_install_overlays = false
 
-# Temporary directory for downloads
-temp_dir = /tmp/xearthlayer
+# Leave the consolidated overlay folder out (yzXEL_overlay is removed at start)
+disable_overlays = false
+
+# Leave out the overlays of continents X-World Pro covers
+xworld_pro = false
+
+# Temporary directory for downloads (empty: paths::temp_dir(), {cache}/tmp)
+temp_dir =
+
+# Parallel part downloads, 1 to 10, scaled by network.connections
+concurrent_downloads = 5
 ```
+
+See [configuration.md](../configuration.md) for the full reference.
 
 ## Local Package Discovery
 
@@ -77,61 +88,68 @@ The Manager discovers installed packages by scanning the `install_location` dire
 
 ### Package State
 
+`manager/local.rs`:
+
 ```rust
 pub struct InstalledPackage {
-    /// Region identifier (e.g., "EUROPE")
-    pub region: String,
-    /// Package type (Ortho or Overlay)
-    pub package_type: PackageType,
-    /// Installed version
-    pub version: Version,
-    /// Path to package directory
+    /// The package metadata (title, i.e. region, type, version, parts)
+    pub metadata: PackageMetadata,
+    /// Path to the package directory
     pub path: PathBuf,
+    /// Size on disk, measured on the first size_bytes() call
+    size: OnceLock<u64>,
+    /// Where a size measured here is recorded
+    record: Option<Arc<Mutex<SizeRecord>>>,
 }
 ```
+
+`region()`, `package_type()` and `version()` read the metadata. Dot-prefixed folders (`.xel-staging-*`, `.xel-aside-*`, `.xel-removed-*`) are skipped.
 
 No persistent index file - state is always derived from scanning. This ensures:
 - Single source of truth (the actual files)
 - Self-healing if user manually modifies packages
 - No sync issues between index and reality
 
+### Recorded Sizes (#324, #325)
+
+Package sizes are lazy (`InstalledPackage::size_bytes()`), so `run`, which lists every package, never sizes anything. Sizes are kept in `{install_location}/.xearthlayer-package-sizes` (`manager/sizes.rs`, `SIZE_RECORD_FILE`), beside the packages and never inside one: writing into a package folder would change its modification time, which keys the ortho union index cache. The installer records `Extracted::bytes` after the swap; a package with no record is walked once, the first time its size is shown, and recorded then. An entry counts only while the package's version and its metadata file's modification time match.
+
 ## Remote Library Fetching
 
 ### Process
 
-1. Fetch `xearthlayer_package_library.txt` from `library_root`
+1. Fetch `xearthlayer_package_library.txt` from `packages.library_url` (`HttpLibraryClient`, behind the `LibraryClient` trait)
 2. Parse library index
-3. Check the specification version: a MAJOR above `SUPPORTED_SPEC_MAJOR` (`package/spec.rs`) is refused with an instruction to upgrade XEarthLayer. The same check applies when a package's metadata file is fetched
-4. Compare sequence number with cached value for quick change detection
-5. Build available packages list
+3. Check the specification version: a MAJOR above `SUPPORTED_SPEC_MAJOR` (`xearthlayer-package/src/spec.rs`) is refused with an instruction to upgrade XEarthLayer. The same check applies when a package's metadata file is fetched
+4. Build available packages list
+
+Updates are found per package by comparing versions; the library's sequence number is not read.
 
 ### Caching
 
-- Cache library index locally with timestamp
-- Re-fetch if older than configurable TTL (default: 1 hour)
-- Force refresh available via CLI flag
+The library index is fetched again by every command and every Library load in the TUI; nothing is cached on disk. `CachedLibraryClient` (`manager/cache.rs`) wraps a `LibraryClient` with an in-memory cache (`DEFAULT_TTL_SECS`, 300 s), but no production code uses it.
 
 ## Update Detection
 
-Compare installed packages against remote library:
+`UpdateChecker` (`manager/updates.rs`) compares the installed packages against the remote library by version and gives each a `PackageStatus`:
 
 ```rust
-pub struct UpdateAvailable {
-    pub region: String,
-    pub package_type: PackageType,
-    pub installed_version: Version,
-    pub available_version: Version,
+pub enum PackageStatus {
+    UpToDate,
+    UpdateAvailable { installed: Version, available: Version },
+    NotInstalled { available: Version },
+    Orphaned { installed: Version },   // installed, not in the library
 }
 ```
 
-User is notified of available updates on first run of XEarthLayer (not repeatedly).
+`xearthlayer run` never reports package updates. They appear in `packages check`, in `packages update` and in the TUI's Library tab (`actions::library_status`).
 
 ## Download Manager
 
 ### Features
 
 - **Parallel parts**: Sliding-window concurrency with semaphore-gated execution
-- **Configurable concurrency**: `packages.concurrent_downloads` (1-10, default 5)
+- **Configurable concurrency**: `packages.concurrent_downloads` (1-10, default 5), scaled by `network.connections` (`ConfigFile::package_downloads()`: 100%, 75%, 50% or 25% at `max`, `high`, `medium`, `low`, rounded up, at least 1), so the default 5 gives 4 parts at `high`, the default level
 - **Per-part retry**: 3 attempts per part, the retries after a backoff of 2 s and then 4 s, each from the first byte on a client of its own (see Retry Policy); nothing survives a restart, since each run clears the temp folder
 - **Per-part progress**: `DownloadProgress` snapshot with per-part `PartState` (Queued, Downloading, Done, Failed, Retrying)
 - **Verification**: SHA-256 checksum each part before proceeding
@@ -163,7 +181,7 @@ Each part's worker (`orchestrator.rs` `run_part_worker`) retries its own part; `
 - **A stop is not a failed attempt:** a download that returns `Cancelled` ends the part `Aborted`, its file removed, with no retry, no Failed state and no error
 - **Giving up:** after the third failed attempt the part is Failed with its last error
 - **Abort:** the first part to give up is recorded by `Tally::record`, which returns true for it, and its caller (`download_all`) raises the shared abort flag. The other parts stop at their next check: once they hold their permit, before an attempt, during a backoff, or between read buffers. `download_all` reports that first failure, naming its file and how many other parts did not finish, whether they gave up too or stopped on the abort (`Tally::result`), unless the caller cancelled, which wins as `Cancelled`
-- **No resume:** a download that stops (an abort, a cancel, the process ending) leaves nothing to resume from. There is no download state on disk and no HTTP range request: the next install downloads every part again
+- **No resume:** a download that stops (an abort, a cancel, the process ending) leaves nothing to resume from. There is no download state on disk and no HTTP range request is sent: the next install downloads every part again. (`HttpDownloader::download_with_resume` still has a Range path for a partial file already at its destination, but the part worker deletes the file after every failed attempt, so the path is never taken.)
 
 ## Installation Process
 
@@ -261,12 +279,14 @@ abandoned (`QueueClosed`). `submit_batch` submits many installs under one lock
 and `finish_batch` waits for them, so a cancel sees all of a batch or none of it.
 
 **Cancellation.** Every job has a `CancelToken`, checked per buffer by the HTTP
-download loop and per tar entry by the extractor.
+download loop and per tar entry by the extractor, and again when a download
+returns.
 
 | Cancelled while | Result |
 |---|---|
 | Queued, or downloaded and waiting | Removed from the queue immediately. A downloaded package is marked `Cancelling`, its temp directory is deleted outside the state lock, and only then is the job finished and its ledger entry released, so a waiter that returns finds the directory gone. `abandon` finishes it at once instead |
 | Preparing, waiting for space, downloading | The token is raised; the owning thread notices, aborts every part worker, and the temp guard deletes the parts before the job finishes |
+| Downloading, and the download completes after the cancel | The token is checked again when the download returns (`after_download`, `AfterDownload::CancelAfterDrop`): the job ends `Cancelled` once its temp tree is deleted, and never joins the install queue (#500) |
 | Extracting | Checked per tar entry; the guard deletes the staging folder and the temp directory; the old version is untouched |
 | The swap | `TooLate`; the swap runs to completion |
 | A remove that has started | `TooLate` |
@@ -329,9 +349,12 @@ consolidated `yzXEL_overlay/` folder once.
 
 ### Symlink Considerations
 
-- Check filesystem supports symlinks (warn on FAT32/exFAT)
-- Handle existing directory/symlink at target
-- Provide manual copy fallback if symlinks unavailable
+`manager/symlinks.rs` makes the overlay links with no filesystem check and no
+copy fallback: a link that cannot be made is logged and skipped. The folder
+carries a marker file (`.xearthlayer_symlink`). `remove_consolidated_overlay`
+(no overlay packages, or `packages.disable_overlays`) deletes it only when the
+marker is there; a rebuild with overlay packages deletes an existing
+`yzXEL_overlay` without checking the marker.
 
 ## Coordination with run
 
@@ -387,82 +410,98 @@ would rename that aside back as the package.
 ### Ortho Packages
 
 1. Refuse while `xearthlayer run` is alive (the instance lock names its pid)
-2. Delete package directory from `install_location`
+2. The queue renames the package folder to `.xel-removed-<name>` and deletes it
 
 ### Overlay Packages
 
-1. Remove symlink from Custom Scenery
-2. Delete package directory from `install_location`
+1. Refuse while `xearthlayer run` is alive
+2. The queue renames the package folder to `.xel-removed-<name>` and deletes it
+3. `actions::after_removal` removes a leftover per-region `yzXEL_<region>_overlay` symlink from Custom Scenery, if one is there
+4. The CLI (once per command) or the TUI (at its idle step) rebuilds `yzXEL_overlay` (`actions::rebuild_overlays`)
 
 ### Partial Removal
 
-If removal fails partway:
-- Log what was removed
-- Attempt to restore consistent state
-- Report to user what manual cleanup may be needed
+A remove interrupted partway (an error, a crash, a signal) leaves a
+`.xel-removed-<name>` folder that `LocalPackageStore::list` skips. The next
+queue start's `sweep` deletes it and never restores it, so a half-deleted tree
+never becomes a package again.
 
 ## CLI Interface
 
 ### Commands
 
+From `commands/packages/args.rs`. A `<region>` is a region code or the start of one, matched without regard to case (`selector.rs`; see [Selecting Packages by Region Code](../package-management.md#selecting-packages-by-region-code)).
+
 ```bash
-# List available and installed packages
-xearthlayer packages list
+# Open the package manager TUI (command help without a terminal)
+xearthlayer packages
 
-# Check for updates
-xearthlayer packages check
+# List installed packages
+xearthlayer packages list [-v|--verbose] [--install-dir <dir>]
 
-# Install a package
-xearthlayer packages install <region> [--type ortho|overlay|all]
+# Compare the installed packages with the library
+xearthlayer packages check [--library-url <url>] [--install-dir <dir>]
 
-# Update packages
-xearthlayer packages update [<region>] [--all]
+# Install every package the codes select, or every package in the library
+xearthlayer packages install (<region>... | --all) [--type ortho|overlay]
+    [--library-url <url>] [--install-dir <dir>] [--temp-dir <dir>]
 
-# Remove a package
-xearthlayer packages remove <region> [--type ortho|overlay|all]
+# Update installed packages (all of them when no region is given);
+# --all skips the confirmation, --type narrows to one type
+xearthlayer packages update [<region>] [--type ortho|overlay] [--all]
+    [--library-url <url>] [--install-dir <dir>] [--temp-dir <dir>]
 
-# Show package details
-xearthlayer packages info <region>
+# Remove installed packages; one confirmation for the set, skipped by --force
+xearthlayer packages remove (<region>... | --all) [--type ortho|overlay]
+    [-f|--force] [--install-dir <dir>]
+
+# Show an installed package's details
+xearthlayer packages info <region> [--type ortho|overlay] [--install-dir <dir>]
 ```
+
+`--type` is `ortho` or `overlay`, default `ortho`, except on `update`, where
+leaving it out updates both types.
 
 ### Output Examples
 
+From the handlers' print statements (`commands/packages/handlers.rs`); sizes,
+counts and paths are examples.
+
 ```
 $ xearthlayer packages list
+Installed Packages (2)
+======================
 
-Available Packages:
-  AFRICA        ortho: 1.0.0    overlay: 1.0.0
-  ANTARCTICA    ortho: 1.0.0    overlay: 1.0.0
-  ASIA          ortho: 1.0.0    overlay: 1.0.0
-  AUSTRALIA     ortho: 1.0.0    overlay: 1.0.0
-  EUROPE        ortho: 1.2.0    overlay: 1.1.0
-  NORTH AMERICA ortho: 1.0.0    overlay: 1.0.0
-  SOUTH AMERICA ortho: 1.0.0    overlay: 1.0.0
+  EU-WEST (ortho) v1.2.0 - 14.2 GB
+  EU-WEST (overlay) v1.1.0 - 1.3 GB
 
-Installed:
-  EUROPE        ortho: 1.0.0 [update available: 1.2.0]
-  NORTH AMERICA ortho: 1.0.0    overlay: 1.0.0
+Use --verbose for more details.
 
-$ xearthlayer packages install europe --type ortho
+$ xearthlayer packages install EU-WEST
+Installing EU-WEST (ortho)...
 
-Downloading EUROPE ortho package (v1.2.0)...
-  Part 1/5: zzXEL_eur-1.2.0.tar.gz.aa [################] 100% (1.0 GB)
-  Part 2/5: zzXEL_eur-1.2.0.tar.gz.ab [########        ]  50% (512 MB)
-  ...
+Fetching library index...
+Fetching package metadata...
+Package: EU-WEST v1.2.0
+Parts: 5 (zzXEL_eu-west_ortho-1.2.0.tar.gz)
 
-Verifying checksums... OK
-Extracting... OK
-Registering for FUSE mount... OK
+(a status line for the job and a progress bar per part while it downloads)
 
-EUROPE ortho package installed successfully.
-Run 'xearthlayer start' to begin serving scenery.
+Success: Installed EU-WEST (ortho) v1.2.0 to /home/user/.local/share/xearthlayer/packages/zzXEL_eu-west_ortho
+Downloaded 4.6 GB, extracted 48213 files
 ```
+
+The parts are `zzXEL_eu-west_ortho-1.2.0.tar.gz.aa`, `.ab`, and so on
+(`xearthlayer_package::archive_part_filename`). There is nothing to register:
+`xearthlayer run` serves the new package from its next start, and while a
+`run` is alive the line `Note: restart xearthlayer run to use it`
+(`RESTART_NOTE`) follows.
 
 ## Package manager TUI
 
 `xearthlayer packages` with no subcommand and a terminal on stdin and stdout
-opens a three-tab screen (Local, Library, Progress) over the same machinery as
-the commands. Without a terminal it prints the command help, as before. The
+opens a four-tab screen (Local, Library, Progress, Settings; `app.rs` `Tab`)
+over the same machinery as the commands. Without a terminal it prints the command help, as before. The
 setup wizard offers to open it at the end (`offer_manager`, which asks only
 when there is a terminal). The code is `xearthlayer-cli/src/ui/packages/`.
 
@@ -553,6 +592,18 @@ and `rebuild_overlays`, which returns an `OverlayReport` for the caller to show
 where the commands print it. The commands and the TUI call the same functions, so
 a rule is changed in one place.
 
+### Settings
+
+The Settings tab (#336) lists the `[packages]` keys of
+`config::help::PACKAGES_SETTINGS`, with their help from `config::help`, the one
+source for the TUI and the `config.ini` comments. A value is saved as
+`xearthlayer config set` saves it, through `ConfigKey::set` and an atomic
+`ConfigFile::save_to`. `Effects` holds the settings as an
+`Arc<RwLock<Settings>>` read per job, so a saved value reaches the next queue.
+The tab is read-only while `run` is active or any job is unfinished
+(`AppState::settings_refusal`), and `Effects` checks for `run` again when it
+saves.
+
 ### running_instance replaces the mount check
 
 See [Coordination with run](#coordination-with-run). The TUI reads
@@ -591,8 +642,7 @@ never share an id with a finished row.
 
 ### Network Errors
 
-- Retry transient failures with exponential backoff
-- Resume from last successful byte on connection drop
+- Retry a failed part with backoff (2 s, then 4 s; see Retry Policy), each retry from the first byte on a fresh connection
 - Clear error message if server unreachable
 
 ### Disk Space
@@ -614,43 +664,43 @@ never share an id with a finished row.
 
 ## Library Interface
 
-The Package Manager exposes a library API for use by CLI and future GUI:
+There is no single `PackageManager` trait. The library (`xearthlayer::manager`)
+offers the pieces:
+
+- `InstallQueue` (`manager/queue/`): installs and removes, with `Stages` as its
+  seam and `PackageInstaller` the production implementation
+- `LocalPackageStore` (`manager/local.rs`): the installed packages
+- `LibraryClient` (trait, `manager/traits.rs`) and `HttpLibraryClient`: the
+  library index and package metadata
+- `UpdateChecker` (`manager/updates.rs`): a `PackageStatus` per package
+
+The CLI wraps them for its handlers and the TUI in `PackageManagerService`
+(`xearthlayer-cli/src/commands/packages/traits.rs`), the seam its tests mock:
 
 ```rust
-pub trait PackageManager {
-    /// Scan local packages and return installed state
-    fn scan_installed(&self) -> Result<Vec<InstalledPackage>, PackageError>;
-
-    /// Fetch and parse remote library
-    fn fetch_library(&self) -> Result<PackageLibrary, PackageError>;
-
-    /// Check for available updates
-    fn check_updates(&self) -> Result<Vec<UpdateAvailable>, PackageError>;
-
-    /// Download and install a package
-    fn install(
-        &self,
-        region: &str,
-        package_type: PackageType,
-        progress: impl Fn(DownloadProgress),
-    ) -> Result<(), PackageError>;
-
-    /// Update a package to latest version
-    fn update(
-        &self,
-        region: &str,
-        package_type: PackageType,
-        progress: impl Fn(DownloadProgress),
-    ) -> Result<(), PackageError>;
-
-    /// Remove an installed package
-    fn remove(&self, region: &str, package_type: PackageType) -> Result<(), PackageError>;
+pub trait PackageManagerService: Send + Sync {
+    fn create_store(&self, install_dir: &Path) -> LocalPackageStore;
+    fn fetch_library(&self, url: &str) -> ManagerResult<PackageLibrary>;
+    fn fetch_metadata(&self, url: &str) -> ManagerResult<PackageMetadata>;
+    fn try_check_updates(&self, store: &LocalPackageStore, library: &PackageLibrary)
+        -> ManagerResult<Vec<(PackageInfo, PackageStatus)>>;
+    fn check_updates(&self, store: &LocalPackageStore, library: &PackageLibrary)
+        -> Vec<(PackageInfo, PackageStatus)>; // a failed check gives none
+    fn install_packages(&self, packages: &[PackageMetadata], install_dir: &Path,
+        temp_dir: &Path, concurrent_downloads: usize)
+        -> Vec<Result<InstallResult, CliError>>;
+    fn remove_package(&self, store: &LocalPackageStore, region: &str,
+        package_type: PackageType, temp_dir: &Path) -> ManagerResult<()>;
+    fn list_packages(&self, store: &LocalPackageStore) -> ManagerResult<Vec<InstalledPackage>>;
+    fn list_package_keys(&self, store: &LocalPackageStore)
+        -> ManagerResult<Vec<(String, PackageType)>>;
+    fn running_instance(&self) -> Option<u32>;
 }
 ```
 
 ## Security Considerations
 
-- **HTTPS only**: All downloads over TLS
+- **Transport**: `packages.library_url` may be `http://` or `https://`; the URLs in the library and metadata are used as published
 - **Checksum verification**: SHA-256 for all parts
 - **No arbitrary code execution**: Packages contain only data files
-- **Symlink safety**: Validate symlink targets are within expected paths
+- **Path safety**: a region code is refused when it is empty, holds a path separator, or is `.` or `..` (`xearthlayer_package::validate_region`, applied when the library and metadata are parsed and again by the installer), and every archive and part file name must be a single plain path component (`installer.rs` `validate_file_name`), since all of them come from metadata fetched over HTTP and are joined onto paths
