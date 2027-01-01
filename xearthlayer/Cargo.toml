@@ -24,6 +24,8 @@ tower = { version = "0.5", default-features = false }
 # JPEG and PNG decoders only (#443): every provider serves one of the two,
 # and `tasks/chunk_image.rs` hands a body to whichever decoder its first
 # bytes name, so every format built here is reachable from the network.
+# Declare `image` in this crate only: a second declaration with default
+# features would turn every format back on through feature unification.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 # Imagery chunks are decoded straight to RGBA with the JPEG decoder `image`
 # itself uses (#390). Keep these at the versions `image` resolves in
