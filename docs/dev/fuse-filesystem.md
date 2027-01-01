@@ -14,9 +14,9 @@ The following features are **implemented and working**:
 | Multi-provider Support | ✅ Complete | Bing Maps, Google GO2, Google Maps API, Apple Maps and others |
 | Three-tier Caching | ✅ Complete | Memory, DDS disk, and chunk disk caches for generated textures |
 | Async Pipeline | ✅ Complete | Request coalescing, parallel downloads, async encoding |
-| Graceful Shutdown | ✅ Complete | Auto-unmount on SIGTERM/SIGINT |
+| Graceful Shutdown | ✅ Complete | Auto-unmount on SIGINT, SIGTERM and SIGHUP (#314) |
 | Package Management | ✅ Complete | Install, update, remove regional packages |
-| Consolidated Mounting | ✅ Complete | Single mount for all sources (v0.2.11+) |
+| Consolidated Mounting | ✅ Complete | Single mount for all sources (v0.2.12+) |
 | Tile Patches | ✅ Complete | Custom mesh/elevation from airport addons |
 | Overlay Support | ✅ Complete | Consolidated overlay symlinks |
 | Predictive Prefetch | ✅ Complete | Adaptive prefetch (sliding box, flight phases) with X-Plane telemetry |
@@ -31,13 +31,13 @@ XEarthLayer creates virtual filesystem mounts that appear as standard X-Plane sc
 
 This allows distributing compact scenery packs (DSF + terrain files) without the massive storage requirements of pre-rendered orthophotos.
 
-## Consolidated Mounting (v0.2.11+)
+## Consolidated Mounting (v0.2.12+)
 
-Starting with v0.2.11, XEarthLayer uses **consolidated mounting** - a single FUSE mount that combines all ortho sources (patches + regional packages) into one unified view.
+Starting with v0.2.12 (v0.2.11 was never released), XEarthLayer uses **consolidated mounting** - a single FUSE mount that combines all ortho sources (patches + regional packages) into one unified view. The design record is [consolidated-mounting-design.md](consolidated-mounting-design.md).
 
 ### Benefits
 
-| Before (≤0.2.10) | After (≥0.2.11) |
+| Before (≤0.2.10) | After (≥0.2.12) |
 |------------------|-----------------|
 | N mounts for N packages | Single `zzXEL_ortho` mount |
 | Separate patches mount | Patches integrated into main mount |
@@ -54,49 +54,45 @@ Starting with v0.2.11, XEarthLayer uses **consolidated mounting** - a single FUS
 
 ### Source Priority
 
-Within the consolidated mount, file resolution follows **alphabetical folder name** ordering:
+Within the consolidated mount, file resolution follows the alphabetical order of each source's **sort key** (`OrthoSource::sort_key`). Sort keys are index keys, not folders:
 
 ```
-Priority (highest to lowest):
-1. _patches/A_KDEN_Mesh/    ('_' prefix sorts first)
-2. _patches/B_KLAX_Mesh/
-3. eu/                      (alphabetically: eu < na < sa)
-4. na/
-5. sa/
+Priority (highest to lowest), by sort key:
+1. _patches/A_KDEN_Mesh     (patch: '_patches/' + folder name; '_' sorts first)
+2. _patches/B_KLAX_Mesh
+3. af-south                 (package: the region code, lower case)
+4. eu-west
+5. na-canada-west
 ```
 
-Patches automatically have highest priority because their internal `_patches/` prefix sorts before region codes.
+Patches automatically have highest priority because their `_patches/` prefix sorts before region codes. In a 1° region a patch covers, the patch sources are also searched first for files that are resolved lazily (see [Request Routing](#request-routing)).
 
 ## Regional Scenery Packages
 
-XEarthLayer distributes scenery in regional packages. Each region includes both ortho and overlay components.
+XEarthLayer distributes scenery in regional packages. A region can have an ortho package and an overlay package; each is installed on its own.
 
-### Available Regions
+### Region Codes
 
-| Region | Code | Description |
-|--------|------|-------------|
-| North America | `na` | Continental US, Canada, Mexico |
-| Europe | `eu` | European continent |
-| South America | `sa` | South American continent |
+Region codes are `<CONTINENT>-<TERRITORIES>`, the continent one of `AF`, `AN`, `AS`, `EU`, `NA`, `OC` and `SA` (`xearthlayer_package::continent_name`); legacy single-segment codes such as `eu` still map to their continent. See [Selecting Packages by Region Code](../package-management.md#selecting-packages-by-region-code) for how the commands match them.
 
 ### Package Structure
 
-Each regional package follows standard X-Plane scenery structure:
+Each package is one flat folder under `packages.install_location`, named by `xearthlayer_package::package_mountpoint`: `zzXEL_<region>_ortho` or `yzXEL_<region>_overlay`, the region in lower case. Each follows the standard X-Plane scenery structure:
 
 ```
-na/
-├── ortho/
+{install_location}/
+├── zzXEL_na-canada-west_ortho/
 │   ├── Earth nav data/
-│   │   └── +30-120/
-│   │       ├── +33-119.dsf
+│   │   └── +40-130/
+│   │       ├── +49-123.dsf
 │   │       └── ...
 │   └── terrain/
 │       ├── 94800_47888_BI18.ter
 │       └── ...
-└── overlay/
+└── yzXEL_na-canada-west_overlay/
     └── Earth nav data/
-        └── +30-120/
-            ├── +33-119.dsf
+        └── +40-130/
+            ├── +49-123.dsf
             └── ...
 ```
 
@@ -104,6 +100,7 @@ na/
 - DSF files (mesh, airports, objects)
 - Terrain files (.ter)
 - Water masks and transitions (.png)
+- Night lighting recipes (`night/<block>/<tile>.oxn`), which X-Plane never sees
 
 **NOT included in ortho packages:**
 - Orthophoto textures (.dds) - generated on-demand
@@ -127,19 +124,21 @@ Without overlays, orthophoto scenery would show roads in the imagery but lack th
 
 ### Consolidated Overlays
 
-All overlay packages are combined into a single `yzXEL_overlay` folder:
+All overlay packages are combined into a single `yzXEL_overlay` folder (`manager/symlinks.rs` `create_consolidated_overlay_except`). It holds real 10° folders, each with one symlink per DSF into the overlay packages:
 
 ```
 X-Plane 12/Custom Scenery/yzXEL_overlay/
 └── Earth nav data/
-    ├── +30-120/           <- From na/overlay
-    │   ├── +33-119.dsf
+    ├── +40-130/           <- real folder
+    │   ├── +49-123.dsf    -> {install_location}/yzXEL_na-canada-west_overlay/Earth nav data/+40-130/+49-123.dsf
     │   └── ...
-    ├── +40+000/           <- From eu/overlay
-    │   ├── +48+002.dsf
+    ├── +40+000/
+    │   ├── +48+002.dsf    -> {install_location}/yzXEL_eu-west_overlay/Earth nav data/+40+000/+48+002.dsf
     │   └── ...
     └── ...
 ```
+
+The folder is deleted and built again at every start. Packages are taken in lower-case region order and the first to provide a DSF wins. Overlay packages for continents X-World Pro covers are left out (`packages.xworld_pro`, see [x-world-pro.md](../x-world-pro.md)), and with `packages.disable_overlays = true` the folder is removed instead of built.
 
 The `yz` prefix ensures overlays load **before** the `zz` orthophoto mount (alphabetically), which is required for proper rendering - overlay elements draw on top of the orthophoto terrain.
 
@@ -149,58 +148,53 @@ Tile patches allow using custom mesh/elevation data from third-party airport add
 
 ### How Patches Integrate
 
-Patches are stored in `~/.xearthlayer/patches/` and automatically included in the consolidated mount with highest priority:
+Patches are stored in `patches.directory` (default `paths::patches_dir()`, see [directory-layout.md](../directory-layout.md)) and automatically included in the consolidated mount with highest priority. The entries below are the sources' sort keys in the union index, not folders of the mount, which shows one merged scenery tree:
 
 ```
-zzXEL_ortho (consolidated mount)
-├── _patches/A_KLAX_Mesh/   <- Highest priority
-├── _patches/B_KDEN_Mesh/
-├── eu/                      <- Regional packages
-├── na/
-└── sa/
+zzXEL_ortho (consolidated mount), sources by sort key
+├── _patches/A_KLAX_Mesh     <- Highest priority
+├── _patches/B_KDEN_Mesh
+├── af-south                 <- Regional packages
+├── eu-west
+└── na-canada-west
 ```
 
 ## Request Routing
 
+`Fuse3OrthoUnionFS::lookup` resolves a name in this order:
+
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                     X-Plane File Request                         │
-└─────────────────────────────────────────────────────────────────┘
-                              │
-                              ▼
-                    ┌─────────────────┐
-                    │  FUSE Intercept │
-                    └─────────────────┘
-                              │
-                              ▼
-                 ┌────────────────────────┐
-                 │  OrthoUnionIndex       │
-                 │  Resolve source        │
-                 └────────────────────────┘
-                              │
-                              ▼
-                 ┌────────────────────────┐
-                 │ File exists in source? │
-                 └────────────────────────┘
-                    │              │
-                   Yes             No
-                    │              │
-                    ▼              ▼
-            ┌──────────────┐  ┌─────────────────────┐
-            │  Passthrough │  │ DDS orthophoto      │
-            │  (serve file)│  │ pattern match?      │
-            └──────────────┘  └─────────────────────┘
-                                  │            │
-                                 Yes           No
-                                  │            │
-                                  ▼            ▼
-                          ┌─────────────┐  ┌─────────┐
-                          │  Generate   │  │ ENOENT  │
-                          │  on-demand  │  │ (not    │
-                          │  via async  │  │ found)  │
-                          │  pipeline   │  └─────────┘
-                          └─────────────┘
+                 X-Plane lookup(name)
+                          │
+                          ▼
+   In the union index (scanned at start)? ──Yes──► Passthrough (serve file)
+                          │ No
+                          ▼
+   A directory of the union? ───────────────Yes──► Virtual directory
+                          │ No
+                          ▼
+   In a source's terrain/ or textures/? ────Yes──► Passthrough (serve file)
+   (lazy; in a patched region, patch
+    sources first, then every source)
+                          │ No
+                          ▼
+   Name ends in .dds? ───────────────────────No──► ENOENT
+                          │ Yes
+                          ▼
+   A .png of the same name resolves? ───────Yes──► ENOENT (water mask, #68)
+                          │ No
+                          ▼
+   Orthophoto DDS name pattern? ─────────────No──► ENOENT
+                          │ Yes
+                          ▼
+   Virtual DDS inode: generated on demand
+   via the async pipeline (_LIT names go to
+   the lit texture source)
 ```
+
+- **Lazy resolution.** `terrain/` and `textures/` can hold millions of files, so the index does not scan them at start (`OrthoUnionIndex::resolve_lazy`, `LAZY_DIRECTORIES`); a name there is looked up in each source's real folder, in priority order.
+- **Patched regions.** When the GeoIndex holds `PatchCoverage` for the name's 1° region, `resolve_lazy_geo` tries the patch sources first (`resolve_lazy_filtered`) and then every source, so packages fill the gaps a patch leaves. A texture no source holds is generated, in a patched region as anywhere else (#51). See [scenery-patches.md](scenery-patches.md).
+- **Water-mask guard (#68).** X-Plane asks for a `.ter`'s `BORDER_TEX` as `.dds` first, while the mask is a `.png` on disk. Generating a DDS there would give it imagery instead of the mask, so a `.dds` whose `.png` twin resolves answers ENOENT and X-Plane falls back to the `.png`.
 
 ### File Type Handling
 
@@ -208,9 +202,9 @@ zzXEL_ortho (consolidated mount)
 |-----------|---------|----------|
 | DSF | `*.dsf` | Passthrough from source |
 | Terrain | `*.ter` | Passthrough from source |
-| Water masks | `water_*.png` | Passthrough from source |
+| Water masks | `textures/{row}_{col}_ZL{zoom}.png` | Passthrough from source |
 | Other PNG | `*.png` | Passthrough if exists, else ENOENT |
-| Orthophoto DDS | `{row}_{col}_{maptype}{zoom}.dds` | Generate on-demand |
+| Orthophoto DDS | `{row}_{col}_{maptype}{zoom}.dds` | Passthrough if a source holds it; ENOENT if a `.png` of the same name exists (#68); else generate on-demand |
 | Other DDS | `*.dds` | ENOENT (not an orthophoto) |
 | Unknown | `*` | Passthrough if exists, else ENOENT |
 
@@ -271,7 +265,7 @@ platform-dependent:
 texture loading under macFUSE (`EXC_BAD_ACCESS` in the sim's texture loader),
 so generated textures use normal kernel caching. Consequences:
 
-- **Read counters under-report** -- once the kernel caches a DDS file, repeat reads never reach FUSE, so the `FuseRead` metrics count each tile's *cold first read* only. Nothing functional depends on per-read visibility: the position-inference and scene-tracker consumers that once did were deleted in #204, having had no production caller on any platform
+- **Read counters under-report** -- once the kernel caches a DDS file, repeat reads never reach FUSE, so the `FuseRead` metrics count each tile's *cold first read* only. Nothing functional depends on per-read visibility: the position-inference and scene-tracker consumers that once did were deleted in #204, having had no production caller on any platform. `ServiceOrchestrator::start` still builds a `FuseRequestAnalyzer` when prefetch is on, but it is dead: its callback is stored on `XEarthLayerService` and never handed to `Fuse3OrthoUnionFS`, so it receives no requests, and `fuse_analyzer()` has no caller
 - **Prefetch is unaffected** in practice: the adaptive prefetcher is driven by Web API telemetry, and cold reads (the ones that matter for generation) always reach FUSE
 - Stale-data risk is acceptable: generated DDS content for a given tile/provider is immutable within a run
 ### Ranged Reads and Handle Reuse (#233, #234)
@@ -292,21 +286,23 @@ Both read paths are built around that:
 
 `open()` deliberately does **not** produce the tile: generation can take up to
 the configured timeout, and X-Plane may open a file it never reads. Handles pin
-memory, so past `MAX_PINNED_TILE_BYTES` `open()` stops handing out memoising
-handles and reads fall back to resolving per call -- a throughput bound, never a
+memory, so past `DEFAULT_PINNED_TILE_CEILING` (512 MiB of tile bytes, held by
+`pinned_budget::PinnedTileBudget`) `open()` stops handing out memoising handles
+and reads fall back to resolving per call -- a throughput bound, never a
 correctness one. `open_dds_handles()` and `pinned_tile_bytes()` report the live
-figures.
+figures. The pinned fraction of that ceiling is also one of prefetch's two
+backpressure signals, `fuse_pressure` (#246).
 
 ### Synthesized DDS Attributes
 
-For on-demand DDS files, we synthesize file attributes:
+For on-demand DDS files, we synthesize file attributes (`FileAttrBuilder::virtual_dds_attr`, `fuse/fuse3/shared.rs`):
 
 ```rust
 FileAttr {
     size: expected_dds_size,  // Based on encoder settings
     kind: RegularFile,
     perm: 0o444,              // Read-only
-    mtime: pack_mtime,        // Use pack modification time
+    mtime: now,               // SystemTime::now() at the getattr or lookup; atime and ctime too
     ...
 }
 ```
@@ -317,13 +313,14 @@ FileAttr {
 
 | Command | Description |
 |---------|-------------|
-| `xearthlayer packages list` | List available and installed packages |
-| `xearthlayer packages install <region>` | Download and install a region |
+| `xearthlayer packages` | The package manager TUI (when stdin and stdout are terminals) |
+| `xearthlayer packages list` | List installed packages |
+| `xearthlayer packages check` | Compare the installed packages with the library |
+| `xearthlayer packages install <region>...` | Download and install the packages the codes select (or `--all`) |
 | `xearthlayer packages update [region]` | Update installed packages |
-| `xearthlayer packages remove <region>` | Remove a package |
-| `xearthlayer packages check` | Check for available updates |
+| `xearthlayer packages remove <region>...` | Remove packages (or `--all`) |
 
-Installing a region (e.g., `na`) downloads both ortho and overlay components.
+Installing a region installs the package type asked for (`--type`, default `ortho`). The matching overlay follows only with `packages.auto_install_overlays = true` (default `false`). See [package-manager-design.md](package-manager-design.md).
 
 ### Package Distribution
 
@@ -337,21 +334,22 @@ Packages are distributed as split archives:
 
 ### Package Location (Configurable)
 
+`packages.install_location`, default `paths::packages_dir()` (`{data}/packages`; see [directory-layout.md](../directory-layout.md)). One flat folder per package:
+
 ```
-Default: ~/.xearthlayer/packages/
-         ├── na/
-         │   ├── ortho/
-         │   └── overlay/
-         ├── eu/
-         │   ├── ortho/
-         │   └── overlay/
-         └── ...
+{install_location}/
+├── zzXEL_eu-west_ortho/
+├── zzXEL_na-canada-west_ortho/
+├── yzXEL_na-canada-west_overlay/
+└── ...
 ```
 
 ### Patches Location
 
+`patches.directory`, default `paths::patches_dir()` (`{data}/patches`):
+
 ```
-~/.xearthlayer/patches/
+{patches.directory}/
 ├── A_KLAX_Mesh/
 │   ├── Earth nav data/
 │   └── terrain/
@@ -373,33 +371,52 @@ X-Plane 12/Custom Scenery/
 ### Startup Sequence
 
 ```
-1. Read configuration
-2. Discover installed packages from packages directory
-3. Discover patches from patches directory
-4. Build OrthoUnionIndex (patches + packages, sorted)
-5. Create shared XEarthLayerService (cache, pipeline, limiters)
-6. Mount Fuse3OrthoUnionFS at zzXEL_ortho
-7. Create consolidated overlay symlinks at yzXEL_overlay
-8. Start prefetch listener if telemetry enabled
-9. Display dashboard and wait for Ctrl+C
+1. Read configuration (preflight checks)
+2. Start the signal watch (SIGINT, SIGTERM, SIGHUP)
+3. Discover installed packages from packages directory
+4. Discover patches from patches directory
+5. Build OrthoUnionIndex (patches + packages, sorted) and the GeoIndex of patched regions
+6. Clear a stale mount an earlier run left (recover_stale_fuse_mount); create the
+   mount folder (on macOS, recreate it when empty, #369)
+7. Create shared XEarthLayerService (cache, pipeline, limiters)
+8. Mount Fuse3OrthoUnionFS at zzXEL_ortho (on macOS, log the FSKit volume, #362)
+9. Rebuild yzXEL_overlay (removed instead with packages.disable_overlays)
+10. Start telemetry, the scenery index and prefetch (when enabled)
+11. Run the dashboard (or the headless loop) until `q` or a signal
 ```
 
 ### Shutdown Sequence
 
+`ServiceOrchestrator::shutdown` (`service/orchestrator/core.rs`):
+
 ```
-1. Signal shutdown (Ctrl+C received)
-2. Stop prefetch listener
-3. Unmount FUSE filesystem
-4. Flush pending cache writes
-5. Clean up resources
-6. Remove overlay symlinks (optional)
+1. Cancel prefetch, telemetry and the other background tasks
+2. MountManager::unmount_all: the night lit source first, then zzXEL_ortho
+   (dropping the session unmounts it, and dropping the service ends its runtime)
+3. Log the malloc trim measurement (#227)
 ```
+
+Nothing is flushed: the disk tiers are written as each tile finishes, and the memory tier is dropped with the service. `yzXEL_overlay` stays in place and is rebuilt at the next start. GPU workers stop when the service drops (`XEarthLayerService`'s `Drop`).
+
+### Signals and the Mount
+
+`run` stops cleanly on SIGINT, SIGTERM and SIGHUP (#314). `SignalWatch::start_for_shutdown` (`xearthlayer-cli/src/signals.rs`) starts before `ServiceOrchestrator::start`, so a signal during startup (mount and scenery index) is remembered rather than given its default action, which used to kill the process with the volume still mounted. Each signal raises the shutdown flag the dashboard and the headless loop poll; the front end leaves, and the mount comes down through `shutdown` as above, even when the dashboard failed on a dead terminal. The first signal gives the exit code (130, 143, 129, as `CliError::Stopped`).
+
+SIGHUP also points stdout and stderr at `/dev/null` (`detach_terminal`): `println!` and ratatui's `Terminal` drop panic on a write to a dead terminal, which turned a clean exit into exit 101. crossterm is built with `use-dev-tty`, because its default event source never returns once the terminal is hung up, so the dashboard would never see the flag.
+
+### macOS: the FSKit Volume (#362, #369)
+
+macOS mounts through macFUSE's FSKit backend only: `mount_options` in `ortho_union_fs.rs` sets `MacFuseBackend::FsKit` unconditionally (fuse3's own default is macFUSE's other transport). There is no backend setting and no fallback.
+
+`fskitd` mounts only on a folder the user owns, which external drives can defeat (`system/mount_folder.rs`). The `mount-volume-ownership` preflight check refuses a Custom Scenery drive that ignores ownership (`MNT_IGNORE_OWNERSHIP`, every file owned by uid 99) and names the `diskutil enableOwnership` command that fixes it. `prepare_mount_folder` recreates an empty mount folder before each macOS mount, because a folder made while ownership was ignored keeps uid 99 on disk after ownership is turned back on. macFUSE reports both cases as `os error 35`; the cause is only in `fskitd`'s log.
+
+Which volume serves the mount is read from the mount table (`system::macfuse_mounts_in`, the `fskit` flag on the `mount(8)` line), never asked of fuse3, so `xearthlayer diagnostics` gets the same answer from its own process. After mounting, `MountManager` waits up to 2 s (`MOUNT_TABLE_DEADLINE`) for the volume to be listed and logs `macFUSE FSKit volume mounted` with the macFUSE version (`CFBundleShortVersionString` from the bundle's `Info.plist`, `system::macfuse`), warning when the volume never appears or lacks the `fskit` flag. This is for diagnostics and the log only. The macFUSE smoke tests (`xearthlayer/tests/macfuse_smoke.rs`) assert FSKit through the same parser (`macfuse_mount_in`).
 
 ### Panics and the Mount
 
 The process-wide panic hook (`xearthlayer::panic`, installed first thing in `run`) writes a
 report (banner, location, message) to stderr, which is the flight log while the dashboard
-runs, and **never unmounts** (#418). A hook runs at the panic, before the stack unwinds and
+runs (see below), and **never unmounts** (#418). A hook runs at the panic, before the stack unwinds and
 before any `catch_unwind` or tokio's own catching sees it, so it cannot know whether the
 panic will be caught, and nearly every panic during a session is: a panic in a tokio task,
 a FUSE handler or a `spawn_blocking` closure becomes a `JoinError`, and the GPU worker
@@ -425,6 +442,14 @@ The mount is removed only as the process ends:
 
 Tests install the hook through `panic::install(sink)` with their own writer
 (`xearthlayer/tests/panic_hook.rs`, a binary of its own because the hook is process-wide).
+
+While the dashboard owns the terminal, `StderrDetour` (`xearthlayer-cli/src/stderr_detour.rs`,
+#358) points descriptor 2 at the flight log (opened for append, as `tracing`'s appender is)
+or, when that cannot be opened, at `/dev/null`, and puts the terminal back when it drops,
+unless SIGHUP took the terminal. C libraries (the Vulkan loader, Mesa, libxcb) write to
+descriptor 2 past `tracing`, into the dashboard's frame, and a panic message would otherwise
+be lost with the alternate screen. Its tests run in a process of their own
+(`xearthlayer-cli/tests/stderr_detour.rs`, #471).
 
 ### Runtime Management
 
@@ -565,15 +590,15 @@ The DDS generation system uses a job/task framework:
 
 ### Network Access
 
-- Orthophoto downloads only from configured providers
-- HTTPS required for all downloads
+- Orthophoto downloads only from configured providers, over HTTPS
+- `packages.library_url` may be `http://` or `https://`; every package part is checked against its SHA-256 from the package metadata
 - No execution of downloaded content
 
 ## Compatibility
 
 ### X-Plane Versions
 
-- X-Plane 11: Supported
+- X-Plane 11: untested; installation detection reads X-Plane 12's install file (`x-plane_install_12.txt`) only
 - X-Plane 12: Supported (primary target)
 
 ### Operating Systems
@@ -581,6 +606,19 @@ The DDS generation system uses a job/task framework:
 - Linux: Native FUSE support (✅ fully working)
 - macOS: Requires [macFUSE](https://macfuse.io) 5.3.3 or later on macOS 15.4 or later, mounted through its FSKit backend only (✅ working, Apple Silicon tested; see [macOS guide](../macos.md))
 - Windows: Requires WinFSP (⏳ planned)
+
+### The fuse3 Fork
+
+fuse3 comes from `samsoir/fuse3` `master` (a git dependency in `xearthlayer/Cargo.toml`): upstream master at 0.10.0, which already has the configurable `max_background` and `congestion_threshold`, plus macOS-only changes:
+
+- reply resilience (upstream PR [Sherlock-Holo/fuse3#137](https://github.com/Sherlock-Holo/fuse3/pull/137))
+- comma-joined mount options
+- reply drops logged at debug
+- the MFMount (FSKit) channel transport
+- `Channel::receive` retrying `EINTR` (samsoir/fuse3#4): without it, a Ctrl+C landing on the receive thread ended the session with the volume still mounted
+- a MFMount load refused by library validation named as such, rather than as a macFUSE version problem (samsoir/fuse3#5)
+
+The fork is synced by merging upstream, never by rebasing: released `Cargo.lock` files pin its commits. It is to be replaced by the published fuse3 once these changes ship on crates.io (#155).
 
 ### Scenery Compatibility
 
