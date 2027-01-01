@@ -10,7 +10,7 @@
 
 ## Problem Statement
 
-The current XEarthLayer pipeline is tightly coupled to DDS generation workflows. While it works well for its purpose, it has limitations:
+The pipeline this framework replaced (see [Async Pipeline Architecture](archive/async-pipeline-architecture.md)) was tightly coupled to DDS generation workflows. While it works well for its purpose, it has limitations:
 
 1. **Opinionated structure** - Pipeline stages are DDS-specific (download, assemble, encode)
 2. **Limited composability** - Cannot easily express "prefetch a tile" as a collection of DDS jobs
@@ -21,6 +21,8 @@ As we implement tile-based prefetching, we need to express hierarchical work:
 - A tile prefetch job spawns many DDS generation jobs
 - Each DDS job has multiple tasks (download, assemble, encode)
 - The tile job completes when enough child DDS jobs succeed
+
+(Tile prefetch jobs were later removed, #296: prefetch plans single tiles.)
 
 This requires a generalized job execution framework.
 
@@ -94,11 +96,11 @@ Tasks declare which resource type they require. The scheduler only dispatches ta
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
 pub enum ResourceType {
     /// Network I/O (HTTP connections).
-    /// Default capacity: min(num_cpus * 16, 256)
+    /// Default capacity: `clamp(ceil(cpu * 1.5), 8, 64)` (`MIN_NETWORK_CAPACITY`, `MAX_NETWORK_CAPACITY`)
     Network,
 
     /// Disk I/O (file read/write).
-    /// Capacity varies by storage type (HDD: 4, SSD: 64, NVMe: 256)
+    /// Default capacity: `DEFAULT_DISK_IO_CAPACITY` (64), flat; the storage profile was removed in v0.4.7
     DiskIO,
 
     /// CPU-bound work (encoding, assembly).
@@ -162,9 +164,9 @@ impl ResourcePools {
 
 /// Configuration for resource pool capacities.
 pub struct ResourcePoolConfig {
-    pub network: usize,  // Default: 256
-    pub disk_io: usize,  // Default: 64 (SSD profile)
-    pub cpu: usize,      // Default: num_cpus + 2
+    pub network: usize,  // Default: clamp(ceil(cpu * 1.5), 8, 64)
+    pub disk_io: usize,  // Default: 64
+    pub cpu: usize,      // Default: max(ceil(cpus * 1.25), cpus + 2)
 }
 
 impl Default for ResourcePoolConfig {
@@ -184,7 +186,7 @@ impl Default for ResourcePoolConfig {
 - Tasks from different jobs can run concurrently if they use different resource pools
 - A CPU-bound encode task doesn't block network downloads
 - Prevents resource exhaustion: can't spawn 1000 HTTP requests while encoding is starved
-- Aligns with existing `StorageConcurrencyLimiter` and `CPUConcurrencyLimiter` patterns
+- One permit per task, taken by the executor before dispatch and held until the task ends: no task holds one limiter while it waits for another, which is how separate limiters for sequential stages deadlocked. (The FUSE layer's own disk reads still go through `StorageConcurrencyLimiter`.)
 
 **Borrowed CPU permits (#450)**: `TaskContext::try_borrow_cpu(n)` takes up to
 `n` idle permits from the lane's CPU pool with `try_acquire`. It never waits and
@@ -423,6 +425,8 @@ impl TaskContext {
 }
 ```
 
+The sketch above is the original design. As built (`executor/context.rs`), a `TaskContext` carries the job's id, its cancellation token (`cancellation_token()`, `is_cancelled()`), the executor's shutdown token (`shutdown_token()`, `is_shutting_down()`), the lane's pools (`try_borrow_cpu`), earlier tasks' outputs (`get_output`, `take_output`), the child-job sender (`spawn_child_job`) and the metrics client. There is no `Resources`: tasks hold their dependencies as fields (see Resource Injection Pattern).
+
 ### Policy Types
 
 #### Error Policy
@@ -528,8 +532,8 @@ impl Default for Priority {
 
 1. Tasks enter queue with their job's priority
 2. Scheduler pulls highest priority task first
-3. Within same priority, tasks execute in FIFO order (by `enqueued_at`)
-4. If highest-priority task's resource pool is full, scheduler waits (doesn't skip to lower priority)
+3. Within the same priority, tasks run in the order they were queued (a sequence number `PriorityQueue` assigns)
+4. A task whose resource pool has no permit is passed over: the scheduler dispatches the next task, in priority order, whose pool has one, and the tasks it passed over keep their places. A download waiting for a network permit never holds back an encode
 
 **Design Rationale**:
 
@@ -947,6 +951,13 @@ pub enum TelemetryEvent {
         delay: Duration,
     },
 
+    // --- Child Job Events ---
+    ChildJobSpawned {
+        parent_job_id: JobId,
+        child_job_id: JobId,
+        task_name: String,
+    },
+
     // --- Resource Pool Events ---
     ResourcePoolExhausted {
         resource_type: ResourceType,
@@ -955,6 +966,19 @@ pub enum TelemetryEvent {
     ResourcePoolAvailable {
         resource_type: ResourceType,
         available_permits: usize,
+    },
+
+    // --- Queue Events ---
+    TaskEnqueued {
+        job_id: JobId,
+        task_name: String,
+        priority: Priority,
+        queue_depth: usize,
+    },
+    TaskDequeued {
+        job_id: JobId,
+        task_name: String,
+        wait_time: Duration,
     },
 }
 
@@ -1027,37 +1051,7 @@ request can time out while its job keeps running (#368).
 
 ### Shared Resources
 
-```rust
-/// Shared resources available to all jobs/tasks.
-pub struct Resources {
-    /// Ortho union index for tile lookups.
-    pub ortho_index: Arc<OrthoUnionIndex>,
-
-    /// Memory cache.
-    pub memory_cache: Arc<MemoryCache>,
-
-    /// Disk cache.
-    pub disk_cache: Arc<DiskCache>,
-
-    /// HTTP client.
-    pub http_client: Arc<dyn HttpClient>,
-
-    /// Imagery provider.
-    pub imagery_provider: Arc<dyn ImageryProvider>,
-
-    /// Extensible: additional resources.
-    pub extensions: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
-}
-
-impl Resources {
-    /// Get a typed extension resource.
-    pub fn get<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
-        self.extensions
-            .get(&TypeId::of::<T>())
-            .and_then(|r| r.clone().downcast().ok())
-    }
-}
-```
+Not built. Tasks take their dependencies as fields, passed in by the job factory (`jobs/factory.rs` `DdsJobFactory`); see Resource Injection Pattern. The lanes share the caches through the executor's ports (`executor/traits.rs`).
 
 ### Admission Gate and Lanes
 
@@ -1207,6 +1201,8 @@ a long demand burst until GC resumes.
 
 X-Plane often requests the same DDS file multiple times in rapid succession (during initial load and when panning the map). The job executor integrates with coalescing to prevent duplicate work.
 
+The sketches below are the original design. As built, each lane's `ExecutorDaemon` coalesces (`DaemonCoalescer`, `executor/daemon.rs`): one job per `TileCoord` in flight, with later requests subscribed to its result on a `broadcast` channel. FUSE calls `DdsClient::request_dds` and waits on the returned receiver until its deadline.
+
 ```rust
 /// Coalescer for DDS generation jobs.
 ///
@@ -1296,7 +1292,7 @@ make writes idempotent.
 
 **Design Rationale**:
 
-- Extends existing `RequestCoalescer` pattern from the async pipeline
+- The FUSE layer's own `RequestCoalescer` (`fuse/coalesce.rs`) is separate
 - Multiple FUSE callers share work for the same tile
 - Coalescing never crosses lanes, so priority inheritance cannot occur: a prefetch job cannot set the place of a FUSE request
 - Lock granularity: read lock for check, write lock only for new jobs
@@ -1311,6 +1307,8 @@ spawned a `DdsGenerateJob` child per DDS file. It had no production user and was
 deleted in #296. Prefetch now plans individual tiles in the coordinator.
 
 ### DdsGenerateJob
+
+Original sketch. As built, the job holds a `TileCoord` (id `dds-{row}_{col}_ZL{zoom}`) and the task's dependencies as fields; `DownloadChunksTask` retries each chunk itself (`executor.max_retries`, hedged for demand tiles, #491) and keeps the default `RetryPolicy::None`.
 
 ```rust
 /// Job to generate a single DDS file.
@@ -1454,7 +1452,7 @@ impl Task for BuildAndCacheDdsTask<..> {
         // cancel and the shutdown (read in that order): memory and DDS disk
         // cache writes only for whole tiles, not under a shutdown that
         // reached the job (#385); `missing_imagery` (#523) is `!whole`.
-        match build_end(&answer, BuildState { whole, cancelled, shutting_down }) {
+        match build_end(&answer, BuildState { whole, cancelled }, || ctx.is_shutting_down()) {
             Served { cache, missing_imagery } => { if cache { spawn_cache_writes(dds) } ... }
             Cancelled { cache } => { if cache { spawn_cache_writes(dds) } TaskResult::Cancelled }
             Failed(message) => TaskResult::Failed(message),
@@ -1485,7 +1483,11 @@ slot is refused or cannot be written, or one the CPU is by then expected to
 finish sooner (checked once the image is assembled) is encoded on the CPU
 (`DdsEncoder::encode`, ISPC) on the task's blocking executor, under its CPU
 permit. A prefetch tile whose GPU fails while it waits its turn is built by
-chunk row instead. See `compute-scheduling-design.md`. An encoder without a
+chunk row instead. A tile the GPU took and then failed, or holds in a stuck
+worker (#529), has lost its image: it ends `TileEnd::Rebuild`, and the port
+builds it again by chunk row from the chunks it kept before the assembly
+(`ChunkRowSource::keep_for_rebuild`, #531), so X-Plane never gets magenta for
+it. See `compute-scheduling-design.md`. An encoder without a
 scheduler (tests and measurements only) builds by chunk row.
 
 `TileChunks` decodes each chunk through `chunk_image::decode_into` into one
@@ -1522,6 +1524,21 @@ xearthlayer/src/
 ├── executor/                   # Core executor framework
 │   ├── mod.rs                  # Module exports
 │   ├── job.rs                  # Job trait, JobId, JobResult
+│   ├── active_job.rs           # ActiveJob, apply_error_policy, tell_completion
+│   ├── admission_rate.rs       # TokenBucket, AdmissionControl (#475)
+│   ├── chunk_results.rs        # Chunk download results for a tile
+│   ├── concurrency.rs          # Concurrency groups (JobConcurrencyLimits)
+│   ├── config.rs               # ExecutorConfig
+│   ├── demand.rs               # DemandTracker, DemandGuard
+│   ├── download_config.rs      # Chunk download configuration
+│   ├── lane_sizing.rs          # LaneSizing (#296)
+│   ├── lifecycle.rs            # try_admit, hold, start_job_with_permit, complete_job
+│   ├── queue.rs                # PriorityQueue (priority, then sequence)
+│   ├── resource_pool.rs        # ResourcePool(s), ResourcePoolConfig
+│   ├── signals.rs              # Signal processing (kill)
+│   ├── storage_limiter.rs      # Storage concurrency limiter for disk I/O
+│   ├── telemetry.rs            # TelemetryEvent, TelemetrySink
+│   ├── watchdog.rs             # Stall detection watchdog
 │   ├── task.rs                 # Task trait, TaskResult, TaskOutput
 │   ├── context.rs              # TaskContext for task execution (get_output, take_output)
 │   ├── traits.rs               # The ports: ChunkProvider, TextureEncoderAsync, caches, BlockingExecutor
@@ -1538,10 +1555,15 @@ xearthlayer/src/
 ├── runtime/                    # Daemon orchestration
 │   ├── mod.rs                  # Module exports
 │   ├── orchestrator.rs         # XEarthLayerRuntime
+│   ├── lane.rs                 # PrefetchLane, LocalPrefetchLane
+│   ├── health.rs               # Runtime health for the dashboard
+│   ├── tile_progress.rs        # Tile progress by DSF region for the dashboard
+│   ├── tokio_runtime.rs        # build_service_runtime (#227)
 │   └── request.rs              # JobRequest, DdsResponse, RequestOrigin
 │
 ├── jobs/                       # Job implementations
 │   ├── mod.rs
+│   ├── cache_gc.rs             # CacheGcJob
 │   ├── dds_generate.rs         # DdsGenerateJob
 │   └── factory.rs              # DdsJobFactory trait
 │
@@ -1643,12 +1665,12 @@ The executor/jobs/tasks modules depended on traits defined in `pipeline/`:
 - [x] Priority queue orders tasks correctly (ON_DEMAND > PREFETCH > HOUSEKEEPING)
 - [x] Signalling works (kill; pause, resume and stop removed in #442)
 - [x] Telemetry events emitted via TelemetrySink
-- [x] DDS job coalescing prevents duplicate work (via RequestCoalescer)
+- [x] DDS job coalescing prevents duplicate work (`DaemonCoalescer`, per lane)
 - [x] Progress can be tracked via JobHandle
 - [x] Existing DDS generation works via new framework
-- [x] Tile prefetch jobs work end-to-end
+- [x] Prefetch tiles run end-to-end through the prefetch lane (one `DdsGenerateJob` per tile; `TilePrefetchJob` removed in #296)
 - [x] Daemon architecture with channel-based communication
-- [x] DdsClient trait for producer abstraction (FUSE, Prefetch)
+- [x] `DdsClient` trait for producer abstraction (FUSE, the demand lane's only producer; prefetch submits through `PrefetchLane`)
 
 ## Future Considerations
 
@@ -1726,6 +1748,8 @@ While cloning ~16MB of chunk data isn't free, it's a one-time cost per tile and 
 **Since #444** the build task takes the chunks instead (`TaskContext::take_output`): the job's copy is moved out, so the chunk bytes are freed when assembly returns rather than when the job ends, and nothing is cloned. The rule that comes with it: only a task that is never retried may take its input, as a retry would find it gone. No production task returns `TaskResult::Retry`. `get_output` still clones, for tasks that only read.
 
 ### Phase 4: Daemon Architecture (January 2026)
+
+Written before the code. As built: `JobSubmitter`/`ChannelJobSubmitter` became `DdsClient`/`ChannelDdsClient` (`executor/client.rs`), `JobResponse` became `DdsResponse`, `JobExecutorDaemon` became `ExecutorDaemon`, and `runtime/runtime.rs` became `runtime/orchestrator.rs`. The `JobSubmitter` in `executor/submitter.rs` is the executor's own submission handle, not this trait.
 
 **Decision**: FUSE Handler and Job Executor are peer daemons communicating via channels, not hierarchically coupled.
 
@@ -1860,6 +1884,5 @@ xearthlayer/src/
 
 ## References
 
-- [Tile-Based Prefetch Design](tile-based-prefetch-design.md) - Consumer of this framework
+- [Adaptive Prefetch Design](adaptive-prefetch-design.md) - The prefetch lane and its coordinator, consumers of this framework
 - [Async Pipeline Architecture](archive/async-pipeline-architecture.md) - Legacy pipeline (superseded by this framework)
-- [Predictive Caching](predictive-caching.md) - Prefetcher integration
