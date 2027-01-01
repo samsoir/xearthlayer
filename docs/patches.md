@@ -164,7 +164,7 @@ directory = ~/.local/share/xearthlayer/patches
 
 ## X-Plane Scenery Order
 
-Starting with v0.2.11, XEL uses consolidated mounting:
+Starting with v0.2.12, XEL uses consolidated mounting:
 
 | Mount | Type | Description | Priority |
 |-------|------|-------------|----------|

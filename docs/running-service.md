@@ -355,11 +355,11 @@ pgrep -x xearthlayer > /dev/null || xearthlayer run &
 
 Skip this section unless you are upgrading from 0.2.10 or earlier.
 
-Version 0.2.11 introduces **consolidated mounting**, which changes how scenery is presented to X-Plane.
+Version 0.2.12 introduced **consolidated mounting**, which changes how scenery is presented to X-Plane.
 
 ### What Changed
 
-| Before (≤0.2.10) | After (≥0.2.11) |
+| Before (≤0.2.10) | After (≥0.2.12) |
 |------------------|-----------------|
 | Multiple mounts: `zzXEL_na_ortho`, `zzXEL_eu_ortho`, etc. | Single mount: `zzXEL_ortho` |
 | Separate patches mount: `zzyXEL_patches_ortho` | Patches included in `zzXEL_ortho` |
