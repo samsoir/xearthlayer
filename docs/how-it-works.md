@@ -59,7 +59,7 @@ XEarthLayer solves this by separating the **metadata** (DSF/TER files) from the 
 
 ### 1. Regional Scenery Packages
 
-These are small packages (megabytes, not gigabytes) containing:
+These packages are much smaller than full ortho scenery, because they hold no textures. They contain:
 - DSF files - terrain mesh and placement data
 - TER files - texture references (pointing to DDS filenames)
 - **No DDS files** - these are generated on-demand
@@ -118,8 +118,8 @@ Regional Package (installed)          XEarthLayer Service (running)
 
 1. **Configure XEarthLayer**
    ```bash
-   xearthlayer init
-   # Edit ~/.config/xearthlayer/config.ini with your library_url
+   xearthlayer setup
+   # The default package library needs no configuration
    ```
 
 2. **Install a regional package**
@@ -202,7 +202,7 @@ The same architecture applies to overlay packages (roads, buildings):
 
 - Package contains placement data (no textures needed)
 - Overlays render on top of the orthophoto base layer
-- Package naming: `yzXEL_region_overlay` (loads before ortho)
+- Packages install as `yzXEL_<region>_overlay` in the packages directory. X-Plane reads them all through one folder, `Custom Scenery/yzXEL_overlay`, listed above `zzXEL_ortho` so overlays draw on top.
 
 ## Summary
 
