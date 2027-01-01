@@ -6,6 +6,7 @@ Technical documentation for XEarthLayer developers and contributors.
 
 | Document | Description |
 |----------|-------------|
+| [Architecture](architecture.md) | **Start here**: the crates, each component and its design document, threading, memory, key files and crates |
 | [Design Principles](design-principles.md) | SOLID principles, TDD approach, code guidelines |
 | [Consolidated Mounting](consolidated-mounting-design.md) | Single FUSE mount for all ortho sources (v0.2.11+) |
 | [Service-UI Decoupling](service-ui-decoupling-design.md) | **Draft**: the service as a daemon with a gRPC API and separate TUI (#140 to #147, v0.6.0) |
@@ -16,6 +17,7 @@ Technical documentation for XEarthLayer developers and contributors.
 |----------|-------------|
 | [Job Executor Design](job-executor-design.md) | Job/task framework, daemon architecture, resource pools (v0.3.0+) |
 | [Preflight Design](preflight-design.md) | Startup prerequisite registry, bootstrap context, adding a check (v0.5.0+) |
+| [Configuration Design](configuration-design.md) | How `config.ini` is read, checked, written and upgraded; adding, retiring and moving settings |
 | [FUSE Filesystem](fuse-filesystem.md) | Virtual filesystem, consolidated mounting, Direct I/O for DDS |
 | [Coordinate System](coordinate-system.md) | Web Mercator projection, tile math, zoom levels |
 | [DDS Implementation](dds-implementation.md) | BC1 texture compression (the only supported format), mipmap generation |
@@ -25,11 +27,11 @@ Technical documentation for XEarthLayer developers and contributors.
 | [Night Lighting Design](night-lighting-design.md) | Lit textures generated from OXO night recipes and Laminar art, with road lights (implemented, from v0.5.0) |
 | [GeoIndex Design](geo-index-design.md) | Geospatial reference database, patch region ownership |
 | [Cache Design](cache-design.md) | Memory, DDS disk and chunk disk tiers, plus the lit disk tier; TinyLFU in memory, LRU on disk |
-| [Cache Service Design](cache-service-design.md) | CacheLayer lifecycle, GC daemons, bridge adapters |
+| [Cache Service Design](cache-service-design.md) | The proposal the cache layer was built from (implemented with changes: see Cache Design) |
 | [Cache Integrity](cache-integrity-design.md) | Bounded reads, atomic writes and discard-on-reject, shared by every on-disk cache (#253) |
 | [Cache Load Transition Ramp](cache-load-transition-ramp-design.md) | TransitionThrottle design for takeoff phase management |
 | [Index Building Optimization](index-building-optimization.md) | OrthoUnionIndex caching and parallel scanning |
-| [Network Stats](network-stats.md) | Download metrics, bandwidth tracking |
+| [Imagery Downloads](imagery-download-design.md) | Chunk downloads and providers: retries, hedging, cancellation, the connect limit, HTTP/2, credentials kept out of logs, metrics (v0.5.2) |
 
 ## Package System
 
@@ -76,7 +78,7 @@ Technical documentation for XEarthLayer developers and contributors.
 
 ## Archive
 
-Historical documents including superseded designs, completed implementation plans, and implemented specs are archived in [archive/](archive/).
+Historical documents including superseded designs, completed implementation plans, and implemented specs are archived in [archive/](archive/), among them [Network Statistics](archive/network-stats.md), which described download metrics removed in v0.3.0.
 
 ## Module Dependencies
 
