@@ -45,7 +45,7 @@ See [How It Works](docs/how-it-works.md) for detailed architecture.
   - **Google Maps** - Via GO2 (free) or official API (paid)
   - **Apple Maps** - High quality, auto-acquires tokens
 - **Adaptive Prefetch System** - Phase-aware tile prediction
-  - Flight phase detection: Ground (ring pattern) vs Cruise (track-based bands)
+  - Flight phase detection: on the ground, a box centred on the aircraft; in cruise, a box that grows with speed and leans ahead along the track; nothing during takeoff
   - On by default; switch off with `prefetch.enabled = false` or `run --no-prefetch`
 - Three-tier caching (memory, encoded tiles on disk, imagery chunks on disk) for instant repeat visits
 - High-quality BC1 DDS textures with mipmaps
@@ -165,27 +165,41 @@ See [Developer Documentation](docs/dev/) for architecture, design principles, an
 # Setup & Configuration
 xearthlayer setup                     # Interactive setup wizard (recommended for first-time users)
 xearthlayer init                      # Create config file with defaults
+xearthlayer config path               # Show the config file's path
 xearthlayer config list               # View all settings
+xearthlayer config get <key>          # Show one setting
 xearthlayer config set <key> <value>  # Change a setting
+xearthlayer config upgrade            # Add new settings, drop retired ones (backup first; --dry-run previews)
 xearthlayer config gpu                # Choose X-Plane's GPU and XEarthLayer's
 
 # Package Management
 xearthlayer packages                  # Package Manager TUI
-xearthlayer packages check            # Check available packages
+xearthlayer packages check            # Check for updates and new packages
 xearthlayer packages install <region> # Install a package
 xearthlayer packages list             # List installed packages
-xearthlayer packages update <region>  # Update packages
+xearthlayer packages info <region>    # Show an installed package
+xearthlayer packages update [region]  # Update packages (every installed one when no region is given)
 xearthlayer packages remove <region>  # Remove a package
 
 # Running
 xearthlayer                           # Start streaming (defaults to 'run')
 xearthlayer run                       # Mount all packages with real-time dashboard
-xearthlayer run --airport KJFK        # Pre-warm cache around an airport
+xearthlayer run --airport KJFK        # Pre-warm cache around an airport (dashboard only)
 xearthlayer run --compressor auto     # Encoder for this session (software, ispc, gpu, auto)
+xearthlayer run --provider go2        # Imagery provider for this session
+xearthlayer run --no-prefetch         # Prefetch off for this session
+xearthlayer run --no-cache            # Memory cache only for this session (no disk cache, no prefetch)
+xearthlayer run --debug               # Debug-level log (the packages commands take it too)
 
 # Cache Management
 xearthlayer cache stats               # View cache usage
-xearthlayer cache clear               # Clear cache
+xearthlayer cache clear               # Delete cached tiles and imagery
+
+# Diagnostics and Maintenance
+xearthlayer diagnostics               # System, GPU, configuration and health report
+xearthlayer scenery-index status      # Scenery index cache (also update, clear)
+xearthlayer patches list              # Tile patches (also validate, path)
+xearthlayer migrate status            # Directory layout migration (--dry-run supported)
 
 # Content Publishing
 xearthlayer-publish init              # Initialize repository
