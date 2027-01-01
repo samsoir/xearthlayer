@@ -2,7 +2,7 @@
 
 ## Status
 
-**Draft** — Target release: 0.5.0
+**Draft**, not implemented. Target release: 0.6.0 (milestone of #140 to #145 and #147). Done since it was written: #113 (release channels), #139 (the `gpu-encode` feature flag removed), #284 (publisher separation).
 
 Related: #111 (FUSE hook pipeline), #112 (plugin architecture), #113 (release channels)
 
@@ -25,7 +25,7 @@ Related: #111 (FUSE hook pipeline), #112 (plugin architecture), #113 (release ch
 
 XEarthLayer's service layer (FUSE, cache, executor, prefetch) and terminal UI run in the same process with a shared lifecycle. Quitting the TUI stops the service. There is no way to run the service headless, connect a GUI, or interact with a running service from multiple clients.
 
-As we introduce a graphical interface in 0.5.0, we need a clean separation between the service and any UI that controls or observes it.
+As we introduce a graphical interface in 0.6.0, we need a clean separation between the service and any UI that controls or observes it.
 
 ## Goals
 
@@ -39,7 +39,7 @@ As we introduce a graphical interface in 0.5.0, we need a clean separation betwe
 ## Non-Goals
 
 - macOS launchd integration (deferred to 0.6.x)
-- Full runtime reconfiguration via the API (the API accommodates it later, but 0.5.0 scope is operational commands only)
+- Full runtime reconfiguration via the API (the API accommodates it later, but 0.6.0 scope is operational commands only)
 - Windows service support
 - GUI packaging (separate design, likely Flatpak/AppImage with bundled dependencies)
 
@@ -97,7 +97,7 @@ The daemon listens on a Unix domain socket by default:
 $XDG_RUNTIME_DIR/xearthlayer/daemon.sock
 ```
 
-Fallback: `~/.xearthlayer/daemon.sock`
+Fallback: `daemon.sock` in the state directory, beside `paths::lock_file()`, through a new role accessor (`paths::daemon_socket()`)
 
 A `--listen` flag allows binding to a TCP address for remote access or containerized environments.
 
@@ -112,7 +112,7 @@ On startup, the daemon writes a state file:
 }
 ```
 
-**Location**: `$XDG_RUNTIME_DIR/xearthlayer/daemon.state` (fallback: `~/.xearthlayer/daemon.state`)
+**Location**: `$XDG_RUNTIME_DIR/xearthlayer/daemon.state` (fallback: `daemon.state` in the state directory, beside `paths::lock_file()`, through a new role accessor)
 
 Clients discover the daemon by reading this file, validating the PID is alive, and connecting to the endpoint. An environment variable `$XEARTHLAYER_ENDPOINT` overrides discovery for advanced use cases.
 
@@ -124,7 +124,7 @@ Only one daemon instance may run at a time. On startup, the daemon checks for an
 
 ### Crate Topology
 
-The workspace grows from two crates to nine (plus `xearthlayer-plugin-sdk` from #112), with strict layered dependencies. No crate depends sideways on a peer.
+The workspace grows from five crates (the publishing three arrived with #284) to nine (plus `xearthlayer-plugin-sdk` from #112), with strict layered dependencies. No crate depends sideways on a peer.
 
 Two of those nine, and one of the three binaries, come from the publishing separation rather than from this design. They are shown separately below because the two halves of the workspace meet at exactly one crate.
 
@@ -197,7 +197,7 @@ Binary crate. Connects to the daemon via `DaemonClient`, subscribes to telemetry
 
 #### xearthlayer-cli
 
-Retains all offline commands (`config`, `packages`, `cache`, `diagnostics`, `setup`, `scenery-index`, `download`). `publish` is not among them: it becomes the separate `xearthlayer-publish` binary and the subcommand is removed. Gains a `service` subcommand group and daemon-targeted commands.
+Retains all offline commands (`init`, `setup`, `config`, `cache`, `migrate`, `scenery-index`, `diagnostics`, `packages`, `patches`). `publish` has already moved to the separate `xearthlayer-publish` binary (#284). Gains a `service` subcommand group and daemon-targeted commands.
 
 A `run` convenience command preserves backward compatibility: it starts the daemon via `ServiceManager` (if not already running), then execs the TUI client process. On TUI exit, the daemon continues running. This keeps the familiar `xearthlayer run` experience while using the new architecture underneath.
 
@@ -251,7 +251,7 @@ service XEarthLayerControl {
 }
 ```
 
-This service is where future runtime reconfiguration RPCs (`SetConfig`, `GetConfig`, `SwitchProvider`, `ListPlugins`, `EnablePlugin`, `DisablePlugin`) would be added as the API grows beyond 0.5.0.
+This service is where future runtime reconfiguration RPCs (`SetConfig`, `GetConfig`, `SwitchProvider`, `ListPlugins`, `EnablePlugin`, `DisablePlugin`) would be added as the API grows beyond 0.6.0.
 
 ### Daemon Lifecycle
 
@@ -259,7 +259,7 @@ This service is where future runtime reconfiguration RPCs (`SetConfig`, `GetConf
 
 ```
 1.  Parse CLI args (--listen, --config, --log-level)
-2.  Load configuration from ~/.xearthlayer/config.ini
+2.  Load configuration from `paths::config_file()` (see [Directory Layout](../directory-layout.md))
 3.  Check for existing daemon (state file PID check)
 4.  Create tokio runtime (daemon owns it)
 5.  Discover and load plugins (#112)
@@ -383,13 +383,13 @@ xearthlayer run                 Start daemon + attach TUI (backward compat)
 
 Short-lived commands create a `DaemonClient`, make one RPC, print the result, and exit.
 
-## Relationship to Other 0.5.0 Work
+## Relationship to Other 0.6.0 Work
 
 This design develops on `develop/0.6.0`, following `develop/0.5.0` established by #113. It interacts with two other workstreams:
 
 **#111 (FUSE hook pipeline)**: The hook pipeline runs inside the daemon process. No impact on the gRPC API — hooks are an internal daemon concern. The two workstreams develop in parallel.
 
-**#112 (Plugin architecture)**: Plugins are loaded by the daemon at startup. Plugin hooks register into the FUSE pipeline inside the daemon. Future gRPC RPCs for plugin management would be added to `XEarthLayerControl` post-0.5.0.
+**#112 (Plugin architecture)**: Plugins are loaded by the daemon at startup. Plugin hooks register into the FUSE pipeline inside the daemon. Future gRPC RPCs for plugin management would be added to `XEarthLayerControl` post-0.6.0.
 
 ### Development Ordering
 
