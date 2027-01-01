@@ -145,6 +145,8 @@ Next steps:
 
 **Note:** DDS texture files are intentionally skipped - XEarthLayer streams these on-demand.
 
+A new package starts at version 1.0.0; `--version <x.y.z>` starts it at another. `--dedupe` removes overlapping zoom level tiles as the tiles are added, keeping the zoom level `--priority` names (see [Deduplicate Overlapping Tiles](#deduplicate-overlapping-tiles)).
+
 DSF files are written as 7z containers, which X-Plane reads directly. This is where the size saving comes from, and it is CPU bound: expect `publish add` to take a few seconds per DSF per core. If a source DSF is already a 7z container it is copied as it is and reported on a `DSF unchanged:` line.
 
 ## Step 4a: Analyze Zoom Level Overlaps (Optional)
@@ -204,10 +206,10 @@ Generate coordinates for Ortho4XP to regenerate missing tiles:
 
 ```bash
 xearthlayer-publish gaps --region eu-paris --type ortho \
-  --format ortho4xp --output missing_tiles.txt
+  --report missing_tiles.txt --report-format ortho4xp
 ```
 
-This creates a file with coordinates you can use in Ortho4XP to generate the missing ZL18 tiles.
+This creates a file with coordinates you can use in Ortho4XP to generate the missing ZL18 tiles. `--report-format` also takes `text` (the default), `json` and `summary` (grouped by 1°×1° cell).
 
 ### Deduplicate Overlapping Tiles
 
@@ -226,6 +228,9 @@ Options:
 - `--priority lowest`: Keep lowest zoom level, remove higher
 - `--priority zl16`: Keep specific zoom level
 - `--tile 48,2`: Target a specific 1°×1° tile
+- `--report <path>`: Write the details of the changes to a file, as `text` (the default) or `json` with `--report-format`
+
+`add` and `build` take `--dedupe` too, with the same `--priority`, to deduplicate as the tiles are added or before the archive is built.
 
 **Note:** Deduplication only removes tiles when ALL higher-resolution children exist. This prevents creating visible gaps in scenery.
 
@@ -269,7 +274,7 @@ Upload the archive parts to your web hosting:
 aws s3 cp v1/dist/eu-paris/ortho/ s3://my-bucket/packages/eu-paris/ortho/ --recursive
 
 # Example using rsync
-rsync -av dist/eu-paris/ortho/ user@server:/var/www/packages/eu-paris/ortho/
+rsync -av v1/dist/eu-paris/ortho/ user@server:/var/www/packages/eu-paris/ortho/
 ```
 
 ## Step 7: Configure URLs
@@ -293,6 +298,8 @@ Generated URLs:
 
 URLs configured successfully!
 ```
+
+Add `--verify` to download each part from its URL and check it against the part's SHA-256 checksum. The URLs are recorded either way, and any that fail are listed.
 
 ## Step 8: Release to Library
 
@@ -321,7 +328,7 @@ Library index updated:
 ```
 
 The two sizes are measured as the release runs, from the archive parts in
-`dist/` and from the package working directory, and are recorded in
+the generation's `dist/` and from the package working directory, and are recorded in
 `region_metadata.json` under the region's `size.ortho` or `size.overlay` block.
 That file is optional: if it is missing, or has no entry for this region, the
 release still succeeds and prints a warning instead. Updating the library index
@@ -333,10 +340,10 @@ Upload the updated files:
 
 ```bash
 # Upload library index
-aws s3 cp xearthlayer_package_library.txt s3://my-bucket/
+aws s3 cp v1/xearthlayer_package_library.txt s3://my-bucket/
 
 # Upload package metadata
-aws s3 cp packages/zzXEL_eu-paris_ortho/xearthlayer_scenery_package.txt \
+aws s3 cp v1/packages/zzXEL_eu-paris_ortho/xearthlayer_scenery_package.txt \
   s3://my-bucket/packages/eu-paris/metadata.txt
 ```
 
@@ -371,7 +378,12 @@ xearthlayer-publish version --region eu-paris --type ortho --bump minor
 
 # Major version (1.1.0 -> 2.0.0)
 xearthlayer-publish version --region eu-paris --type ortho --bump major
+
+# A specific version
+xearthlayer-publish version --region eu-paris --type ortho --set 2.0.0
 ```
+
+`--set` and `--bump` cannot be combined.
 
 Then rebuild and release:
 
@@ -394,10 +406,12 @@ xearthlayer-publish list
 ```
 Packages in repository:
 
-  EU-PARIS ortho v1.0.0 - Released
-  EU-ALPS ortho v2.1.0 - Built (not released)
-  NA-SOCAL ortho v1.0.0 - Not Built
+  EU-PARIS ortho - Released
+  EU-ALPS ortho - Awaiting URLs (5 parts)
+  NA-SOCAL ortho - Not Built
 ```
+
+A package is `Not Built`, `Awaiting URLs` once built, `Ready` once its URLs are set, and `Released` once it is in the library index.
 
 ### Check Status
 
@@ -416,10 +430,23 @@ EU-PARIS ortho
   Validation: OK
 
 EU-ALPS ortho
-  Status: Built
+  Status: Awaiting URLs - zzXEL_eu-alps_ortho-2.1.0.tar.gz (5 parts) - run 'publish urls'
   Version: 2.1.0
   Parts: 5
-  Validation: Missing metadata URL
+  Validation: 5 issue(s)
+    - missing URL for part 1 (zzXEL_eu-alps_ortho-2.1.0.tar.gz.aa)
+    - missing URL for part 2 (zzXEL_eu-alps_ortho-2.1.0.tar.gz.ab)
+    - missing URL for part 3 (zzXEL_eu-alps_ortho-2.1.0.tar.gz.ac)
+    ... and 2 more
+```
+
+### Coverage Map
+
+`xearthlayer-publish coverage` draws the repository's coverage as a PNG (`coverage.png`, 1200 × 600 by default; `-o`, `--width`, `--height`, `--dark`). `--geojson` writes GeoJSON instead, for interactive maps (name the file with `-o`). Each region's colour, and which region is drawn over the one it replaces, come from the generation's `region_metadata.json`, or from `--metadata <path>`. The map is drawn from the generation's packages.
+
+```bash
+xearthlayer-publish coverage --dark -o coverage-dark.png
+xearthlayer-publish coverage --geojson -o coverage.geojson
 ```
 
 ### Validate Repository
@@ -433,7 +460,8 @@ xearthlayer-publish validate
 ### Delete a Package
 
 Remove a package from the repository: its entry in the library index, its
-working directory under `packages/`, and its built archives under `dist/`.
+working directory and its built archives, under the generation's `packages/`
+and `dist/` (for example `v1/packages/`).
 
 ```bash
 # See what would go, and how much disk it frees, without touching anything
