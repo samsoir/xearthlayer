@@ -81,7 +81,7 @@ PEAK MEMORY CONSUMERS
 moka::future::base_cache::BaseCache::do_insert_with_hash...
 ```
 
-This tells you the moka memory cache contributed 2.47 GB to the peak heap. Compare against your configured `cache.memory_size` to verify the cache is behaving as expected.
+This tells you the moka memory cache contributed 2.47 GB to the peak heap. Compare against the ortho memory budget in the startup line `Memory budgets: ...` (all of `cache.memory_size`, or 85% of it with night lighting on from about 1.67 GiB, where lit payloads take the other 15%) to verify the cache is behaving as expected.
 
 ### Interpreting Results
 
@@ -106,7 +106,7 @@ Ensure both runs use the same:
 
 ## Configuration Impact
 
-The `cache.memory_size` setting directly controls the largest memory consumer. When profiling encoding pipeline optimizations, use a small cache (e.g., 2 GB) so pipeline allocations are proportionally visible. With a 28 GB cache, pipeline improvements are dwarfed by the cache footprint.
+The `cache.memory_size` setting directly controls the largest memory consumer (the ortho memory tier, and with night lighting on the lit payloads' share of it). When profiling encoding pipeline optimizations, use a small cache (e.g., 2 GB) so pipeline allocations are proportionally visible. With a 28 GB cache, pipeline improvements are dwarfed by the cache footprint.
 
 ## Overhead
 
