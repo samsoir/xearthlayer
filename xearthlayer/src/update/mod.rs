@@ -1,9 +1,10 @@
 //! Version update checking for XEarthLayer.
 //!
-//! This module provides non-blocking version checking against a remote
-//! `version.json` manifest. It compares the running version against the
-//! latest published version and produces an [`UpdateInfo`] when an update
-//! is available.
+//! This module checks the running version against a remote `version.json`
+//! manifest and produces an [`UpdateInfo`] when a newer version is
+//! published. The check itself blocks; the CLI runs it in the background
+//! (the dashboard on Tokio's blocking pool, the no-terminal path on a thread
+//! of its own), so it never delays startup.
 //!
 //! # Components
 //!

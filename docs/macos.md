@@ -145,14 +145,14 @@ Safari unpacks the tarball for you into a folder of the same name. In that
 case go straight to the folder:
 
 ```bash
-cd ~/Downloads/xearthlayer-<version>-arm64-macos
+cd ~/Downloads/xearthlayer-v<version>-arm64-macos
 ```
 
 With any other browser, unpack it first:
 
 ```bash
 cd ~/Downloads
-tar xzf xearthlayer-<version>-arm64-macos.tar.gz
+tar xzf xearthlayer-v<version>-arm64-macos.tar.gz
 ```
 
 Then, in either case:

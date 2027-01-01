@@ -88,8 +88,9 @@ pub struct PrewarmOrchestrator;
 impl PrewarmOrchestrator {
     /// Start prewarm for a given airport.
     ///
-    /// Uses tile-based (DSF grid) enumeration to find all DDS textures within
-    /// an N×N grid of 1°×1° tiles centered on the target airport.
+    /// Finds every DDS texture the terrain files name in the 1°×1° DSF tiles
+    /// of [`prewarm_area`]: X-Plane's scenery window centred on the airport,
+    /// grown by half a degree on every side (#508). There are no settings.
     ///
     /// # Arguments
     ///
@@ -97,7 +98,6 @@ impl PrewarmOrchestrator {
     /// * `icao` - Airport ICAO code (e.g., "KSFO")
     /// * `xplane_env` - X-Plane environment for apt.dat lookup
     /// * `aircraft_position` - Aircraft position for APT seeding
-    /// * `config` - Prewarm configuration (grid size, batch size)
     /// * `runtime_handle` - Tokio runtime handle for spawning
     ///
     /// # Returns

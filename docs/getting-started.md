@@ -27,11 +27,11 @@ XEarthLayer connects to X-Plane automatically via the **Web API** -- no configur
 This enables:
 
 - **Adaptive prefetching**: Tiles ahead of your flight path are pre-downloaded before you need them
-- **Track-based band loading**: Tiles are prioritized based on your ground track
+- **A prefetch box ahead of you**: in cruise it grows with ground speed and leans ahead along your track; on the ground it is centred on the aircraft
 - **Flight phase detection**: Different strategies for ground ops vs cruise flight
 - **Smoother scenery loading**: Tiles are often ready before X-Plane requests them
 
-If X-Plane is not yet running when XEarthLayer starts, it will fall back to inferring position from FUSE file access patterns until the Web API connection is established.
+If X-Plane is not running yet, prefetch waits until the Web API connection is made. XEarthLayer still serves every texture X-Plane asks for.
 
 ## Installation
 
@@ -42,8 +42,8 @@ The simplest option. Download the package for your distribution from the
 
 | Distribution | Asset |
 |---|---|
-| Debian, Ubuntu | `xearthlayer_<version>_amd64.deb` |
-| Fedora, RHEL | `xearthlayer-<version>.x86_64.rpm` |
+| Debian, Ubuntu | `xearthlayer_<version>-1_amd64.deb` |
+| Fedora, RHEL | `xearthlayer-<version>-1.<dist>.x86_64.rpm` (for example `xearthlayer-0.5.2-1.fc44.x86_64.rpm`) |
 | Anything else | `xearthlayer-v<version>-x86_64-linux.tar.gz` |
 | Arch, CachyOS | Build the package from the release's `aur-package.zip` with `makepkg` |
 
@@ -152,10 +152,10 @@ The wizard detects your system's CPU, memory, and storage type to recommend the 
 If you prefer manual setup:
 
 ```bash
-xearthlayer init  # Creates ~/.config/xearthlayer/config.ini with defaults
+xearthlayer init  # Creates config.ini with defaults
 ```
 
-Then edit `~/.config/xearthlayer/config.ini`:
+Then edit it (`xearthlayer config path` shows where):
 
 ```ini
 [xplane]
@@ -166,8 +166,11 @@ scenery_dir = /path/to/X-Plane 12/Custom Scenery
 auto_install_overlays = true
 
 [provider]
-type = bing  # Options: bing, go2, google, apple, arcgis, mapbox, usgs
+# Options: bing, go2, google, apple, arcgis, mapbox, usgs
+type = bing
 ```
+
+A comment must be on a line of its own: XEarthLayer reads everything after `=` as the value.
 
 See the [Configuration Guide](configuration.md) for all available options.
 
@@ -195,13 +198,14 @@ xearthlayer packages install eu
 ```
 
 ```
-Installing eu-paris (ortho)...
+Installing eu (ortho)...
 
 Fetching library index...
 Fetching package metadata...
 Package: EU v0.1.0
 
-Success: Installed EU (ortho) v0.1.0 to Custom Scenery/zzXEL_eu-paris_ortho
+Success: Installed EU (ortho) v0.1.0 to /home/user/.local/share/xearthlayer/packages/zzXEL_eu_ortho
+Downloaded <size>, extracted <count> files
 ```
 
 **Note:** The package is smaller than a regular Ortho4XP tile because it only contains terrain definitions, not textures.
@@ -220,37 +224,16 @@ Or explicitly:
 xearthlayer run
 ```
 
-```
-XEarthLayer v0.1.0
-========================================
-
-Packages:       /home/user/.local/share/xearthlayer/packages
-Custom Scenery: /home/user/X-Plane 12/Custom Scenery
-DDS Format:     BC1
-Provider:       Bing Maps
-
-Installed ortho packages (1):
-  EU v0.1.0
-
-Cache: 2 GB memory, 20 GB disk
-
-Mounting packages to Custom Scenery...
-  ✓ EU → /home/user/X-Plane 12/Custom Scenery/zzXEL_eu_ortho
-
-Ready! 1 package(s) mounted
-
-Start X-Plane to use XEarthLayer scenery.
-Press Ctrl+C to stop.
-```
+In a terminal, XEarthLayer opens its dashboard. See [Running the Service](running-service.md) for the text it prints without one.
 
 The `run` command automatically:
-- Discovers all installed ortho packages
-- Mounts each package as a FUSE filesystem in Custom Scenery
-- Generates DDS textures on-demand when X-Plane requests them
+- Mounts every installed ortho package and tile patch as one FUSE filesystem, `Custom Scenery/zzXEL_ortho`
+- Links the DSFs of every overlay package into one folder, `Custom Scenery/yzXEL_overlay`
+- Generates DDS textures on demand when X-Plane requests them
 
 ## Step 3: Fly!
 
-Start X-Plane and load a flight in the Paris region.
+Start X-Plane and load a flight over the region you installed.
 
 **First visit:** There may be a brief delay (1-2 seconds per tile) as textures are downloaded and encoded. You might see magenta placeholder tiles momentarily.
 
@@ -258,11 +241,7 @@ Start X-Plane and load a flight in the Paris region.
 
 ## Stopping the Service
 
-Complete your flight in X-Plane and close down the simulator. Once the sim has exited fully:
-
-```bash
-Press the 'q' key and follow the prompt to confirm
-```
+Complete your flight in X-Plane and close down the simulator. Once the sim has exited fully, press `q` on the dashboard, then `q` or `y` to confirm.
 
 Always stop XEarthLayer cleanly before shutting down. Terminating the XEarthLayer process while X-Plane 12 is running will cause X-Plane to crash to desktop.
 
@@ -308,7 +287,7 @@ xearthlayer setup                     # Interactive setup wizard (recommended)
 xearthlayer init                      # Create config file with defaults
 
 # Packages
-xearthlayer packages check            # See available packages
+xearthlayer packages check            # Check for updates and new packages
 xearthlayer packages install <region> # Install a package
 xearthlayer packages list             # List installed packages
 
@@ -319,5 +298,5 @@ xearthlayer run --airport KJFK        # Pre-warm cache around airport
 
 # Cache
 xearthlayer cache stats               # View cache usage
-xearthlayer cache clear               # Clear cache
+xearthlayer cache clear               # Delete cached tiles and imagery
 ```

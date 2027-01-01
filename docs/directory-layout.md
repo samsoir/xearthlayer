@@ -65,8 +65,10 @@ where they are is always the default.
 
 The old `~/.xearthlayer/config.ini` is kept, its paths rewritten to the new
 locations. An older XEarthLayer still reads it and still finds everything, so
-downgrading works. A comment at the top of that file records that it is no
-longer the one in use, in case you edit it out of habit.
+downgrading works. It also keeps the package library URL that version used,
+so a downgraded XEarthLayer reads the library it knows. A comment at the top
+of that file records that it is no longer the one in use, in case you edit it
+out of habit.
 
 ## Cleaning up the old directory
 

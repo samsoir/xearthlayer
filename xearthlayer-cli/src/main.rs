@@ -12,8 +12,10 @@
 //!
 //! # Configuration
 //!
-//! Settings are loaded from `~/.xearthlayer/config.ini` on startup.
-//! CLI arguments override config file values when specified.
+//! Settings are loaded on startup from the configuration file that
+//! `xearthlayer::paths::config_file()` resolves for this platform
+//! (`xearthlayer config path` prints it). CLI arguments override config file
+//! values when specified.
 
 mod commands;
 mod error;
