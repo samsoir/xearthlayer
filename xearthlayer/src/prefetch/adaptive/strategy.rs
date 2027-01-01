@@ -1,36 +1,13 @@
 //! Adaptive prefetch strategy trait.
 //!
-//! Defines the interface for flight-phase-specific prefetch strategies.
-//! Each strategy calculates which tiles to prefetch based on aircraft
-//! position, track, and system performance.
+//! Defines an interface for flight-phase-specific prefetch strategies and the
+//! `PrefetchPlan` the coordinator executes.
 //!
-//! # Strategy Pattern
-//!
-//! The adaptive prefetch system uses the Strategy pattern to allow
-//! different prefetch algorithms for different flight phases:
-//!
-//! - **GroundStrategy**: Ring around current position for taxi/parking
-//! - **BoundaryStrategy**: Boundary-driven DSF region generation for cruise flight
-//!
-//! # Example
-//!
-//! ```ignore
-//! use xearthlayer::prefetch::adaptive::{
-//!     AdaptivePrefetchStrategy, GroundStrategy, PrefetchPlan,
-//! };
-//!
-//! let strategy = GroundStrategy::new(&config);
-//! let plan = strategy.calculate_prefetch(
-//!     (lat, lon),
-//!     track,
-//!     &calibration,
-//!     &already_cached,
-//! );
-//!
-//! for tile in plan.tiles {
-//!     dds_client.request_tile(tile, Priority::Prefetch).await;
-//! }
-//! ```
+//! No type implements [`AdaptivePrefetchStrategy`] today: the coordinator
+//! plans both phases with one `PrefetchBox` (`coordinator/core.rs`), square
+//! on the ground and heading-biased in cruise. The ring-based
+//! `GroundStrategy` the trait was written for was deleted after #172, and
+//! `BoundaryStrategy` manages region lifecycle without implementing it.
 
 use std::collections::HashSet;
 

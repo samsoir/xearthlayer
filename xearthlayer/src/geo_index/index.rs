@@ -205,7 +205,7 @@ impl GeoIndex {
 
     /// Clear all entries in a layer.
     ///
-    /// The layer itself remains (as an empty store).
+    /// The layer's store is removed; the next insert creates it again.
     pub fn clear<T: GeoLayer>(&self) {
         let mut layers = self.layers.write().expect("GeoIndex lock poisoned");
         layers.remove(&TypeId::of::<T>());

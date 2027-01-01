@@ -48,9 +48,9 @@ impl BoxShape {
 /// forward in the direction of travel. The bias slides smoothly with
 /// heading — no binary thresholds or abrupt switching.
 ///
-/// X-Plane loads a ~6×6 DSF area around the aircraft. The default 9°
-/// extent covers this with 1.5° overlap on all sides, ensuring tiles
-/// are prefetched before X-Plane crosses into the next DSF region.
+/// X-Plane keeps a window of about 3° around the aircraft loaded. The
+/// default 7° extent (`prefetch.box_extent`) reaches well beyond it, so
+/// tiles are prefetched before X-Plane crosses into the next DSF region.
 #[derive(Debug, Clone)]
 pub struct PrefetchBox {
     /// Total extent per axis in degrees.

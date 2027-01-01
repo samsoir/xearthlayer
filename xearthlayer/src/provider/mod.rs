@@ -1,19 +1,15 @@
 //! Satellite imagery provider abstraction
 //!
 //! This module provides traits and implementations for downloading satellite
-//! imagery from various providers (Bing Maps, Google, NAIP, etc.).
+//! imagery from the providers listed in [`catalog`] (Bing Maps, Apple Maps,
+//! Google GO2, ArcGIS, USGS, Google Maps, MapBox).
 //!
-//! # Factory Pattern
+//! # Factory
 //!
-//! For centralized provider creation, use the [`ProviderFactory`]:
-//!
-//! ```ignore
-//! use xearthlayer::provider::{ProviderFactory, ProviderConfig, ReqwestClient};
-//!
-//! let http_client = ReqwestClient::new()?;
-//! let factory = ProviderFactory::new(http_client);
-//! let (provider, name, max_zoom) = factory.create(&ProviderConfig::Bing)?;
-//! ```
+//! The service builds providers with [`AsyncProviderFactory`] on one
+//! [`MultiplexedClient`]; every download goes through an [`AsyncProvider`].
+//! The sync [`Provider`] types and [`ProviderFactory`] are legacy and have no
+//! production caller. See `docs/dev/imagery-download-design.md`.
 
 mod apple;
 mod arcgis;

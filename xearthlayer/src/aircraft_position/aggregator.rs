@@ -1,7 +1,7 @@
 //! State Aggregator - combines position updates from all sources.
 //!
 //! The aggregator receives position updates from multiple sources:
-//! - Telemetry (XGPS2 UDP)
+//! - Telemetry (X-Plane's Web API)
 //! - Prewarm (airport ICAO)
 //!
 //! It applies updates to the Position Model based on accuracy and freshness,
@@ -176,7 +176,7 @@ impl StateAggregator {
     /// Receive a position update from an online network (VATSIM/IVAO/PilotEdge).
     ///
     /// Similar to `receive_telemetry()` but does NOT set TelemetryStatus::Connected,
-    /// since telemetry status tracks XGPS2 UDP connectivity specifically.
+    /// since telemetry status tracks X-Plane's Web API specifically.
     /// Records position in flight path history for track derivation.
     pub fn receive_network_position(&self, mut aircraft_state: AircraftState) {
         let mut state = self.state.write().unwrap();

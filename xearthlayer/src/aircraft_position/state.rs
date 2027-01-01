@@ -31,7 +31,7 @@ pub struct PositionAccuracy(pub f32);
 impl PositionAccuracy {
     /// GPS telemetry - meter-level precision.
     ///
-    /// Used for position data from X-Plane's XGPS2/ForeFlight UDP broadcast.
+    /// Used for position data from X-Plane's Web API (`WebApiAdapter`).
     pub const TELEMETRY: Self = Self(10.0);
 
     /// Online network (VATSIM/IVAO/PilotEdge) - meter-level precision.
@@ -69,12 +69,13 @@ impl PartialOrd for PositionAccuracy {
 
 /// Telemetry connection status.
 ///
-/// Indicates whether X-Plane is actively sending XGPS2 UDP telemetry.
-/// This is independent of the position source - we might be using an
-/// inferred position even when telemetry is nominally "connected" (brief gap).
+/// Indicates whether X-Plane's Web API is actively sending telemetry.
+/// This is independent of the position source - we might be using a
+/// position from another source even when telemetry is nominally
+/// "connected" (brief gap).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TelemetryStatus {
-    /// Receiving XGPS2 UDP data from X-Plane.
+    /// Receiving telemetry from X-Plane's Web API.
     Connected,
     /// Not receiving telemetry data (timeout or not configured).
     #[default]
@@ -95,7 +96,7 @@ impl std::fmt::Display for TelemetryStatus {
 /// Indicates which input provided the position in the current `AircraftState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PositionSource {
-    /// From GPS telemetry (XGPS2/ForeFlight UDP).
+    /// From X-Plane telemetry (the Web API).
     Telemetry,
     /// From an online ATC network (VATSIM, IVAO, PilotEdge).
     OnlineNetwork,
@@ -108,7 +109,7 @@ pub enum PositionSource {
 /// Indicates how the track value was determined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TrackSource {
-    /// From XGPS2 telemetry (authoritative GPS track).
+    /// From X-Plane telemetry (authoritative ground track, `hpath`).
     Telemetry,
     /// Calculated from position history.
     Derived,
@@ -145,11 +146,11 @@ impl std::fmt::Display for PositionSource {
 /// # Track vs Heading
 ///
 /// - **Track** (`track`): The actual ground path direction - where the aircraft
-///   is moving over the ground. Comes from XGPS2's track field or derived from
-///   position history. Used by prefetch for band calculation.
+///   is moving over the ground. Comes from X-Plane's `hpath` dataref or derived
+///   from position history. Used by prefetch to bias the prefetch box.
 ///
 /// - **Heading** (`heading`): Where the aircraft nose is pointing. Comes from
-///   XATT2's heading field. Differs from track due to wind (crosswind correction).
+///   X-Plane's `true_psi` dataref. Differs from track due to wind (crosswind correction).
 ///
 /// # Timestamp
 ///
@@ -168,7 +169,7 @@ pub struct AircraftState {
     /// Ground track in degrees (0-360).
     ///
     /// The actual direction of movement over the ground.
-    /// From XGPS2's track field or derived from position history.
+    /// From X-Plane's `hpath` dataref or derived from position history.
     /// `None` if not available (e.g., stationary or from non-telemetry source).
     pub track: Option<f32>,
 
@@ -177,18 +178,18 @@ pub struct AircraftState {
 
     /// True heading in degrees (0-360).
     ///
-    /// Where the aircraft nose is pointing (from XATT2).
-    /// Set to 0.0 if unknown (e.g., from scene inference).
+    /// Where the aircraft nose is pointing (from X-Plane's `true_psi`).
+    /// Set to 0.0 if unknown (e.g., from a manual reference).
     pub heading: f32,
 
     /// Ground speed in knots.
     ///
-    /// Set to 0.0 if unknown (e.g., from scene inference).
+    /// Set to 0.0 if unknown (e.g., from a manual reference).
     pub ground_speed: f32,
 
     /// Altitude MSL in feet.
     ///
-    /// Set to 0.0 if unknown (e.g., from scene inference).
+    /// Set to 0.0 if unknown (e.g., from a manual reference).
     pub altitude: f32,
 
     /// When this position was measured/inferred.
@@ -213,9 +214,9 @@ impl AircraftState {
     ///
     /// * `latitude` - Latitude in degrees
     /// * `longitude` - Longitude in degrees
-    /// * `track` - Ground track in degrees (from XGPS2), or None if not available
+    /// * `track` - Ground track in degrees (from `hpath`), or None if not available
     /// * `track_source` - How the track was determined
-    /// * `heading` - True heading in degrees (from XATT2)
+    /// * `heading` - True heading in degrees (from `true_psi`)
     /// * `ground_speed` - Ground speed in knots
     /// * `altitude` - Altitude MSL in feet
     pub fn from_telemetry(
@@ -339,7 +340,7 @@ impl AircraftState {
     /// Check if vector data (heading, speed, altitude) is meaningful.
     ///
     /// Returns true for sources that provide actual flight vector data:
-    /// telemetry (XGPS2) and online networks (VATSIM/IVAO/PilotEdge).
+    /// telemetry (the Web API) and online networks (VATSIM/IVAO/PilotEdge).
     pub fn has_vectors(&self) -> bool {
         matches!(
             self.source,

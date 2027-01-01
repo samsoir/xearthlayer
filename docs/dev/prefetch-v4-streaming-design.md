@@ -1,17 +1,22 @@
 # Prefetch V4: Streaming Prefetch (speclet)
 
-**Status:** proposed (2026-11-26), targeting 0.5.2. Part of the
+**Status:** proposed (2026-11-26), milestone 0.5.3. Part of the
 compute-pipeline plan, [#475](https://github.com/samsoir/xearthlayer/issues/475).
 Not implemented; tracked in [#488](https://github.com/samsoir/xearthlayer/issues/488).
+Its companion, GPU JPEG decode (#489), was closed as not planned: the stream this
+design feeds is decoded on the CPU, so the GPU-batching argument below is a
+possible future, not a premise. Notes marked "since 0.5.2" record what 0.5.2
+changed under this proposal; the design itself is unrevised.
 
 **Version:** V4 is the fourth iteration of prefetch. It succeeds the adaptive
 prefetch coordinator ([Adaptive Tile-Based Prefetch](adaptive-prefetch-design.md))
 and keeps its prefetch box, flight phases and filter pipeline.
 
-**Companion:** [GPU JPEG decode](gpu-jpeg-decode-design.md). The decoder and the
-GPU encoder (#424, #425) are fastest on deep, steady batches of tiles. V4 exists
-to supply that stream. Each design is half of the same goal: tiles streamed
-through the GPU, end to end, with the CPU left for X-Plane.
+**Companion:** [GPU JPEG decode](gpu-jpeg-decode-design.md) (closed as not
+planned, #489). The decoder and the GPU encoder (#424, #425) are fastest on deep,
+steady batches of tiles. V4 exists to supply that stream. Each design is half of
+the same goal: tiles streamed through the GPU, end to end, with the CPU left for
+X-Plane.
 
 ## Why
 
@@ -22,8 +27,8 @@ did when the two shared one queue: in cycles, with its own backpressure. That
 metering is now a second throttle on top of the lane's resources, and it caps the
 stream structurally.
 
-- A cycle runs at most every 2 s, and offers at most the lane channel's 256
-  tiles.
+- A cycle runs at most every 2 s, and offers at most what the lane's request
+  channel (1,000) has room for.
 - It stops when more than about 56 jobs are waiting, and halves the submission
   above about 35.
 - It then waits for the next telemetry-driven cycle.
@@ -46,7 +51,7 @@ machine has.
 | 2 | Pending drain: a cycle with held-over tiles submits only those | **Removed**: the backlog replaces `pending_tiles` |
 | 3 | Defer: `max(lane.load(), fuse_pressure) > 0.8` holds the whole cycle | **Removed** for `lane.load()` (see 6) |
 | 4 | Reduce: above 0.5, only half of the plan is submitted | **Removed** |
-| 5 | Lane channel full (256): the remainder goes to pending | **Removed**: the feeder fills to a depth |
+| 5 | Lane channel full (1,000): the remainder goes to pending | **Removed**: the feeder fills to a depth |
 | 6 | `fuse_pressure`: memory pinned by open virtual DDS handles (#246) | **Kept**, as a yield condition |
 | 7 | Sim state: nothing while X-Plane loads scenery or replays | **Kept**, as a yield condition |
 | 8 | Flight phase: nothing in Transition; a 30 s ramp after it (`TransitionThrottle`) | **Kept**, as yield conditions |
@@ -95,16 +100,16 @@ The feeder replaces the cycle as the thing that submits tiles.
   highest-ranked area. Telemetry updates the box and the ranking. They no longer
   pace submission.
 - **The target depth** keeps the lane's pools busy and, on a GPU, keeps the
-  batches full that [GPU JPEG decode](gpu-jpeg-decode-design.md) and the encoder
-  need: 16 tiles or more at once was where decode reached its throughput. It
-  starts at the lane's tile-generation group and is tuned by calibration (#475).
+  encoder's queue fed (two tiles in flight, #425, and up to
+  `PREFETCH_ASSEMBLY_AHEAD` (4) assembled ahead, #532). It starts at the lane's
+  tile-generation group and is tuned by calibration (#475).
 - **Device-aware pacing,** through the scheduler (#475 phase 4):
   - **On a GPU: throughput first.** The feeder keeps the GPU's queue full.
   - **On ISPC: X-Plane's frame rate first.** Prefetch on the CPU is paced by
-    `prefetch.capacity_share` (the prefetch lane's share of the pools). XEL
-    already reads X-Plane's frame period through the Web API (`SimState`), so a
-    closed loop that slows CPU prefetch when frame time rises can follow, if
-    flights show the need.
+    `prefetch.capacity_share` (the prefetch lane's share of the pools). Since
+    0.5.2 the frame-rate governor (#475) closes that loop: it sets the prefetch
+    lane's admission rate from X-Plane's frame rate, whatever the encoder. V4's
+    feeder would submit under that rate rather than add a loop of its own.
   - **Demand is unaffected:** its own lane, as fast as possible, with impact on
     frame time accepted.
 - **Yield conditions.** The feeder submits nothing while any of these holds:
@@ -191,8 +196,8 @@ V4's rules:
   whatever the line's health. A token refresh that coincides is the provider's
   business (its own refresh lock), not the feeder's.
 
-The same latency tail serves demand: #491 proposes that X-Plane's chunks are
-retried, or sent a second time, while their tile can still make its deadline.
+Since 0.5.2 (#491), X-Plane's chunks still running a third of the way to their
+tile's deadline are sent a second time (hedged); prefetch chunks are not.
 
 ### Stale work
 
@@ -213,9 +218,9 @@ retried, or sent a second time, while their tile can still make its deadline.
   - the chunk latency tail and chunks per second behind any lowered depth, and
     provider back-offs with their cause (503 or 429).
 - **The dashboard:** `PrefetchState` keeps its states (Disabled, Paused by
-  demand, Holding for takeoff, Ramping, Active, Idle). Its "Deferred (load)",
-  which named the removed backpressure deferral, becomes "Yielding", with the
-  reason (memory pressure or scenery loading).
+  demand, Throttled by frame rate, Holding for takeoff, Ramping, Active, Idle).
+  Its "Deferred (load)", which named the removed backpressure deferral, becomes
+  "Yielding", with the reason (memory pressure or scenery loading).
 
 ## How we judge it
 
@@ -243,7 +248,9 @@ retried, or sent a second time, while their tile can still make its deadline.
   line; a rule that also holds on 5 Gbit fibre needs flights on both.
 - Whether XEL's own connections can congest a home line (up to 1,024 per lane on
   that flight, before `network.connections`), which the depth control would then
-  have to catch as well. Asked on PR #480.
+  have to catch as well. Asked on PR #480. Since 0.5.2, requests to HTTP/2 hosts
+  share at most 16 connections per host at `high`, so the question now concerns
+  bandwidth, not connection count (hosts on HTTP/1.1, such as ArcGIS, excepted).
 - The back-off interval for provider pushback, and whether 404s seen for one
   provider should be remembered across sessions.
 
@@ -251,11 +258,11 @@ retried, or sent a second time, while their tile can still make its deadline.
 
 - [#475](https://github.com/samsoir/xearthlayer/issues/475): the compute-pipeline
   plan (scheduler, calibration, phases).
-- [GPU JPEG decode](gpu-jpeg-decode-design.md): what V4's stream feeds.
+- [GPU JPEG decode](gpu-jpeg-decode-design.md): what V4's stream was to feed;
+  closed as not planned (#489), kept for the record.
 - [Adaptive Tile-Based Prefetch](adaptive-prefetch-design.md): V3, which V4
   succeeds (prefetch box, phases, filters, the no-harm contract).
 - [GPU encoding](gpu-encoding-design.md): the encoder and its lanes (#421–#425).
-- #491: X-Plane's chunks retried within their tile's deadline, from the same
-  latency tail.
+- #491: X-Plane's chunks hedged within their tile's deadline (since 0.5.2).
 - #296: two executor lanes. #172: the forward-starvation lessons (no caps, no
   silent drops). #226: region retirement. #246: `fuse_pressure`.

@@ -1,5 +1,7 @@
 # Cache Load Transition Ramp Design
 
+**Status:** Implemented (v0.3.1, #62). Prefetch geometry has since changed: the ring and band strategies became the prefetch box (see [Adaptive Prefetch](adaptive-prefetch-design.md)).
+
 **Goal:** Redesign flight phase transitions to ensure X-Plane has maximum system resources during critical phases (takeoff, landing) while allowing prefetch to operate efficiently during stable flight.
 
 **Architecture:** Three-phase model (Ground / Transition / Cruise) with an observation-based hold during takeoff that releases when the aircraft is demonstrably airborne, replacing the current fixed-timer approach.
@@ -69,17 +71,20 @@ pub enum FlightPhase {
 |------|----|---------|-------|
 | Ground | Transition | GS ≥ 40kt sustained 2s | Records current MSL as baseline |
 | Transition | Cruise | MSL ≥ baseline + 1000ft OR 90s elapsed | Whichever comes first |
+| Transition | Ground | GS < 40kt sustained 2s | Aborted takeoff |
 | Cruise | Ground | GS < 40kt sustained 15s | Longer hysteresis avoids false triggers during slow flight |
 | Ground | Cruise | — | Not possible; must pass through Transition |
+
+After stale telemetry, the phase is reset from `on_ground` (Ground or Cruise) rather than transitioned (`PhaseDetector::reset_to_ground`, `reset_to_cruise`).
 
 **Coordinator behavior per phase:**
 
 | Phase | Prefetch Strategy | Throttle Fraction | Rationale |
 |-------|------------------|-------------------|-----------|
-| Ground | Ground (ring) | 1.0 (full rate) | No contention; fill nearby tiles |
+| Ground | Ground box (full extent) | 1.0 (full rate) | No contention; fill nearby tiles |
 | Transition | None | 0.0 (held) | Sterile cockpit; X-Plane gets all resources |
-| Cruise (first 30s) | Cruise (band) | 0.25 → 1.0 (ramp) | Graduated return after transition |
-| Cruise (steady) | Cruise (band) | 1.0 (full rate) | Normal operation |
+| Cruise (first 30s) | Cruise box (speed-proportional) | 0.25 → 1.0 (ramp) | Graduated return after transition |
+| Cruise (steady) | Cruise box (speed-proportional) | 1.0 (full rate) | Normal operation |
 
 ### PhaseDetector Changes
 
@@ -173,7 +178,7 @@ The rest of the coordinator logic (strategy selection, throttle application, bac
 
 The transition ramp parameters are user-configurable through the standard INI config pipeline, allowing end users to tune behavior for their aircraft and system.
 
-**INI configuration** (`~/.xearthlayer/config.ini`):
+**INI configuration** (the file `xearthlayer config path` prints):
 
 ```ini
 [prefetch]
@@ -238,7 +243,7 @@ pub struct AdaptivePrefetchConfig {
 }
 ```
 
-**Note:** The existing `from_prefetch_config()` and `from_prefetch_settings()` constructors must be updated to map these new fields explicitly — avoiding the `..Default::default()` pattern that silently drops unmapped fields (a known bug with `lead_distance` and `band_width`).
+**Note:** The `from_prefetch_config()` constructor maps these fields explicitly — avoiding the `..Default::default()` pattern that silently drops unmapped fields (a known bug with `lead_distance` and `band_width`).
 
 ### Interaction with Existing Throttling
 
@@ -251,6 +256,8 @@ Three throttling mechanisms operate independently and stack multiplicatively:
 During a heavily loaded takeoff: `submitted = plan.tiles × backpressure_factor × throttle_fraction`
 
 At worst during ramp-up with moderate load: `0.25 × 0.5 = 12.5%` effective submission. This is acceptable — by this point the aircraft is climbing and X-Plane's initial burst has settled.
+
+Since 0.5.0 prefetch is also held while demand is in flight (#296), cut by backpressure taken as the higher of the lane's load and `fuse_pressure` (#246) and, since 0.5.2, limited by the frame-rate governor (#475); see [Adaptive Prefetch](adaptive-prefetch-design.md).
 
 ---
 
@@ -372,8 +379,8 @@ At worst during ramp-up with moderate load: `0.25 × 0.5 = 12.5%` effective subm
 
 - **SimState detection** — still pauses prefetch during scene loading *(replaced CircuitBreaker in v0.4.0)*
 - **Executor backpressure**: still checks the prefetch lane's load (`PrefetchLane::load()`, formerly `executor_load()`)
-- **Band calculator / strategies** — geometry unchanged
-- **BoundaryPrioritizer** — tile ordering unchanged
+- **Band calculator / strategies** — geometry unchanged (since replaced by the prefetch box)
+- **BoundaryPrioritizer** — tile ordering unchanged (since replaced by the prefetch box)
 - **Four-tier filter** — caching logic unchanged
 - **Submission**: now through `PrefetchLane` (formerly `DdsClient`); the ramp is unchanged
 

@@ -1071,44 +1071,11 @@ the `network.connections` level (#367, #353): all of them at `max`, 75% at
 network-task and disk pools bound work on this host, not load on the user's
 router, and keep their sizes.
 
-**Permits bound requests, not sockets (#353).** Both lanes share one imagery
-client, and its pool (hyper-util's legacy client) answers a request by racing a
-checkout of an idle connection against opening a new one. When the checkout
-wins, the connect it had started goes on in a background task, to be pooled when
-it completes, and no permit covers it. While connects are quick there are few,
-but once a router answers new connections late they pile up: a flight at 256
-permits per lane reached 26,790 sockets in SYN-SENT in four seconds, and the
-router dropped the house off the internet. So the client's connector is wrapped
-in `provider::connect_limit::ConnectLimitLayer`: every connect, foreground or
-background, holds one of `max_connecting(level)` permits (`DEFAULT_MAX_CONNECTING`,
-1024 at `max`, scaled by the level) until it is established or has failed, and
-gives up after `DEFAULT_CONNECT_TIMEOUT_SECS` (5 s), its wait for a permit
-included (the permit is taken inside the call, where reqwest's
-`connect_timeout` reaches it, never in `poll_ready`). A client's sockets are
-then at most its requests in flight, its idle pool and its connects opening.
-`tests/connection_bound.rs` holds it to that against a loopback server that
-accepts slowly behind a short queue, so the kernel drops SYNs as a struggling
-router does: 3,300 to 3,400 sockets in SYN-SENT without the limit, the limit
-with it. It counts sockets from `/proc/net/tcp`, which the kernel writes a page
-at a time, so one read can count a socket that closed early in it and its
-replacement that opened late in it (270 and 283 SYN-SENT on the CI runner at a
-limit of 256, #514); a peak counts only the sockets two consecutive reads both
-see in the same state (`tests/support/sockets.rs` `agreed`), which were all open
-at one instant.
-
-**Requests in flight, carried on few sockets (HTTP/2).** The imagery client
-(`provider/multiplexed/`) learns each host's protocol from its first answer.
-HTTP/1.1 hosts keep one socket per request under the connect limit above.
-HTTP/2 hosts carry up to 100 requests per connection on at most
-`ceil(both lanes' permits / 100)` connections per host. A new connection opens
-when every live one, still opening or connected, already carries 100 requests,
-so a burst of N requests opens ceil(N / 100) connections and never one per
-request; a retired connection is replaced one at a time. The HTTP permits keep
-bounding requests while sockets fall by about a hundred times (at `high`, 16
-per host against 1,800 to 2,200 on HTTP/1.1 in real-provider runs). Failure
-handling stays with the executor's retries; the client only retires connections
-that keep failing and falls back to HTTP/1.1 for a host whose HTTP/2 path is
-broken.
+**Permits bound requests, not sockets.** The HTTP permits bound requests in
+flight; the imagery client bounds the sockets that carry them: every connect
+holds one of `max_connecting(level)` permits (#353), and an HTTP/2 host carries
+up to 100 requests per connection on a few connections. See
+[Imagery Downloads and Providers](imagery-download-design.md) for both.
 
 **A stalled demand chunk is hedged (#491).** A tile X-Plane waits for is
 served as the magenta placeholder after `generation.timeout`, and each chunk

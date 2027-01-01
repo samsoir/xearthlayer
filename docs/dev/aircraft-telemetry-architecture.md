@@ -1,12 +1,17 @@
 # Aircraft Position & Telemetry Architecture
 
-> **Status (2026-10-20):** Module 3 (the Scene Tracker) and the APT
+> **Status (2026-10-20, updated 2027-01-01):** Module 3 (the Scene Tracker) and the APT
 > `InferenceAdapter` described below were deleted in #204. Neither had a
 > production consumer on any platform, and on macOS the kernel page cache hides
 > the repeat reads they were designed around. The live position sources are the
-> X-Plane Web API, an online ATC network and a manual reference; `PositionSource`
-> has no `SceneInference` variant. The Scene Tracker sections stay as the record
-> of a design that was built and then removed.
+> X-Plane Web API (`PositionSource::Telemetry`) and the `--airport` reference
+> (`ManualReference`). The online ATC network adapter was removed in #79; its
+> `OnlineNetwork` variant remains with no producer. `PositionSource` has no
+> `SceneInference` variant. The Scene Tracker sections stay as the record of a
+> design that was built and then removed. Module 2 and the code mapping below
+> are the plan as written in January 2026 and are not current: prefetch status is
+> `PrefetchState` (`prefetch/state.rs`), and submission goes through the
+> prefetch lane (`PrefetchLane`).
 
 This document specifies the architecture for aircraft position tracking, scene loading analytics, and prefetch coordination in XEarthLayer.
 
@@ -89,20 +94,19 @@ This mirrors how real aircraft navigation works:
 - **Initial alignment** → Seeds the model at startup
 
 For XEL:
-- **Web API** → Primary, high accuracy, polls X-Plane sim state directly
+- **Web API** → Primary, high accuracy: dataref IDs looked up over REST, then a 10 Hz WebSocket subscription (`aircraft_position/web_api/`)
 - **Prewarm** → Seeds model at startup (airport ICAO location)
-- **Scene Inference** → Maintains model when Web API unavailable
+- **Scene Inference** → Maintained the model when the Web API was unavailable (removed in #204)
 
 ### Data Sources
 
 | Source | Accuracy | Confidence Decay | Update Pattern | When Available |
 |--------|----------|------------------|----------------|----------------|
-| X-Plane Web API | ~10m | None (continuous) | 1Hz rate-limited | X-Plane running |
+| X-Plane Web API | ~10m | None (continuous) | 10 Hz WebSocket updates, broadcast at 1 Hz | X-Plane running |
 | Prewarm (Airport ICAO) | ~100m | Rapid (static fix) | One-time seed | `--airport` flag used |
-| Scene Tracker Inference | ~100km | Slow (current state) | On burst + 30s fallback | After first tiles loaded |
 
 **Key distinction: Accuracy vs Confidence**
-- **Accuracy**: Inherent precision of the measurement (Prewarm is more precise than Inference)
+- **Accuracy**: Inherent precision of the measurement (the Web API is more precise than an airport fix)
 - **Confidence**: Likelihood the position is still correct (Prewarm decays rapidly as aircraft moves)
 
 ### State Model
@@ -112,38 +116,51 @@ For XEL:
 ///
 /// Each position source reports its inherent measurement precision.
 /// This is combined with timestamp freshness to select the best position.
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PositionAccuracy(pub f32);
 
 impl PositionAccuracy {
     /// X-Plane Web API - meter-level precision
     pub const TELEMETRY: Self = Self(10.0);
 
-    /// Airport reference point (ICAO) - precise fix
-    pub const AIRPORT_FIX: Self = Self(100.0);
+    /// Online ATC network - no producer since #79
+    pub const ONLINE_NETWORK: Self = Self(10.0);
 
-    /// Scene inference - derived from tile bounds (~60nm)
-    pub const SCENE_INFERENCE: Self = Self(100_000.0);
+    /// Manual reference point (airport ICAO from `--airport`)
+    pub const MANUAL_REFERENCE: Self = Self(100.0);
 }
 
-/// Telemetry connection status (binary - is X-Plane Web API reachable?)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Telemetry connection status (is X-Plane Web API telemetry arriving?)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TelemetryStatus {
-    /// Connected to X-Plane Web API
+    /// Telemetry received within the timeout
     Connected,
-    /// Web API not reachable
+    /// No telemetry within the timeout, or none yet
+    #[default]
     Disconnected,
 }
 
 /// Source of the current position data
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PositionSource {
-    /// From X-Plane Web API
-    WebApi,
-    /// Seeded from prewarm airport location
-    Prewarm,
-    /// Inferred from scene loading patterns
-    SceneInference,
+    /// From the X-Plane Web API
+    Telemetry,
+    /// From an online ATC network (no producer since #79)
+    OnlineNetwork,
+    /// User-provided reference point (`--airport`)
+    ManualReference,
+}
+
+/// How the track value was determined
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrackSource {
+    /// From the Web API (`sim/flightmodel/position/hpath`)
+    Telemetry,
+    /// Derived from position history (`FlightPathHistory`)
+    Derived,
+    /// Not available
+    #[default]
+    Unavailable,
 }
 
 /// Aircraft state snapshot
@@ -151,12 +168,15 @@ pub enum PositionSource {
 pub struct AircraftState {
     pub latitude: f64,
     pub longitude: f64,
-    pub heading: f32,        // Degrees true, 0 if unknown
-    pub ground_speed: f32,   // Knots, 0 if unknown
-    pub altitude: f32,       // Feet MSL, 0 if unknown
-    pub timestamp: Instant,  // When this was measured/inferred
+    pub track: Option<f32>,        // Ground track, degrees true
+    pub track_source: TrackSource,
+    pub heading: f32,              // Degrees true, 0 if unknown
+    pub ground_speed: f32,         // Knots, 0 if unknown
+    pub altitude: f32,             // Feet MSL, 0 if unknown
+    pub timestamp: Instant,        // When this was measured
     pub source: PositionSource,
     pub accuracy: PositionAccuracy,
+    pub on_ground: bool,           // From the Web API's sim state
 }
 
 /// Complete APT status for consumers
@@ -180,38 +200,32 @@ pub struct AircraftPositionStatus {
 - `timestamp` answers: "How fresh is this data?" (callers judge staleness)
 
 These are independent. For example:
-- Telemetry could be Connected but we're still using an older inferred position (brief gap)
+- Telemetry could be Connected but the model still holds an older position (brief gap)
 - Prewarm position is high accuracy but becomes stale quickly once sim starts
 
 ### Position Model Selection Logic
 
 ```rust
 impl PositionModel {
-    /// Determine if an update should replace the current position.
-    ///
-    /// Decision factors:
-    /// 1. Higher accuracy always wins (lower meters = better)
-    /// 2. Equal accuracy: fresher wins
-    /// 3. Stale high-accuracy can be beaten by fresh lower-accuracy
-    fn should_accept(&self, update: &AircraftState, stale_threshold: Duration) -> bool {
+    /// Determine if an update should replace the current position
+    /// (`model.rs`, `should_accept_at`).
+    pub fn should_accept_at(&self, update: &AircraftState, now: Instant) -> bool {
         let Some(current) = &self.current else {
             return true; // No position yet - accept anything
         };
 
-        let current_stale = current.timestamp.elapsed() > stale_threshold;
-        let update_more_accurate = update.accuracy.0 < current.accuracy.0;
-
-        // Higher accuracy always wins
-        if update_more_accurate {
+        // 1. Higher accuracy always wins (lower meters = better)
+        if update.accuracy.is_better_than(&current.accuracy) {
             return true;
         }
 
-        // If current is stale, accept fresher data even if less accurate
-        if current_stale && update.timestamp > current.timestamp {
+        // 2. A stale current position is replaced by any update
+        if current.is_stale_at(self.stale_threshold, now) {
             return true;
         }
 
-        false
+        // 3. Equal accuracy: the fresher update wins
+        update.accuracy == current.accuracy && update.timestamp > current.timestamp
     }
 }
 ```
@@ -249,10 +263,11 @@ pub trait AircraftPositionBroadcaster: Send + Sync {
 
 ### Internal Components
 
-1. **WebApiAdapter**: Polls X-Plane Web API for sim state (position, heading, speed, altitude), sends to aggregator
-2. **InferenceAdapter**: Subscribes to Scene Tracker burst events, derives position on burst completion, also runs 30s fallback timer
+1. **WebApiAdapter**: Looks up dataref IDs over REST, then subscribes over a WebSocket for 10 Hz updates of position, track, heading, speed, altitude and sim state; sends positions to the aggregator and reconnects after 5 s on a drop (`aircraft_position/web_api/`)
+2. **InferenceAdapter**: Subscribed to Scene Tracker burst events and derived a position on burst completion, with a 30s fallback timer (removed in #204)
 3. **PositionModel**: Maintains best-known position, applies selection logic
 4. **StateAggregator**: Receives updates from all sources, applies to model, broadcasts changes at 1Hz
+5. **FlightPathHistory**: Keeps recent positions and derives a track from them when the source gives none (`TrackSource` records which)
 
 ### Behavior
 
@@ -262,7 +277,13 @@ pub trait AircraftPositionBroadcaster: Send + Sync {
 - Broadcasts position updates at 1Hz max (rate-limited to avoid flooding)
 - Query API always returns latest known state with timestamp (callers judge freshness)
 
+### Telemetry status
+
+When telemetry stops for longer than the timeout (5 s), the aggregator logs `Telemetry timeout, marking as disconnected` at INFO. At the next telemetry it logs `Telemetry back, marking as connected` with `gap_ms`, the time since the last telemetry; the session's first telemetry logs nothing. The prefetch runner's `Telemetry stale` and `Telemetry resumed` lines are its own safe mode, past 5 s, and are separate.
+
 ### State Transitions
+
+> The Inferred states went with the Scene Tracker (#204). Today the model goes from No Data to Prewarm (with `--airport`) and to Web API when telemetry arrives.
 
 ```
 ┌──────────────┐     prewarm --airport LFBO      ┌──────────────┐
@@ -290,6 +311,8 @@ pub trait AircraftPositionBroadcaster: Send + Sync {
 ---
 
 ## Module 2: Prefetch System
+
+> Not implemented as written. See [Adaptive Prefetch](adaptive-prefetch-design.md) for the prefetch system as built.
 
 ### Responsibility
 
@@ -703,6 +726,8 @@ async fn handle_dds_read(&self, path: &str) -> Result<DdsData> {
 
 ## Current Code Mapping
 
+> Historical: the plan as written. Phase 2 (APT) and the dashboard shipped in v0.3.0 and the Web API source in v0.4.0; the Scene Tracker and inference were removed in #204.
+
 ### Existing Components -> New Architecture
 
 | Current Code | New Location | Changes Needed |
@@ -722,7 +747,7 @@ xearthlayer/src/
 ├── aircraft_position/          # New APT module
 │   ├── mod.rs                  # Module exports
 │   ├── provider.rs             # AircraftPositionProvider trait + impl
-│   ├── web_api.rs              # WebApiAdapter (polls X-Plane Web API)
+│   ├── web_api/                # WebApiAdapter (REST lookup, then WebSocket)
 │   ├── state.rs                # AircraftState, TelemetryStatus, PositionSource, PositionAccuracy
 │   ├── model.rs                # PositionModel (selection logic)
 │   ├── inference.rs            # InferenceAdapter (Scene Tracker -> position)
@@ -764,6 +789,8 @@ xearthlayer/src/
 ---
 
 ## Implementation Phases
+
+> Historical: the plan as written. Phase 2 (APT) and the dashboard shipped in v0.3.0 and the Web API source in v0.4.0; the Scene Tracker and inference were removed in #204.
 
 ### Phase 1: Scene Tracker Module [COMPLETE]
 **Goal**: Extract X-Plane request tracking into standalone module

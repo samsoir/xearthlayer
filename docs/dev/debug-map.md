@@ -38,6 +38,7 @@ Open `http://localhost:8087` in a browser.
 | **Red** | FUSE Loaded | X-Plane had to wait — tiles generated on-demand (prefetch missed) |
 | **Orange** | Mixed | Some tiles prefetched, some loaded on-demand |
 | **Grey** | No Coverage | No scenery data exists for this region |
+| **Cyan** | Deferred | Region backing off after stalling; retried on the 20/30/40/60 s ladder (#226) |
 | **Purple** | Patched | Region owned by a scenery patch (custom mesh/elevation) |
 | **Blue outline** | Retained | In the retention window (tracked for eviction management) |
 
@@ -50,6 +51,7 @@ When zoomed in, individual DDS tiles (~0.25° at ZL12) appear:
 | **Red** | FUSE on-demand generated — X-Plane waited for this tile |
 | **Light green** | FUSE cache hit — was prefetched, served from cache |
 | **Dark green** | Prefetch generated — tile created ahead of X-Plane |
+| **Mid green** | Prefetch found the tile already cached |
 
 ### Stats Panel (top right)
 
@@ -57,7 +59,7 @@ When zoomed in, individual DDS tiles (~0.25° at ZL12) appear:
 - **Position**: Aircraft lat/lon, track, ground speed, altitude
 - **Regions**: Total tracked, prefetched count, in-progress count
 - **Tiles Submitted**: Total prefetch tiles submitted this session
-- **Mode**: Current prefetch strategy mode
+- **Prefetch**: The prefetch state, as on the dashboard (Active, Paused, Throttled, ...)
 
 ### Map Controls
 
@@ -83,16 +85,16 @@ A well-functioning prefetch system shows:
 | Large red core on ground | Initial load uncached | Normal — X-Plane loads before telemetry connects |
 | Orange everywhere | Prefetch too slow | Tiles not completing before X-Plane requests them |
 | Green behind, red ahead | Wrong bias direction | Track heading not matching actual direction of travel |
-| Box inside red area | Box undersized | `forward_margin`/`behind_margin` too small |
+| Box inside red area | Box undersized | `prefetch.box_extent` too small or `box_max_bias` too low |
 
 ### Cold Start Behaviour
 
 On first load at an airport:
 1. **Red core appears** — X-Plane loads scenery before XEL has position data
-2. **Orange ring forms** — ground strategy starts, overlaps with X-Plane's ongoing load
-3. **Green ring expands outward** — ground strategy gets ahead of X-Plane
+2. **Orange squares form** around the aircraft — the ground box starts, overlaps with X-Plane's ongoing load
+3. **Green squares spread** — prefetch gets ahead of X-Plane
 
-This is expected. The red core is the unavoidable cold start. The green ring shows prefetch working once telemetry connects.
+This is expected. The red core is the unavoidable cold start. The green squares show prefetch working once telemetry connects.
 
 ## Architecture
 

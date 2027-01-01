@@ -406,7 +406,8 @@ impl Fuse3OrthoUnionFS {
     /// Check if a scenery filename falls in a geo-filtered (patch-owned) region.
     ///
     /// Returns true when the file's DSF region has [`PatchCoverage`] in the
-    /// GeoIndex, meaning only patch sources should serve files for this region.
+    /// GeoIndex, meaning patch sources are searched first for files in this
+    /// region and packages fill the gaps (`resolve_lazy_geo`).
     fn is_geo_filtered(&self, filename: &str) -> bool {
         let geo_index = match self.geo_index {
             Some(ref gi) => gi,
@@ -424,17 +425,6 @@ impl Fuse3OrthoUnionFS {
             .unwrap_or(false)
     }
 
-    /// Resolve a lazy path with geospatial awareness.
-    ///
-    /// If the file is in a patch-owned region (per GeoIndex), patch sources are
-    /// searched first. If the file isn't found in patches, all sources are tried
-    /// as fallback — this handles cross-region DSF references where a non-patched
-    /// DSF references terrain (e.g., `_sea.ter`) in a patched region.
-    ///
-    /// DDS generation blocking is handled separately by the passthrough gate in
-    /// `lookup()`, not here.
-    ///
-    /// This is the composition point: GeoIndex (geography) + OrthoUnionIndex (files).
     /// Produce a whole DDS tile.
     ///
     /// Called once per open when the handle memoises, once per read when it
@@ -446,8 +436,6 @@ impl Fuse3OrthoUnionFS {
             .unwrap_or_else(get_default_placeholder)
     }
 
-    /// Publish the handle gauge. Called on open and release -- two events per
-    /// texture, against the 12-23 reads it takes to serve one.
     /// Claims the one-shot budget warning: true on the first call of the
     /// session, false ever after.
     ///
@@ -457,6 +445,8 @@ impl Fuse3OrthoUnionFS {
         !self.budget_warning_logged.swap(true, Ordering::Relaxed)
     }
 
+    /// Publish the handle gauge. Called on open and release -- two events per
+    /// texture, against the 12-23 reads it takes to serve one.
     fn report_handle_gauge(&self) {
         let open = self.dds_handles.len() as u64;
         let pinned = self.pinned.pinned_bytes();
@@ -504,6 +494,18 @@ impl Fuse3OrthoUnionFS {
         }
     }
 
+    /// Resolve a lazy path with geospatial awareness.
+    ///
+    /// If the file is in a patch-owned region (per GeoIndex), patch sources are
+    /// searched first. If the file isn't found in patches, all sources are tried
+    /// as fallback (#51): packages fill the gaps, and cross-region DSF references
+    /// (a non-patched DSF referencing terrain such as `_sea.ter` in a patched
+    /// region) resolve.
+    ///
+    /// A DDS file that no source holds on disk is not resolved here: `lookup()`
+    /// generates it.
+    ///
+    /// This is the composition point: GeoIndex (geography) + OrthoUnionIndex (files).
     fn resolve_lazy_geo(&self, virtual_path: &std::path::Path, filename: &str) -> Option<PathBuf> {
         if self.is_geo_filtered(filename) {
             // Patched region: patches first, packages fill gaps
@@ -757,9 +759,8 @@ impl Filesystem for Fuse3OrthoUnionFS {
         // These directories are not fully scanned at startup for performance,
         // so we resolve files on-demand by checking the real filesystem.
         //
-        // Geospatial filtering: In patch-owned regions, only patch sources are
-        // searched — package files are invisible. This prevents X-Plane from
-        // discovering package terrain that references DDS files we won't generate.
+        // Geospatial filtering: in patch-owned regions, patch sources are
+        // searched first and packages fill the gaps (`resolve_lazy_geo`, #51).
         if let Some(real_path) = self.resolve_lazy_geo(&child_path, &name_str) {
             if let Ok(metadata) = fs::metadata(&real_path).await {
                 let inode = self.inode_manager.get_or_create_inode(&child_path);
