@@ -151,9 +151,13 @@ See [Configuration](docs/configuration.md#prefetch) and [Adaptive Prefetch Desig
 | [How It Works](docs/how-it-works.md) | Architecture and system overview |
 | [Getting Started](docs/getting-started.md) | First-time setup and usage |
 | [Configuration](docs/configuration.md) | All configuration options |
+| [Directory Layout](docs/directory-layout.md) | Where files live, upgrading from pre-0.5.0 |
 | [Package Management](docs/package-management.md) | Installing, updating, removing packages |
 | [Running the Service](docs/running-service.md) | Streaming service options |
 | [Content Publishing](docs/content-publishing.md) | Create packages from Ortho4XP |
+| [Tile Patches](docs/patches.md) | Custom mesh and elevation from airport add-ons |
+| [macOS](docs/macos.md) | macFUSE and XEarthLayer on a Mac |
+| [X-World Pro](docs/x-world-pro.md) | SimHeaven X-World Pro with XEarthLayer's overlays |
 
 ### Developer Documentation
 
