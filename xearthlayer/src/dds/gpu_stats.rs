@@ -1,5 +1,8 @@
 //! Per-sample figures of the GPU encode path (#419): the stages of each
-//! tile, and how many requests are in the channel.
+//! tile, and how many tiles are on their way through the channel, each
+//! counted from its first wait on its GPU to its end: a prefetch tile's
+//! wait for its turn to be assembled (#532), a demand tile's first ask for
+//! an upload slot.
 //!
 //! [`GpuEncoderChannel`](super::gpu_channel::GpuEncoderChannel) records
 //! every request it is given, in stats of its own, so each lane's channel
@@ -14,15 +17,23 @@
 //! each window keeps at most [`WINDOW_CAP`] tiles. The numbers go to the
 //! log and, as spans, to the profile trace only: no metric events,
 //! telemetry or dashboard.
+//!
+//! With upload slots (#486) a tile's queue stage runs from its slot claim
+//! (`SlotClaim::asked_at`), so it includes the wait for a slot and the
+//! caller's own write of level 0, and the copy into the upload buffer no
+//! longer shows as `upload`. A prefetch tile written ahead whose slot went
+//! to a demand tile is counted `yielded` on the prefetch lane: it claims
+//! again and is a tile when the GPU has encoded it.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use super::gpu_channel::{GpuLane, GpuTileTiming};
+use super::gpu_channel::GpuTileTiming;
 use super::gpu_health::SharedGpuHealth;
+use super::lane::GpuLane;
 use crate::metrics::{LatencySummary, LatencyWindow, MEMORY_SAMPLE_INTERVAL};
 
 /// Tiles one window summarises at most. Past it a tile is only counted
@@ -74,7 +85,9 @@ pub struct GpuSample {
     /// (`GpuTileTiming::process`): under overlap (#425), latency that
     /// includes the tiles around it, not cost.
     pub process: Option<LatencySummary>,
-    /// The caller's round trip, from starting its send to the reply.
+    /// The caller's round trip, from the tile's first ask for an upload
+    /// slot to the reply: its waits for a slot, its write of level 0, and
+    /// any wait to claim a slot again after yielding one included.
     pub total: Option<LatencySummary>,
     /// Encoded tiles past [`WINDOW_CAP`], in no summary.
     pub unsampled: u64,
@@ -88,20 +101,34 @@ pub struct GpuSample {
     pub failed: u64,
     /// Images the GPU did not take, handed back for the encoder's fallback
     /// to encode on the CPU (#420): the GPU had failed, its worker was not
-    /// running, the worker handed its queue back, or a request waited past
-    /// the deadline in the queue (`HangRule::waited_out`). Neither tiles
-    /// nor failures.
+    /// running, the worker handed its queue back, an upload slot was
+    /// refused or could not be written, or a demand tile waited past the
+    /// deadline (`HangRule::waited_out`), for an upload slot or in the
+    /// queue. Also a prefetch tile whose GPU failed while it waited its
+    /// turn to be assembled (#532): no image was made, and the tile is
+    /// built on the CPU from its chunks. Counted only when the CPU encode
+    /// follows: a job cancelled by then is `cancelled`. Neither tiles nor
+    /// failures.
     pub fallback: u64,
-    /// Requests whose job was cancelled before the worker started the tile
-    /// (#422): the caller left, the worker skipped it, or its image came
-    /// back to a job already cancelled, which encodes it on neither the GPU
-    /// nor the CPU. Not encoded, and neither tiles, failures nor
-    /// fallbacks.
+    /// Prefetch tiles written ahead whose upload slot went to a demand tile
+    /// before the worker began them (#486): each claims a slot again and is
+    /// encoded on the GPU after all, so it is neither a tile yet, nor a
+    /// fallback, nor a failure. One tile yielded twice counts twice.
+    pub yielded: u64,
+    /// Demand tiles routed to this GPU that the check before the send moved
+    /// to the CPU, because it was by then expected to finish first (#475).
+    pub rerouted: u64,
+    /// Tiles whose job was cancelled before the worker started them (#422):
+    /// while they waited their turn to be assembled (#532), for an upload
+    /// slot or to claim one again, the caller left its queued request, the
+    /// worker skipped it, or its image came back to a job already
+    /// cancelled, which encodes it on neither the GPU nor the CPU. Not
+    /// encoded, and neither tiles, failures nor fallbacks.
     pub cancelled: u64,
-    /// Requests in the channel when the sample closed (see
-    /// [`GpuEncodeStats::depth`]).
+    /// Tiles on their way through the channel when the sample closed (see
+    /// [`GpuEncodeStats::depth`]): the backlog.
     pub depth_now: usize,
-    /// The most requests in the channel at once during the sample.
+    /// The most tiles on their way at once during the sample.
     pub depth_max: usize,
 }
 
@@ -141,6 +168,8 @@ impl GpuSample {
         self.tiles() == 0
             && self.failed == 0
             && self.fallback == 0
+            && self.yielded == 0
+            && self.rerouted == 0
             && self.cancelled == 0
             && self.depth_max == 0
             && self.depth_now == 0
@@ -154,6 +183,9 @@ pub struct GpuEncodeStats {
     window: Mutex<StageWindows>,
     failed: AtomicU64,
     fallback: AtomicU64,
+    yielded: AtomicU64,
+    rerouted: AtomicU64,
+    device: std::sync::OnceLock<String>,
     cancelled: AtomicU64,
     depth: AtomicUsize,
     depth_peak: AtomicUsize,
@@ -199,31 +231,57 @@ impl GpuEncodeStats {
         self.fallback.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Records one tile that gave its upload slot to a demand tile and
+    /// claims again (#486).
+    pub fn record_yielded(&self) {
+        self.yielded.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one tile the check before the send moved to the CPU (#475).
+    pub fn record_rerouted(&self) {
+        self.rerouted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Names the GPU on the sample line (#475); the first name is kept.
+    pub fn name_device(&self, device: &str) {
+        let _ = self.device.set(device.to_string());
+    }
+
     /// Records one request whose job was cancelled before its tile started
     /// (#422).
     pub fn record_cancelled(&self) {
         self.cancelled.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Requests in the channel now: buffered, waiting in their send on a
-    /// full channel, and in progress. The channel's own
-    /// `max_capacity() - capacity()` sees only the buffered ones.
+    /// Tiles on their way through the channel now: prefetch tiles waiting
+    /// their turn to be assembled (#532) and being assembled, and tiles of
+    /// either lane waiting for an upload slot, being written, queued, in
+    /// progress, and waiting to claim a slot again after yielding one
+    /// (and, for a request without an upload slot, waiting in its send for
+    /// room). The backlog: the channel's own
+    /// `max_capacity() - capacity()` sees only the queued ones, which never
+    /// pass the slot count, and the tiles holding a place to be assembled
+    /// never pass `PREFETCH_ASSEMBLY_AHEAD`.
     ///
     /// It counts callers, not requests: a caller that leaves on a cancel
     /// (#422) stops counting at once, though its request may still be
-    /// buffered until the worker takes and drops it. So it can read lower
+    /// queued until the worker takes and drops it. So it can read lower
     /// than the channel's own count while cancelled requests wait to be
     /// taken.
     pub fn depth(&self) -> usize {
         self.depth.load(Ordering::Relaxed)
     }
 
-    /// Counts one request into the channel until the guard drops: raised
-    /// before the send, lowered once the reply (or the failure) is back.
-    pub fn enter(&self) -> DepthGuard<'_> {
+    /// Counts one tile into the channel until the guard drops: raised when
+    /// the tile first waits for anything on its GPU (a prefetch tile's turn
+    /// to be assembled, `GpuEncoderChannel::wait_to_assemble`; else its
+    /// first ask for a slot, `GpuEncoderChannel::send_tile`), lowered when
+    /// the tile ends, however it ends. The guard owns its share of the
+    /// stats, so the wait can hand it to the send.
+    pub fn enter(self: &Arc<Self>) -> DepthGuard {
         let now = self.depth.fetch_add(1, Ordering::Relaxed) + 1;
         self.depth_peak.fetch_max(now, Ordering::Relaxed);
-        DepthGuard(self)
+        DepthGuard(Arc::clone(self))
     }
 
     /// Closes the sample: its figures, and a new sample started. `None`
@@ -234,6 +292,8 @@ impl GpuEncodeStats {
         let depth_max = self.depth_peak.swap(depth_now, Ordering::Relaxed);
         let failed = self.failed.swap(0, Ordering::Relaxed);
         let fallback = self.fallback.swap(0, Ordering::Relaxed);
+        let yielded = self.yielded.swap(0, Ordering::Relaxed);
+        let rerouted = self.rerouted.swap(0, Ordering::Relaxed);
         let cancelled = self.cancelled.swap(0, Ordering::Relaxed);
         let mut w = self.window.lock().ok()?;
         w.recorded = 0;
@@ -250,6 +310,8 @@ impl GpuEncodeStats {
             overlapped: std::mem::take(&mut w.overlapped),
             failed,
             fallback,
+            yielded,
+            rerouted,
             cancelled,
             depth_now,
             depth_max: depth_max.max(depth_now),
@@ -282,12 +344,15 @@ impl GpuEncodeStats {
         let (readback_p50_ms, readback_p95_ms, readback_max_ms) = fig(s.readback);
         let (process_p50_ms, process_p95_ms, process_max_ms) = fig(s.process);
         tracing::info!(
+            device = self.device.get().map_or("GPU", String::as_str),
             lane = lane.name(),
             tiles = s.tiles(),
             unsampled = s.unsampled,
             overlapped = s.overlapped,
             failed = s.failed,
             fallback = s.fallback,
+            yielded = s.yielded,
+            rerouted = s.rerouted,
             cancelled = s.cancelled,
             health = if health.is_failed() {
                 "failed"
@@ -327,10 +392,17 @@ impl GpuEncodeStats {
     }
 }
 
-/// One request counted in [`GpuEncodeStats::depth`] while it lives.
-pub struct DepthGuard<'a>(&'a GpuEncodeStats);
+/// One tile counted in [`GpuEncodeStats::depth`] while it lives, from its
+/// first wait on its GPU to its end.
+pub struct DepthGuard(Arc<GpuEncodeStats>);
 
-impl Drop for DepthGuard<'_> {
+impl std::fmt::Debug for DepthGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DepthGuard")
+    }
+}
+
+impl Drop for DepthGuard {
     fn drop(&mut self) {
         self.0.depth.fetch_sub(1, Ordering::Relaxed);
     }
@@ -364,12 +436,33 @@ fn sample_log_every(
                 _ = shutdown.cancelled() => break,
                 _ = tick.tick() => {}
             }
-            let Some(stats) = stats.upgrade() else {
-                break;
-            };
-            stats.log_sample(lane, &health);
+            match next_sample(&stats, &shutdown) {
+                SampleStep::Stop => break,
+                SampleStep::Log(stats) => stats.log_sample(lane, &health),
+            }
         }
     })
+}
+
+/// What the sample log does at a tick.
+enum SampleStep {
+    /// End: the shutdown is cancelled, or the stats were dropped with their
+    /// channel.
+    Stop,
+    /// Log a sample of these stats.
+    Log(Arc<GpuEncodeStats>),
+}
+
+/// The sample log's step at a tick: it stops once `shutdown` is cancelled
+/// or `stats` are gone, and otherwise logs a sample of them.
+fn next_sample(stats: &Weak<GpuEncodeStats>, shutdown: &CancellationToken) -> SampleStep {
+    if shutdown.is_cancelled() {
+        return SampleStep::Stop;
+    }
+    match stats.upgrade() {
+        Some(stats) => SampleStep::Log(stats),
+        None => SampleStep::Stop,
+    }
 }
 
 #[cfg(test)]
@@ -539,6 +632,52 @@ mod tests {
     }
 
     #[test]
+    fn rerouted_tiles_are_counted_and_make_a_sample_not_idle() {
+        let stats = GpuEncodeStats::default();
+        stats.record_rerouted();
+        let sample = stats.take_sample().expect("not idle");
+        assert_eq!(sample.rerouted, 1);
+        assert!(stats.take_sample().is_none());
+    }
+
+    #[test]
+    fn the_sample_line_names_its_device_and_its_rerouted_tiles() {
+        let stats = GpuEncodeStats::default();
+        stats.name_device("Radeon 890M");
+        stats.record_rerouted();
+        let events = capture_events(|| stats.log_sample(GpuLane::Demand, &SharedGpuHealth::new()));
+        let line = events
+            .iter()
+            .find(|e| e.get("message").map(String::as_str) == Some("GPU encode sample"))
+            .expect("a sample line");
+        assert_eq!(
+            line.get("device").map(String::as_str),
+            Some("\"Radeon 890M\"")
+        );
+        assert_eq!(line.get("rerouted").map(String::as_str), Some("1"));
+    }
+
+    /// Catches: a window in which tiles only yielded their slots logged
+    /// nothing, and a yield counted as a fallback or a failure.
+    #[test]
+    fn yielded_tiles_are_counted_apart_and_make_a_sample_not_idle() {
+        let stats = GpuEncodeStats::default();
+        stats.record_yielded();
+        stats.record_yielded();
+        let s = stats.take_sample().expect("a yield is not idle");
+        assert_eq!((s.tiles(), s.failed, s.fallback, s.yielded), (0, 0, 0, 2));
+        assert!(stats.take_sample().is_none());
+        stats.record_yielded();
+        let events =
+            capture_events(|| stats.log_sample(GpuLane::Prefetch, &SharedGpuHealth::new()));
+        let line = events
+            .iter()
+            .find(|e| e.get("message").map(String::as_str) == Some("GPU encode sample"))
+            .expect("a sample line");
+        assert_eq!(line.get("yielded").map(String::as_str), Some("1"));
+    }
+
+    #[test]
     fn a_sample_of_failures_only_is_not_idle() {
         let stats = GpuEncodeStats::default();
         stats.record_failed();
@@ -548,7 +687,7 @@ mod tests {
 
     #[test]
     fn depth_rises_with_each_request_and_falls_as_each_is_answered() {
-        let stats = GpuEncodeStats::default();
+        let stats = Arc::new(GpuEncodeStats::default());
         let a = stats.enter();
         let b = stats.enter();
         let c = stats.enter();
@@ -615,6 +754,7 @@ mod tests {
             ("overlapped", "0"),
             ("failed", "0"),
             ("fallback", "0"),
+            ("yielded", "0"),
             ("cancelled", "0"),
             ("health", "\"healthy\""),
             ("depth_now", "0"),
@@ -701,6 +841,8 @@ mod tests {
         for (field, value) in [("tiles", "0"), ("fallback", "1"), ("health", "\"failed\"")] {
             assert_eq!(line.get(field).map(String::as_str), Some(value), "{field}");
         }
+        // The full-channel policy is gone, and its count with it.
+        assert!(!line.contains_key("busy"));
     }
 
     #[test]
@@ -712,7 +854,50 @@ mod tests {
         );
     }
 
+    /// A cancelled shutdown stops the sample log at its tick, live stats
+    /// or not. Catches: the shutdown read after the stats, or not at all.
+    #[test]
+    fn a_cancelled_shutdown_stops_the_sample_log() {
+        let stats = Arc::new(GpuEncodeStats::default());
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        assert!(matches!(
+            next_sample(&Arc::downgrade(&stats), &shutdown),
+            SampleStep::Stop
+        ));
+    }
+
+    /// Stats dropped with their channel stop the sample log at its next
+    /// tick. Catches: a log that outlives its channel.
+    #[test]
+    fn dropped_stats_stop_the_sample_log() {
+        let stats = Arc::new(GpuEncodeStats::default());
+        let weak = Arc::downgrade(&stats);
+        drop(stats);
+        assert!(matches!(
+            next_sample(&weak, &CancellationToken::new()),
+            SampleStep::Stop
+        ));
+    }
+
+    /// While its stats live and the shutdown is not cancelled, each tick
+    /// logs a sample of those stats. Catches: a log that stops early, or
+    /// samples anything but its own lane's stats.
+    #[test]
+    fn live_stats_are_logged() {
+        let stats = Arc::new(GpuEncodeStats::default());
+        let step = next_sample(&Arc::downgrade(&stats), &CancellationToken::new());
+        let SampleStep::Log(logged) = step else {
+            panic!("live stats are logged");
+        };
+        assert!(Arc::ptr_eq(&logged, &stats));
+    }
+
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn the_sample_log_ends_at_shutdown() {
         let stats = Arc::new(GpuEncodeStats::default());
         let shutdown = CancellationToken::new();
@@ -730,6 +915,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn the_sample_log_ends_at_the_tick_after_its_stats_are_dropped() {
         let stats = Arc::new(GpuEncodeStats::default());
         let period = Duration::from_millis(10);

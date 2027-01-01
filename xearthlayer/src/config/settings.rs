@@ -16,6 +16,8 @@ pub struct ConfigFile {
     pub cache: CacheSettings,
     /// Texture settings
     pub texture: TextureSettings,
+    /// GPU settings (#487)
+    pub gpu: GpuSettings,
     /// Generation settings
     pub generation: GenerationSettings,
     /// X-Plane settings
@@ -28,8 +30,6 @@ pub struct ConfigFile {
     pub prefetch: PrefetchSettings,
     /// Control plane settings for job management and health monitoring
     pub control_plane: ControlPlaneSettings,
-    /// Prewarm settings for cold-start cache warming
-    pub prewarm: PrewarmSettings,
     /// Patches settings for custom Ortho4XP tile patches
     pub patches: PatchesSettings,
     /// Executor daemon settings for job/task framework
@@ -91,18 +91,27 @@ pub struct CacheSettings {
 /// Texture configuration.
 #[derive(Debug, Clone)]
 pub struct TextureSettings {
-    /// Compressor backend: "software", "ispc", or "gpu"
-    pub compressor: String,
-    /// GPU device selector: "integrated", "discrete", or adapter name substring
-    pub gpu_device: String,
+    /// Compressor backend: `texture.compressor`.
+    pub compressor: crate::system::CompressorKind,
+}
+
+/// GPU settings (#487): `[gpu]`. Neither written nor read on a Mac, whose
+/// one GPU renders X-Plane.
+#[derive(Debug, Clone)]
+pub struct GpuSettings {
+    /// The GPU X-Plane renders with: `integrated`, `discrete`, part of its
+    /// name or `pci:<address>`; empty, assumed (the discrete GPUs, else the
+    /// integrated GPU; several discrete GPUs are all left alone). Written
+    /// by `xearthlayer config gpu`.
+    pub xplane_device: String,
+    /// The GPUs XEarthLayer encodes on with `gpu` and `auto`: `auto` (every
+    /// GPU except X-Plane's) or a comma-separated list.
+    pub devices: String,
 }
 
 /// Generation configuration.
 #[derive(Debug, Clone)]
 pub struct GenerationSettings {
-    /// Number of threads for parallel tile generation.
-    /// Default: number of CPU cores.
-    pub threads: usize,
     /// Timeout in seconds for generating a single tile.
     /// If exceeded, returns a magenta placeholder.
     /// Default: 10 seconds.
@@ -223,17 +232,6 @@ pub struct ControlPlaneSettings {
     pub semaphore_timeout_secs: u64,
 }
 
-/// Prewarm configuration for cold-start cache warming.
-#[derive(Debug, Clone)]
-pub struct PrewarmSettings {
-    /// Grid rows in DSF tiles (latitude extent).
-    /// Default: 3 (matches ~3° latitude window)
-    pub grid_rows: u32,
-    /// Grid columns in DSF tiles (longitude extent).
-    /// Default: 4 (matches ~3°/cos(lat) longitude window at mid-latitudes)
-    pub grid_cols: u32,
-}
-
 /// Patches configuration for custom Ortho4XP tile patches.
 #[derive(Debug, Clone)]
 pub struct PatchesSettings {
@@ -286,8 +284,8 @@ pub struct TuiSettings {
 #[derive(Debug, Clone)]
 pub struct NetworkSettings {
     /// How many of XEarthLayer's usual connections to open: all of them,
-    /// 80% or 65%. Covers imagery downloads on both executor
-    /// lanes and package downloads.
+    /// 75%, 50% or 25% ([`NetworkLevel::percent`](super::NetworkLevel::percent)).
+    /// Covers imagery downloads on both executor lanes and package downloads.
     pub connections: super::network::NetworkLevel,
 }
 

@@ -13,7 +13,7 @@
 //! state through a shared `RwLock` handle that the daemon updates after
 //! processing events. This ensures reporters never block event processing.
 
-use super::event::MetricEvent;
+use super::event::{FuseTileAnswer, MetricEvent};
 use super::latency::LatencyWindow;
 use super::memory_probe::{MemoryProbe, ProcessMemoryProbe};
 use super::recent::{DemandCounts, RecentDemandRing};
@@ -193,6 +193,12 @@ impl MetricsDaemon {
 
     /// Processes a single event, updating the aggregated state.
     fn process_event(&mut self, event: MetricEvent) {
+        self.process_event_at(event, Instant::now);
+    }
+
+    /// [`Self::process_event`] with the clock given; only the pause tracking
+    /// calls it, so every other event costs no clock read.
+    fn process_event_at(&mut self, event: MetricEvent, now: impl FnOnce() -> Instant) {
         match event {
             // Download events
             MetricEvent::DownloadStarted => {
@@ -349,8 +355,13 @@ impl MetricsDaemon {
             }
 
             // FUSE events
-            MetricEvent::FuseTileServed => {
+            MetricEvent::FuseTileServed { answer } => {
                 self.state.fuse_tiles_served += 1;
+                match answer {
+                    FuseTileAnswer::Whole => {}
+                    FuseTileAnswer::Incomplete => self.state.fuse_tiles_incomplete += 1,
+                    FuseTileAnswer::Placeholder => self.state.fuse_tiles_failed += 1,
+                }
             }
             MetricEvent::FuseRead {
                 returned,
@@ -432,7 +443,7 @@ impl MetricsDaemon {
                 self.state.demand_in_flight = count;
             }
             MetricEvent::PrefetchPaused { paused } => {
-                let now = Instant::now();
+                let now = now();
                 match (paused, self.state.prefetch_paused_since.take()) {
                     (true, Some(since)) => self.state.prefetch_paused_since = Some(since),
                     (true, None) => self.state.prefetch_paused_since = Some(now),
@@ -451,6 +462,10 @@ impl MetricsDaemon {
                 self.state.prefetch_lane_load = load;
                 self.state.prefetch_lane_running = running;
                 self.state.prefetch_lane_queued = queued;
+            }
+            MetricEvent::PrefetchGovernor { state, limit } => {
+                self.state.prefetch_governor = state;
+                self.state.prefetch_governor_limit = limit;
             }
             MetricEvent::PrefetchSkippedCached => {
                 self.state.prefetch_skipped_cached += 1;
@@ -563,11 +578,15 @@ impl MetricsDaemon {
     /// default-level flight log is enough to judge the #176 acceptance
     /// criteria without running an entire flight at `--debug`.
     fn log_prefetch_sample(&mut self) {
+        self.log_prefetch_sample_at(Instant::now());
+    }
+
+    /// [`Self::log_prefetch_sample`] at `now`.
+    fn log_prefetch_sample_at(&mut self, now: Instant) {
         // Close this sample's windows before borrowing state for the line.
         let latency = self.fuse_latency_window.take();
         self.fuse_recent.close(self.fuse_demand_counts());
         let timeouts = std::mem::take(&mut self.fuse_timeouts_in_window);
-        let now = Instant::now();
         let mut paused = std::mem::take(&mut self.state.prefetch_paused_accum);
         if let Some(since) = self.state.prefetch_paused_since {
             paused += now.saturating_duration_since(since);
@@ -625,6 +644,13 @@ impl MetricsDaemon {
             // Per sample, not cumulative: requests abandoned at the FUSE
             // timeout. Their wait is inside the latency figures above.
             fuse_timeouts = timeouts,
+            // #523: what X-Plane's answered tile requests got, cumulative
+            // like `fuse_generations`. Incomplete tiles lack imagery the
+            // provider has (404 chunks over water do not count); failed
+            // ones got the placeholder without a timeout.
+            fuse_tiles_served = state.fuse_tiles_served,
+            fuse_tiles_incomplete = state.fuse_tiles_incomplete,
+            fuse_tiles_failed = state.fuse_tiles_failed,
             demand_in_flight = state.demand_in_flight,
             // Seconds the prefetch lane stood aside for demand this sample.
             prefetch_paused_secs = paused.as_secs_f64(),
@@ -634,13 +660,21 @@ impl MetricsDaemon {
             lane_load = state.prefetch_lane_load,
             lane_running = state.prefetch_lane_running,
             lane_queued = state.prefetch_lane_queued,
+            // #475: the frame-rate governor, `none` when the session has none.
+            // Display, not Debug: the word, unquoted, in the line.
+            governor = %state.prefetch_governor,
+            governor_limit = state.prefetch_governor_limit,
             "Prefetch sample"
         );
     }
 
     /// Samples current rates for time-series history.
     fn sample_time_series(&mut self) {
-        let now = Instant::now();
+        self.sample_time_series_at(Instant::now());
+    }
+
+    /// [`Self::sample_time_series`] at `now`.
+    fn sample_time_series_at(&mut self, now: Instant) {
         let elapsed = now.duration_since(self.last_sample).as_secs_f64();
 
         if elapsed > 0.0 {
@@ -741,6 +775,16 @@ mod tests {
     fn create_daemon() -> (MetricsDaemon, mpsc::UnboundedSender<MetricEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (MetricsDaemon::new(rx), tx)
+    }
+
+    #[test]
+    fn a_gc_eviction_adds_its_bytes_to_disk_bytes_evicted() {
+        let (mut daemon, _tx) = create_daemon();
+
+        daemon.process_event(MetricEvent::DiskCacheEvicted { bytes_freed: 3000 });
+        daemon.process_event(MetricEvent::DiskCacheEvicted { bytes_freed: 4000 });
+
+        assert_eq!(daemon.state.disk_bytes_evicted, 7000);
     }
 
     #[test]
@@ -1064,16 +1108,12 @@ mod tests {
         daemon.state.chunk_disk_bytes_written = 5_000;
         daemon.state.jobs_completed = 2;
 
-        // Wait a bit and sample
-        std::thread::sleep(Duration::from_millis(10));
-        daemon.sample_time_series();
+        // Sample 10 ms after the last one: 10_000 bytes in 10 ms is 1 MB/s.
+        daemon.sample_time_series_at(daemon.last_sample + Duration::from_millis(10));
 
         assert_eq!(daemon.history.network_throughput.len(), 1);
         assert_eq!(daemon.history.job_rate.len(), 1);
-
-        // Verify rates are non-zero
-        let net_rate = daemon.history.network_throughput.last().unwrap();
-        assert!(net_rate > 0.0);
+        assert_eq!(daemon.history.network_throughput.last(), Some(1_000_000.0));
     }
 
     #[test]
@@ -1240,6 +1280,10 @@ mod tests {
     /// "Memory sample" on its first tick (#471). Run alone, nothing else
     /// registers a dispatcher, which is the case that failed.
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn a_capture_sees_a_callsite_a_thread_with_no_subscriber_reached_first() {
         fn emit() {
             tracing::info!("capture probe");
@@ -1767,6 +1811,49 @@ mod tests {
         );
     }
 
+    /// #523: every answer counts as served; an incomplete tile and a
+    /// placeholder are counted apart, so the dashboard can tell how many of
+    /// X-Plane's requests got no usable tile.
+    #[test]
+    fn fuse_answers_are_counted_by_what_x_plane_got() {
+        use super::super::event::FuseTileAnswer;
+        let (mut daemon, _tx) = create_daemon();
+        for answer in [
+            FuseTileAnswer::Whole,
+            FuseTileAnswer::Whole,
+            FuseTileAnswer::Incomplete,
+            FuseTileAnswer::Placeholder,
+        ] {
+            daemon.process_event(MetricEvent::FuseTileServed { answer });
+        }
+
+        assert_eq!(daemon.state.fuse_tiles_served, 4);
+        assert_eq!(daemon.state.fuse_tiles_incomplete, 1);
+        assert_eq!(daemon.state.fuse_tiles_failed, 1);
+    }
+
+    /// The flight log carries the counts, cumulative like `fuse_generations`.
+    #[test]
+    fn the_prefetch_sample_carries_the_fuse_answers() {
+        use super::super::event::FuseTileAnswer;
+        let (mut daemon, _tx) = create_daemon();
+        for answer in [
+            FuseTileAnswer::Whole,
+            FuseTileAnswer::Incomplete,
+            FuseTileAnswer::Incomplete,
+            FuseTileAnswer::Placeholder,
+        ] {
+            daemon.process_event(MetricEvent::FuseTileServed { answer });
+        }
+
+        for _ in 0..2 {
+            let events = capture_events(|| daemon.log_prefetch_sample());
+            assert_eq!(sample_field(&events, "fuse_tiles_served"), Some("4"));
+            assert_eq!(sample_field(&events, "fuse_tiles_incomplete"), Some("2"));
+            assert_eq!(sample_field(&events, "fuse_tiles_failed"), Some("1"));
+        }
+    }
+
     #[test]
     fn test_failed_fuse_job_enters_the_latency_window() {
         let (mut daemon, _tx) = create_daemon();
@@ -1927,33 +2014,51 @@ mod tests {
         assert_eq!(sample_field(&events, "lane_queued"), Some("12"));
     }
 
+    /// The governor's state and limit reach the 60 s sample (#475); before
+    /// any governor reports, `none` and 0.
+    #[test]
+    fn test_prefetch_sample_reports_the_governor() {
+        let (mut daemon, _tx) = create_daemon();
+        let events = capture_events(|| daemon.log_prefetch_sample());
+        assert_eq!(sample_field(&events, "governor"), Some("none"));
+        daemon.process_event(MetricEvent::PrefetchGovernor {
+            state: "limiting",
+            limit: 12.5,
+        });
+        let events = capture_events(|| daemon.log_prefetch_sample());
+        assert_eq!(sample_field(&events, "governor"), Some("limiting"));
+        assert_eq!(sample_field(&events, "governor_limit"), Some("12.5"));
+    }
+
     #[test]
     fn test_prefetch_paused_time_accumulates_per_sample() {
         let (mut daemon, _tx) = create_daemon();
-        daemon.process_event(MetricEvent::PrefetchPaused { paused: true });
-        std::thread::sleep(Duration::from_millis(20));
-        daemon.process_event(MetricEvent::PrefetchPaused { paused: false });
-        let closed = daemon.state.prefetch_paused_accum;
-        assert!(closed >= Duration::from_millis(20));
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        daemon.process_event_at(MetricEvent::PrefetchPaused { paused: true }, || t0);
+        daemon.process_event_at(MetricEvent::PrefetchPaused { paused: false }, || {
+            t0 + ms(20)
+        });
+        assert_eq!(daemon.state.prefetch_paused_accum, ms(20));
 
         // Still paused at sample time: the open interval counts and restarts.
-        daemon.process_event(MetricEvent::PrefetchPaused { paused: true });
-        std::thread::sleep(Duration::from_millis(20));
-        let events = capture_events(|| daemon.log_prefetch_sample());
+        let t1 = t0 + ms(100);
+        daemon.process_event_at(MetricEvent::PrefetchPaused { paused: true }, || t1);
+        let events = capture_events(|| daemon.log_prefetch_sample_at(t1 + ms(20)));
         let secs: f64 = sample_field(&events, "prefetch_paused_secs")
             .unwrap()
             .parse()
             .unwrap();
-        assert!(secs >= 0.04, "closed plus open interval, got {secs}");
+        assert_eq!(secs, 0.04, "closed plus open interval");
         assert!(daemon.state.prefetch_paused, "still paused");
         assert_eq!(daemon.state.prefetch_paused_accum, Duration::ZERO);
 
-        let events = capture_events(|| daemon.log_prefetch_sample());
+        let events = capture_events(|| daemon.log_prefetch_sample_at(t1 + ms(20)));
         let secs: f64 = sample_field(&events, "prefetch_paused_secs")
             .unwrap()
             .parse()
             .unwrap();
-        assert!(secs < 0.04, "window restarted, got {secs}");
+        assert_eq!(secs, 0.0, "window restarted");
     }
 
     #[test]
@@ -2081,7 +2186,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_a_pause_event_reads_the_clock() {
+        let (mut daemon, _tx) = create_daemon();
+        let no_clock = || -> Instant { panic!("the clock was read") };
+        daemon.process_event_at(MetricEvent::DownloadStarted, no_clock);
+        daemon.process_event_at(MetricEvent::DemandInFlight { count: 2 }, no_clock);
+        assert_eq!(daemon.state.downloads_active, 1);
+    }
+
+    #[test]
+    fn the_state_is_published_to_the_shared_handle() {
+        let (mut daemon, _tx) = create_daemon();
+        let handle = daemon.state_handle();
+
+        daemon.process_event(MetricEvent::DownloadCompleted {
+            bytes: 1024,
+            duration_us: 5000,
+        });
+        daemon.update_shared_state();
+
+        assert_eq!(handle.read().unwrap().state.bytes_downloaded, 1024);
+    }
+
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn test_daemon_run_and_shutdown() {
         let (tx, rx) = mpsc::unbounded_channel();
         let daemon = MetricsDaemon::new(rx);

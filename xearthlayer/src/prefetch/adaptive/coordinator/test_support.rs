@@ -8,8 +8,8 @@ use bytes::Bytes;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::coord::TileCoord;
 use crate::executor::DdsDiskCacheChecker;
@@ -18,6 +18,34 @@ use crate::prefetch::adaptive::strategy::PrefetchPlan;
 use crate::prefetch::state::AircraftState;
 use crate::prefetch::SceneryIndex;
 use crate::runtime::{LaneError, LaneReceipt, PrefetchLane};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Clock
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A clock a test sets: it reads the same instant until `advance` moves it.
+/// Hand `reader()` to `AdaptivePrefetchCoordinator::with_clock`.
+#[derive(Clone)]
+pub(crate) struct TestClock(Arc<Mutex<Instant>>);
+
+impl TestClock {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    pub(crate) fn now(&self) -> Instant {
+        *self.0.lock().unwrap()
+    }
+
+    pub(crate) fn advance(&self, by: Duration) {
+        *self.0.lock().unwrap() += by;
+    }
+
+    pub(crate) fn reader(&self) -> impl Fn() -> Instant + Send + Sync + 'static {
+        let clock = self.clone();
+        move || clock.now()
+    }
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Factory helpers

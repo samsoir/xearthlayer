@@ -38,13 +38,15 @@ mod storage_detect;
 pub mod unmount;
 
 pub use encoder_policy::{
-    CompressorKind, DefaultEncoderPolicy, EncoderDecision, EncoderPolicy, HardwareProfile,
+    plan_gpus, CompressorKind, DefaultEncoderPolicy, EncoderPolicy, HardwareProfile, PlannedGpu,
+    UnitPlan, XPLANE_GPU_HINT,
 };
 pub use filesystem::{fs_info, is_immutable_os, FilesystemInfo};
 pub use gpu::{
-    disown_display, enumerate as enumerate_gpus, enumerate_raw as enumerate_gpus_raw,
-    exclude_implicit_vulkan_layers, find_adapter as find_gpu, GpuAdapter, GpuKind, GpuSelectError,
-    GpuSelection,
+    check_gpu_selector, disown_display, exclude_implicit_vulkan_layers, matching_adapters,
+    pane_names, parse_gpu_devices, resolve_gpus, xplane_gpu, GpuAdapter, GpuDevices, GpuInventory,
+    GpuKind, GpuResolution, GpuSelectError, XplaneGpu, GPU_DEVICES_AUTO, PANE_NAME_CHARS,
+    PCI_SELECTOR_PREFIX,
 };
 pub use hardware::{detect_cpu_cores, detect_total_memory, StorageType, SystemInfo};
 pub use macfuse::{

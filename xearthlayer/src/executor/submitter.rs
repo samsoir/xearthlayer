@@ -9,6 +9,7 @@ use super::job::{Job, JobId, JobResult};
 use super::policy::Priority;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
+use tokio_util::sync::CancellationToken;
 
 // =============================================================================
 // Submission Errors
@@ -125,8 +126,9 @@ impl JobSubmitter {
         // Create channels for status updates and signalling
         let (status_tx, status_rx) = watch::channel(JobStatus::Pending);
         let (signal_tx, signal_rx) = mpsc::channel(DEFAULT_SIGNAL_CHANNEL_CAPACITY);
+        let cancellation = CancellationToken::new();
 
-        let handle = JobHandle::new(job_id.clone(), status_rx, signal_tx);
+        let handle = JobHandle::new(job_id.clone(), status_rx, signal_tx, cancellation.clone());
         let result_holder = handle.result_holder();
 
         let submitted = SubmittedJob {
@@ -137,6 +139,7 @@ impl JobSubmitter {
             status_tx,
             signal_rx,
             result_holder,
+            cancellation,
         };
         (submitted, handle)
     }
@@ -171,6 +174,10 @@ pub(crate) struct SubmittedJob {
 
     /// Shared result holder for returning job output.
     pub result_holder: std::sync::Arc<tokio::sync::Mutex<Option<JobResult>>>,
+
+    /// The job's cancellation, made at submission and shared with its
+    /// handle, so `JobHandle::kill` reaches running tasks at once (#407).
+    pub cancellation: CancellationToken,
 }
 
 // =============================================================================
@@ -320,6 +327,7 @@ mod tests {
             status_tx,
             signal_rx,
             result_holder,
+            cancellation: CancellationToken::new(),
         }
     }
 

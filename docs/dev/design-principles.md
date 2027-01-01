@@ -28,7 +28,7 @@ The Makefile provides:
 All developers must use these Make targets instead of running commands directly:
 
 **Development Workflow:**
-- `make test` - Run all tests (primary TDD feedback loop)
+- `make test` - Run the unit tests (primary TDD feedback loop)
 - `make watch` - Auto-run tests on file changes
 - `make build` - Build debug version
 - `make run` - Run the application
@@ -36,12 +36,14 @@ All developers must use these Make targets instead of running commands directly:
 **Code Quality:**
 - `make lint` - Run linting checks
 - `make format` - Format code
-- `make verify` - Run all quality checks (lint + format + test)
-- `make pre-commit` - Run before committing
+- `make verify` - Run all quality checks (format, lint, unit tests, script tests)
+- `make pre-commit` - Run before committing (same as `verify`)
 
-**Testing:**
-- `make test-unit` - Run unit tests only
-- `make integration-tests` - Run integration tests only (requires built binary)
+**Testing** (one tier each; see "Testing Strategy" below):
+- `make test-system` - Run the system tests only
+- `make test-external` - Run the external tests only (GPU, internet, X-Plane installation, macFUSE)
+- `make test-measurements` - Run the measurements only
+- `make verify-release` - `verify` plus the system tests, before every release
 - `make coverage` - Generate coverage report
 
 **Release:**
@@ -395,41 +397,32 @@ pub trait TileCacheAll {
 
 Depend on abstractions (traits) rather than concrete implementations. High-level modules should not depend on low-level modules.
 
-**Example:**
+**Example** (`dds/encoder.rs`):
 ```rust
 // GOOD: Depend on trait abstraction
-pub struct TileCache<P: ImageryProvider, E: DdsEncoder> {
-    provider: P,      // Injected dependency (trait)
-    encoder: E,       // Injected dependency (trait)
-    storage: HashMap<TileCoord, Arc<Tile>>,
+pub struct DdsEncoder {
+    format: DdsFormat,
+    cpu: Arc<dyn ImageCompressor>, // Injected dependency (trait)
+    // ...
 }
 
-impl<P: ImageryProvider, E: DdsEncoder> TileCache<P, E> {
-    pub fn new(provider: P, encoder: E) -> Self {
-        Self {
-            provider,
-            encoder,
-            storage: HashMap::new(),
-        }
+impl DdsEncoder {
+    pub fn with_compressor(mut self, compressor: Arc<dyn ImageCompressor>) -> Self {
+        self.cpu = compressor;
+        self
     }
 }
 
 // Easy to inject different implementations
-let cache = TileCache::new(
-    BingProvider::new(),
-    IspcDdsEncoder::new()
-);
+let ispc = DdsEncoder::new(DdsFormat::BC1).with_compressor(Arc::new(IspcCompressor));
+let software = DdsEncoder::new(DdsFormat::BC1).with_compressor(Arc::new(SoftwareCompressor));
 
 // Easy to inject mocks for testing
-let test_cache = TileCache::new(
-    MockProvider::new(),
-    MockEncoder::new()
-);
+let test_encoder = DdsEncoder::new(DdsFormat::BC1).with_compressor(Arc::new(FakeCompressor)); // a test's own ImageCompressor
 
 // BAD: Direct dependency on concrete types
-pub struct TileCache {
-    provider: BingProvider,  // Tightly coupled!
-    encoder: IspcDdsEncoder, // Can't substitute!
+pub struct DdsEncoder {
+    cpu: IspcCompressor, // Can't substitute!
 }
 ```
 
@@ -538,10 +531,43 @@ Run the test: `cargo test` - **It should STILL PASS**
 
 ## Testing Strategy
 
+This section is the specification of the project's tests: what each tier holds,
+how a test is marked, and which target runs it where.
+
+| Tier | Holds | Marked | Run by | Runs |
+|------|-------|--------|--------|------|
+| Unit | Unit conditions: given state, call, assert the outcome | nothing | `make test` | CI, every change (`make verify`) |
+| System | Tests that run something alongside them | `system-tests` feature | `make test-system` | Release CI, every pre-release and final (`make verify-release`) |
+| External | Tests that need a GPU, the internet, an X-Plane installation or macFUSE | `external-tests` feature | `make test-external` | By hand, on a machine that has what they need |
+| Measurements | Timing and exhaustive runs that report figures | `measurement-tests` feature | `make test-measurements` | By hand, release build, on a quiet machine |
+
+Each target runs its tier alone, and no target runs a test twice. A tier
+beyond the unit tests is ignored unless its feature is on; its target turns
+the other tiers' features on and passes `--ignored`, so the tests still
+ignored are its own. Every test compiles in every build, whatever its tier.
+
 ### Test Categories
 
 #### 1. Unit Tests
 Test individual components in complete isolation using mocks.
+
+**The rule:** Tests should not be testing across durations. The test should only be testing unit conditions, i.e. given x state, expect y outcome.
+
+Time as input is state: a clock the test sets or advances itself (`FakeClock`, `MovedClock`, `with_clock`, explicit `Instant`s passed to `_at` functions) is allowed. Not a unit condition, and so not allowed in the default suite:
+
+- real sleeps;
+- waits on a timeout, guard, poll loop, `recv_timeout` or yield loop;
+- tokio's paused clock advancing on its own while tasks run (`start_paused` with timers inside the code under test; `start_paused` with an explicit `tokio::time::advance` on a future the test polls itself is allowed);
+- a verdict that depends on how much real time passed.
+
+How a decision becomes a unit condition:
+
+- **Extract the rule.** A decision inside a loop, daemon, worker or spawned task moves into a function of its inputs (`next_dispatch`, `after_attempt`, `finish_steps`), which production calls at the same point with the same arguments. The test calls the function with the state it sets up.
+- **Time is an input.** Pass the instant (`is_stale_at(now)`) or inject the clock (`with_clock`), and wire the real one in production, read where it was read before and once per decision. A production constructor keeps its real delays.
+- **Step, don't run.** A loop is driven one step at a time by the test (the executor's step harness, `executor/harness_tests.rs`), never by a runtime running alongside it.
+- **Fail, don't hang.** A result that should already be there is read with `try_recv` or `now_or_never`, so a missing one fails the test at once.
+- **Depend on nothing outside the test.** No path outside a temp dir, network, DNS, environment variable, process-global state, wall clock, test order or machine speed. Collaborators come through the code's own trait, and a fake honours that trait's contract; no trait is invented only to mock internal choreography.
+- **Change no process-wide state.** Unit tests share one process. No unit test may change the process environment: C libraries read it without a lock. Functions that change it are tested in `xearthlayer/tests/process_environment.rs`, a process of their own. No unit test may move fd 2 either: `StderrDetour` is tested in `xearthlayer-cli/tests/stderr_detour.rs`, a process of its own that compiles the module from its source (#471), because in the unit-test binary every neighbour's panic message reached its sink and the `signals` tests' SIGHUP kept fd 2 from coming back.
 
 ```rust
 #[cfg(test)]
@@ -563,25 +589,43 @@ mod tests {
 }
 ```
 
-#### 2. Integration Tests
-Test interactions between components.
+#### 2. System Tests
+Test what runs alongside the test: a `tokio::spawn`, a `spawn_blocking` the test does not simply await, a `std::thread::spawn`, a daemon, executor or worker loop, a socket server or client, or anything that sleeps or waits as above. A test that awaits one operation it started (`tokio::fs`, `spawn_blocking(..).await`, one `Command::output`) and asserts on its result is still a unit condition.
+
+Every system test carries this attribute after its test attribute:
 
 ```rust
 #[test]
-fn test_fuse_to_cache_integration() {
-    let provider = BingProvider::new();
-    let encoder = IspcDdsEncoder::new();
-    let cache = TileCache::new(provider, encoder);
-    let fuse = FuseFilesystem::new(cache);
-
-    // Test that FUSE operations correctly use cache
-    let result = fuse.read_file("+40-120_BI16.dds");
-    assert!(result.is_ok());
-}
+#[cfg_attr(not(feature = "system-tests"), ignore = "system test: make test-system")]
+fn test_worker_answers_every_request() { /* ... */ }
 ```
 
-#### 3. Property-Based Tests
-Use `proptest` for testing mathematical properties.
+The `system-tests` feature is on `xearthlayer`, `xearthlayer-cli` and `xearthlayer-publish` (whose workflow tests run the built binary). `make test-system` runs the system tests alone. Pull request CI does not run them; release CI does, before every pre-release and final (`make verify-release`). Every decision a system test covers also has a unit test in the default suite, written before the test gets the attribute. A system test with no decision of its own (wiring: that a thread is started, that tokio calls a hook) needs none.
+
+#### 3. External Tests
+Test against something outside the repository that a CI runner does not have: a GPU (the hardware suites, `tests/gpu_*.rs`, and the GPU tests in `dds/` and `service/builder.rs`), the internet (`tests/http2_real.rs`, real providers), an X-Plane installation (real Laminar art, DSFs, packages and recipes, named by `XEL_NIGHT_PACKAGES`, `XEL_LAMINAR_ART` and the paths the tests give) or macFUSE (`tests/macfuse_smoke.rs`). The reason names what the test needs:
+
+```rust
+#[test]
+#[cfg_attr(not(feature = "external-tests"), ignore = "external test, needs a GPU: make test-external")]
+fn the_gpu_chain_is_the_cpu_chain_with_either_filter() { /* ... */ }
+```
+
+`make test-external` runs them in a release build, one at a time: several time what they do, and the GPU tests share one device. `make test-gpu-stress` (tunable through `GPU_STRESS_*`) and `make test-macfuse` (`make verify-macos`) run one file each; the macFUSE tests run one mount at a time, so a failure or a hang is attributable to one mount, and no CI runner can run them (a hosted runner cannot approve macFUSE's FSKit extension). The GPU hardware suites start a unit as the service does (`tests/support/gpu_adapter.rs` selects by the inventory's rules); each skips only when no adapter is found, and fails when its adapter cannot be opened or its unit does not start, so none passes with nothing run. Most tests that need an installation say so on stderr and return when it is absent; the DSF reader's (`night/roads/dsf/stream.rs`) read fixed paths and fail without them.
+
+#### 4. Measurements
+Time or exhaust something and print the figures, with no resource beyond the repository: the 4096 tile encode and mip chain, the chunk-row build, the road field, the exhaustive sRGB byte encoder. They are meant for a release build on a quiet machine, and their figures are records rather than verdicts:
+
+```rust
+#[test]
+#[cfg_attr(not(feature = "measurement-tests"), ignore = "measurement: make test-measurements")]
+fn chunk_row_build_timing() { /* ... */ }
+```
+
+`make test-measurements` runs them in a release build, one at a time. A measurement that also needs an external resource (a GPU, an installation) is an external test. Each test's comment gives its direct form, for example `cargo test --release -p xearthlayer --features measurement-tests --lib chunk_row_build_timing -- --nocapture`.
+
+#### 5. Property-Based Tests
+Use `proptest` for testing mathematical properties. They are unit tests and run in the default suite.
 
 ```rust
 use proptest::prelude::*;
@@ -604,19 +648,27 @@ proptest! {
 }
 ```
 
-#### 4. Benchmark Tests
-Ensure performance targets are met.
+### Running the Tests
 
-```rust
-#[bench]
-fn bench_dds_encoding(b: &mut Bencher) {
-    let encoder = IspcDdsEncoder::new();
-    let rgba_data = vec![0u8; 4096 * 4096 * 4]; // 4096x4096 RGBA
+| Target | Runs | Where |
+|--------|------|-------|
+| `make test` | The unit tests: library, `tests/` and doc tests, warnings as errors | Every change |
+| `make test-system` | The system tests | Release CI |
+| `make test-external` | The external tests, release build, one at a time | By hand |
+| `make test-measurements` | The measurements, release build, one at a time | By hand |
+| `make test-gpu-stress` | One external file: the GPU pipeline stress test | By hand |
+| `make test-macfuse` | One external file: the live macFUSE mounts, one at a time (macOS) | By hand, `make verify-macos` |
+| `make test-scripts` | The release script tests (bash) and shellcheck | Every change |
+| `make verify` (`make pre-commit`) | Format check, lint, `test`, `test-scripts` | Pull request CI on Linux and macOS; before every push |
+| `make verify-release` | `verify`, then `test-system` | Release CI on Linux and macOS, every tag (pre-release and final) |
+| `make verify-macos` | `verify`, then `test-macfuse` | By hand on a Mac with macFUSE |
+| `make ci` | Format check, lint, `test-scripts` and the unit tests once, under coverage | By hand |
 
-    b.iter(|| {
-        encoder.encode(&rgba_data, 4096, 4096)
-    });
-}
+To run one test, give Cargo its tier's feature and the test's name, without `--ignored` (the feature has already stopped it being ignored):
+
+```bash
+cargo test -p xearthlayer --features system-tests --lib executor::daemon
+cargo test --release -p xearthlayer --features external-tests --test http2_real -- --nocapture --test-threads=1
 ```
 
 ### Test Coverage Requirements
@@ -625,10 +677,7 @@ fn bench_dds_encoding(b: &mut Bencher) {
 - **Target**: 90%+ line coverage
 - **Critical paths**: 100% coverage (FUSE operations, coordinate conversion, DDS encoding)
 
-Run coverage with:
-```bash
-cargo tarpaulin --out Html
-```
+Run coverage with `make coverage` (an HTML report) or `make coverage-check` (fails below the minimum). Coverage is measured on the unit tests: a decision a system test checks has a unit test too.
 
 ## Code Organization Principles
 
@@ -655,14 +704,14 @@ src/
 ### Dependency Flow
 
 ```
-main.rs
+service/builder.rs
   ↓ (creates concrete implementations)
-FuseFilesystem<TileCache<BingProvider, IspcEncoder>>
-  ↓ (depends on trait)
-TileCache (generic over ImageryProvider + DdsEncoder)
+DdsEncoder { cpu: Arc<dyn ImageCompressor>, scheduled: (ComputeUnits, lane) }
+  ↓ (injected into the executor through its port)
+BuildAndCacheDdsTask<E: TextureEncoderAsync, ...>
   ↓ (depends on traits)
-ImageryProvider trait ← BingProvider, NaipProvider, etc.
-DdsEncoder trait      ← IspcEncoder, StbEncoder, etc.
+ChunkProvider trait   ← AsyncProviderAdapter (Bing, GO2, Google, Apple, ...)
+ImageCompressor trait ← IspcCompressor, SoftwareCompressor
 ```
 
 ### Public vs Private
@@ -732,9 +781,9 @@ fn get_cached_tile(&self, key: &TileCoord) -> Arc<Tile> {
 
 ### Async vs Sync
 
-- **FUSE operations**: Sync (blocking) - required by FUSE API
+- **FUSE operations**: Async (fuse3 on tokio) - concurrent DDS requests
 - **HTTP downloads**: Async (tokio) - concurrent chunk fetching
-- **DDS encoding**: Sync (CPU-bound) - use rayon for parallelism
+- **DDS encoding**: Sync (CPU-bound) - on tokio's blocking pool under the executor's CPU permits; a GPU encode is awaited
 
 ### Memory Management
 

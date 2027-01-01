@@ -33,11 +33,17 @@ impl CountingSemaphore {
     /// Returns a `SemaphorePermit` that releases the permit when dropped.
     pub fn acquire(&self) -> SemaphorePermit<'_> {
         let mut count = self.count.lock().unwrap();
-        while *count == 0 {
+        while !take(&mut count) {
             count = self.condvar.wait(count).unwrap();
         }
-        *count -= 1;
         SemaphorePermit { semaphore: self }
+    }
+
+    /// Take a permit if one is free, without blocking.
+    #[cfg(test)]
+    pub fn try_acquire(&self) -> Option<SemaphorePermit<'_>> {
+        let taken = take(&mut self.count.lock().unwrap());
+        taken.then(|| SemaphorePermit { semaphore: self })
     }
 
     fn release(&self) {
@@ -45,6 +51,16 @@ impl CountingSemaphore {
         *count += 1;
         self.condvar.notify_one();
     }
+}
+
+/// Take one of `count` free permits: false, and `count` unchanged, when
+/// none is free.
+fn take(count: &mut usize) -> bool {
+    if *count == 0 {
+        return false;
+    }
+    *count -= 1;
+    true
 }
 
 impl Drop for SemaphorePermit<'_> {
@@ -62,6 +78,35 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn no_permit_past_the_count_and_a_dropped_one_returns() {
+        let semaphore = CountingSemaphore::new(2);
+        let first = semaphore.acquire();
+        let _second = semaphore.acquire();
+        assert!(semaphore.try_acquire().is_none());
+
+        drop(first);
+
+        let again = semaphore.try_acquire();
+        assert!(again.is_some());
+        assert!(semaphore.try_acquire().is_none());
+    }
+
+    #[test]
+    fn a_permit_is_taken_only_while_one_is_left() {
+        let mut none_left = 0;
+        assert!(!take(&mut none_left));
+        assert_eq!(none_left, 0);
+
+        let mut one_left = 1;
+        assert!(take(&mut one_left));
+        assert_eq!(one_left, 0);
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn test_semaphore_limits_concurrency() {
         let sem = Arc::new(CountingSemaphore::new(2));
         let max_active = Arc::new(AtomicUsize::new(0));
@@ -89,6 +134,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn test_semaphore_drop_releases_permit() {
         let sem = Arc::new(CountingSemaphore::new(1));
         {

@@ -5,11 +5,16 @@
 //!
 //! # URL Pattern
 //!
-//! `http://mt{0,1,2,3}.google.com/vt/lyrs=s&x={x}&y={y}&z={zoom}`
+//! `https://mt{0,1,2,3}.google.com/vt/lyrs=s&x={x}&y={y}&z={zoom}`
 //!
 //! - `mt{0-3}` - Load balancing across 4 tile servers
 //! - `lyrs=s` - Satellite imagery layer
 //! - `x`, `y`, `z` - Standard XYZ tile coordinates
+//!
+//! Over `https` since 0.5.2: TLS is how a client and server agree on HTTP/2,
+//! and it stops tiles being altered in transit. Tiles are the same bytes as
+//! over `http` (checked chunk by chunk before the switch), so caches filled
+//! over `http` stay valid.
 //!
 //! # Coordinate System
 //!
@@ -75,7 +80,7 @@ impl<C: HttpClient> Go2Provider<C> {
     fn build_url(&self, row: u32, col: u32, zoom: u8) -> String {
         let server = self.next_server();
         format!(
-            "http://mt{}.google.com/vt/lyrs=s&x={}&y={}&z={}",
+            "https://mt{}.google.com/vt/lyrs=s&x={}&y={}&z={}",
             server, col, row, zoom
         )
     }
@@ -136,7 +141,7 @@ impl<C: AsyncHttpClient> AsyncGo2Provider<C> {
     fn build_url(&self, row: u32, col: u32, zoom: u8) -> String {
         let server = self.next_server();
         format!(
-            "http://mt{}.google.com/vt/lyrs=s&x={}&y={}&z={}",
+            "https://mt{}.google.com/vt/lyrs=s&x={}&y={}&z={}",
             server, col, row, zoom
         )
     }
@@ -215,7 +220,7 @@ mod tests {
 
         // First call should use server 0
         let url = provider.build_url(100, 200, 15);
-        assert!(url.starts_with("http://mt"));
+        assert!(url.starts_with("https://mt"));
         assert!(url.contains(".google.com/vt/lyrs=s"));
         assert!(url.contains("x=200")); // col = x
         assert!(url.contains("y=100")); // row = y
@@ -287,6 +292,22 @@ mod tests {
         };
         let provider = AsyncGo2Provider::new(mock_client);
         assert_eq!(provider.name(), "Google GO2");
+    }
+
+    #[test]
+    fn test_async_url_construction() {
+        // The async provider is the one the service builds: its URLs must be
+        // https, or the imagery client can only ever reach GO2 over HTTP/1.1.
+        let mock_client = MockAsyncHttpClient {
+            response: Ok(sample_jpeg_response()),
+        };
+        let provider = AsyncGo2Provider::new(mock_client);
+        let url = provider.build_url(100, 200, 15);
+        assert!(url.starts_with("https://mt"));
+        assert!(url.contains(".google.com/vt/lyrs=s"));
+        assert!(url.contains("x=200"));
+        assert!(url.contains("y=100"));
+        assert!(url.contains("z=15"));
     }
 
     #[tokio::test]

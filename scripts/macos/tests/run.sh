@@ -12,7 +12,7 @@ export TESTS_DIR
 # A maintainer's shell may hold real signing settings (a notary profile, an
 # identity); the tests must never see them.
 unset MACOS_SIGN_IDENTITY MACOS_INSTALLER_IDENTITY MACOS_NOTARY_PROFILE \
-    MACOS_NOTARY_KEY MACOS_NOTARY_KEY_ID MACOS_NOTARY_ISSUER_ID MACOS_SKIP_NOTARIZE
+    MACOS_NOTARY_KEY MACOS_NOTARY_KEY_ID MACOS_NOTARY_ISSUER_ID MACOS_SKIP_NOTARIZE MACOS_KEYCHAIN
 passed=0
 failed=0
 out=$(mktemp)

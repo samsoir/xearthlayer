@@ -70,7 +70,7 @@ pub const fn full_chain_levels(width: u32, height: u32) -> u32 {
 /// A file must never declare more levels than its dimensions allow: the
 /// encoder would stop at the last level while the header still declared the
 /// request. Both the encoder ([`DdsEncoder`](super::DdsEncoder)) and the size
-/// it reports for FUSE `st_size` (`DdsTextureEncoder::expected_size`) resolve
+/// it reports for FUSE `st_size` (`DdsEncoder::expected_size`) resolve
 /// their level count here, so the two cannot disagree.
 pub const fn chain_levels(width: u32, height: u32, requested: Option<u32>) -> u32 {
     let full = full_chain_levels(width, height);

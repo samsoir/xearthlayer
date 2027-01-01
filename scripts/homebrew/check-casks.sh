@@ -26,16 +26,23 @@ esac
 sha256=0000000000000000000000000000000000000000000000000000000000000000
 
 # Homebrew audits only casks inside a tap directory. A tap of its own name,
-# so a maintainer's installed xearthlayer/tap is never touched.
+# so a maintainer's installed xearthlayer/tap is never touched, and one per
+# run, xel-check/casks-<id>: two checks at once on one Mac (the homelab's
+# two macOS runners) never share or remove each other's tap. On the homelab
+# runners Taps/xel-check already exists, writable by the job accounts and
+# sticky; on a maintainer's Mac it is made here and removed when empty.
 work=$(mktemp -d)
-tap_link="$(brew --repository)/Library/Taps/xel-check/homebrew-casks"
+id="${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}-$$"
+tap="xel-check/casks-$id"
+tap_user_dir="$(brew --repository)/Library/Taps/xel-check"
+tap_link="$tap_user_dir/homebrew-casks-$id"
 cleanup() {
     rm -f "$tap_link"
-    rmdir "$(dirname "$tap_link")" 2>/dev/null || true
+    rmdir "$tap_user_dir" 2>/dev/null || true
     rm -rf "$work"
 }
 trap cleanup EXIT
-mkdir -p "$(dirname "$tap_link")"
+mkdir -p "$tap_user_dir"
 ln -sfn "$work" "$tap_link"
 
 for product in xearthlayer xearthlayer-publish; do
@@ -43,12 +50,12 @@ for product in xearthlayer xearthlayer-publish; do
     "$root/scripts/homebrew/render-cask.sh" "$product" prerelease "$pre" "$sha256" samsoir/xearthlayer "$work/Casks" >/dev/null
 done
 
-brew trust xel-check/casks
+brew trust "$tap"
 brew style "$work"/Casks/*.rb
 for cask in "$work"/Casks/*.rb; do
     token=$(basename "$cask" .rb)
     except=()
     case "$token" in *@prerelease) except=(--except github_prerelease_version) ;; esac
-    brew audit --cask --strict ${except[@]+"${except[@]}"} "xel-check/casks/$token"
+    brew audit --cask --strict ${except[@]+"${except[@]}"} "$tap/$token"
 done
 echo "Homebrew casks pass brew style and brew audit --strict ($base, $pre)."

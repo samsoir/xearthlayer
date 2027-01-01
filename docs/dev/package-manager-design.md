@@ -9,7 +9,7 @@ The Package Manager is responsible for discovering, downloading, installing, upd
 ## Responsibilities
 
 1. **Discover** available packages from remote library
-2. **Download** packages with resume and parallel support
+2. **Download** packages with parallel parts and per-part retry
 3. **Install** packages to local storage
 4. **Update** packages when new versions are available
 5. **Remove** packages from the system
@@ -130,54 +130,21 @@ User is notified of available updates on first run of XEarthLayer (not repeatedl
 
 ### Features
 
-- **Retry with resume**: Track progress, and resume an interrupted part via HTTP Range headers within the same run; nothing survives a restart, since each run clears the temp folder
 - **Parallel parts**: Sliding-window concurrency with semaphore-gated execution
 - **Configurable concurrency**: `packages.concurrent_downloads` (1-10, default 5)
-- **Per-part retry**: 3 retries with exponential backoff (2s, 4s, 8s) via `RetryDownloader` decorator
+- **Per-part retry**: 3 attempts per part, the retries after a backoff of 2 s and then 4 s, each from the first byte on a client of its own (see Retry Policy); nothing survives a restart, since each run clears the temp folder
 - **Per-part progress**: `DownloadProgress` snapshot with per-part `PartState` (Queued, Downloading, Done, Failed, Retrying)
 - **Verification**: SHA-256 checksum each part before proceeding
 - **Progress UI**: `indicatif::MultiProgress` bars in CLI (library layer is UI-agnostic)
 
-### Download State
-
-For interrupted downloads, maintain state file:
-
-```
-~/.xearthlayer/packages/.downloads/
-├── zzXEL_na-1.0.0.download_state
-└── zzXEL_na-1.0.0.tar.gz.aa  (partial)
-```
-
-State file format (JSON for simplicity):
-```json
-{
-  "package": "zzXEL_na_ortho",
-  "version": "1.0.0",
-  "total_parts": 5,
-  "completed_parts": ["aa", "ab"],
-  "current_part": "ac",
-  "current_part_bytes": 524288000,
-  "started_at": "2025-12-20T10:30:00Z"
-}
-```
-
-### HTTP Range Requests
-
-For resume support, use HTTP Range header:
-```
-Range: bytes=524288000-
-```
-
-Most CDNs support this. Fall back to full re-download if not supported.
-
 ### Sliding Window Execution
 
-`ParallelStrategy` uses a semaphore-based sliding window instead of batch-based parallelism. All download threads are spawned immediately; each acquires a semaphore permit before downloading. When a fast part completes, the next queued part starts immediately -- no waiting for the slowest part in a batch.
+`MultiPartDownloader` (`orchestrator.rs`) uses a semaphore-based sliding window instead of batch-based parallelism. All download threads are spawned immediately; each acquires a semaphore permit before downloading. When a fast part completes, the next queued part starts immediately -- no waiting for the slowest part in a batch.
 
 ### Per-Part Progress Architecture
 
 ```
-ParallelStrategy (semaphore-gated threads)
+MultiPartDownloader (semaphore-gated threads)
   --> ProgressCounters (atomic per-part bytes + state)
       --> ProgressReporter (100ms poll interval)
           --> DownloadProgressCallback(&DownloadProgress)
@@ -188,13 +155,15 @@ ParallelStrategy (semaphore-gated threads)
 
 ### Retry Policy
 
-Per-part retry via `RetryDownloader` decorator wrapping `HttpDownloader`:
-- **Max retries:** 3 (hardcoded)
-- **Backoff:** Exponential -- 2s, 4s, 8s
-- **Resume on retry:** Existing `download_with_resume()` handles Range-based resume
-- **HTTP 416:** Delete partial file before retrying to avoid infinite loop
-- **Checksum mismatch:** Delete partial file and retry from scratch
-- **Scope:** Per-part only. A failing part does not affect other downloads
+Each part's worker (`orchestrator.rs` `run_part_worker`) retries its own part; `after_attempt` decides what follows each attempt:
+- **Attempts:** 3 per part (`MAX_RETRIES`, hardcoded): one attempt and two retries
+- **Backoff:** 2 s before the second attempt, 4 s before the third (`retry_delay`). The backoff is interruptible: `interruptible_sleep` wakes every 100 ms to check the abort flag
+- **Failed attempt:** the part's file is removed, so a retry starts from the first byte
+- **Fresh client:** every retry gets a client, and so a connection, of its own (`uses_fresh_client`, `HttpDownloader::for_retry`); the first attempt shares the downloader's client
+- **A stop is not a failed attempt:** a download that returns `Cancelled` ends the part `Aborted`, its file removed, with no retry, no Failed state and no error
+- **Giving up:** after the third failed attempt the part is Failed with its last error
+- **Abort:** the first part to give up is recorded by `Tally::record`, which returns true for it, and its caller (`download_all`) raises the shared abort flag. The other parts stop at their next check: once they hold their permit, before an attempt, during a backoff, or between read buffers. `download_all` reports that first failure, naming its file and how many other parts did not finish, whether they gave up too or stopped on the abort (`Tally::result`), unless the caller cancelled, which wins as `Cancelled`
+- **No resume:** a download that stops (an abort, a cancel, the process ending) leaves nothing to resume from. There is no download state on disk and no HTTP range request: the next install downloads every part again
 
 ## Installation Process
 

@@ -21,16 +21,24 @@
 //! Files are deleted in small batches (default 25) to allow higher-priority
 //! work to preempt the GC. Each batch is a separate task with its own
 //! cancellation check.
+//!
+//! # Completion
+//!
+//! The batches add every file they remove to the job's [`GcTally`]. The
+//! executor runs the job's completion hook once its status is decided
+//! (#533), which logs `GC completed` and reports the tally's bytes through
+//! `MetricsClient::disk_cache_evicted`, the `gc_evicted_mb` of the
+//! `Memory sample` line.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::cache::LruIndex;
+use crate::cache::TierSizeReporter;
 use crate::executor::{ErrorPolicy, Job, JobId, JobResult, JobStatus, Priority, Task};
 use crate::metrics::MetricsClient;
-use crate::tasks::CacheGcBatchTask;
+use crate::tasks::{CacheGcBatchTask, GcTally};
 
 /// Default batch size for GC operations.
 pub const DEFAULT_BATCH_SIZE: usize = 25;
@@ -72,8 +80,12 @@ pub struct CacheGcJob {
     /// Optional metrics client for reporting evicted bytes.
     metrics: Option<MetricsClient>,
 
-    /// Cache size at job creation (used to calculate bytes freed).
-    initial_size_bytes: AtomicU64,
+    /// Handed to each batch task to report the tier's size after it runs.
+    size_reporter: Option<Arc<dyn TierSizeReporter>>,
+
+    /// What the job's batches have deleted, reported by the completion
+    /// hook (#533).
+    tally: Arc<GcTally>,
 }
 
 impl CacheGcJob {
@@ -85,17 +97,7 @@ impl CacheGcJob {
     /// * `cache_path` - Base cache directory
     /// * `target_size_bytes` - Target size to reduce cache to
     pub fn new(lru_index: Arc<LruIndex>, cache_path: PathBuf, target_size_bytes: u64) -> Self {
-        let initial_size = lru_index.total_size();
-        Self {
-            id: JobId::auto(),
-            lru_index,
-            cache_path,
-            target_size_bytes,
-            batch_size: DEFAULT_BATCH_SIZE,
-            min_age: Duration::from_secs(DEFAULT_MIN_AGE_SECS),
-            metrics: None,
-            initial_size_bytes: AtomicU64::new(initial_size),
-        }
+        Self::with_id(JobId::auto(), lru_index, cache_path, target_size_bytes)
     }
 
     /// Creates a GC job with a custom job ID.
@@ -105,7 +107,6 @@ impl CacheGcJob {
         cache_path: PathBuf,
         target_size_bytes: u64,
     ) -> Self {
-        let initial_size = lru_index.total_size();
         Self {
             id,
             lru_index,
@@ -114,14 +115,23 @@ impl CacheGcJob {
             batch_size: DEFAULT_BATCH_SIZE,
             min_age: Duration::from_secs(DEFAULT_MIN_AGE_SECS),
             metrics: None,
-            initial_size_bytes: AtomicU64::new(initial_size),
+            size_reporter: None,
+            tally: Arc::new(GcTally::default()),
         }
+    }
+
+    /// Sets the reporter each batch task calls after deleting, so the tier's
+    /// size gauges drop with the GC and not at the next write.
+    pub fn with_size_reporter(mut self, reporter: Arc<dyn TierSizeReporter>) -> Self {
+        self.size_reporter = Some(reporter);
+        self
     }
 
     /// Sets the metrics client for eviction reporting.
     ///
-    /// When set, the job will report bytes freed to the metrics system
-    /// via `disk_cache_evicted()` when GC completes.
+    /// When set, the job's completion hook reports the bytes its batches
+    /// freed via `disk_cache_evicted()`, which the `Memory sample` line
+    /// reads as `gc_evicted_mb`.
     pub fn with_metrics(mut self, metrics: MetricsClient) -> Self {
         self.metrics = Some(metrics);
         self
@@ -155,27 +165,10 @@ impl CacheGcJob {
             .total_size()
             .saturating_sub(self.target_size_bytes)
     }
-}
 
-impl Job for CacheGcJob {
-    fn id(&self) -> JobId {
-        self.id.clone()
-    }
-
-    fn name(&self) -> &str {
-        "CacheGc"
-    }
-
-    fn priority(&self) -> Priority {
-        Priority::HOUSEKEEPING
-    }
-
-    fn error_policy(&self) -> ErrorPolicy {
-        // Partial cleanup is better than no cleanup
-        ErrorPolicy::ContinueOnError
-    }
-
-    fn create_tasks(&self) -> Vec<Box<dyn Task>> {
+    /// The batch tasks for the entries that are candidates as of `now`
+    /// (`create_tasks` with the clock given).
+    fn tasks_at(&self, now: Instant) -> Vec<Box<dyn Task>> {
         let current_size = self.lru_index.total_size();
 
         // Skip if already under target
@@ -196,9 +189,9 @@ impl Job for CacheGcJob {
         let max_candidates = estimated_files * 2;
 
         // Get eviction candidates from LRU index
-        let candidates = self
-            .lru_index
-            .get_eviction_candidates(self.min_age, max_candidates);
+        let candidates =
+            self.lru_index
+                .get_eviction_candidates_at(self.min_age, max_candidates, now);
 
         if candidates.is_empty() {
             tracing::debug!(
@@ -267,55 +260,87 @@ impl Job for CacheGcJob {
         batches
             .into_iter()
             .map(|keys| {
-                Box::new(CacheGcBatchTask::new(
+                let mut task = CacheGcBatchTask::new(
                     keys,
                     Arc::clone(&self.lru_index),
                     self.cache_path.clone(),
-                )) as Box<dyn Task>
+                )
+                .with_tally(Arc::clone(&self.tally));
+                if let Some(reporter) = &self.size_reporter {
+                    task = task.with_size_reporter(Arc::clone(reporter));
+                }
+                Box::new(task) as Box<dyn Task>
             })
             .collect()
     }
+}
 
-    fn on_complete(&self, result: &JobResult) -> JobStatus {
-        // GC jobs always "succeed" even with partial failures
-        // Log the outcome for visibility
-        let succeeded = result.succeeded_tasks.len();
-        let failed = result.failed_tasks.len();
+impl Job for CacheGcJob {
+    fn id(&self) -> JobId {
+        self.id.clone()
+    }
 
-        // Calculate bytes freed (initial size - current size)
-        let initial_size = self.initial_size_bytes.load(Ordering::Relaxed);
-        let final_size = self.lru_index.total_size();
-        let bytes_freed = initial_size.saturating_sub(final_size);
+    fn name(&self) -> &str {
+        "CacheGc"
+    }
 
-        if failed > 0 {
-            tracing::warn!(
-                succeeded_batches = succeeded,
-                failed_batches = failed,
-                bytes_freed_mb = bytes_freed / 1_000_000,
-                "GC completed with some batch failures"
-            );
-        } else if succeeded > 0 {
-            tracing::info!(
-                batches = succeeded,
-                final_size_mb = final_size / 1_000_000,
-                bytes_freed_mb = bytes_freed / 1_000_000,
-                "GC completed successfully"
-            );
+    fn priority(&self) -> Priority {
+        Priority::HOUSEKEEPING
+    }
+
+    fn error_policy(&self) -> ErrorPolicy {
+        // Partial cleanup is better than no cleanup
+        ErrorPolicy::ContinueOnError
+    }
+
+    fn create_tasks(&self) -> Vec<Box<dyn Task>> {
+        self.tasks_at(Instant::now())
+    }
+
+    /// Logs the outcome and reports the bytes the batches freed, whatever
+    /// the status: they were freed. The figure is the job's tally, never
+    /// the cache's size before and after, which tiles written while the GC
+    /// runs grow (#533).
+    fn on_complete(&self, result: &JobResult, status: JobStatus) {
+        let files = self.tally.files();
+        let freed = self.tally.bytes();
+        if result.total_tasks() == 0 && files == 0 {
+            // Nothing to collect: create_tasks said why, at debug.
+            return;
         }
 
-        // Report evicted bytes to metrics system
-        if bytes_freed > 0 {
+        let final_size_mb = self.lru_index.total_size() / 1_000_000;
+        match status {
+            JobStatus::Succeeded => tracing::info!(
+                batches = result.succeeded_tasks.len(),
+                files_deleted = files,
+                freed_mb = freed / 1_000_000,
+                final_size_mb,
+                "GC completed"
+            ),
+            JobStatus::Failed => tracing::warn!(
+                succeeded_batches = result.succeeded_tasks.len(),
+                failed_batches = result.failed_tasks.len(),
+                files_deleted = files,
+                freed_mb = freed / 1_000_000,
+                final_size_mb,
+                "GC completed with failed batches"
+            ),
+            _ => tracing::info!(
+                status = %status,
+                batches = result.succeeded_tasks.len(),
+                files_deleted = files,
+                freed_mb = freed / 1_000_000,
+                final_size_mb,
+                "GC cancelled"
+            ),
+        }
+
+        if freed > 0 {
             if let Some(ref metrics) = self.metrics {
-                metrics.disk_cache_evicted(bytes_freed);
-                tracing::debug!(
-                    bytes_freed = bytes_freed,
-                    "Reported disk cache eviction to metrics"
-                );
+                metrics.disk_cache_evicted(freed);
             }
         }
-
-        // Always report success - partial cleanup is fine
-        JobStatus::Succeeded
     }
 }
 
@@ -405,56 +430,57 @@ mod tests {
     }
 
     #[test]
-    fn gc_job_creates_batched_tasks() {
+    fn gc_tasks_take_entries_older_than_min_age_in_batches() {
         let (temp_dir, index) = create_test_setup();
+        let recorded = Instant::now();
 
         // Add entries with old access times
         // We need to add files that are old enough to be eviction candidates
         for i in 0..10 {
             let key = format!("tile:15:100:{}", i);
             write_cache_file(&temp_dir, &key, 1000);
-            index.record(&key, 1000);
+            index.record_at(&key, 1000, recorded);
         }
-
-        // Sleep to ensure entries are "old enough"
-        std::thread::sleep(Duration::from_millis(100));
+        let now = recorded + Duration::from_millis(100);
 
         // Target is 2KB with 10KB in cache - need to free 8KB
         let job = CacheGcJob::new(index, temp_dir.path().to_path_buf(), 2000)
             .with_min_age(Duration::from_millis(50))
             .with_batch_size(3);
 
-        let tasks = job.create_tasks();
+        let tasks = job.tasks_at(now);
 
-        // Should have created tasks (batches of 3)
-        assert!(!tasks.is_empty());
-        // All tasks should be CacheGcBatch
+        // 8 of the 10 keys free the 8000 bytes over target: batches of 3, 3 and 2
+        assert_eq!(tasks.len(), 3);
         for task in &tasks {
             assert_eq!(task.name(), "CacheGcBatch");
         }
+
+        // Entries younger than min_age are not candidates
+        let too_soon = job.tasks_at(recorded + Duration::from_millis(10));
+        assert!(too_soon.is_empty());
     }
 
     #[test]
     fn gc_job_respects_batch_size() {
         let (temp_dir, index) = create_test_setup();
 
-        // Add 10 entries
+        let recorded = Instant::now();
         for i in 0..10 {
             let key = format!("tile:15:100:{}", i);
-            index.record(&key, 1000);
+            index.record_at(&key, 1000, recorded);
         }
-
-        std::thread::sleep(Duration::from_millis(100));
+        let now = recorded + Duration::from_millis(100);
 
         // Batch size of 2 with 10 entries over target = ~5 batches
         let job = CacheGcJob::new(index, temp_dir.path().to_path_buf(), 0)
             .with_min_age(Duration::from_millis(50))
             .with_batch_size(2);
 
-        let tasks = job.create_tasks();
+        let tasks = job.tasks_at(now);
 
-        // Should have multiple batches
-        assert!(tasks.len() > 1);
+        // All 10 entries must go, two to a task
+        assert_eq!(tasks.len(), 5);
     }
 
     #[test]
@@ -476,27 +502,156 @@ mod tests {
     // Completion tests
     // ─────────────────────────────────────────────────────────────────────────
 
+    /// Runs `job` through a real executor to its end and returns its
+    /// status.
+    async fn run_through_executor(job: CacheGcJob) -> JobStatus {
+        let (executor, submitter) =
+            crate::executor::JobExecutor::new(crate::executor::ExecutorConfig::default());
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(executor.run(shutdown.clone()));
+        let mut handle = submitter.submit(job);
+        tokio::time::timeout(Duration::from_secs(5), handle.wait())
+            .await
+            .expect("the GC job ends");
+        shutdown.cancel();
+        let _ = run.await;
+        handle.status()
+    }
+
+    /// Writes `count` files of `size` bytes, recorded in `index`, keyed
+    /// `tile:15:{row}:{i}`, and returns their keys.
+    fn write_entries(
+        dir: &TempDir,
+        index: &LruIndex,
+        row: u32,
+        count: u32,
+        size: usize,
+    ) -> Vec<String> {
+        (0..count)
+            .map(|i| {
+                let key = format!("tile:15:{row}:{i}");
+                let path = crate::cache::key_to_full_path(dir.path(), &key);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, vec![0u8; size]).unwrap();
+                index.record(&key, size as u64);
+                key
+            })
+            .collect()
+    }
+
+    /// The bytes of `keys` no longer on disk, each `size` long.
+    fn removed_bytes(dir: &TempDir, keys: &[String], size: u64) -> u64 {
+        keys.iter()
+            .filter(|key| !crate::cache::key_to_full_path(dir.path(), key).exists())
+            .count() as u64
+            * size
+    }
+
+    /// #533's acceptance test: a GC job run through the executor ends with
+    /// the bytes its batches freed in the metrics that `gc_evicted_mb`
+    /// reads. A tile written while the job waits for admission grows the
+    /// cache, so the job's old figure (the size when it was made less the
+    /// size at its end) would have under-reported, here by half.
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
+    async fn gc_through_the_executor_reports_the_bytes_it_freed_to_gc_evicted() {
+        let temp_dir = TempDir::new().unwrap();
+        let index = Arc::new(LruIndex::new(temp_dir.path().to_path_buf()));
+        let old = write_entries(&temp_dir, &index, 100, 10, 1000);
+        std::thread::sleep(Duration::from_millis(300));
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let daemon = MetricsDaemon::new(rx);
+        let state = daemon.state_handle();
+        let metrics_shutdown = CancellationToken::new();
+        let metrics_run = tokio::spawn(daemon.run(metrics_shutdown.clone()));
+
+        let job = CacheGcJob::new(Arc::clone(&index), temp_dir.path().to_path_buf(), 4000)
+            .with_min_age(Duration::from_millis(200))
+            .with_batch_size(3)
+            .with_metrics(MetricsClient::new(tx));
+        let new = write_entries(&temp_dir, &index, 200, 1, 5000);
+
+        assert_eq!(run_through_executor(job).await, JobStatus::Succeeded);
+        let freed = removed_bytes(&temp_dir, &old, 1000) + removed_bytes(&temp_dir, &new, 5000);
+        assert!(freed >= 10_000, "every old entry deleted: {freed}");
+
+        let evicted = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let evicted = state.read().unwrap().state.disk_bytes_evicted;
+                if evicted > 0 {
+                    return evicted;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the eviction reaches the metrics");
+        assert_eq!(evicted, freed);
+
+        metrics_shutdown.cancel();
+        let _ = metrics_run.await;
+    }
+
+    /// A GC job with nothing to collect reports nothing.
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
+    async fn gc_under_its_target_reports_no_eviction() {
+        let temp_dir = TempDir::new().unwrap();
+        let index = Arc::new(LruIndex::new(temp_dir.path().to_path_buf()));
+        write_entries(&temp_dir, &index, 100, 2, 1000);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let job = CacheGcJob::new(Arc::clone(&index), temp_dir.path().to_path_buf(), 10_000)
+            .with_metrics(MetricsClient::new(tx));
+
+        assert_eq!(run_through_executor(job).await, JobStatus::Succeeded);
+        assert!(rx.try_recv().is_err(), "no eviction event");
+    }
+
+    /// A GC that collected nothing reports no eviction event.
     #[test]
-    fn gc_job_always_succeeds_on_complete() {
-        let (temp_dir, index) = create_test_setup();
-        let job = CacheGcJob::new(index, temp_dir.path().to_path_buf(), 1000);
+    fn a_gc_that_collected_nothing_reports_no_eviction() {
+        let temp_dir = TempDir::new().unwrap();
+        let index = Arc::new(LruIndex::new(temp_dir.path().to_path_buf()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let job = CacheGcJob::new(index, temp_dir.path().to_path_buf(), 10_000)
+            .with_metrics(MetricsClient::new(tx));
 
-        // Even with failed tasks, GC reports success
-        let result_with_failures = JobResult {
-            succeeded_tasks: vec!["batch1".to_string()],
-            failed_tasks: vec!["batch2".to_string()],
+        job.on_complete(&JobResult::default(), JobStatus::Succeeded);
+
+        assert!(rx.try_recv().is_err(), "no eviction event");
+    }
+
+    /// The hook reports what was freed whatever the status: a cancelled GC
+    /// (the executor shutting down) still freed the files its batches
+    /// removed.
+    #[test]
+    fn a_cancelled_gc_still_reports_what_it_freed() {
+        let temp_dir = TempDir::new().unwrap();
+        let index = Arc::new(LruIndex::new(temp_dir.path().to_path_buf()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let job = CacheGcJob::new(index, temp_dir.path().to_path_buf(), 0)
+            .with_metrics(MetricsClient::new(tx));
+        job.tally.record(3000);
+        job.tally.record(4000);
+
+        let result = JobResult {
+            succeeded_tasks: vec!["CacheGcBatch".to_string()],
+            cancelled_tasks: vec!["CacheGcBatch".to_string()],
             ..Default::default()
         };
+        job.on_complete(&result, JobStatus::Cancelled);
 
-        assert_eq!(job.on_complete(&result_with_failures), JobStatus::Succeeded);
-
-        // And obviously with all successes
-        let result_success = JobResult {
-            succeeded_tasks: vec!["batch1".to_string(), "batch2".to_string()],
-            ..Default::default()
-        };
-
-        assert_eq!(job.on_complete(&result_success), JobStatus::Succeeded);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MetricEvent::DiskCacheEvicted { bytes_freed: 7000 })
+        ));
     }
 
     #[test]
@@ -509,5 +664,95 @@ mod tests {
 
         assert_eq!(job.batch_size, 50);
         assert_eq!(job.min_age, Duration::from_secs(120));
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Size gauges after GC (flight EGSS to KMEM: the gauge stayed high until
+    // the next write)
+    // ─────────────────────────────────────────────────────────────────────────
+
+    use crate::cache::{DiskCacheProvider, DiskProviderConfig, DiskTier};
+    use crate::executor::{TaskContext, TaskResult};
+    use crate::metrics::{MetricEvent, MetricsClient, MetricsDaemon};
+    use tokio_util::sync::CancellationToken;
+
+    /// Runs a GC job over a real tier of `tier` with ten 1000-byte files,
+    /// the provider as the size reporter, and returns the events the metrics
+    /// sink saw. Nothing is written after the GC.
+    async fn gc_events(tier: DiskTier) -> Vec<MetricEvent> {
+        let temp_dir = TempDir::new().unwrap();
+        let index = Arc::new(LruIndex::new(temp_dir.path().to_path_buf()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let provider = DiskCacheProvider::start_with_index(
+            DiskProviderConfig {
+                directory: temp_dir.path().to_path_buf(),
+                max_size_bytes: 1_000_000,
+                gc_interval: Duration::from_secs(60),
+                provider_name: "test".to_string(),
+                metrics_client: Some(MetricsClient::new(tx)),
+                tier,
+            },
+            Arc::clone(&index),
+        )
+        .await
+        .unwrap();
+
+        let recorded = Instant::now();
+        for i in 0..10 {
+            let key = format!("tile:15:100:{}", i);
+            let path = crate::cache::key_to_full_path(temp_dir.path(), &key);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, vec![0u8; 1000]).unwrap();
+            index.record_at(&key, 1000, recorded);
+        }
+
+        let job = CacheGcJob::new(Arc::clone(&index), temp_dir.path().to_path_buf(), 4000)
+            .with_min_age(Duration::from_millis(50))
+            .with_batch_size(3)
+            .with_size_reporter(provider);
+        for task in job.tasks_at(recorded + Duration::from_millis(100)) {
+            let mut ctx = TaskContext::new(JobId::new("gc"), CancellationToken::new());
+            assert!(matches!(
+                task.execute(&mut ctx).await,
+                TaskResult::Success | TaskResult::SuccessWithOutput(_)
+            ));
+        }
+        assert_eq!(index.total_size(), 4000);
+
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn gc_reports_the_dds_tier_size_without_a_later_write() {
+        let events = gc_events(DiskTier::Dds).await;
+        let last = events.iter().rev().find_map(|e| match e {
+            MetricEvent::DdsDiskCacheSizeUpdate { bytes } => Some(*bytes),
+            _ => None,
+        });
+        assert_eq!(last, Some(4000));
+    }
+
+    #[tokio::test]
+    async fn gc_reports_the_chunk_tier_size_and_entries_without_a_later_write() {
+        let events = gc_events(DiskTier::Chunk).await;
+        let size = events.iter().rev().find_map(|e| match e {
+            MetricEvent::DiskCacheSizeUpdate { bytes } => Some(*bytes),
+            _ => None,
+        });
+        let entries = events.iter().rev().find_map(|e| match e {
+            MetricEvent::ChunkIndexEntriesUpdate { entries } => Some(*entries),
+            _ => None,
+        });
+        assert_eq!(size, Some(4000));
+        assert_eq!(entries, Some(4));
+    }
+
+    #[tokio::test]
+    async fn gc_reports_nothing_for_the_lit_tier() {
+        assert!(gc_events(DiskTier::Lit).await.is_empty());
     }
 }

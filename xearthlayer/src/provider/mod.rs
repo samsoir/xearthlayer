@@ -19,16 +19,20 @@ mod apple;
 mod arcgis;
 mod bing;
 pub mod catalog;
+mod connect_limit;
 mod factory;
 mod go2;
 mod google;
 mod http;
 mod mapbox;
+pub mod multiplexed;
+mod redact;
 mod types;
 mod usgs;
 
 pub use apple::{
-    AppleMapsProvider, AppleTokenStatus, AppleTokenStatusSnapshot, AsyncAppleMapsProvider,
+    AppleHost, AppleMapsProvider, AppleTokenStatus, AppleTokenStatusSnapshot,
+    AsyncAppleMapsProvider,
 };
 pub use arcgis::{ArcGisProvider, AsyncArcGisProvider};
 pub use bing::{AsyncBingMapsProvider, BingMapsProvider};
@@ -37,11 +41,17 @@ pub use factory::{AsyncProviderFactory, AsyncProviderType, ProviderConfig, Provi
 pub use go2::{AsyncGo2Provider, Go2Provider};
 pub use google::{AsyncGoogleMapsProvider, GoogleMapsProvider};
 pub use http::{
-    pool_max_idle_per_host, AsyncHttpClient, AsyncReqwestClient, HttpClient, ReqwestClient,
+    max_connecting, pool_max_idle_per_host, AsyncHttpClient, AsyncReqwestClient, HttpClient,
+    ReqwestClient, DEFAULT_CONNECT_TIMEOUT_SECS,
 };
 pub use mapbox::{AsyncMapBoxProvider, MapBoxProvider};
+pub use multiplexed::{
+    http2_connections_per_host, HostProtocols, MultiplexedClient, Protocol, ProtocolReader,
+    ProtocolSource, ReqwestFactory, RouteLimits, STREAMS_PER_CONNECTION,
+};
+pub(crate) use redact::redact_error;
 pub use types::{AsyncProvider, Provider, ProviderError};
 pub use usgs::{AsyncUsgsProvider, UsgsProvider};
 
 #[cfg(test)]
-pub use http::tests::{MockAsyncHttpClient, MockHttpClient};
+pub use http::tests::{refused_url, MockAsyncHttpClient, MockHttpClient};

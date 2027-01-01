@@ -24,18 +24,22 @@
 //! │                                                              │
 //! │  Concrete types that implement these traits:                │
 //! │  • AsyncProviderAdapter → ChunkProvider                     │
-//! │  • TextureEncoderAdapter → TextureEncoderAsync              │
-//! │  • ExecutorCacheAdapter → MemoryCache                       │
-//! │  • ParallelDiskCache → DiskCache                            │
+//! │  • DdsEncoder → TextureEncoderAsync                         │
+//! │  • MemoryCacheBridge → MemoryCache                          │
+//! │  • DdsDiskCacheBridge → DdsDiskCache                        │
+//! │  • DiskCacheBridge → DiskCache                              │
 //! │  • TokioExecutor → BlockingExecutor                         │
 //! └─────────────────────────────────────────────────────────────┘
 //! ```
 
+use super::resource_pool::ResourcePermit;
 use crate::cache::DiskTier;
+use crate::dds::ChunkRowSource;
 use bytes::Bytes;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 // ============================================================================
@@ -88,6 +92,11 @@ pub struct ChunkDownloadError {
     pub message: String,
     /// Whether this error is retryable (transient) or permanent.
     pub is_retryable: bool,
+    /// The provider has no imagery at this position and never will: it
+    /// answered HTTP 404, which every shipped provider sends only for "no
+    /// tile here" (#301). Always permanent. A tile missing only such chunks
+    /// (water, mostly) is as whole as it can ever be (#523).
+    pub no_imagery: bool,
 }
 
 impl ChunkDownloadError {
@@ -96,6 +105,7 @@ impl ChunkDownloadError {
         Self {
             message: message.into(),
             is_retryable: true,
+            no_imagery: false,
         }
     }
 
@@ -104,6 +114,17 @@ impl ChunkDownloadError {
         Self {
             message: message.into(),
             is_retryable: false,
+            no_imagery: false,
+        }
+    }
+
+    /// Creates the permanent error of a position the provider has no
+    /// imagery for (HTTP 404, #301, #523).
+    pub fn no_imagery(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            is_retryable: false,
+            no_imagery: true,
         }
     }
 }
@@ -122,11 +143,11 @@ impl std::error::Error for ChunkDownloadError {}
 
 /// Trait for async texture encoding.
 ///
-/// A job encodes through [`encode`](Self::encode), which is awaited and
-/// takes the job's cancellation token (#422). CPU work runs on the blocking
-/// executor the task hands it, under the task's CPU permit, as it always
-/// has; an encoder whose backend waits rather than computes (the GPU) is
-/// awaited instead, so no blocking thread is parked while it waits.
+/// A job builds its tile through [`encode_tile`](Self::encode_tile), which
+/// is awaited and takes the job's cancellation token (#422). CPU work runs
+/// on the blocking executor the task hands it, under the task's CPU permit,
+/// as it always has; an encoder that sends the tile to a GPU awaits its
+/// worker instead, so no blocking thread is parked while it waits.
 pub trait TextureEncoderAsync: Send + Sync + 'static {
     /// The whole encode of an RGBA image to DDS, on the calling thread.
     ///
@@ -155,10 +176,91 @@ pub trait TextureEncoderAsync: Send + Sync + 'static {
         blocking.execute_blocking(move || encoder.encode_blocking(image))
     }
 
-    /// Returns the expected DDS file size for given dimensions.
-    ///
-    /// Used for pre-allocating buffers and reporting file sizes to FUSE.
-    fn expected_size(&self, width: u32, height: u32) -> usize;
+    /// Whether [`encode_tile`](Self::encode_tile) puts lent CPU permits to
+    /// work (#450). When `false` the build task borrows none.
+    fn uses_build_helpers(&self) -> bool {
+        false
+    }
+
+    /// Builds a tile from its chunk rows and encodes it (#449). The default
+    /// assembles the whole image and encodes it with
+    /// [`encode`](Self::encode); `DdsEncoder` builds one chunk row at a time
+    /// on the CPU.
+    fn encode_tile<X: BlockingExecutor>(
+        self: &Arc<Self>,
+        tile: TileBuild,
+        cancel: &CancellationToken,
+        blocking: &X,
+    ) -> impl Future<Output = Result<Result<EncodedTile, TextureEncodeError>, ExecutorError>> + Send
+    {
+        encode_canvas(self, tile, cancel, blocking)
+    }
+}
+
+/// What the build task hands the encoder for one tile (#449, #450).
+pub struct TileBuild {
+    /// The tile's chunk rows.
+    pub source: Arc<dyn ChunkRowSource>,
+    /// Idle CPU permits lent to this build, one helper thread each, each
+    /// returned when its helper finds no chunk row left (#450).
+    pub helpers: Vec<ResourcePermit>,
+    /// The executor's shutdown token, the one thing that stops a build
+    /// between chunk rows; a job's cancel lets it finish (#385).
+    pub stop: CancellationToken,
+}
+
+/// An encoded tile and where its time went, each summed over every thread
+/// that worked on it: decoding chunks into chunk rows, and downsampling and
+/// compressing.
+pub struct EncodedTile {
+    pub dds: Vec<u8>,
+    pub decode: Duration,
+    pub encode: Duration,
+}
+
+impl std::fmt::Debug for EncodedTile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncodedTile")
+            .field("dds", &format_args!("{} bytes", self.dds.len()))
+            .field("decode", &self.decode)
+            .field("encode", &self.encode)
+            .finish()
+    }
+}
+
+/// [`TextureEncoderAsync::encode_tile`]'s default: the tile assembled as one
+/// image on `blocking`, then [`TextureEncoderAsync::encode`]. The helpers
+/// are returned at once and the stop token is not read.
+pub(crate) async fn encode_canvas<E, X>(
+    encoder: &Arc<E>,
+    tile: TileBuild,
+    cancel: &CancellationToken,
+    blocking: &X,
+) -> Result<Result<EncodedTile, TextureEncodeError>, ExecutorError>
+where
+    E: TextureEncoderAsync + ?Sized,
+    X: BlockingExecutor,
+{
+    let TileBuild {
+        source,
+        helpers,
+        stop: _,
+    } = tile;
+    drop(helpers);
+    let started = Instant::now();
+    let image = blocking
+        .execute_blocking(move || crate::dds::assemble_canvas(source.as_ref()))
+        .await?;
+    let decode = started.elapsed();
+    let started = Instant::now();
+    Ok(encoder
+        .encode(image, cancel, blocking)
+        .await?
+        .map(|dds| EncodedTile {
+            dds,
+            decode,
+            encode: started.elapsed(),
+        }))
 }
 
 /// Errors from texture encoding.
@@ -184,6 +286,12 @@ impl std::fmt::Display for TextureEncodeError {
 }
 
 impl std::error::Error for TextureEncodeError {}
+
+impl From<crate::dds::DdsError> for TextureEncodeError {
+    fn from(e: crate::dds::DdsError) -> Self {
+        Self::new(e.to_string())
+    }
+}
 
 // ============================================================================
 // Memory Cache Trait
@@ -387,8 +495,6 @@ pub trait BlockingExecutor: Send + Sync + 'static {
 pub enum ExecutorError {
     /// A spawned task panicked
     TaskPanicked(String),
-    /// Operation timed out
-    Timeout,
     /// Executor was shut down
     Shutdown,
 }
@@ -397,7 +503,6 @@ impl std::fmt::Display for ExecutorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ExecutorError::TaskPanicked(msg) => write!(f, "task panicked: {}", msg),
-            ExecutorError::Timeout => write!(f, "operation timed out"),
             ExecutorError::Shutdown => write!(f, "executor shut down"),
         }
     }
@@ -436,97 +541,6 @@ impl BlockingExecutor for TokioExecutor {
             tokio::task::spawn_blocking(f)
                 .await
                 .map_err(|e| ExecutorError::TaskPanicked(e.to_string()))
-        })
-    }
-}
-
-// ============================================================================
-// Concurrent Runner Trait
-// ============================================================================
-
-/// Type alias for concurrent execution results to reduce type complexity.
-pub type ConcurrentResults<R> = Pin<Box<dyn Future<Output = Vec<Result<R, ExecutorError>>> + Send>>;
-
-/// Trait for running multiple futures concurrently and collecting results.
-///
-/// This abstracts over `tokio::task::JoinSet` and similar patterns.
-pub trait ConcurrentRunner: Send + Sync + 'static {
-    /// Runs multiple futures concurrently and collects their results.
-    ///
-    /// Results are returned as they complete (not in submission order).
-    /// If a task panics, its result is an error.
-    fn run_concurrent<F, R>(&self, futures: Vec<F>) -> ConcurrentResults<R>
-    where
-        F: Future<Output = R> + Send + 'static,
-        R: Send + 'static;
-}
-
-impl ConcurrentRunner for TokioExecutor {
-    fn run_concurrent<F, R>(&self, futures: Vec<F>) -> ConcurrentResults<R>
-    where
-        F: Future<Output = R> + Send + 'static,
-        R: Send + 'static,
-    {
-        Box::pin(async move {
-            use tokio::task::JoinSet;
-
-            let mut set = JoinSet::new();
-            for fut in futures {
-                set.spawn(fut);
-            }
-
-            let mut results = Vec::with_capacity(set.len());
-            while let Some(result) = set.join_next().await {
-                results.push(result.map_err(|e| ExecutorError::TaskPanicked(e.to_string())));
-            }
-            results
-        })
-    }
-}
-
-// ============================================================================
-// Timer Trait
-// ============================================================================
-
-/// Trait for timing operations (timeouts, delays).
-pub trait Timer: Send + Sync + 'static {
-    /// Wraps a future with a timeout.
-    ///
-    /// Returns `Err(ExecutorError::Timeout)` if the future doesn't complete
-    /// within the specified duration.
-    fn timeout<F, R>(
-        &self,
-        duration: std::time::Duration,
-        future: F,
-    ) -> Pin<Box<dyn Future<Output = Result<R, ExecutorError>> + Send>>
-    where
-        F: Future<Output = R> + Send + 'static,
-        R: Send + 'static;
-
-    /// Sleeps for the specified duration.
-    fn sleep(&self, duration: std::time::Duration) -> Pin<Box<dyn Future<Output = ()> + Send>>;
-}
-
-impl Timer for TokioExecutor {
-    fn timeout<F, R>(
-        &self,
-        duration: std::time::Duration,
-        future: F,
-    ) -> Pin<Box<dyn Future<Output = Result<R, ExecutorError>> + Send>>
-    where
-        F: Future<Output = R> + Send + 'static,
-        R: Send + 'static,
-    {
-        Box::pin(async move {
-            tokio::time::timeout(duration, future)
-                .await
-                .map_err(|_| ExecutorError::Timeout)
-        })
-    }
-
-    fn sleep(&self, duration: std::time::Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        Box::pin(async move {
-            tokio::time::sleep(duration).await;
         })
     }
 }
@@ -588,7 +602,6 @@ mod tests {
             format!("{}", ExecutorError::TaskPanicked("oops".to_string())),
             "task panicked: oops"
         );
-        assert_eq!(format!("{}", ExecutorError::Timeout), "operation timed out");
         assert_eq!(format!("{}", ExecutorError::Shutdown), "executor shut down");
     }
 
@@ -597,56 +610,6 @@ mod tests {
         let executor = TokioExecutor::new();
         let result = executor.execute_blocking(|| 42).await;
         assert_eq!(result.unwrap(), 42);
-    }
-
-    #[tokio::test]
-    async fn test_tokio_executor_concurrent() {
-        let executor = TokioExecutor::new();
-
-        // Use Pin<Box<...>> to give all futures the same type
-        let futures: Vec<Pin<Box<dyn Future<Output = i32> + Send>>> = vec![
-            Box::pin(async { 1 }),
-            Box::pin(async { 2 }),
-            Box::pin(async { 3 }),
-        ];
-
-        let results: Vec<_> = executor
-            .run_concurrent(futures)
-            .await
-            .into_iter()
-            .map(|r| r.unwrap())
-            .collect();
-
-        // Results may be in any order
-        assert_eq!(results.len(), 3);
-        assert!(results.contains(&1));
-        assert!(results.contains(&2));
-        assert!(results.contains(&3));
-    }
-
-    #[tokio::test]
-    async fn test_tokio_executor_timeout_success() {
-        let executor = TokioExecutor::new();
-
-        let result = executor
-            .timeout(std::time::Duration::from_secs(1), async { 42 })
-            .await;
-
-        assert_eq!(result.unwrap(), 42);
-    }
-
-    #[tokio::test]
-    async fn test_tokio_executor_timeout_expires() {
-        let executor = TokioExecutor::new();
-
-        let result = executor
-            .timeout(std::time::Duration::from_millis(10), async {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                42
-            })
-            .await;
-
-        assert!(matches!(result, Err(ExecutorError::Timeout)));
     }
 
     #[test]

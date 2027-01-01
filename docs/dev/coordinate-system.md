@@ -353,28 +353,6 @@ At different zoom levels, tiles cover different geographic areas:
 
 **Roundtrip Precision**: When converting lat/lon → tile → lat/lon, the result will be within one tile's worth of the original coordinate. This is expected because `tile_to_lat_lon` returns the northwest corner of the tile. Use `tile_to_lat_lon_center` for a more accurate center point.
 
-## CLI Usage
-
-The XEarthLayer CLI accepts lat/lon coordinates and automatically converts them to Web Mercator tile coordinates:
-
-```bash
-# Download a tile containing the given coordinates
-xearthlayer download --lat 39.18969 --lon=-8.07495 --zoom 18 --output tile.dds
-
-# The system:
-# 1. Converts lat/lon to tile coordinates at tile_zoom (18-4=14)
-# 2. Downloads 256 chunks at chunk_zoom (18)
-# 3. Assembles into 4096×4096 DDS texture
-```
-
-**Any coordinate within a tile produces the same tile:**
-```bash
-# These all download the same tile (100000_125184 at zoom 18):
-xearthlayer download --lat 39.189 --lon=-8.075 --zoom 18 --output tile.dds
-xearthlayer download --lat 39.190 --lon=-8.074 --zoom 18 --output tile.dds
-xearthlayer download --lat 39.188 --lon=-8.076 --zoom 18 --output tile.dds
-```
-
 ## Testing
 
 ### Manual Tests (51 tests)

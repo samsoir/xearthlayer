@@ -105,7 +105,7 @@
 
 // Module declarations
 pub mod adapters;
-mod cache_adapter;
+mod admission_rate;
 mod chunk_results;
 mod client;
 mod concurrency;
@@ -129,6 +129,8 @@ mod active_job;
 mod config;
 mod core;
 mod dispatch;
+#[cfg(test)]
+mod harness_tests;
 mod lifecycle;
 mod signals;
 mod submitter;
@@ -143,7 +145,7 @@ pub use policy::{
 };
 
 // Job types
-pub use job::{Job, JobId, JobResult};
+pub use job::{Job, JobId, JobResult, OUTPUT_KEY_MISSING_IMAGERY};
 
 // Task types
 pub use task::{Task, TaskError, TaskOutput, TaskResult, TaskResultKind};
@@ -172,11 +174,12 @@ pub use queue::{PriorityQueue, QueuedTask};
 
 // Job concurrency limits
 pub use concurrency::{
-    default_tile_generation_limit, JobConcurrencyLimits, FALLBACK_CPU_COUNT,
+    default_tile_generation_limit, GroupPermit, JobConcurrencyLimits, FALLBACK_CPU_COUNT,
     TILE_GENERATION_CPU_MULTIPLIER, TILE_GENERATION_GROUP, TILE_GENERATION_MIN_LIMIT,
 };
 
 // Executor (split into focused modules)
+pub use admission_rate::{AdmissionControl, TokenBucket};
 pub use config::{
     ExecutorConfig, DEFAULT_JOB_CHANNEL_CAPACITY, DEFAULT_MAX_CONCURRENT_TASKS,
     DEFAULT_SIGNAL_CHANNEL_CAPACITY,
@@ -196,14 +199,15 @@ pub use lane_sizing::{
     clamp_capacity_share, LaneSizing, MAX_PREFETCH_CAPACITY_SHARE, MIN_PREFETCH_CAPACITY_SHARE,
 };
 
-// Cache adapter (decoupled from pipeline module)
-pub use cache_adapter::ExecutorCacheAdapter;
-
 // Core traits (decoupled from pipeline module)
+// The encode port's default, named by the test encoders that count what it
+// is given.
+#[cfg(test)]
+pub(crate) use traits::encode_canvas;
 pub use traits::{
-    BlockingExecutor, ChunkDownloadError, ChunkProvider, ConcurrentResults, ConcurrentRunner,
-    DdsDiskCache, DdsDiskCacheChecker, DiskCache, ExecutorError, MemoryCache, TextureEncodeError,
-    TextureEncoderAsync, Timer, TokioExecutor,
+    BlockingExecutor, ChunkDownloadError, ChunkProvider, DdsDiskCache, DdsDiskCacheChecker,
+    DiskCache, EncodedTile, ExecutorError, MemoryCache, TextureEncodeError, TextureEncoderAsync,
+    TileBuild, TokioExecutor,
 };
 
 // Chunk results (for download/assemble stages)
@@ -213,10 +217,7 @@ pub use chunk_results::{ChunkFailure, ChunkResults, ChunkSuccess};
 pub use download_config::{DownloadConfig, DEFAULT_MAX_CONCURRENT_HTTP};
 
 // Adapters (bridge external implementations to executor traits)
-pub use adapters::{
-    AsyncProviderAdapter, DiskCacheAdapter, MemoryCacheAdapter, NullDdsDiskCache, NullDiskCache,
-    ProviderAdapter, TextureEncoderAdapter,
-};
+pub use adapters::{AsyncProviderAdapter, NullDdsDiskCache, NullDiskCache};
 
 // Storage concurrency limiter (semaphore-based I/O limiting)
 pub use storage_limiter::{

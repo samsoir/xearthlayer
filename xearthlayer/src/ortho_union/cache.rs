@@ -163,17 +163,22 @@ impl IndexCache {
 
     /// Get cache age in seconds.
     pub fn age_secs(&self) -> u64 {
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        self.age_secs_at(now_epoch_secs())
+    }
 
-        now.saturating_sub(self.created_at_secs)
+    /// Cache age in seconds at `now_secs` (seconds since the Unix epoch).
+    pub fn age_secs_at(&self, now_secs: u64) -> u64 {
+        now_secs.saturating_sub(self.created_at_secs)
     }
 
     /// Get human-readable cache age.
     pub fn age_human(&self) -> String {
-        let secs = self.age_secs();
+        self.age_human_at(now_epoch_secs())
+    }
+
+    /// Human-readable cache age at `now_secs` (seconds since the Unix epoch).
+    pub fn age_human_at(&self, now_secs: u64) -> String {
+        let secs = self.age_secs_at(now_secs);
 
         if secs < 60 {
             format!("{}s ago", secs)
@@ -185,6 +190,14 @@ impl IndexCache {
             format!("{}d ago", secs / 86400)
         }
     }
+}
+
+/// Seconds since the Unix epoch now (0 if the clock is before it).
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Get the default cache file path.
@@ -406,13 +419,17 @@ mod tests {
         };
 
         let mut cache = IndexCache::new(key, OrthoUnionIndex::default());
+        cache.created_at_secs = 1_000_000;
+        let at = |later: u64| cache.age_human_at(1_000_000 + later);
 
-        // Just created - should be "0s ago" or similar
-        let age = cache.age_human();
-        assert!(age.contains("s ago") || age.contains("0"));
-
-        // Simulate 2 hours ago
-        cache.created_at_secs -= 7200;
-        assert_eq!(cache.age_human(), "2h ago");
+        assert_eq!(at(59), "59s ago");
+        assert_eq!(at(60), "1m ago");
+        assert_eq!(at(3599), "59m ago");
+        assert_eq!(at(3600), "1h ago");
+        assert_eq!(at(7200), "2h ago");
+        assert_eq!(at(86_400), "1d ago");
+        // A clock behind the cache's creation reads as no age at all.
+        assert_eq!(cache.age_human_at(999_000), "0s ago");
+        assert_eq!(cache.age_secs_at(1_000_090), 90);
     }
 }

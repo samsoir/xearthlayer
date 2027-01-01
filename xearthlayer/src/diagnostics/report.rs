@@ -50,6 +50,9 @@ pub struct GpuInfo {
     pub gpus: Vec<String>,
     pub vram_mb: Option<u64>,
     pub vram_source: Option<String>,
+    /// The wgpu adapters the `gpu-detect` preflight check found (#475):
+    /// the report lists them and never enumerates.
+    pub adapters: Vec<crate::system::GpuAdapter>,
 }
 
 /// Disk space information.
@@ -183,13 +186,18 @@ pub struct ConfigInfo {
 }
 
 impl SystemReport {
-    /// Collect system diagnostics.
-    pub fn collect() -> Self {
+    /// Collect system diagnostics. `gpu_adapters` are the GPUs the
+    /// `gpu-detect` preflight check detected (#475): collecting a report
+    /// never enumerates them again.
+    pub fn collect(gpu_adapters: Vec<crate::system::GpuAdapter>) -> Self {
         Self {
             xearthlayer_version: crate::VERSION.to_string(),
             os: OsInfo::collect(),
             hardware: HardwareInfo::collect(),
-            gpu: GpuInfo::collect(),
+            gpu: GpuInfo {
+                adapters: gpu_adapters,
+                ..GpuInfo::collect()
+            },
             disk: DiskInfo::collect(),
             network: NetworkInfo::collect(),
             config: ConfigInfo::collect(),
@@ -587,26 +595,49 @@ fn run_bounded(mut cmd: Command, timeout: Duration) -> Option<String> {
 
     let deadline = Instant::now() + timeout;
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
+        let wait = child.try_wait().map(|exited| exited.map(|s| s.success()));
+        match bounded_step(wait, Instant::now(), deadline) {
+            BoundedStep::Read => {
                 let output = child.wait_with_output().ok()?;
                 return Some(String::from_utf8_lossy(&output.stdout).into_owned());
             }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    // Best effort: if the kill or reap fails the child is
-                    // already gone, which is the outcome we wanted anyway.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(COMMAND_POLL_INTERVAL);
+            BoundedStep::Fail => return None,
+            BoundedStep::Kill => {
+                // Best effort: if the kill or reap fails the child is
+                // already gone, which is the outcome we wanted anyway.
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
             }
-            Err(_) => return None,
+            BoundedStep::Sleep => std::thread::sleep(COMMAND_POLL_INTERVAL),
         }
+    }
+}
+
+/// What [`run_bounded`] does after one look at its child.
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedStep {
+    /// Exited successfully: read its output.
+    Read,
+    /// Exited with failure, or could not be waited on: no output.
+    Fail,
+    /// Still running at the deadline: kill it.
+    Kill,
+    /// Still running, time left: look again after a pause.
+    Sleep,
+}
+
+/// One turn of `run_bounded`'s poll. `wait` is `try_wait`'s answer, `Some(success)` once exited.
+fn bounded_step(
+    wait: std::io::Result<Option<bool>>,
+    now: Instant,
+    deadline: Instant,
+) -> BoundedStep {
+    match wait {
+        Ok(Some(true)) => BoundedStep::Read,
+        Ok(Some(false)) | Err(_) => BoundedStep::Fail,
+        Ok(None) if now >= deadline => BoundedStep::Kill,
+        Ok(None) => BoundedStep::Sleep,
     }
 }
 
@@ -720,11 +751,12 @@ impl fmt::Display for SystemReport {
         }
         writeln!(f)?;
 
-        // GPU Compute Adapters (wgpu) — uses the shared enumerate to
-        // keep this surface in lockstep with the wizard's GPU step.
+        // GPU Compute Adapters (wgpu): the ones the gpu-detect preflight
+        // check found, which the setup wizard and the service read too
+        // (#475). Displaying a report never enumerates.
         {
             writeln!(f, "## GPU Compute Adapters")?;
-            let adapters = crate::system::enumerate_gpus();
+            let adapters = &self.gpu.adapters;
             if adapters.is_empty() {
                 writeln!(f, "  (none found)")?;
             } else {
@@ -1198,6 +1230,55 @@ google_api_key = THIS_IS_NOT_A_REAL_KEY_AND_NOT_SENSITIVE
     }
 
     #[test]
+    fn run_bounded_reads_a_command_that_exited_in_time() {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(5);
+        assert_eq!(
+            bounded_step(Ok(Some(true)), t0, deadline),
+            BoundedStep::Read
+        );
+        // Exiting at or past the deadline still counts: it exited.
+        assert_eq!(
+            bounded_step(Ok(Some(true)), deadline + Duration::from_secs(1), deadline),
+            BoundedStep::Read
+        );
+    }
+
+    #[test]
+    fn run_bounded_kills_a_command_still_running_at_the_deadline() {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(5);
+        assert_eq!(
+            bounded_step(Ok(None), deadline, deadline),
+            BoundedStep::Kill
+        );
+        assert_eq!(
+            bounded_step(Ok(None), deadline + Duration::from_secs(1), deadline),
+            BoundedStep::Kill
+        );
+        assert_eq!(
+            bounded_step(Ok(None), deadline - Duration::from_nanos(1), deadline),
+            BoundedStep::Sleep
+        );
+    }
+
+    #[test]
+    fn run_bounded_gives_nothing_for_a_failed_command() {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(5);
+        assert_eq!(
+            bounded_step(Ok(Some(false)), t0, deadline),
+            BoundedStep::Fail
+        );
+        let broken = Err(std::io::Error::other("wait failed"));
+        assert_eq!(bounded_step(broken, t0, deadline), BoundedStep::Fail);
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn run_bounded_returns_stdout_when_command_finishes_in_time() {
         let mut cmd = Command::new("echo");
         cmd.arg("42");
@@ -1206,6 +1287,10 @@ google_api_key = THIS_IS_NOT_A_REAL_KEY_AND_NOT_SENSITIVE
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn run_bounded_returns_none_when_command_outlives_the_deadline() {
         let mut cmd = Command::new("sleep");
         cmd.arg("30");
@@ -1226,10 +1311,56 @@ google_api_key = THIS_IS_NOT_A_REAL_KEY_AND_NOT_SENSITIVE
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn run_bounded_returns_none_when_the_command_fails() {
         let mut cmd = Command::new("false");
         cmd.arg("");
         assert!(run_bounded(cmd, Duration::from_secs(5)).is_none());
+    }
+
+    /// The compute adapters are the ones the `gpu-detect` preflight check
+    /// detected (#475): the report lists what it was given, and says so
+    /// when that is nothing.
+    #[test]
+    fn the_compute_adapters_section_lists_the_detected_gpus() {
+        let mut report = SystemReport {
+            xearthlayer_version: "test".to_string(),
+            os: OsInfo::default(),
+            hardware: HardwareInfo::default(),
+            gpu: GpuInfo {
+                adapters: vec![crate::system::GpuAdapter {
+                    name: "AMD Radeon 780M".to_string(),
+                    kind: crate::system::GpuKind::Integrated,
+                    backend: "vulkan".to_string(),
+                    pci_bus: String::new(),
+                }],
+                ..GpuInfo::default()
+            },
+            disk: DiskInfo::default(),
+            network: NetworkInfo::default(),
+            config: ConfigInfo::default(),
+            macfuse: None,
+        };
+        let text = report.to_string();
+        assert!(
+            text.contains("## GPU Compute Adapters\n  [0] AMD Radeon 780M (Integrated, vulkan)\n"),
+            "{text}"
+        );
+        report.gpu.adapters[0].pci_bus = "0000:7a:00.0".to_string();
+        let text = report.to_string();
+        assert!(
+            text.contains("  [0] AMD Radeon 780M (Integrated, vulkan, pci 0000:7a:00.0)\n"),
+            "the address, when the driver gives one (#487): {text}"
+        );
+        report.gpu.adapters.clear();
+        let text = report.to_string();
+        assert!(
+            text.contains("## GPU Compute Adapters\n  (none found)\n"),
+            "{text}"
+        );
     }
 
     /// Render a report carrying only the given disk section.

@@ -49,13 +49,13 @@ mod checksum;
 mod http;
 mod orchestrator;
 mod progress;
-pub(crate) mod retry;
 pub(crate) mod semaphore;
 mod state;
 #[cfg(test)]
 pub(crate) mod test_server;
 
 // Public API - types used by installer and other modules
+pub use http::HttpDownloader;
 pub use orchestrator::MultiPartDownloader;
 pub use progress::{DownloadProgress, DownloadProgressCallback, PartState};
 pub use state::DownloadState;

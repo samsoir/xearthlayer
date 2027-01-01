@@ -23,8 +23,7 @@
 //! let config = ConfigFile::load().unwrap_or_default();
 //!
 //! // Create texture configuration
-//! let texture_config = TextureConfig::new(DdsFormat::BC1)
-//!     .with_mipmap_count(5);
+//! let texture_config = TextureConfig::new(DdsFormat::BC1);
 //! ```
 
 pub(crate) mod defaults;
@@ -48,13 +47,13 @@ pub use file::{
     ControlPlaneSettings,
     ExecutorSettings,
     GenerationSettings,
+    GpuSettings,
     LoggingSettings,
     NetworkSettings,
     NightSettings,
     PackagesSettings,
     PatchesSettings,
     PrefetchSettings,
-    PrewarmSettings,
     ProviderSettings,
     TextureSettings,
     TuiSettings,
@@ -89,7 +88,8 @@ pub use size::{format_size, parse_size, Size, SizeParseError, GB, KB, MB};
 pub use texture::TextureConfig;
 pub use upgrade::{
     analyze_config, deprecated_value, folded_value, upgrade_config, ConfigUpgradeAnalysis,
-    DeprecatedValue, FoldedValue, UpgradeResult, DEPRECATED_KEYS, DEPRECATED_VALUES, FOLDED_VALUES,
+    DeprecatedValue, FoldedValue, MovedKey, MovedValue, UpgradeResult, DEPRECATED_KEYS,
+    DEPRECATED_VALUES, FOLDED_VALUES, MOVED_KEYS,
 };
 // Re-export X-Plane utilities for backwards compatibility
 // Prefer using xearthlayer::xplane module directly for new code

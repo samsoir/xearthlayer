@@ -8,12 +8,16 @@
 //! same fraction, so one setting covers the imagery lanes and the package
 //! downloads alike. It is a level, not a number, in keeping with the rule
 //! that concurrency is derived rather than tuned.
+//!
+//! An ISP box that dropped the network at 820 connections per lane held at
+//! 256 through a whole scene load (#353), so `low` opens 256 and `medium`
+//! sits between it and `high`.
 
 use std::fmt;
 use std::str::FromStr;
 
 /// The values `network.connections` accepts.
-pub const NETWORK_CONNECTIONS_VALUES: &[&str] = &["max", "high", "low"];
+pub const NETWORK_CONNECTIONS_VALUES: &[&str] = &["max", "high", "medium", "low"];
 
 /// How many of XEarthLayer's usual network connections to open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -21,25 +25,35 @@ pub enum NetworkLevel {
     /// Every limit as designed: up to 1,024 connections per lane, for
     /// prosumer or enterprise network hardware.
     Max,
-    /// 80% of each limit, for capable home routers. The default.
+    /// 75% of each limit, for capable home routers. The default.
     #[default]
     High,
-    /// 65% of each limit, for older or low spec home routers.
+    /// Half of each limit, for ISP boxes and mid-range home routers.
+    Medium,
+    /// A quarter of each limit, for older or low spec routers and for any
+    /// network that drops while XEarthLayer downloads.
     Low,
 }
 
 impl NetworkLevel {
     /// Every level, fastest first.
-    pub const ALL: [NetworkLevel; 3] = [NetworkLevel::Max, NetworkLevel::High, NetworkLevel::Low];
+    pub const ALL: [NetworkLevel; 4] = [
+        NetworkLevel::Max,
+        NetworkLevel::High,
+        NetworkLevel::Medium,
+        NetworkLevel::Low,
+    ];
 
-    /// The share of each limit this level opens, in percent. High and Low
-    /// come from field testing of where home routers start to drop out
-    /// (#367); they were two thirds and one third before.
+    /// The share of each limit this level opens, in percent, from field
+    /// testing of where home routers and ISP boxes drop out (#367, #353).
+    /// High and Low were 80% and 65% in 0.5.1, and two thirds and one third
+    /// before that.
     pub fn percent(self) -> usize {
         match self {
             NetworkLevel::Max => 100,
-            NetworkLevel::High => 80,
-            NetworkLevel::Low => 65,
+            NetworkLevel::High => 75,
+            NetworkLevel::Medium => 50,
+            NetworkLevel::Low => 25,
         }
     }
 
@@ -54,6 +68,7 @@ impl NetworkLevel {
         match self {
             NetworkLevel::Max => "max",
             NetworkLevel::High => "high",
+            NetworkLevel::Medium => "medium",
             NetworkLevel::Low => "low",
         }
     }
@@ -102,11 +117,13 @@ mod tests {
             config.package_downloads()
         };
         assert_eq!(at(5, NetworkLevel::Max), 5);
-        // 80% of 5 is 4; 65% is 3.25, rounded up to 4 as well.
+        // 75% of 5 is 3.75, 50% is 2.5 and 25% is 1.25, each rounded up.
         assert_eq!(at(5, NetworkLevel::High), 4);
-        assert_eq!(at(5, NetworkLevel::Low), 4);
+        assert_eq!(at(5, NetworkLevel::Medium), 3);
+        assert_eq!(at(5, NetworkLevel::Low), 2);
         assert_eq!(at(10, NetworkLevel::High), 8);
-        assert_eq!(at(10, NetworkLevel::Low), 7);
+        assert_eq!(at(10, NetworkLevel::Medium), 5);
+        assert_eq!(at(10, NetworkLevel::Low), 3);
     }
 
     #[test]
@@ -117,8 +134,8 @@ mod tests {
     }
 
     #[test]
-    fn high_is_80_percent_rounded_up() {
-        assert_eq!(NetworkLevel::High.scale(1024), 820);
+    fn high_is_75_percent_rounded_up() {
+        assert_eq!(NetworkLevel::High.scale(1024), 768);
         assert_eq!(NetworkLevel::High.scale(10), 8);
         assert_eq!(NetworkLevel::High.scale(5), 4);
         assert_eq!(NetworkLevel::High.scale(3), 3);
@@ -126,12 +143,23 @@ mod tests {
     }
 
     #[test]
-    fn low_is_65_percent_rounded_up() {
-        assert_eq!(NetworkLevel::Low.scale(1024), 666);
-        assert_eq!(NetworkLevel::Low.scale(20), 13);
-        assert_eq!(NetworkLevel::Low.scale(10), 7);
-        assert_eq!(NetworkLevel::Low.scale(5), 4);
-        assert_eq!(NetworkLevel::Low.scale(3), 2);
+    fn medium_is_50_percent_rounded_up() {
+        assert_eq!(NetworkLevel::Medium.scale(1024), 512);
+        assert_eq!(NetworkLevel::Medium.scale(10), 5);
+        assert_eq!(NetworkLevel::Medium.scale(5), 3);
+        assert_eq!(NetworkLevel::Medium.scale(3), 2);
+        assert_eq!(NetworkLevel::Medium.scale(1), 1);
+    }
+
+    #[test]
+    fn low_is_25_percent_rounded_up() {
+        // 256 per lane is the limit an ISP box that dropped the network at
+        // `high` held through a whole scene load (#353).
+        assert_eq!(NetworkLevel::Low.scale(1024), 256);
+        assert_eq!(NetworkLevel::Low.scale(20), 5);
+        assert_eq!(NetworkLevel::Low.scale(10), 3);
+        assert_eq!(NetworkLevel::Low.scale(5), 2);
+        assert_eq!(NetworkLevel::Low.scale(3), 1);
         assert_eq!(NetworkLevel::Low.scale(1), 1);
     }
 
@@ -145,15 +173,12 @@ mod tests {
     #[test]
     fn levels_never_exceed_max_and_are_ordered() {
         for limit in 1..=1024 {
-            let (max, high, low) = (
-                NetworkLevel::Max.scale(limit),
-                NetworkLevel::High.scale(limit),
-                NetworkLevel::Low.scale(limit),
-            );
+            let scaled = NetworkLevel::ALL.map(|level| level.scale(limit));
             assert!(
-                low <= high && high <= max,
-                "limit {limit}: {low} {high} {max}"
+                scaled.windows(2).all(|pair| pair[1] <= pair[0]),
+                "limit {limit}: {scaled:?}"
             );
+            assert_eq!(scaled[0], limit, "max keeps the limit");
         }
     }
 
@@ -172,12 +197,17 @@ mod tests {
                 Ok(level)
             );
         }
-        assert_eq!(NETWORK_CONNECTIONS_VALUES, ["max", "high", "low"]);
+        assert_eq!(NETWORK_CONNECTIONS_VALUES, ["max", "high", "medium", "low"]);
+        assert_eq!(
+            NETWORK_CONNECTIONS_VALUES,
+            NetworkLevel::ALL.map(NetworkLevel::name),
+            "the accepted values are the levels, fastest first"
+        );
     }
 
     #[test]
     fn an_unknown_level_is_refused_with_the_choices() {
-        let err = "medium".parse::<NetworkLevel>().unwrap_err();
-        assert_eq!(err, "must be one of: max, high, low");
+        let err = "turbo".parse::<NetworkLevel>().unwrap_err();
+        assert_eq!(err, "must be one of: max, high, medium, low");
     }
 }

@@ -39,6 +39,12 @@ mod tests {
     }
 
     #[test]
+    fn zero_brightness_gives_no_light() {
+        assert_eq!(gain(GAIN_CEILING_NW, 0.0), 0.0);
+        assert_eq!(gain(1_000.0, 0.0), 0.0);
+    }
+
+    #[test]
     fn dim_development_at_2_nw_keeps_a_glimmer() {
         let g = gain(2.0, 1.0);
         assert!(

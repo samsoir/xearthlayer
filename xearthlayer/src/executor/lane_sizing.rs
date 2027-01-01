@@ -115,8 +115,9 @@ mod tests {
         let base = LaneSizing::from_configured_share(0.35);
         for (level, permits) in [
             (NetworkLevel::Max, DEFAULT_MAX_CONCURRENT_HTTP),
-            (NetworkLevel::High, 820),
-            (NetworkLevel::Low, 666),
+            (NetworkLevel::High, 768),
+            (NetworkLevel::Medium, 512),
+            (NetworkLevel::Low, 256),
         ] {
             let sizing = base.clone().at_network_level(level);
             assert_eq!(sizing.prefetch_http_permits, permits, "{level}");

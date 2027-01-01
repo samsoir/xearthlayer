@@ -18,8 +18,14 @@ pub struct TelemetrySnapshot {
     pub uptime: Duration,
 
     // === FUSE metrics ===
-    /// Total FUSE tiles served (from any source: memory, DDS disk, or job)
+    /// Total FUSE tiles served (from any source: memory, DDS disk, or job),
+    /// placeholders for failed jobs included, timeouts not
     pub fuse_tiles_served: u64,
+    /// FUSE tiles served lacking imagery the provider has (#523)
+    pub fuse_tiles_incomplete: u64,
+    /// FUSE requests answered with the placeholder because the job failed
+    /// or was shed (#523); timeouts are `fuse_session_timeouts`
+    pub fuse_tiles_failed: u64,
     /// Currently active FUSE requests
     pub fuse_requests_active: usize,
     /// FUSE requests waiting in queue
@@ -164,6 +170,8 @@ impl Default for TelemetrySnapshot {
         Self {
             uptime: Duration::ZERO,
             fuse_tiles_served: 0,
+            fuse_tiles_incomplete: 0,
+            fuse_tiles_failed: 0,
             fuse_requests_active: 0,
             fuse_requests_waiting: 0,
             jobs_submitted: 0,
@@ -223,6 +231,20 @@ impl Default for TelemetrySnapshot {
 }
 
 impl TelemetrySnapshot {
+    /// X-Plane's tile requests the demand lane answered or abandoned: every
+    /// tile served and every request that reached the FUSE timeout (#523).
+    pub fn fuse_tile_requests(&self) -> u64 {
+        self.fuse_tiles_served + self.fuse_session_timeouts as u64
+    }
+
+    /// Those of X-Plane's tile requests that got no usable tile: a tile
+    /// lacking imagery the provider has, or the placeholder for a failed
+    /// job or at the timeout (#523). A tile missing only chunks the
+    /// provider has no imagery for (water) is usable.
+    pub fn fuse_tiles_unusable(&self) -> u64 {
+        self.fuse_tiles_incomplete + self.fuse_tiles_failed + self.fuse_session_timeouts as u64
+    }
+
     /// Returns the total number of tiles generated (completed jobs).
     pub fn tiles_generated(&self) -> u64 {
         self.jobs_completed
@@ -511,6 +533,36 @@ mod tests {
         // 10 failed out of 23050 total
         let expected = 10.0 / 23050.0;
         assert!((snapshot.chunk_failure_rate() - expected).abs() < 0.001);
+    }
+
+    /// #523: X-Plane's tile requests are the tiles served plus the
+    /// requests abandoned at the timeout, which are never served.
+    #[test]
+    fn fuse_tile_requests_are_the_tiles_served_and_the_timeouts() {
+        let snapshot = TelemetrySnapshot {
+            fuse_tiles_served: 2_950,
+            fuse_session_timeouts: 20,
+            ..Default::default()
+        };
+
+        assert_eq!(snapshot.fuse_tile_requests(), 2_970);
+    }
+
+    /// Requests that got no usable tile: an incomplete tile, the
+    /// placeholder for a failed job, or the placeholder at the timeout.
+    /// Chunk failures, prefetch's included, are not in it.
+    #[test]
+    fn unusable_fuse_tiles_are_incomplete_failed_and_timed_out() {
+        let snapshot = TelemetrySnapshot {
+            fuse_tiles_served: 2_950,
+            fuse_tiles_incomplete: 12,
+            fuse_tiles_failed: 3,
+            fuse_session_timeouts: 5,
+            chunks_failed: 1_480,
+            ..Default::default()
+        };
+
+        assert_eq!(snapshot.fuse_tiles_unusable(), 20);
     }
 
     #[test]

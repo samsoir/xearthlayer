@@ -7,6 +7,7 @@ use super::error::ServiceError;
 use super::runtime_builder::RuntimeBuilder;
 use crate::cache::adapters::MemoryCacheBridge;
 use crate::cache::GcSchedulerDaemon;
+use crate::dds::DdsEncoder;
 use crate::executor::DdsClient;
 use crate::metrics::{MetricsSystem, TelemetrySnapshot, TuiReporter};
 use crate::pinned_budget::PinnedTileBudget;
@@ -15,10 +16,8 @@ use crate::provider::ProviderConfig;
 use crate::runtime::{
     PrefetchLane, SharedRuntimeHealth, SharedTileProgressTracker, XEarthLayerRuntime,
 };
-use crate::texture::{DdsTextureEncoder, TextureEncoder};
 use std::sync::Arc;
 use tokio::runtime::{Handle, Runtime};
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 /// High-level facade for XEarthLayer operations.
@@ -59,14 +58,17 @@ pub struct XEarthLayerService {
     /// Owned Tokio runtime (when created via `new()`).
     _owned_runtime: Option<Runtime>,
     /// Cache layer with internal GC daemon (when created via `start()`).
-    /// Use `shutdown_cache()` for graceful shutdown.
     cache_layer: Option<CacheLayer>,
 
     /// Handle to the Tokio runtime
     runtime_handle: Handle,
 
+    /// The session's compute units and the scheduler both lanes route
+    /// through (#475), for the dashboard's Processors pane.
+    units: Arc<crate::dds::units::ComputeUnits>,
+
     /// Texture encoder for DDS generation
-    dds_encoder: Arc<DdsTextureEncoder>,
+    dds_encoder: Arc<DdsEncoder>,
     /// Metrics system for event-based telemetry
     metrics_system: Option<MetricsSystem>,
     /// XEarthLayer runtime (job executor daemon)
@@ -78,21 +80,17 @@ pub struct XEarthLayerService {
     /// Memory cache bridge from new cache service architecture.
     /// Used by prefetch system when cache bridges are enabled.
     memory_cache_bridge: Option<Arc<MemoryCacheBridge>>,
-    /// GC scheduler daemon handles (chunk + DDS disk).
-    /// Kept alive for ownership - dropping would stop the schedulers.
-    gc_scheduler_handles: Vec<JoinHandle<()>>,
-    /// GC scheduler shutdown token for graceful shutdown (shared by all daemons).
-    gc_scheduler_shutdown: Option<CancellationToken>,
-    /// The GPU pipeline worker (when `texture.compressor = gpu`), stopped
-    /// at shutdown so the GPU's resources are released cleanly (#423).
-    gpu_worker_handle: Option<crate::dds::gpu_channel::GpuWorkerHandle>,
-    /// The GPU the encoder selected (when `texture.compressor = gpu`).
-    gpu_adapter: Option<crate::system::GpuAdapter>,
-    /// The GPU encoder's health (when `texture.compressor = gpu`, #420).
-    gpu_health: Option<crate::dds::gpu_health::SharedGpuHealth>,
-    /// The encoder policy's contention warning, when `gpu` was honoured on
-    /// a host whose only GPU is the one X-Plane renders with (#203).
-    gpu_warning: Option<String>,
+    /// What the encoder selected, for display.
+    encoder_backend: crate::service::EncoderBackend,
+    /// One worker per GPU unit (#475), each with its GPU, stopped at
+    /// shutdown so the GPUs' resources are released cleanly (#423).
+    gpu_workers: Vec<builder::GpuWorker>,
+    /// The machine's threads, read once at start with the fallback the CPU
+    /// pools use (final review).
+    threads: usize,
+    /// Which protocol the imagery hosts speak (HTTP/2, 0.5.2), read by the
+    /// dashboard's Provider line.
+    imagery_protocol: crate::provider::ProtocolReader,
 }
 
 impl XEarthLayerService {
@@ -139,6 +137,10 @@ impl XEarthLayerService {
             demand_http_permits = config.chunk_download_config().http_capacity(),
             idle_connections_per_host =
                 crate::provider::pool_max_idle_per_host(network_level),
+            max_connecting = crate::provider::max_connecting(network_level),
+            connect_timeout_secs = crate::provider::DEFAULT_CONNECT_TIMEOUT_SECS,
+            http2_connections_per_host =
+                crate::provider::http2_connections_per_host(config.imagery_requests_in_flight()),
             "Network connections"
         );
 
@@ -147,7 +149,13 @@ impl XEarthLayerService {
             async_provider,
             name: provider_name,
             max_zoom,
-        } = builder::create_async_provider(&provider_config, config.network_level()).await?;
+            imagery_protocol,
+        } = builder::create_async_provider(
+            &provider_config,
+            config.network_level(),
+            config.imagery_requests_in_flight(),
+        )
+        .await?;
 
         // 3. Create CacheLayer WITH metrics for GC reporting
         let cache_layer = CacheLayer::new(&config, &provider_name, metrics_client.clone()).await?;
@@ -172,31 +180,26 @@ impl XEarthLayerService {
         let encoder_components = builder::create_encoder(&config)?;
         let dds_encoder = encoder_components.encoder;
         let prefetch_encoder = encoder_components.prefetch_encoder;
-        let gpu_worker_handle = encoder_components.gpu_worker_handle;
-        let gpu_adapter = encoder_components.gpu_adapter;
-        let gpu_health = encoder_components.gpu_health;
-        let gpu_warning = encoder_components.gpu_warning;
+        let encoder_backend = encoder_components.backend;
+        let gpu_workers = encoder_components.gpu_workers;
+        let units = Arc::clone(&encoder_components.units);
 
         // 6. Create XEarthLayer runtime with cache bridges
         // Clone metrics_client before passing to RuntimeBuilder (we need it for GC daemon)
         let gc_metrics_client = metrics_client.clone();
 
-        let xel_runtime = RuntimeBuilder::new(
-            &provider_name,
-            config.texture().format(),
-            Arc::clone(&dds_encoder),
-        )
-        .with_prefetch_encoder(prefetch_encoder)
-        .with_async_provider(Arc::clone(&async_provider))
-        .with_runtime_handle(runtime_handle.clone())
-        .with_metrics_client(metrics_client)
-        .with_download_config(config.chunk_download_config())
-        .with_capacity_share(config.prefetch_capacity_share())
-        .with_network_level(config.network_level())
-        .build_with_cache_service(
-            cache_layer.memory_bridge(),
-            cache_layer.executor_disk_caches(),
-        );
+        let xel_runtime = RuntimeBuilder::new(Arc::clone(&dds_encoder))
+            .with_prefetch_encoder(prefetch_encoder)
+            .with_async_provider(Arc::clone(&async_provider))
+            .with_runtime_handle(runtime_handle.clone())
+            .with_metrics_client(metrics_client)
+            .with_download_config(config.chunk_download_config())
+            .with_capacity_share(config.prefetch_capacity_share())
+            .with_network_level(config.network_level())
+            .build_with_cache_service(
+                cache_layer.memory_bridge(),
+                cache_layer.executor_disk_caches(),
+            );
 
         let dds_client = xel_runtime.dds_client();
 
@@ -205,7 +208,7 @@ impl XEarthLayerService {
         // GC is housekeeping, so it runs on the prefetch lane and never
         // competes with FUSE for the demand lane's pools.
         let gc_shutdown = CancellationToken::new();
-        let mut gc_scheduler_handles = Vec::new();
+        let mut gc_daemons_started = 0usize;
 
         // Chunk disk GC daemon
         if let Some(chunk_provider) = cache_layer.disk_provider() {
@@ -215,12 +218,15 @@ impl XEarthLayerService {
             let max_size = chunk_provider.max_size_bytes();
 
             let gc_daemon = GcSchedulerDaemon::new(lru_index, cache_dir, max_size, job_submitter)
-                .with_metrics(gc_metrics_client.clone());
+                .with_metrics(gc_metrics_client.clone())
+                .with_size_reporter(chunk_provider);
 
             let gc_shutdown_clone = gc_shutdown.clone();
-            gc_scheduler_handles.push(runtime_handle.spawn(async move {
+            // Detached on purpose: the daemon ends with the runtime.
+            runtime_handle.spawn(async move {
                 gc_daemon.run(gc_shutdown_clone).await;
-            }));
+            });
+            gc_daemons_started += 1;
 
             tracing::info!("Chunk disk GC scheduler daemon started");
         }
@@ -233,12 +239,15 @@ impl XEarthLayerService {
             let max_size = dds_provider.max_size_bytes();
 
             let gc_daemon = GcSchedulerDaemon::new(lru_index, cache_dir, max_size, job_submitter)
-                .with_metrics(gc_metrics_client);
+                .with_metrics(gc_metrics_client)
+                .with_size_reporter(dds_provider);
 
             let gc_shutdown_clone = gc_shutdown.clone();
-            gc_scheduler_handles.push(runtime_handle.spawn(async move {
+            // Detached on purpose: the daemon ends with the runtime.
+            runtime_handle.spawn(async move {
                 gc_daemon.run(gc_shutdown_clone).await;
-            }));
+            });
+            gc_daemons_started += 1;
 
             tracing::info!("DDS disk GC scheduler daemon started");
         }
@@ -252,28 +261,28 @@ impl XEarthLayerService {
             let cache_dir = lit_provider.directory().to_path_buf();
             let max_size = lit_provider.max_size_bytes();
 
-            let gc_daemon = GcSchedulerDaemon::new(lru_index, cache_dir, max_size, job_submitter);
+            let gc_daemon = GcSchedulerDaemon::new(lru_index, cache_dir, max_size, job_submitter)
+                .with_size_reporter(lit_provider);
 
             let gc_shutdown_clone = gc_shutdown.clone();
-            gc_scheduler_handles.push(runtime_handle.spawn(async move {
+            // Detached on purpose: the daemon ends with the runtime.
+            runtime_handle.spawn(async move {
                 gc_daemon.run(gc_shutdown_clone).await;
-            }));
+            });
+            gc_daemons_started += 1;
 
             tracing::info!("Lit disk GC scheduler daemon started");
         }
 
         // With disk caching off there is no disk provider, so no daemon was
         // spawned: nothing to collect.
-        let gc_scheduler_shutdown = if gc_scheduler_handles.is_empty() {
+        if gc_daemons_started == 0 {
             if cache_layer.disk_caching() {
                 tracing::warn!("No disk providers available, GC schedulers not started");
             } else {
                 tracing::info!("Disk caching off: no GC schedulers");
             }
-            None
-        } else {
-            Some(gc_shutdown)
-        };
+        }
 
         tracing::info!(
             provider = %provider_name,
@@ -286,6 +295,7 @@ impl XEarthLayerService {
             max_zoom,
             _owned_runtime: None, // Caller owns the runtime
             runtime_handle,
+            units,
             dds_encoder,
             metrics_system: Some(metrics_system),
             xearthlayer_runtime: Some(xel_runtime),
@@ -294,12 +304,10 @@ impl XEarthLayerService {
 
             memory_cache_bridge: Some(cache_layer.memory_bridge()),
             cache_layer: Some(cache_layer),
-            gc_scheduler_handles,
-            gc_scheduler_shutdown,
-            gpu_worker_handle,
-            gpu_adapter,
-            gpu_health,
-            gpu_warning,
+            encoder_backend,
+            gpu_workers,
+            threads: crate::system::detect_cpu_cores(),
+            imagery_protocol,
         })
     }
 
@@ -429,22 +437,17 @@ impl XEarthLayerService {
             .map(|bridge| bridge as Arc<dyn crate::executor::DdsDiskCacheChecker>)
     }
 
-    /// The GPU encoding textures, or `None` when a CPU encoder is in use.
-    pub fn gpu_adapter(&self) -> Option<&crate::system::GpuAdapter> {
-        self.gpu_adapter.as_ref()
+    /// What the texture encoder is: the backend selected, with the GPU's
+    /// adapter, warning and health when it is the GPU. The health is shared
+    /// state: read it each time, it changes during the session (#420).
+    pub fn encoder_backend(&self) -> &crate::service::EncoderBackend {
+        &self.encoder_backend
     }
 
-    /// The GPU encoder's health, or `None` when a CPU encoder is in use.
-    /// Failed once the GPU worker has stopped and every tile is encoded on
-    /// the CPU (#420); read it each time, it changes during the session.
-    pub fn gpu_health(&self) -> Option<&crate::dds::gpu_health::SharedGpuHealth> {
-        self.gpu_health.as_ref()
-    }
-
-    /// Why GPU encoding will contend with X-Plane on this host, or `None`
-    /// when it will not or a CPU encoder is in use (#203).
-    pub fn gpu_warning(&self) -> Option<&str> {
-        self.gpu_warning.as_deref()
+    /// Which protocol the imagery hosts speak this session. A clone shares
+    /// the state: the dashboard keeps one and reads it every tick.
+    pub fn imagery_protocol(&self) -> &crate::provider::ProtocolReader {
+        &self.imagery_protocol
     }
 
     /// `true` while any ortho demand job is in flight: the pause state the
@@ -474,49 +477,6 @@ impl XEarthLayerService {
             .and_then(|cl| cl.lit_memory_budget())
     }
 
-    /// Shutdown the cache layer gracefully.
-    ///
-    /// This stops the GC daemon and flushes pending operations.
-    /// Only has effect when created via `start()` constructor; otherwise no-op.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// let mut service = XEarthLayerService::start(config, provider_config, disk_profile).await?;
-    /// // ... use service ...
-    /// service.shutdown_cache().await;
-    /// ```
-    pub async fn shutdown_cache(&mut self) {
-        // Shutdown GC schedulers first (before shutting down cache)
-        if let Some(shutdown_token) = self.gc_scheduler_shutdown.take() {
-            tracing::info!("Shutting down GC schedulers");
-            shutdown_token.cancel();
-
-            // Wait for all GC scheduler tasks to complete
-            for handle in self.gc_scheduler_handles.drain(..) {
-                match handle.await {
-                    Ok(()) => tracing::info!("GC scheduler shut down cleanly"),
-                    Err(e) => tracing::warn!(error = %e, "GC scheduler task failed"),
-                }
-            }
-        }
-
-        // Stop the GPU pipeline worker (if running) and wait for it, so the
-        // GPU's resources (wgpu Device, Queue) are released before the
-        // process exits. Its channels stay open while the runtime holds the
-        // encoders, so it is stopped, not waited out (#423): it ends after
-        // the tile in progress.
-        if let Some(mut handle) = self.gpu_worker_handle.take() {
-            tracing::info!("Stopping the GPU pipeline worker");
-            log_gpu_worker_end(handle.stop(GPU_WORKER_STOP).await);
-        }
-
-        // Then shutdown cache layer
-        if let Some(cache_layer) = self.cache_layer.take() {
-            cache_layer.shutdown().await;
-        }
-    }
-
     /// Get the DDS client for requesting tile generation.
     ///
     /// Returns the `DdsClient` that FUSE handlers use to request DDS generation
@@ -535,6 +495,14 @@ impl XEarthLayerService {
         self.xearthlayer_runtime
             .as_ref()
             .map(|r| r.prefetch_lane() as Arc<dyn PrefetchLane>)
+    }
+
+    /// The prefetch lane's admission, for a prefetch governor (#475);
+    /// `None` before the runtime starts.
+    pub fn prefetch_admission(&self) -> Option<crate::executor::AdmissionControl> {
+        self.xearthlayer_runtime
+            .as_ref()
+            .map(XEarthLayerRuntime::prefetch_admission)
     }
 
     /// Get the pinned-tile budget the FUSE mount accounts against (#246).
@@ -581,12 +549,78 @@ impl XEarthLayerService {
     pub fn expected_dds_size(&self) -> usize {
         self.dds_encoder.expected_size(4096, 4096)
     }
+
+    /// The compute units now (#475): the scheduler's figures and records,
+    /// with the machine's threads and both lanes' CPU permits in use. The
+    /// CPU has no queue of its own, so its line has no waiting count.
+    pub fn compute_snapshot(&self) -> crate::dds::compute::ComputeSnapshot {
+        let pools = self
+            .xearthlayer_runtime
+            .as_ref()
+            .map(XEarthLayerRuntime::cpu_pools);
+        with_cpu_pools(
+            self.units.snapshot(std::time::Instant::now()),
+            pools.as_ref(),
+            self.threads,
+        )
+    }
+}
+
+/// `snapshot` with the CPU's `threads` and the CPU permits of `pools`
+/// (demand, prefetch): in use, borrowed ones included, and in all.
+fn with_cpu_pools(
+    mut snapshot: crate::dds::compute::ComputeSnapshot,
+    pools: Option<&[Arc<crate::executor::ResourcePools>; 2]>,
+    threads: usize,
+) -> crate::dds::compute::ComputeSnapshot {
+    use crate::executor::ResourceType;
+    snapshot.cpu.threads = threads;
+    if let Some(pools) = pools {
+        snapshot.cpu.in_use = [
+            pools[0].in_flight(ResourceType::CPU),
+            pools[1].in_flight(ResourceType::CPU),
+        ];
+        snapshot.cpu.capacity = pools.iter().map(|p| p.capacity(ResourceType::CPU)).sum();
+    }
+    snapshot
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dds::DdsFormat;
+
+    /// The CPU line's figures (#475): both lanes' CPU permits in use and
+    /// their capacity, the scheduler's figures kept.
+    #[test]
+    fn the_compute_snapshot_carries_both_lanes_cpu_permits() {
+        use crate::executor::{ResourcePoolConfig, ResourcePools, ResourceType};
+        let demand = Arc::new(ResourcePools::new(ResourcePoolConfig::new(1, 1, 8)));
+        let prefetch = Arc::new(ResourcePools::new(ResourcePoolConfig::new(1, 1, 3)));
+        let _held = [
+            demand.try_acquire(ResourceType::CPU).unwrap(),
+            demand.try_acquire(ResourceType::CPU).unwrap(),
+            prefetch.try_acquire(ResourceType::CPU).unwrap(),
+        ];
+        let units = crate::dds::units::ComputeUnits::cpu_only();
+        units
+            .scheduler()
+            .record_cpu_compress(std::time::Duration::from_millis(30));
+        let snapshot = with_cpu_pools(
+            units.snapshot(std::time::Instant::now()),
+            Some(&[demand, prefetch]),
+            32,
+        );
+        assert_eq!(snapshot.cpu.threads, 32);
+        assert_eq!(snapshot.cpu.in_use, [2, 1]);
+        assert_eq!(snapshot.cpu.capacity, 11);
+        assert_eq!(
+            snapshot.cpu.compress,
+            Some(std::time::Duration::from_millis(30))
+        );
+        let alone = with_cpu_pools(units.snapshot(std::time::Instant::now()), None, 8);
+        assert_eq!((alone.cpu.in_use, alone.cpu.capacity), ([0, 0], 0));
+    }
 
     // Note: Most XEarthLayerService tests require network access or mocks.
     // Unit tests here focus on configuration and validation logic.
@@ -627,7 +661,6 @@ mod tests {
         let config = ServiceConfig::default();
         assert!(config.disk_cache_enabled());
         assert_eq!(config.texture().format(), DdsFormat::BC1);
-        assert_eq!(config.texture().mipmap_count(), None);
     }
 
     #[test]
@@ -649,6 +682,10 @@ mod tests {
     /// checker and night lighting no lit disk tier, and keeps its memory
     /// tier. Runs on its own runtime for the reason given on the test below.
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn disk_caching_off_touches_no_cache_directory() {
         use crate::provider::ProviderConfig;
         use tempfile::tempdir;
@@ -665,7 +702,7 @@ mod tests {
                     .disk_cache_enabled(false)
                     .build();
 
-                let mut service = XEarthLayerService::start(config, ProviderConfig::bing())
+                let service = XEarthLayerService::start(config, ProviderConfig::bing())
                     .await
                     .expect("a Bing service starts offline");
 
@@ -673,9 +710,8 @@ mod tests {
                 assert!(service.memory_cache_bridge().is_some());
                 assert!(service.dds_disk_checker().is_none());
                 assert!(service.lit_disk_cache().is_none());
-                assert!(service.gc_scheduler_handles.is_empty());
 
-                service.shutdown_cache().await;
+                drop(service);
                 assert!(!cache_dir.exists());
             });
         })
@@ -690,6 +726,10 @@ mod tests {
     /// own runtime for the reason given on the test below; disk caching off,
     /// so nothing is written.
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn expected_dds_size_is_the_read_gate_size_by_default() {
         use crate::cache::integrity::EXPECTED_DDS_SIZE;
         use crate::provider::ProviderConfig;
@@ -709,13 +749,13 @@ mod tests {
                     "the default texture configuration"
                 );
 
-                let mut service = XEarthLayerService::start(config, ProviderConfig::bing())
+                let service = XEarthLayerService::start(config, ProviderConfig::bing())
                     .await
                     .expect("a Bing service starts offline");
 
                 assert_eq!(service.expected_dds_size(), EXPECTED_DDS_SIZE);
 
-                service.shutdown_cache().await;
+                drop(service);
             });
         })
         .join()
@@ -735,6 +775,10 @@ mod tests {
     /// is not allowed" error during test cleanup. The separate runtime properly
     /// isolates the test from the `#[tokio::test]` runtime.
     #[test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     fn test_start_callable_from_block_on() {
         use crate::provider::ProviderConfig;
         use std::thread;
@@ -757,9 +801,9 @@ mod tests {
                 // We expect this to succeed (or fail for other reasons like network)
                 // but NOT panic due to nested runtime
                 match result {
-                    Ok(mut service) => {
+                    Ok(service) => {
                         // Clean shutdown
-                        service.shutdown_cache().await;
+                        drop(service);
                     }
                     Err(e) => {
                         // Network errors are fine, nested runtime panic is not
@@ -776,29 +820,14 @@ mod tests {
     }
 }
 
-/// How long shutdown waits for the GPU worker to end after stopping it: it
-/// finishes the tiles it has begun first (two at most, #425), each bounded
-/// by its deadline from when it was taken, and the second is taken while
-/// the first is on the GPU, so both end within about one deadline.
-const GPU_WORKER_STOP: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Logs how the GPU worker ended, `None` if it had not within
-/// [`GPU_WORKER_STOP`]: its thread is then left to the process exit.
-fn log_gpu_worker_end(ended: Option<std::thread::Result<()>>) {
-    match ended {
-        Some(Ok(())) => tracing::info!("GPU pipeline worker shut down cleanly"),
-        Some(Err(_)) => tracing::warn!("GPU pipeline worker thread panicked"),
-        None => tracing::warn!("GPU pipeline worker did not stop within 5s"),
-    }
-}
-
 impl Drop for XEarthLayerService {
     fn drop(&mut self) {
-        // Stop the GPU worker and wait for it, as `shutdown_cache` does:
-        // its thread is not the runtime's, so nothing else ends it while
-        // an encoder is alive.
-        if let Some(mut handle) = self.gpu_worker_handle.take() {
-            log_gpu_worker_end(handle.stop_blocking(GPU_WORKER_STOP));
+        // Stop the GPU workers and wait for each: their threads are not the
+        // runtime's, so nothing else ends them while an encoder is alive.
+        // They share one shutdown token, so they stop together.
+        // Each is named by its GPU, paired with it where it was started.
+        for worker in self.gpu_workers.drain(..) {
+            worker.stop();
         }
     }
 }

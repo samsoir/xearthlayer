@@ -154,14 +154,22 @@ impl AdaptivePrefetchCoordinator {
     /// Enters safe mode when telemetry has been absent longer than
     /// [`TELEMETRY_STALE_THRESHOLD`] and the coordinator is not already paused.
     pub(crate) fn on_staleness_tick(&mut self, ls: &mut LoopState) {
+        self.on_staleness_tick_at(ls, Instant::now());
+    }
+
+    /// [`on_staleness_tick`](Self::on_staleness_tick) at the instant `now`.
+    ///
+    /// Telemetry never received is not stale here (just absent), unlike
+    /// `telemetry::is_telemetry_stale_at`.
+    pub(crate) fn on_staleness_tick_at(&mut self, ls: &mut LoopState, now: Instant) {
         let stale = ls
             .last_telemetry
-            .is_some_and(|t| t.elapsed() > TELEMETRY_STALE_THRESHOLD);
+            .is_some_and(|t| now.saturating_duration_since(t) > TELEMETRY_STALE_THRESHOLD);
 
         if stale && !ls.telemetry_paused {
             let age_secs = ls
                 .last_telemetry
-                .map(|t| t.elapsed().as_secs())
+                .map(|t| now.saturating_duration_since(t).as_secs())
                 .unwrap_or(0);
             tracing::info!(
                 age_secs,
@@ -204,11 +212,20 @@ mod tests {
     #[test]
     fn test_staleness_tick_enters_safe_mode() {
         let (mut coord, _shared) = safe_mode_coordinator();
-        let mut ls = stale_loop_state();
+        let mut ls = LoopState::new();
+        let t0 = Instant::now();
+        ls.last_telemetry = Some(t0);
 
         assert!(!ls.telemetry_paused, "Should not start paused");
 
-        coord.on_staleness_tick(&mut ls);
+        // At the threshold exactly: not yet stale
+        coord.on_staleness_tick_at(&mut ls, t0 + super::TELEMETRY_STALE_THRESHOLD);
+        assert!(!ls.telemetry_paused);
+
+        coord.on_staleness_tick_at(
+            &mut ls,
+            t0 + super::TELEMETRY_STALE_THRESHOLD + Duration::from_millis(1),
+        );
 
         assert!(
             ls.telemetry_paused,
@@ -220,9 +237,10 @@ mod tests {
     fn test_staleness_tick_does_nothing_when_fresh() {
         let (mut coord, _shared) = safe_mode_coordinator();
         let mut ls = LoopState::new();
-        ls.last_telemetry = Some(Instant::now()); // Just received
+        let t0 = Instant::now();
+        ls.last_telemetry = Some(t0); // Just received
 
-        coord.on_staleness_tick(&mut ls);
+        coord.on_staleness_tick_at(&mut ls, t0 + Duration::from_secs(4));
 
         assert!(
             !ls.telemetry_paused,

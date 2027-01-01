@@ -1895,9 +1895,12 @@ pub(crate) mod tests {
     }
 
     /// Release-build timing of a dense urban texture; run with
-    /// `cargo test --release -p xearthlayer --lib road_field_timing -- --ignored --nocapture`.
+    /// `cargo test --release -p xearthlayer --features measurement-tests --lib road_field_timing -- --nocapture`.
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "measurement-tests"),
+        ignore = "measurement: make test-measurements"
+    )]
     fn road_field_timing() {
         let n = name_at_zoom(46.5, 6.5, 16);
         let f = Footprint::from_name(&n);
@@ -1938,10 +1941,13 @@ pub(crate) mod tests {
     /// Release-build timing of a capped ZL14 texture (2048 px at the full
     /// setting, #431) over a dense urban tile: its roads at 2048 px, at 2048
     /// px supersampled by 2 (in bands), and at 4096 px in one piece; run
-    /// with `cargo test --release -p xearthlayer --lib
-    /// capped_road_field_timing -- --ignored --nocapture`.
+    /// with `cargo test --release -p xearthlayer --features measurement-tests --lib
+    /// capped_road_field_timing -- --nocapture`.
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "measurement-tests"),
+        ignore = "measurement: make test-measurements"
+    )]
     fn capped_road_field_timing() {
         let n = name_at_zoom(46.5, 6.5, 14);
         let f = Footprint::from_name(&n);
@@ -1983,7 +1989,10 @@ pub(crate) mod tests {
     /// A Tokyo-sized tile (about 1.93 million chains, about 5.9 million
     /// points): what the merged tile holds and how long a texture takes.
     #[test]
-    #[ignore]
+    #[cfg_attr(
+        not(feature = "measurement-tests"),
+        ignore = "measurement: make test-measurements"
+    )]
     fn merged_roads_of_a_tokyo_sized_tile() {
         let n = name_at_zoom(35.7, 139.7, 16);
         let mut c = Chains::new();

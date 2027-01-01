@@ -45,7 +45,7 @@ The simplest option. Download the package for your distribution from the
 | Debian, Ubuntu | `xearthlayer_<version>_amd64.deb` |
 | Fedora, RHEL | `xearthlayer-<version>.x86_64.rpm` |
 | Anything else | `xearthlayer-v<version>-x86_64-linux.tar.gz` |
-| Arch, CachyOS | Build from the AUR |
+| Arch, CachyOS | Build the package from the release's `aur-package.zip` with `makepkg` |
 
 Prebuilt binaries require **glibc 2.34 or newer**. That covers Ubuntu 22.04 LTS,
 Debian 12 and RHEL 9 onwards. Check yours with `ldd --version`. On anything
@@ -103,8 +103,12 @@ binary. Select it at runtime:
 
 ```ini
 [texture]
-compressor = gpu
+compressor = auto
 ```
+
+With `auto`, each tile goes to the CPU or to a GPU other than the one X-Plane
+renders with, whichever is expected to finish it first. On a machine with two GPUs or more,
+the setup wizard asks which one renders X-Plane.
 
 Then confirm your hardware is detected:
 
@@ -112,7 +116,8 @@ Then confirm your hardware is detected:
 xearthlayer diagnostics
 ```
 
-The output lists the detected GPU adapters. Any wgpu-compatible GPU works,
+The output lists the detected GPU adapters and, with `auto`, measures each GPU
+XEarthLayer would use. Any wgpu-compatible GPU works,
 which is most modern hardware from AMD, NVIDIA and Intel.
 
 GPU encoding helps most when you have an idle integrated GPU, such as AMD

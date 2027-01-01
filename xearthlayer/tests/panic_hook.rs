@@ -12,6 +12,9 @@
 //! is tested in `xearthlayer::panic`, the unmount on a main-thread panic in
 //! `manager::mounts`.
 
+#[path = "support/scheduled_encode.rs"]
+mod scheduled_encode;
+
 use std::io::{self, Write};
 use std::sync::Mutex;
 
@@ -49,6 +52,10 @@ fn reported(message: &str) -> bool {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make test-system"
+)]
 fn panics_caught_by_tokio_are_reported_and_the_runtime_keeps_serving() {
     install();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -75,6 +82,10 @@ fn panics_caught_by_tokio_are_reported_and_the_runtime_keeps_serving() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make test-system"
+)]
 fn a_panic_caught_on_a_plain_thread_is_reported_and_the_thread_carries_on() {
     install();
 
@@ -93,20 +104,26 @@ fn a_panic_caught_on_a_plain_thread_is_reported_and_the_thread_carries_on() {
 /// that panics as `Device::poll` does on a lost device. The hook reports it
 /// and unmounts nothing; the real worker loop catches it, fails the health
 /// and ends; the runtime carries on and the tile after it is encoded on the
-/// fallback.
+/// CPU.
 #[test]
+#[cfg_attr(
+    not(feature = "system-tests"),
+    ignore = "system test: make test-system"
+)]
 fn a_gpu_worker_panic_is_reported_and_tiles_fall_back_to_the_cpu() {
     use std::sync::Arc;
     use std::time::Instant;
 
     use image::RgbaImage;
     use tokio_util::sync::CancellationToken;
+    use xearthlayer::dds::compute::RouteMode;
     use xearthlayer::dds::gpu_channel::{
-        spawn_tile_worker_with_clock, Clock, GpuEncoderChannel, GpuTileTiming, HangRule,
-        SharedClock, TileProcessor, CHANNEL_CAPACITY,
+        start_gpu_unit, Clock, GpuLane, GpuTileTiming, SharedClock, TileProcessor, UnitSpec,
     };
     use xearthlayer::dds::gpu_health::SharedGpuHealth;
-    use xearthlayer::dds::{DdsEncoder, DdsError, DdsFormat, IspcCompressor, MipmapCompressor};
+    use xearthlayer::dds::units::ComputeUnits;
+    use xearthlayer::dds::{DdsEncoder, DdsError, DdsFormat, IspcCompressor};
+    use xearthlayer::system::{GpuAdapter, GpuKind};
 
     /// A clock that never moves, shared by the channel and its worker: the
     /// tile is never waited out, however slowly the test runs.
@@ -140,33 +157,42 @@ fn a_gpu_worker_panic_is_reported_and_tiles_fall_back_to_the_cpu() {
         .build()
         .expect("runtime builds");
 
+    // The unit as the service starts one, behind the encoder the service
+    // builds: the scheduler sends it every tile while it is healthy.
     let clock: SharedClock = Arc::new(Frozen(Instant::now()));
-    let (tx, rx) = tokio::sync::mpsc::channel(CHANNEL_CAPACITY);
     let health = SharedGpuHealth::new();
-    let channel = Arc::new(
-        GpuEncoderChannel::new(tx, health.clone(), CancellationToken::new())
-            .with_clock(Arc::clone(&clock)),
-    );
-    let encoder = Arc::new(DdsEncoder::new(DdsFormat::BC1).with_mipmap_compressor(
-        Arc::clone(&channel) as Arc<dyn MipmapCompressor>,
-        Arc::new(IspcCompressor),
-    ));
-    let mut worker = {
+    let adapter = GpuAdapter {
+        name: "Test GPU".to_string(),
+        kind: GpuKind::Integrated,
+        backend: "vulkan".to_string(),
+        pci_bus: String::new(),
+    };
+    let (unit, mut worker) = {
         let _guard = runtime.enter();
-        spawn_tile_worker_with_clock(
+        start_gpu_unit(
             LosesTheDevice,
-            rx,
+            UnitSpec::new(adapter).with_clock(clock),
             CancellationToken::new(),
             health.clone(),
-            HangRule::default(),
-            clock,
         )
+        .expect("a worker thread")
     };
+    let units = Arc::new(ComputeUnits::new(RouteMode::Forced, vec![unit]));
+    let encoder = Arc::new(
+        DdsEncoder::new(DdsFormat::BC1)
+            .with_compressor(Arc::new(IspcCompressor))
+            .with_scheduler(units, GpuLane::Demand),
+    );
 
     let encode = |encoder: &Arc<DdsEncoder>| {
         let encoder = Arc::clone(encoder);
         runtime
-            .block_on(runtime.spawn_blocking(move || encoder.encode(RgbaImage::new(64, 64))))
+            .block_on(runtime.spawn_blocking(move || {
+                pollster::block_on(scheduled_encode::encode_scheduled(
+                    &encoder,
+                    RgbaImage::new(64, 64),
+                ))
+            }))
             .expect("the encode itself never panics")
     };
     assert!(
@@ -190,7 +216,7 @@ fn a_gpu_worker_panic_is_reported_and_tiles_fall_back_to_the_cpu() {
         .encode(RgbaImage::new(64, 64))
         .unwrap();
     assert_eq!(
-        encode(&encoder).expect("the next tile is encoded on the fallback"),
+        encode(&encoder).expect("the next tile is encoded on the CPU"),
         expected
     );
 }

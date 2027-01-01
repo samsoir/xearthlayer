@@ -15,7 +15,7 @@ pre-releases, and only `main` is stable.
 | Branch | Line | Version format | Purpose |
 |--------|------|----------------|---------|
 | `main` | Stable | `X.Y.Z` | Production releases, what most users run |
-| `develop/X.Y.(Z+1)` (now `develop/0.5.1`) | Maintenance | `X.Y.Z-dev.N` | The next patch: fixes and minor updates |
+| `develop/X.Y.(Z+1)` (now `develop/0.5.2`) | Maintenance | `X.Y.Z-dev.N` | The next patch: fixes and minor updates |
 | `develop/X.(Y+1).0` (now `develop/0.6.0`) | Next minor | `X.Y.Z-dev.N` | The next minor release, including breaking changes |
 
 Work branches are named for the *kind* of change; the base branch selects the
@@ -110,6 +110,41 @@ that it appears in `/actions/workflows` and that a run was created. A trigger
 that silently never fires looks exactly like a trigger whose condition was not
 met.
 
+## Where Jobs Run
+
+Every workflow but the probe runs on the house runners while the repository
+variable `HOMELAB_RUNNERS` is `on` (a pull request from a fork never does), and on GitHub's hosted runners otherwise. The house
+runners carry the labels `self-hosted`, `homelab` and `linux` with `x64`, or
+`macos` with `arm64`:
+
+- **Linux**: a throwaway container per job, with one account and one container
+  engine per slot, so `container:` jobs and Docker actions work. A job's own
+  containers get no engine of their own (the Docker socket path is an empty file).
+- **macOS**: a throwaway job account, purged after each job.
+
+Each job picks its runner with an expression of this shape (the Mac jobs use
+`macos` and `arm64` for the labels and `macos-15` for the fallback):
+
+```yaml
+runs-on: ${{ vars.HOMELAB_RUNNERS == 'on' && fromJSON('["self-hosted","homelab","linux","x64"]') || 'ubuntu-latest' }}
+```
+
+| Workflow | Expression |
+|----------|------------|
+| `release.yml` | The shape above, on every job. No fork clause: only a tag push or a manual dispatch starts it |
+| `close-issues-on-develop-merge.yml`, `website-sync.yml` | The shape above |
+| `homelab-probe.yml` | Always the house runners, dispatch only: the switch does not apply |
+| `ci.yml`, `release-test.yml` | The same, with a fork clause: the house runners only for pushes and for pull requests from this repository (`github.event_name == 'push' \|\| github.event.pull_request.head.repo.full_name == github.repository`). A pull request from a fork always runs on GitHub's runners |
+
+The variable is evaluated when a run starts, so turning it off does not move a
+run already queued or running. **If the house runners are down, cancel the stuck
+run** (`gh run cancel <run-id>`, then `gh run view <run-id>` shows it cancelled:
+its jobs stay queued for the house labels and would run `publish` when the
+homelab returns), **turn the variable off** (`gh variable set HOMELAB_RUNNERS
+--body off`; `--body on` to return), **then start a fresh run**: for a release,
+`gh workflow run release.yml --ref <tag> -f tag=<tag>`. Do not rely on a rerun
+of the stuck run.
+
 ## The Release Job Graph
 
 `release.yml` is a DAG with two independent entry points: `verify` (Linux) and
@@ -119,7 +154,7 @@ any of them prevents the release from being created.
 
 ```
 ┌──────────┐                                    ┌────────────┐
-│  verify  │ (ubuntu; also emits release_tag/    │verify-macos│ (macos-15)
+│  verify  │ (Linux; also emits release_tag/     │verify-macos│ (macOS)
 │          │  version/prerelease)                │            │
 └────┬─────┘                                    └─────┬──────┘
      │                                                 │
@@ -127,7 +162,7 @@ any of them prevents the release from being created.
      │              │              │                   │
 ┌────▼───────┐┌──────▼─────┐┌──────▼───────┐     ┌──────▼───────┐
 │build-binary││ build-rpm  ││ prepare-aur  │     │package-macos │
-│  (ubuntu)  ││stable only ││ stable only  │     │ (macos-15)   │
+│  (Linux)   ││stable only ││ stable only  │     │ (macOS)      │
 └──┬──────┬──┘└──────┬─────┘└──────┬───────┘     └──────┬───────┘
    │      │          │             │                    │
 ┌──▼───┐┌─▼─────────┐│             │                    │
@@ -148,6 +183,9 @@ sits at the point where the Linux and macOS verification paths converge. Every o
 packaging job needs only `verify`, directly or transitively through `build-binary`.
 The diagram omits the direct `verify → package-macos` edge for readability; the `needs:`
 list above is the source of truth.
+
+`release.yml` also takes a `dry_run` input on manual dispatch: with it set,
+every job but `publish` runs (see the runbook's **Rehearse the Release**).
 
 `publish` uses `!cancelled()` plus explicit per-dependency result checks rather than
 relying on `needs:` alone:
@@ -193,8 +231,8 @@ that the macOS port has merged. See
 
 | Platform | Arch | CI runner | Notes |
 |----------|------|-----------|-------|
-| Linux | x86_64 | `ubuntu-latest` | Primary development platform |
-| macOS | arm64 (Apple Silicon) | `macos-15` | Intel is untested and not built |
+| Linux | x86_64 | `ubuntu-latest` (hosted fallback) | Primary development platform |
+| macOS | arm64 (Apple Silicon) | `macos-15` (hosted fallback) | Intel is untested and not built |
 
 macOS is Apple Silicon only. GitHub does offer native Intel runners
 (`macos-15-intel`), but no maintainer flight-tests XEarthLayer on an Intel Mac, and a
@@ -219,7 +257,9 @@ release does, drop the pin.
 
 **macOS binaries are signed and notarized** on every channel. `package-macos` imports
 the Developer ID identity into a per-job keychain, runs
-`scripts/macos/sign-and-notarize.sh` on both binaries, and deletes the keychain, all
+`scripts/macos/sign-and-notarize.sh` on both binaries, and deletes the keychain (the
+scripts name that keychain through `MACOS_KEYCHAIN`, because the house Macs' job
+processes ignore the user keychain search list), all
 gated on the signing secrets being present so a fork still gets an unsigned tarball.
 With the Developer ID Installer identity also present it then runs
 `scripts/macos/build-pkg.sh` once per product to build, sign, notarize and staple an
@@ -231,11 +271,13 @@ The certificate, the notary key, the secrets and their renewal are in
 
 | Channel | Tag | GitHub Release | Assets |
 |---------|-----|----------------|--------|
-| Stable | `vX.Y.Z` | Latest | Linux tarball, macOS tarball and installer package, `.deb`, `.rpm`, AUR, Homebrew `xearthlayer` cask |
+| Stable | `vX.Y.Z` | Latest | Linux tarball, macOS tarball and installer package, `.deb`, `.rpm`, `aur-package.zip` (built with `makepkg`), Homebrew `xearthlayer` cask |
 | Pre-release | `vX.Y.Z-dev.N`, `-alpha.N`, `-beta.N`, `-rc.N` | Pre-release, never "Latest" | Linux tarball, macOS tarball and installer package, Homebrew `xearthlayer@prerelease` cask |
 
 `verify` classifies the tag and emits a `prerelease` output; `package-deb`,
-`build-rpm` and `prepare-aur` are gated on it.
+`build-rpm` and `prepare-aur` are gated on it. The AUR is not pushed to: the
+package is the release asset `aur-package.zip`, which Arch users unpack and build
+with `makepkg`.
 
 Every channel carries `xearthlayer-publish` as well, as its own artifact (#284): a
 second tarball on Linux and macOS, a second `.deb` from `xearthlayer-publish/Cargo.toml`'s
@@ -277,21 +319,26 @@ Some behaviour is structurally untestable on hosted runners. Know the gaps.
 turn on in System Settings (File System Extensions, "macFUSE (local)"). Hosted runners
 permit no such approval.
 
-`xearthlayer/tests/macfuse_smoke.rs` is `#[ignore]`d for exactly this reason: CI
+`xearthlayer/tests/macfuse_smoke.rs` is an external test for exactly this reason: CI
 **compiles** it, which catches API and type breakage under `-Dwarnings`, but never
 **runs** it. `make verify-macos` runs it on a maintainer's Mac, one test at a time.
 
-**Live FUSE mounts on Linux** are equally uncovered: `make verify` runs
-`cargo test` without `--ignored`, so `#[ignore]`d tests are skipped on both platforms.
+**Live FUSE mounts on Linux** are equally uncovered: `make verify` runs the unit
+tests only, so every test of another tier is skipped on both platforms. Release CI
+adds the system tests (`make verify-release`). The tiers and their targets are
+specified in `docs/dev/design-principles.md` "Testing Strategy".
 
 The human gates that close these holes:
 
 | Command | Covers | When |
 |---------|--------|------|
-| `make verify` | fmt, clippy, unit and integration tests | Every commit; both CI platforms |
+| `make verify` | fmt, clippy, the unit tests (library, `tests/`, doc tests), the release script tests | Every commit; both CI platforms |
+| `make verify-release` | `make verify` plus the system tests | Every release tag, pre-release and final; both CI platforms (`release.yml`) |
 | `make verify-macos` | `make verify` plus live macFUSE mount tests | Before promoting a release to stable, on real Apple Silicon |
 | `make check-casks` | The four Homebrew casks through `brew style` and `brew audit --strict` (CI runs it too) | After changing a cask template, on a Mac with Homebrew |
-| `make integration-tests` | `#[ignore]`d integration tests | Manually, on real hardware |
+| `make test-system` | The system tests alone (spawned tasks and threads, daemons, sockets, child processes, real waits) | Before tagging, to catch a failure before release CI does |
+| `make test-external` | The external tests alone: GPU hardware, real providers, an X-Plane installation, macFUSE | Manually, on a machine that has them |
+| `make test-measurements` | The measurements alone: timing and exhaustive runs, release build | Manually, on a quiet machine |
 
 ## Version Propagation
 
@@ -344,7 +391,7 @@ idempotence check above exist to keep it from recurring.
 
 macOS users install with `brew install --cask xearthlayer/tap/xearthlayer`, which
 resolves to the repository named by `HOMEBREW_TAP_REPO` at the top of `release.yml`
-(`xearthlayer/homebrew-tap`). It is a cask, not a formula, for one deciding reason: a
+(`XEarthLayer/homebrew-tap`). It is a cask, not a formula, for one deciding reason: a
 formula cannot depend on a cask, and macFUSE is a cask. A cask can also refuse an
 Intel Mac (`depends_on arch: :arm64`) with a clear message. Homebrew applies the
 download quarantine to every cask artifact, unconditionally since Homebrew 7 removed
@@ -375,7 +422,7 @@ render script refuses a stable version into the pre-release cask and vice versa,
 misclassified tag cannot cross channels. The step runs after the release is public: a
 failure marks the run red but un-publishes nothing, and the remedy is to run the
 script by hand against the published tarball and push the result. Without the token
-the step skips with a notice, as the AUR step does without its key.
+the step skips with a notice.
 
 The tap repository carries its own `Audit` workflow on every push: `brew style`,
 `brew audit --cask --online --strict`, and an install of each cask on a `macos-15`
@@ -391,8 +438,9 @@ newer Homebrew had started applying RuboCop's `Layout/LineLength` (118 character
 cask comments, and the stable templates' header comment carried the rendered
 SHA-256. So `scripts/homebrew/check-casks.sh` (`make check-casks`) renders all four
 templates, the stable ones at the version's base and the pre-release ones at the
-version, into a scratch tap of its own name (`xel-check/casks`, so a maintainer's
-installed `xearthlayer/tap` is never touched), and runs the tap's `brew style` and
+version, into a scratch tap of its own name, one per run (`xel-check/casks-<id>`, so
+a maintainer's installed `xearthlayer/tap` is never touched and two runs on one Mac
+never share a tap), and runs the tap's `brew style` and
 `brew audit --cask --strict` on them, without `--online`. It is a step of the
 `Verify (macOS)` job in `ci.yml`, `release-test.yml` and `release.yml`, so a template
 change or a new Homebrew rule fails a pull request, and on a tag it fails
@@ -421,7 +469,6 @@ build.
 | Secret | Used by | Notes |
 |--------|---------|-------|
 | `GITHUB_TOKEN` | `release.yml` | Automatic; creates the release and uploads assets |
-| `AUR_SSH_PRIVATE_KEY` | `release.yml` | Optional. Absent, the AUR files are attached to the release for manual submission |
 | `APPLE_DEVELOPER_ID_P12`, `APPLE_DEVELOPER_ID_P12_PASSWORD` | `release.yml` | Developer ID Application identity (base64 `.p12`) and its password. Absent, `package-macos` ships an unsigned tarball |
 | `APPLE_DEVELOPER_INSTALLER_P12`, `APPLE_DEVELOPER_INSTALLER_P12_PASSWORD` | `release.yml` | Developer ID Installer identity (base64 `.p12`) and its password. Absent, no installer packages are built (a `::notice::` says so) |
 | `APPLE_NOTARY_KEY_P8`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID` | `release.yml` | App Store Connect API key for `notarytool`. Required once the certificate is set. See [macos-signing-runbook.md](macos-signing-runbook.md) |

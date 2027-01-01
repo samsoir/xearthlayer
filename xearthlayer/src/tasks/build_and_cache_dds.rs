@@ -14,59 +14,61 @@
 //!
 //! # Output
 //!
-//! Returns the DDS data via `TaskOutput` key "dds_data" (`Vec<u8>`).
+//! Returns the DDS data via `TaskOutput` key "dds_data" (`Vec<u8>`), and
+//! under [`OUTPUT_KEY_MISSING_IMAGERY`] whether the tile lacks imagery the
+//! provider has (#523): whether it is not whole, the rule that also decides
+//! its cache writes (#541).
 //! Cache write is fire-and-forget (spawned async task).
 
-use super::chunk_image::{self, ChunkPixels, CHUNK_PIXELS, CHUNK_ROW_BYTES};
 use super::download_chunks::OUTPUT_KEY_CHUNKS;
+use super::tile_chunks::TileChunks;
 use crate::coord::TileCoord;
+use crate::dds::ChunkRowSource;
 use crate::executor::{
     BlockingExecutor, ChunkResults, DdsDiskCache, DiskCache, MemoryCache, ResourceType, Task,
-    TaskContext, TaskError, TaskOutput, TaskResult, TextureEncoderAsync,
+    TaskContext, TaskError, TaskOutput, TaskResult, TextureEncoderAsync, TileBuild,
+    OUTPUT_KEY_MISSING_IMAGERY,
 };
 use crate::metrics::{EncodeGuard, MetricsClient, OptionalMetrics};
 use bytes::Bytes;
-use image::{Rgba, RgbaImage};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Instant;
 use tracing::Instrument;
 use tracing::{debug, warn};
 
-/// Tile dimensions
-const TILE_SIZE: u32 = 4096;
-const CHUNK_SIZE: u32 = CHUNK_PIXELS;
-const CHUNKS_PER_SIDE: u32 = 16;
-/// RGBA, one byte a channel.
-const BYTES_PER_PIXEL: usize = 4;
-
-/// Magenta color for failed chunks (R=255, G=0, B=255, A=255)
-const MAGENTA: Rgba<u8> = Rgba([255, 0, 255, 255]);
+/// CPU permits a demand tile's build may borrow for helper threads when its
+/// lane has them idle (#450): a lone tile's build gets five threads. The
+/// gain flattens after four helpers (16 chunk rows, and the copy and
+/// levels 7 to 12 stay on the owner). The prefetch lane lends none.
+pub const DEMAND_BUILD_HELPERS: usize = 4;
 
 /// Task that builds a DDS texture from downloaded chunks and caches it.
 ///
-/// This task combines three sequential operations:
-/// 1. Assemble chunks into a 4096×4096 RGBA image
-/// 2. Encode the image to DDS format with BC1 compression
-/// 3. Spawn fire-and-forget cache write (non-blocking)
+/// This task combines two sequential operations:
+/// 1. Build the DDS from the chunks a chunk row at a time through the encode port (#449)
+/// 2. Spawn fire-and-forget cache writes (non-blocking)
 ///
-/// # Complete tiles
+/// # Whole tiles
 ///
-/// Only a complete tile is cached: every one of its 256 chunks downloaded
-/// (or came from the chunk cache) and decoded to a 256x256 image. Any other
-/// tile has magenta squares where those chunks belong; it is served to
-/// X-Plane so the sim does not stall, but never remembered (#180, #388).
-/// A chunk that arrived but is not a usable image is also discarded from the
-/// chunk cache, so the next request downloads it (#388).
+/// Only a whole tile is cached ([`TileChunks::is_whole`]): every chunk the
+/// provider has imagery for downloaded (or came from the chunk cache) and
+/// decoded to a 256x256 image. A chunk the provider answered 404 for has no
+/// imagery (#301): it is magenta in the tile, cached and served again as it
+/// will always be (#541). Any other tile has magenta squares where the
+/// provider has imagery; it is served to X-Plane so the sim does not stall,
+/// but never remembered (#180, #388). A chunk that arrived but is not a
+/// usable image is also discarded from the chunk cache, so the next request
+/// downloads it (#388).
 ///
 /// # Cancellation
 ///
 /// A job cancelled while its encode runs (a FUSE timeout or its error
 /// policy) still caches the encoded tile, then returns `Cancelled`: the work
 /// is paid for, and the next request for the tile becomes a cache hit. A
-/// cancel by executor shutdown caches nothing. An incomplete tile is never
-/// cached, cancelled or not (#180, #385).
+/// cancel by executor shutdown caches nothing. A tile that is not whole is
+/// never cached, cancelled or not (#180, #385, #541). A job's cancel lets the build
+/// finish; only the executor's shutdown stops it, between chunk rows (#449).
 ///
 /// With the GPU encoder the encode is awaited, not waited for on a blocking
 /// thread (#422), and the job's token goes with the tile: a job cancelled
@@ -111,6 +113,10 @@ where
 
     /// Executor for CPU-bound blocking operations
     executor: Arc<X>,
+
+    /// Idle CPU permits this task borrows for its build's helpers (#450):
+    /// `DEMAND_BUILD_HELPERS` on the demand lane, 0 on the prefetch lane.
+    build_helpers: usize,
 }
 
 impl<E, M, DD, D, X> BuildAndCacheDdsTask<E, M, DD, D, X>
@@ -147,7 +153,15 @@ where
             dds_disk_cache,
             chunk_cache,
             executor,
+            build_helpers: 0,
         }
+    }
+
+    /// Lets the build borrow up to `helpers` idle CPU permits of its lane
+    /// for helper threads (#450).
+    pub fn with_build_helpers(mut self, helpers: usize) -> Self {
+        self.build_helpers = helpers;
+        self
     }
 
     /// Spawns the fire-and-forget memory and DDS disk cache writes of an
@@ -165,49 +179,39 @@ where
         // after `cache.put()` completes. See issue #209.
         let cache = Arc::clone(&self.memory_cache);
         let tile = self.tile;
-        let dds_data_for_cache = dds_data.clone();
+        let data = dds_data.clone();
         let metrics_for_mem = metrics.clone();
         tokio::spawn(async move {
-            metrics_for_mem.mem_cache_write_started();
-
-            cache
-                .put(tile.row, tile.col, tile.zoom, dds_data_for_cache)
-                .await;
-
-            metrics_for_mem.mem_cache_write_completed();
-
-            debug!(
-                tile = ?tile,
-                "Memory cache write complete (async)"
-            );
+            write_tile_to_memory(&*cache, tile, data, &metrics_for_mem).await;
         });
 
         // DDS disk cache write. Persists the encoded DDS tile to disk so it
         // can be served without re-encoding after memory eviction.
         let dds_disk = Arc::clone(&self.dds_disk_cache);
-        let tile_for_disk = self.tile;
-        let dds_data_for_disk = dds_data.clone();
-        let dds_bytes = dds_data_for_disk.len() as u64;
+        let data = dds_data.clone();
         let metrics_for_dds = metrics.clone();
         tokio::spawn(async move {
-            metrics_for_dds.disk_write_started();
-
-            dds_disk
-                .put(
-                    tile_for_disk.row,
-                    tile_for_disk.col,
-                    tile_for_disk.zoom,
-                    dds_data_for_disk,
-                )
-                .await;
-
-            metrics_for_dds.disk_write_completed(dds_bytes, DD::TIER);
-
-            debug!(
-                tile = ?tile_for_disk,
-                "DDS disk cache write complete (async)"
-            );
+            write_tile_to_dds_disk(&*dds_disk, tile, data, &metrics_for_dds).await;
         });
+    }
+
+    /// Logs that a whole tile's cache writes are about to be spawned.
+    fn log_cache_write(
+        &self,
+        job_id: &crate::executor::JobId,
+        dds_size: usize,
+        cancelled: bool,
+        failure_count: usize,
+    ) {
+        debug!(
+            job_id = %job_id,
+            tile = ?self.tile,
+            size_bytes = dds_size,
+            cancelled = cancelled,
+            // A whole tile's failures are all 404s.
+            no_imagery_count = failure_count,
+            "DDS encoding complete, spawning cache write"
+        );
     }
 
     /// Spawns the fire-and-forget discard of `rejected` chunks from the chunk
@@ -269,7 +273,8 @@ where
                     return TaskResult::Success;
                 }
 
-                // Check for cancellation before starting
+                // Nothing is paid for yet: a job cancelled before its build
+                // starts is not built.
                 if ctx.is_cancelled() {
                     return TaskResult::Cancelled;
                 }
@@ -277,529 +282,499 @@ where
                 let job_id = ctx.job_id();
                 let metrics = ctx.metrics_clone();
 
-                // Step 1: Get chunks from previous task (returns owned clone)
-                let chunks: ChunkResults = match ctx.get_output("DownloadChunks", OUTPUT_KEY_CHUNKS)
-                {
-                    Some(c) => c,
-                    None => {
-                        return TaskResult::Failed(TaskError::missing_input("chunks"));
-                    }
-                };
-
+                // The chunks are taken out of the previous task's output
+                // (#444); each chunk row's bodies are freed as that row is
+                // decoded (#449). This task is never retried.
+                let chunks: ChunkResults =
+                    match ctx.take_output("DownloadChunks", OUTPUT_KEY_CHUNKS) {
+                        Some(c) => c,
+                        None => {
+                            return TaskResult::Failed(TaskError::missing_input("chunks"));
+                        }
+                    };
                 let success_count = chunks.success_count();
                 let failure_count = chunks.failure_count();
-                // Captured before `chunks` is moved into assembly: every
-                // chunk downloaded or came from the chunk cache (#180). The
-                // tile is complete only if every one of them also decodes
-                // (#388), which assembly tells.
-                let all_downloaded = chunks.is_complete();
+                let source = Arc::new(TileChunks::new(chunks));
+
+                // Idle CPU permits for helper threads (#450): never waited
+                // for, and only for an encoder that puts them to work, on
+                // the chunk-row build or on a GPU tile's canvas (#475).
+                let helpers = if self.build_helpers > 0 && self.encoder.uses_build_helpers() {
+                    ctx.try_borrow_cpu(self.build_helpers)
+                } else {
+                    Vec::new()
+                };
 
                 debug!(
                     job_id = %job_id,
                     tile = ?self.tile,
                     success_count = success_count,
                     failure_count = failure_count,
-                    "Starting image assembly"
+                    helpers = helpers.len(),
+                    "Starting tile build"
                 );
 
-                // Step 2: Assemble image (CPU-bound)
-                let assembly_start = Instant::now();
-
-                let image_result = self
-                    .executor
-                    .execute_blocking(move || assemble_chunks(chunks))
-                    .await;
-
-                let assembled = match image_result {
-                    Ok(assembled) => assembled,
-                    Err(_) if ctx.is_cancelled() => {
-                        return TaskResult::Cancelled;
-                    }
-                    Err(e) => {
-                        return TaskResult::Failed(TaskError::new(format!(
-                            "Assembly task failed: {}",
-                            e
-                        )));
-                    }
+                // The guard ends the build in `encodes_active` on every way
+                // out, and only a completed build counts as one (#385).
+                let encode = EncodeGuard::start(&metrics);
+                let build = TileBuild {
+                    source: Arc::clone(&source) as Arc<dyn ChunkRowSource>,
+                    helpers,
+                    stop: ctx.shutdown_token().clone(),
                 };
-
-                // The tile is complete, and may be cached, only if every
-                // chunk downloaded and decoded to a 256x256 image (#180,
-                // #388).
-                let rejected_count = assembled.rejected.len();
-                let tile_complete = all_downloaded && rejected_count == 0;
+                // A job's cancel lets the build finish, so a complete tile
+                // is cached (#385); only the executor's shutdown stops it,
+                // between chunk rows (#449). A tile sent to a GPU is
+                // awaited, no thread parked (#422).
+                let result = self
+                    .encoder
+                    .encode_tile(build, ctx.cancellation_token(), self.executor.as_ref())
+                    .await;
 
                 // Unusable chunks leave the chunk cache whatever becomes of
                 // this job: kept, they would rebuild the same magenta
                 // squares on every request (#388).
-                self.spawn_chunk_discards(assembled.rejected);
+                let rejected = source.rejected();
+                let rejected_count = rejected.len();
+                // Whether the tile is whole, the one statement of it
+                // (`TileChunks::is_whole`): every chunk the provider has
+                // imagery for downloaded and decoded. It decides both the
+                // cache writes below (#180, #388, #541) and what X-Plane is
+                // told (#523).
+                let whole = source.is_whole();
+                self.spawn_chunk_discards(rejected);
 
-                if ctx.is_cancelled() {
-                    return TaskResult::Cancelled;
-                }
-
-                let duration_us = assembly_start.elapsed().as_micros() as u64;
-                metrics.assembly_completed(duration_us);
-                let image = assembled.image;
-
-                debug!(
-                    job_id = %job_id,
-                    tile = ?self.tile,
-                    width = image.width(),
-                    height = image.height(),
-                    "Image assembly complete, starting DDS encoding"
-                );
-
-                // Step 3: Encode to DDS (CPU-bound). The guard ends the encode
-                // in `encodes_active` on every way out, and only a completed
-                // encode counts as one (#385).
-                let encode = EncodeGuard::start(&metrics);
-                let encode_start = Instant::now();
-
-                // Awaited (#422): CPU work runs on the blocking executor
-                // under this task's CPU permit, as before; a GPU encode is
-                // awaited, parking no thread, and is skipped if the job is
-                // cancelled before the GPU starts it.
-                let encode_result = self
-                    .encoder
-                    .encode(image, ctx.cancellation_token(), self.executor.as_ref())
-                    .await;
-
-                let dds_data = match encode_result {
-                    Ok(Ok(data)) => {
-                        let duration_us = encode_start.elapsed().as_micros() as u64;
-                        encode.completed(data.len() as u64, duration_us);
+                let (answer, dds_data) = match result {
+                    Ok(Ok(tile)) => {
+                        metrics.assembly_completed(tile.decode.as_micros() as u64);
+                        encode.completed(tile.dds.len() as u64, tile.encode.as_micros() as u64);
                         // Bytes::from adopts the encoder's allocation (O(1)),
-                        // so the two fire-and-forget cache spawns below clone a
-                        // refcount rather than 10.66 MiB each (#237).
-                        Bytes::from(data)
+                        // so the cache spawns clone a refcount (#237).
+                        (EncodeAnswer::Encoded, Bytes::from(tile.dds))
                     }
-                    Ok(Err(_)) | Err(_) if ctx.is_cancelled() => {
-                        return TaskResult::Cancelled;
-                    }
-                    Ok(Err(e)) => {
-                        return TaskResult::Failed(TaskError::new(format!(
-                            "Encoding failed: {}",
-                            e.message
-                        )));
-                    }
-                    Err(e) => {
-                        return TaskResult::Failed(TaskError::new(format!(
-                            "Encode task failed: {}",
-                            e
-                        )));
-                    }
+                    Ok(Err(e)) => (EncodeAnswer::EncoderFailed(e.message), Bytes::new()),
+                    Err(e) => (EncodeAnswer::ExecutorFailed(e.to_string()), Bytes::new()),
                 };
 
                 let dds_size = dds_data.len();
 
                 // The job may have been cancelled while the encode ran: by a
                 // FUSE timeout, its error policy, or the executor shutting
-                // down. The tile is paid for, so it is cached before the
-                // cancel is honoured, and the next request for it is a cache
-                // hit instead of a second download and encode. Not when the
-                // cancel is the executor's shutdown (#385). The job's cancel
-                // is read before the shutdown (see
+                // down. The job's cancel is read before the shutdown (see
                 // `TaskContext::is_shutting_down`).
                 let cancelled = ctx.is_cancelled();
+                let state = BuildState { whole, cancelled };
 
-                // Cache writes are gated on tile completeness (decided above,
-                // after assembly). A tile assembled with any chunk that failed
-                // to download or to decode contains magenta-filled regions
-                // that would be structurally indistinguishable from a
-                // successful tile once persisted, and would never be
-                // re-fetched. We still serve the tile to X-Plane (so the sim
-                // doesn't stall), but never remember it, cancelled or not.
-                // See issues #180 and #388.
-                if tile_complete {
-                    if cancelled && ctx.is_shutting_down() {
-                        debug!(
-                            job_id = %job_id,
-                            tile = ?self.tile,
-                            "Executor shutting down; encoded tile not cached"
-                        );
-                    } else {
+                match build_end(&answer, state, || ctx.is_shutting_down()) {
+                    BuildEnd::Failed(message) => TaskResult::Failed(TaskError::new(message)),
+                    BuildEnd::Cancelled { cache } => {
+                        if cache {
+                            self.log_cache_write(job_id, dds_size, cancelled, failure_count);
+                            self.spawn_cache_writes(&dds_data, &metrics);
+                        } else if whole && matches!(answer, EncodeAnswer::Encoded) {
+                            debug!(
+                                job_id = %job_id,
+                                tile = ?self.tile,
+                                "Executor shutting down; encoded tile not cached"
+                            );
+                        }
+                        TaskResult::Cancelled
+                    }
+                    BuildEnd::Served {
+                        cache,
+                        missing_imagery,
+                    } => {
+                        if cache {
+                            self.log_cache_write(job_id, dds_size, cancelled, failure_count);
+                            self.spawn_cache_writes(&dds_data, &metrics);
+                        } else {
+                            warn!(
+                                job_id = %job_id,
+                                tile = ?self.tile,
+                                success_count = success_count,
+                                failure_count = failure_count,
+                                rejected_count = rejected_count,
+                                size_bytes = dds_size,
+                                "Tile incomplete; serving DDS to X-Plane but skipping cache writes"
+                            );
+                        }
+
                         debug!(
                             job_id = %job_id,
                             tile = ?self.tile,
                             size_bytes = dds_size,
-                            cancelled = cancelled,
-                            "DDS encoding complete, spawning cache write"
+                            "DDS tile complete"
                         );
-                        self.spawn_cache_writes(&dds_data, &metrics);
+
+                        // Return DDS data directly to avoid cache read race
+                        // conditions
+                        let mut output = TaskOutput::new();
+                        output.set("dds_data", dds_data);
+                        output.set(OUTPUT_KEY_MISSING_IMAGERY, missing_imagery);
+                        TaskResult::SuccessWithOutput(output)
                     }
-                } else if !cancelled {
-                    warn!(
-                        job_id = %job_id,
-                        tile = ?self.tile,
-                        success_count = success_count,
-                        failure_count = failure_count,
-                        rejected_count = rejected_count,
-                        size_bytes = dds_size,
-                        "Tile incomplete; serving DDS to X-Plane but skipping cache writes"
-                    );
                 }
-
-                if cancelled {
-                    return TaskResult::Cancelled;
-                }
-
-                debug!(
-                    job_id = %job_id,
-                    tile = ?self.tile,
-                    size_bytes = dds_size,
-                    "DDS tile complete"
-                );
-
-                // Return DDS data directly to avoid cache read race conditions
-                let mut output = TaskOutput::new();
-                output.set("dds_data", dds_data);
-                TaskResult::SuccessWithOutput(output)
             }
             .instrument(span),
         )
     }
 }
 
-// ============================================================================
-// Chunk assembly
-// ============================================================================
+/// Writes an encoded tile to the memory cache, reporting the write's start
+/// and end, so a backlog of them shows as `mem_cache_writes_active` (#209).
+async fn write_tile_to_memory<M: MemoryCache>(
+    cache: &M,
+    tile: TileCoord,
+    data: Bytes,
+    metrics: &Option<MetricsClient>,
+) {
+    metrics.mem_cache_write_started();
 
-/// A tile image assembled from its chunks.
-struct AssembledTile {
-    image: RgbaImage,
-    /// Chunks `(row, col)` that were downloaded or read from the chunk cache
-    /// but are not usable images: they failed [`chunk_image::decode_into`]
-    /// (did not decode, or were not 256x256). Each is painted magenta like a
-    /// failed download. A tile with any is not complete (#388).
-    rejected: Vec<(u8, u8)>,
+    cache.put(tile.row, tile.col, tile.zoom, data).await;
+
+    metrics.mem_cache_write_completed();
+
+    debug!(
+        tile = ?tile,
+        "Memory cache write complete (async)"
+    );
 }
 
-/// Synchronous chunk assembly (runs in spawn_blocking).
+/// Writes an encoded tile to the DDS disk cache, reporting the write's start
+/// and its bytes under the cache's tier.
+async fn write_tile_to_dds_disk<DD: DdsDiskCache>(
+    cache: &DD,
+    tile: TileCoord,
+    data: Bytes,
+    metrics: &Option<MetricsClient>,
+) {
+    let bytes = data.len() as u64;
+    metrics.disk_write_started();
+
+    cache.put(tile.row, tile.col, tile.zoom, data).await;
+
+    metrics.disk_write_completed(bytes, DD::TIER);
+
+    debug!(
+        tile = ?tile,
+        "DDS disk cache write complete (async)"
+    );
+}
+
+/// How the encoder answered a tile's build, its bytes kept aside.
+pub(crate) enum EncodeAnswer {
+    /// The tile was encoded.
+    Encoded,
+    /// The encoder refused the tile, with its message.
+    EncoderFailed(String),
+    /// The blocking executor failed the encode (a panic, say), with its
+    /// message.
+    ExecutorFailed(String),
+}
+
+/// What the task knows once its encoder has answered.
+#[derive(Clone, Copy)]
+pub(crate) struct BuildState {
+    /// The tile is whole ([`TileChunks::is_whole`]).
+    pub whole: bool,
+    /// The job's token is cancelled.
+    pub cancelled: bool,
+}
+
+/// What the task does with a built tile and what it returns.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BuildEnd {
+    /// Return the tile to X-Plane, writing it to the memory and DDS disk
+    /// caches when `cache`; `missing_imagery` is what X-Plane is told.
+    Served { cache: bool, missing_imagery: bool },
+    /// Return `Cancelled`, writing the tile to the caches first when `cache`.
+    Cancelled { cache: bool },
+    /// Fail the task with this message.
+    Failed(String),
+}
+
+/// What the task writes and returns once its encoder has answered
+/// (#180, #385, #388, #446, #523, #541).
 ///
-/// Every chunk position gets either its chunk's pixels or a magenta square:
-/// magenta for a chunk that failed to download (absent from `chunks`) and
-/// for one that is not a usable image, which is also listed in
-/// [`AssembledTile::rejected`]. Chunks are decoded one after another into a
-/// single [`ChunkPixels`] and copied onto the canvas a row at a time (#390).
-fn assemble_chunks(chunks: ChunkResults) -> AssembledTile {
-    let mut canvas = RgbaImage::new(TILE_SIZE, TILE_SIZE);
-    let mut pixels = ChunkPixels::new();
-    let mut rejected = Vec::new();
-
-    // Process each chunk position
-    for row in 0..CHUNKS_PER_SIDE as u8 {
-        for col in 0..CHUNKS_PER_SIDE as u8 {
-            let x_offset = col as u32 * CHUNK_SIZE;
-            let y_offset = row as u32 * CHUNK_SIZE;
-
-            if let Some(data) = chunks.get(row, col) {
-                // Decode and place the chunk
-                match chunk_image::decode_into(data, &mut pixels) {
-                    Ok(()) => {
-                        place_chunk(&mut canvas, &pixels, x_offset, y_offset);
-                    }
-                    Err(e) => {
-                        warn!(
-                            chunk_row = row,
-                            chunk_col = col,
-                            error = %e,
-                            "Chunk is not a usable image, using magenta placeholder"
-                        );
-                        fill_magenta(&mut canvas, x_offset, y_offset);
-                        rejected.push((row, col));
-                    }
-                }
-            } else {
-                // Download failed - use magenta placeholder
-                fill_magenta(&mut canvas, x_offset, y_offset);
-            }
+/// Only a whole tile is cached: a tile built with a chunk that failed for a
+/// reason that may clear (a timeout, a 5xx, the transport) or did not decode
+/// has magenta squares where the provider has imagery, indistinguishable
+/// from a good tile once persisted, and would never be fetched again. It is
+/// still served to X-Plane, so the sim does not stall (#180, #388). A chunk
+/// the provider answered 404 for has no imagery to fetch (#301): a tile
+/// missing only such chunks is as whole as it will ever be, and is cached
+/// like a complete one (#541).
+///
+/// A job cancelled while its encode ran (a FUSE timeout, its error policy)
+/// still caches a whole tile before the cancel is honoured: it is paid for,
+/// and the next request for it is a cache hit (#385). Not when the cancel is
+/// the executor's shutdown. A shutdown that has not yet reached the job's
+/// token does not stop the writes.
+///
+/// An encode that failed under a cancel or a shutdown is a cancel, never a
+/// failure: a shutdown stops the build before it cancels the job. Otherwise
+/// the failure carries one prefix (#446).
+///
+/// `shutting_down` (whether the executor is shutting down) is read only
+/// where it decides: a whole tile whose job is cancelled, and an encode
+/// that failed with its job not cancelled.
+pub(crate) fn build_end(
+    answer: &EncodeAnswer,
+    state: BuildState,
+    shutting_down: impl Fn() -> bool,
+) -> BuildEnd {
+    match answer {
+        EncodeAnswer::Encoded if state.cancelled => BuildEnd::Cancelled {
+            cache: state.whole && !shutting_down(),
+        },
+        EncodeAnswer::Encoded => BuildEnd::Served {
+            cache: state.whole,
+            missing_imagery: !state.whole,
+        },
+        _ if state.cancelled || shutting_down() => BuildEnd::Cancelled { cache: false },
+        EncodeAnswer::EncoderFailed(message) => {
+            BuildEnd::Failed(format!("Encoding failed: {message}"))
+        }
+        EncodeAnswer::ExecutorFailed(message) => {
+            BuildEnd::Failed(format!("Encode task failed: {message}"))
         }
     }
-
-    AssembledTile {
-        image: canvas,
-        rejected,
-    }
-}
-
-/// Copies a decoded chunk onto the canvas at the specified offset, a row at
-/// a time.
-fn place_chunk(canvas: &mut RgbaImage, chunk: &ChunkPixels, x_offset: u32, y_offset: u32) {
-    for (canvas_row, chunk_row) in chunk_rows_mut(canvas, x_offset, y_offset).zip(chunk.rows()) {
-        canvas_row.copy_from_slice(chunk_row);
-    }
-}
-
-/// Fills a chunk region with magenta, a row at a time.
-fn fill_magenta(canvas: &mut RgbaImage, x_offset: u32, y_offset: u32) {
-    for canvas_row in chunk_rows_mut(canvas, x_offset, y_offset) {
-        canvas_row.copy_from_slice(&MAGENTA_ROW);
-    }
-}
-
-/// One chunk row of [`MAGENTA`].
-const MAGENTA_ROW: [u8; CHUNK_ROW_BYTES] = {
-    let mut row = [0; CHUNK_ROW_BYTES];
-    let mut i = 0;
-    while i < CHUNK_ROW_BYTES {
-        row[i] = MAGENTA.0[i % BYTES_PER_PIXEL];
-        i += 1;
-    }
-    row
-};
-
-/// The [`CHUNK_SIZE`] rows of `canvas` that the chunk whose top left pixel
-/// is at `(x_offset, y_offset)` covers, top to bottom, each
-/// [`CHUNK_ROW_BYTES`] of RGBA.
-fn chunk_rows_mut(
-    canvas: &mut RgbaImage,
-    x_offset: u32,
-    y_offset: u32,
-) -> impl Iterator<Item = &mut [u8]> {
-    let stride = canvas.width() as usize * BYTES_PER_PIXEL;
-    let left = x_offset as usize * BYTES_PER_PIXEL;
-    let top = y_offset as usize;
-    let canvas_bytes: &mut [u8] = canvas;
-    canvas_bytes[top * stride..(top + CHUNK_SIZE as usize) * stride]
-        .chunks_exact_mut(stride)
-        .map(move |row| &mut row[left..left + CHUNK_ROW_BYTES])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::executor::{ExecutorError, JobId, TextureEncodeError};
-    use crate::tasks::chunk_image::test_chunks::{self, encoded, error_page, jpeg};
+    use crate::tasks::chunk_image::test_chunks::{encoded, error_page, jpeg};
     use image::ImageFormat;
+    use image::RgbaImage;
     use std::time::Duration;
+    use std::time::Instant;
+    use tokio::sync::mpsc::error::TryRecvError;
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
     use tokio_util::sync::CancellationToken;
 
+    use crate::dds::{DdsEncoder, DdsFormat};
+    use crate::tasks::tile_chunks::reference::{corpus_chunks, reference_canvas};
+
+    /// The DDS the old path made: the reference assembly, then the encoder.
+    fn whole_image_dds(chunks: &ChunkResults) -> Vec<u8> {
+        DdsEncoder::new(DdsFormat::BC1)
+            .encode(reference_canvas(chunks).0)
+            .unwrap()
+    }
+
+    fn dds_of(result: TaskResult) -> Bytes {
+        let TaskResult::SuccessWithOutput(output) = result else {
+            panic!("the build did not succeed");
+        };
+        output.get::<Bytes>("dds_data").cloned().expect("dds_data")
+    }
+
+    /// The corpus tile (usable, damaged and wrong-sized chunks, failed
+    /// downloads): the old path's bytes, its rejects discarded in order.
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
+    async fn the_build_writes_the_old_paths_bytes() {
+        let chunks = corpus_chunks();
+        let want = whole_image_dds(&chunks);
+        let (_, want_rejected) = reference_canvas(&chunks);
+        let (task, _mem, _disk, mut discards, mut ctx) = make_task_with_discards(
+            chunks,
+            DdsEncoder::new(DdsFormat::BC1),
+            InlineBlockingExecutor,
+            CancellationToken::new(),
+        );
+        let dds = dds_of(task.execute(&mut ctx).await);
+        assert!(
+            dds.as_ref() == want.as_slice(),
+            "bytes differ from the old path"
+        );
+        assert_eq!(discards_within(&mut discards).await, want_rejected);
+    }
+
+    #[tokio::test]
+    async fn an_all_magenta_tile_is_built_served_and_not_cached() {
+        let mut chunks = ChunkResults::new();
+        for index in 0..256u32 {
+            chunks.add_failure((index / 16) as u8, (index % 16) as u8, 3, "network".into());
+        }
+        let want = whole_image_dds(&chunks);
+        let (task, mem, disk, mut ctx) = make_task(
+            chunks,
+            DdsEncoder::new(DdsFormat::BC1),
+            InlineBlockingExecutor,
+            CancellationToken::new(),
+        );
+        let dds = dds_of(task.execute(&mut ctx).await);
+        assert!(dds.as_ref() == want.as_slice());
+        assert_nothing_written(task, mem, disk);
+    }
+
+    /// The executor's shutdown stops the build before the job's own token
+    /// is cancelled: the task reports Cancelled, never Failed, and caches
+    /// nothing (#449).
+    #[tokio::test]
+    async fn a_shutdown_stops_the_build_and_caches_nothing() {
+        let (task, mem, disk, ctx) = make_task(
+            complete_chunks(),
+            DdsEncoder::new(DdsFormat::BC1),
+            InlineBlockingExecutor,
+            CancellationToken::new(),
+        );
+        let shutdown = CancellationToken::new();
+        let mut ctx = ctx.with_executor_shutdown(shutdown.clone());
+        shutdown.cancel();
+        assert!(matches!(
+            task.execute(&mut ctx).await,
+            TaskResult::Cancelled
+        ));
+        assert_nothing_written(task, mem, disk);
+    }
+
     #[test]
     fn test_task_name() {
-        // Verify the task name constant
-        assert_eq!("BuildAndCacheDds", "BuildAndCacheDds");
-    }
-
-    #[test]
-    fn test_assemble_chunks_empty() {
-        let chunks = ChunkResults::new();
-        let assembled = assemble_chunks(chunks);
-        let result = &assembled.image;
-
-        assert_eq!(result.width(), TILE_SIZE);
-        assert_eq!(result.height(), TILE_SIZE);
-
-        // All pixels should be magenta
-        let pixel = result.get_pixel(0, 0);
-        assert_eq!(*pixel, MAGENTA);
-        // Missing chunks are failed downloads, counted by `ChunkResults`.
-        assert!(assembled.rejected.is_empty());
+        let (task, _mem_rx, _disk_rx, _ctx) = make_task_with_chunks(ChunkResults::new());
+        assert_eq!(task.name(), "BuildAndCacheDds");
     }
 
     // ------------------------------------------------------------------
-    // Unusable chunks: painted magenta, counted (#388)
+    // How a build ends once its encoder has answered (#180, #385, #541)
     // ------------------------------------------------------------------
 
-    /// Whether the chunk at `(row, col)` of `image` is magenta at its four
-    /// corners and centre.
-    fn chunk_is_magenta(image: &RgbaImage, row: u32, col: u32) -> bool {
-        let (x, y) = (col * CHUNK_SIZE, row * CHUNK_SIZE);
-        let last = CHUNK_SIZE - 1;
-        [(0, 0), (last, 0), (0, last), (last, last), (128, 128)]
-            .iter()
-            .all(|&(dx, dy)| *image.get_pixel(x + dx, y + dy) == MAGENTA)
+    /// A tile `whole` or not, its job `cancelled` or not, the executor
+    /// `shutting_down` or not.
+    fn state(whole: bool, cancelled: bool, shutting_down: bool) -> (BuildState, bool) {
+        (BuildState { whole, cancelled }, shutting_down)
     }
 
-    /// Whether the chunk at `(row, col)` of `image` holds the test chunks'
-    /// colour at its four corners and centre (JPEG is lossy).
-    fn chunk_is_imagery(image: &RgbaImage, row: u32, col: u32) -> bool {
-        let (x, y) = (col * CHUNK_SIZE, row * CHUNK_SIZE);
-        let last = CHUNK_SIZE - 1;
-        [(0, 0), (last, 0), (0, last), (last, last), (128, 128)]
-            .iter()
-            .all(|&(dx, dy)| {
-                let pixel = image.get_pixel(x + dx, y + dy).0;
-                pixel[3] == 255
-                    && pixel
-                        .iter()
-                        .zip(test_chunks::COLOUR.0)
-                        .all(|(got, want)| got.abs_diff(want) <= 4)
-            })
+    fn end(answer: &EncodeAnswer, (state, shutting_down): (BuildState, bool)) -> BuildEnd {
+        build_end(answer, state, || shutting_down)
+    }
+
+    /// Whether the executor is shutting down is read only where it decides:
+    /// not for a tile that is not whole and whose job is cancelled, not for
+    /// a tile whose job is not cancelled, not for a failure under a cancel.
+    #[test]
+    fn the_shutdown_is_read_only_where_it_decides() {
+        let unread = || -> bool { panic!("the shutdown is not read here") };
+        let failed = EncodeAnswer::EncoderFailed("x".into());
+        for (answer, whole, cancelled) in [
+            (&EncodeAnswer::Encoded, false, true),
+            (&EncodeAnswer::Encoded, true, false),
+            (&EncodeAnswer::Encoded, false, false),
+            (&failed, true, true),
+        ] {
+            build_end(answer, BuildState { whole, cancelled }, unread);
+        }
     }
 
     #[test]
-    fn unusable_chunks_are_painted_magenta_and_counted() {
-        let chunks = chunks_with([
-            ((2, 3), error_page()),
-            ((7, 9), encoded(128, 128, ImageFormat::Jpeg)),
-            ((15, 15), encoded(512, 512, ImageFormat::Jpeg)),
-        ]);
+    fn a_tile_not_whole_is_served_and_never_cached() {
+        assert_eq!(
+            end(&EncodeAnswer::Encoded, state(false, false, false)),
+            BuildEnd::Served {
+                cache: false,
+                missing_imagery: true
+            }
+        );
+    }
 
-        let assembled = assemble_chunks(chunks);
+    #[test]
+    fn a_whole_tile_is_served_and_cached() {
+        assert_eq!(
+            end(&EncodeAnswer::Encoded, state(true, false, false)),
+            BuildEnd::Served {
+                cache: true,
+                missing_imagery: false
+            }
+        );
+    }
 
-        let mut rejected = assembled.rejected.clone();
-        rejected.sort_unstable();
-        assert_eq!(rejected, vec![(2, 3), (7, 9), (15, 15)]);
-        // A smaller chunk is not placed in a corner of its square, nor a
-        // larger one cropped: each square is magenta, like a failed download.
-        for (row, col) in [(2, 3), (7, 9), (15, 15)] {
-            assert!(
-                chunk_is_magenta(&assembled.image, row, col),
-                "chunk ({row}, {col})"
+    #[test]
+    fn a_whole_tile_whose_job_is_cancelled_is_cached_then_cancelled() {
+        assert_eq!(
+            end(&EncodeAnswer::Encoded, state(true, true, false)),
+            BuildEnd::Cancelled { cache: true }
+        );
+    }
+
+    #[test]
+    fn a_tile_not_whole_whose_job_is_cancelled_is_not_cached() {
+        assert_eq!(
+            end(&EncodeAnswer::Encoded, state(false, true, false)),
+            BuildEnd::Cancelled { cache: false }
+        );
+    }
+
+    #[test]
+    fn a_shutdown_caches_nothing() {
+        for whole in [true, false] {
+            assert_eq!(
+                end(&EncodeAnswer::Encoded, state(whole, true, true)),
+                BuildEnd::Cancelled { cache: false },
+                "whole: {whole}"
             );
         }
-        assert!(chunk_is_imagery(&assembled.image, 0, 0));
-        assert!(chunk_is_imagery(&assembled.image, 7, 8));
+    }
+
+    /// The executor's shutdown cancels its own token before the job's
+    /// (`JobExecutor::shutdown`). In between, a whole tile is cached and
+    /// served: today's order, pinned as it is.
+    #[test]
+    fn a_shutdown_that_has_not_reached_the_job_still_caches_a_whole_tile() {
+        assert_eq!(
+            end(&EncodeAnswer::Encoded, state(true, false, true)),
+            BuildEnd::Served {
+                cache: true,
+                missing_imagery: false
+            }
+        );
     }
 
     #[test]
-    fn a_tile_of_usable_chunks_rejects_none() {
-        let assembled = assemble_chunks(complete_chunks());
-
-        assert!(assembled.rejected.is_empty());
-        assert!(chunk_is_imagery(&assembled.image, 0, 0));
-        assert!(chunk_is_imagery(&assembled.image, 15, 15));
-    }
-
-    // ------------------------------------------------------------------
-    // Byte-identical to the assembly it replaced (#390)
-    // ------------------------------------------------------------------
-
-    /// The assembly before #390, kept as the reference the fast one must
-    /// match byte for byte: every chunk through [`chunk_image::decode`] into
-    /// its own image, then onto the canvas pixel by pixel, magenta likewise.
-    fn reference_assembly(chunks: &ChunkResults) -> AssembledTile {
-        let mut canvas = RgbaImage::new(TILE_SIZE, TILE_SIZE);
-        let mut rejected = Vec::new();
-        for row in 0..CHUNKS_PER_SIDE as u8 {
-            for col in 0..CHUNKS_PER_SIDE as u8 {
-                let (x_offset, y_offset) = (col as u32 * CHUNK_SIZE, row as u32 * CHUNK_SIZE);
-                let chunk = chunks.get(row, col).and_then(|data| {
-                    chunk_image::decode(data)
-                        .map_err(|_| rejected.push((row, col)))
-                        .ok()
-                });
-                for y in 0..CHUNK_SIZE {
-                    for x in 0..CHUNK_SIZE {
-                        let pixel = chunk.as_ref().map_or(MAGENTA, |c| *c.get_pixel(x, y));
-                        canvas.put_pixel(x_offset + x, y_offset + y, pixel);
-                    }
-                }
-            }
-        }
-        AssembledTile {
-            image: canvas,
-            rejected,
-        }
-    }
-
-    /// Asserts that `assemble_chunks` builds exactly the reference's tile.
-    fn assert_assembles_as_the_reference_does(chunks: ChunkResults) {
-        let reference = reference_assembly(&chunks);
-
-        let assembled = assemble_chunks(chunks);
-
-        assert_eq!(assembled.rejected, reference.rejected);
-        let differing = (assembled.image.as_raw().iter())
-            .zip(reference.image.as_raw())
-            .filter(|(got, want)| got != want)
-            .count();
-        assert_eq!(differing, 0, "canvas bytes differing from the reference");
-    }
-
-    #[test]
-    fn assembly_is_byte_identical_to_the_reference() {
-        // Every kind of chunk body at its own position (JPEGs of every mode,
-        // damaged JPEGs, PNGs, wrong sizes, non-images), three failed
-        // downloads, and usable flat JPEGs everywhere else.
-        let corpus = test_chunks::corpus();
-        assert!(corpus.len() + 3 <= 256, "{} bodies", corpus.len());
-        let mut chunks = ChunkResults::new();
-        for (index, (_, body)) in corpus.into_iter().enumerate() {
-            chunks.add_success(index as u8 / 16, index as u8 % 16, body);
-        }
-        for index in 0..256usize {
-            let (row, col) = (index as u8 / 16, index as u8 % 16);
-            if chunks.get(row, col).is_some() {
-                continue;
-            }
-            if [200, 230, 255].contains(&index) {
-                chunks.add_failure(row, col, 3, "network".to_string());
-            } else {
-                chunks.add_success(row, col, jpeg());
-            }
-        }
-
-        assert_assembles_as_the_reference_does(chunks);
-    }
-
-    /// Timing of the assembly before and after #390, on 256 distinct
-    /// textured chunks (4:4:4, from the `image` encoder) and on 256 copies of
-    /// a libjpeg-turbo 4:2:0 chunk. Run with
-    /// `cargo test --release -p xearthlayer assembly_timing -- --ignored --nocapture`.
-    #[test]
-    #[ignore = "timing; run in release with --ignored --nocapture"]
-    fn assembly_timing() {
-        use std::hint::black_box;
-
-        fn time(label: &str, mut assemble: impl FnMut() -> AssembledTile) -> f64 {
-            let mut samples: Vec<f64> = (0..15)
-                .map(|_| {
-                    let start = Instant::now();
-                    black_box(assemble());
-                    start.elapsed().as_secs_f64() * 1e3
-                })
-                .collect();
-            samples.sort_by(f64::total_cmp);
-            println!(
-                "{label:<44} min {:>7.2} ms   median {:>7.2} ms",
-                samples[0], samples[7]
+    fn an_encode_error_under_a_cancel_or_a_shutdown_is_a_cancel() {
+        for whole in [true, false] {
+            assert_eq!(
+                end(
+                    &EncodeAnswer::EncoderFailed("x".into()),
+                    state(whole, true, false)
+                ),
+                BuildEnd::Cancelled { cache: false },
+                "encoder, job cancelled, whole: {whole}"
             );
-            samples[7]
-        }
-
-        let textured: Vec<Bytes> = (0..256)
-            .map(|seed| {
-                let image = image::DynamicImage::ImageRgb8(test_chunks::textured(seed));
-                test_chunks::jpeg_of(&image, 85)
-            })
-            .collect();
-        let ycc420 = vec![test_chunks::fixture("ycc420_q75"); 256];
-
-        for (label, bodies) in [("textured 4:4:4 q85", textured), ("ycc420_q75", ycc420)] {
-            let bytes: usize = bodies.iter().map(Bytes::len).sum();
-            let mut chunks = ChunkResults::new();
-            for (index, body) in bodies.into_iter().enumerate() {
-                chunks.add_success(index as u8 / 16, index as u8 % 16, body);
-            }
-            println!("{label}: 256 chunks, {bytes} bytes of JPEG");
-            let before = time("  before (decode, put_pixel)", || {
-                reference_assembly(&chunks)
-            });
-            let after = time("  after (zune RGBA, row copies)", || {
-                assemble_chunks(chunks.clone())
-            });
-            println!(
-                "  median saved {:.2} ms ({:.0}%)",
-                before - after,
-                100.0 * (before - after) / before
+            assert_eq!(
+                end(
+                    &EncodeAnswer::ExecutorFailed("x".into()),
+                    state(whole, false, true)
+                ),
+                BuildEnd::Cancelled { cache: false },
+                "executor, shutting down, whole: {whole}"
             );
         }
     }
 
     #[test]
-    fn test_fill_magenta() {
-        let mut canvas = RgbaImage::new(512, 512);
-
-        fill_magenta(&mut canvas, 0, 0);
-
-        // Check corners of the filled region
-        assert_eq!(*canvas.get_pixel(0, 0), MAGENTA);
-        assert_eq!(*canvas.get_pixel(255, 0), MAGENTA);
-        assert_eq!(*canvas.get_pixel(0, 255), MAGENTA);
-        assert_eq!(*canvas.get_pixel(256, 0), Rgba([0, 0, 0, 0]));
+    fn an_encode_error_otherwise_fails_with_one_prefix() {
+        for whole in [true, false] {
+            assert_eq!(
+                end(
+                    &EncodeAnswer::EncoderFailed("encoder refused the image".into()),
+                    state(whole, false, false)
+                ),
+                BuildEnd::Failed("Encoding failed: encoder refused the image".into())
+            );
+            assert_eq!(
+                end(
+                    &EncodeAnswer::ExecutorFailed("task panicked: p".into()),
+                    state(whole, false, false)
+                ),
+                BuildEnd::Failed("Encode task failed: task panicked: p".into())
+            );
+        }
     }
 
     // ------------------------------------------------------------------
@@ -820,9 +795,6 @@ mod tests {
         fn encode_blocking(&self, _image: image::RgbaImage) -> Result<Vec<u8>, TextureEncodeError> {
             Ok(stub_dds())
         }
-        fn expected_size(&self, _w: u32, _h: u32) -> usize {
-            128
-        }
     }
 
     /// Encodes successfully, cancelling the tokens it holds while it runs:
@@ -840,9 +812,6 @@ mod tests {
             self.job.cancel();
             Ok(stub_dds())
         }
-        fn expected_size(&self, _w: u32, _h: u32) -> usize {
-            128
-        }
     }
 
     struct FailingEncoder;
@@ -850,20 +819,25 @@ mod tests {
         fn encode_blocking(&self, _image: image::RgbaImage) -> Result<Vec<u8>, TextureEncodeError> {
             Err(TextureEncodeError::new("encoder refused the image"))
         }
-        fn expected_size(&self, _w: u32, _h: u32) -> usize {
-            128
-        }
     }
 
-    /// Panics inside the blocking closure; `TokioExecutor` turns that into
-    /// `ExecutorError::TaskPanicked`, as in production.
-    struct PanickingEncoder;
-    impl TextureEncoderAsync for PanickingEncoder {
-        fn encode_blocking(&self, _image: image::RgbaImage) -> Result<Vec<u8>, TextureEncodeError> {
-            panic!("encoder panicked (test)");
-        }
-        fn expected_size(&self, _w: u32, _h: u32) -> usize {
-            128
+    /// A blocking executor whose closure panicked: it answers as
+    /// `TokioExecutor` does then, with `ExecutorError::TaskPanicked`.
+    struct PanickedExecutor;
+    impl BlockingExecutor for PanickedExecutor {
+        fn execute_blocking<F, R>(
+            &self,
+            _f: F,
+        ) -> Pin<Box<dyn Future<Output = Result<R, ExecutorError>> + Send>>
+        where
+            F: FnOnce() -> R + Send + 'static,
+            R: Send + 'static,
+        {
+            Box::pin(async {
+                Err(ExecutorError::TaskPanicked(
+                    "encoder panicked (test)".into(),
+                ))
+            })
         }
     }
 
@@ -986,6 +960,20 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn the_build_takes_the_chunks_out_of_the_jobs_outputs() {
+        let (task, _mem_rx, _disk_rx, mut ctx) =
+            make_task_with_chunks(chunks_failing([((0, 0), false)]));
+        assert!(matches!(
+            task.execute(&mut ctx).await,
+            TaskResult::SuccessWithOutput(_)
+        ));
+        // Freed when assembly returns, not held until the job ends (#444).
+        assert!(ctx
+            .get_output::<ChunkResults>("DownloadChunks", OUTPUT_KEY_CHUNKS)
+            .is_none());
+    }
+
     type TestTask<E, X> =
         BuildAndCacheDdsTask<E, CountingMemoryCache, CountingDdsDiskCache, RecordingChunkCache, X>;
 
@@ -1066,13 +1054,13 @@ mod tests {
     /// 256 usable chunks: real 256x256 JPEGs.
     fn complete_chunks() -> ChunkResults {
         let chunks = chunks_with([]);
-        assert!(chunks.is_complete());
+        assert_eq!(chunks.success_count(), 256);
         chunks
     }
 
     /// 256 downloaded chunks: usable JPEGs except the bodies given by
-    /// position. Every chunk downloaded, so `is_complete()` holds whatever
-    /// the bodies are.
+    /// position. Every chunk downloaded, so only a body that does not
+    /// decode can keep the tile from being whole.
     fn chunks_with<const N: usize>(bodies: [((u8, u8), Bytes); N]) -> ChunkResults {
         let mut chunks = ChunkResults::new();
         for row in 0..16u8 {
@@ -1090,26 +1078,29 @@ mod tests {
     fn incomplete_chunks() -> ChunkResults {
         let mut chunks = ChunkResults::new();
         chunks.add_failure(0, 0, 3, "network".to_string());
-        assert!(!chunks.is_complete());
+        assert!(!chunks.has_all_available_imagery());
         chunks
     }
 
-    /// Drains the channel up to the timeout. Returns Vec of any items received.
-    /// Used to assert "no put fires within a reasonable wait window" without
-    /// requiring perfect synchronization with the spawned writes.
-    async fn drain_within(
-        rx: &mut UnboundedReceiver<(u32, u32, u8)>,
-        wait: Duration,
-    ) -> Vec<(u32, u32, u8)> {
-        let mut received = Vec::new();
-        loop {
-            match tokio::time::timeout(wait, rx.recv()).await {
-                Ok(Some(item)) => received.push(item),
-                Ok(None) => break,
-                Err(_) => break,
-            }
-        }
-        received
+    /// Asserts a finished task spawned no cache write. Once the task is
+    /// dropped no sender is left: a spawned write would hold one, and would
+    /// leave its channel open (not run yet) or holding its put (run).
+    fn assert_nothing_written<E: TextureEncoderAsync, X: BlockingExecutor>(
+        task: TestTask<E, X>,
+        mut mem_rx: UnboundedReceiver<(u32, u32, u8)>,
+        mut disk_rx: UnboundedReceiver<(u32, u32, u8)>,
+    ) {
+        drop(task);
+        assert_eq!(
+            mem_rx.try_recv(),
+            Err(TryRecvError::Disconnected),
+            "memory cache"
+        );
+        assert_eq!(
+            disk_rx.try_recv(),
+            Err(TryRecvError::Disconnected),
+            "DDS disk cache"
+        );
     }
 
     #[tokio::test]
@@ -1129,9 +1120,9 @@ mod tests {
         // Construct chunks with one failure - tile is incomplete.
         let mut chunks = ChunkResults::new();
         chunks.add_failure(0, 0, 3, "network".to_string());
-        assert!(!chunks.is_complete());
+        assert!(!chunks.has_all_available_imagery());
 
-        let (task, mut mem_rx, mut disk_rx, mut ctx) = make_task_with_chunks(chunks);
+        let (task, mem_rx, disk_rx, mut ctx) = make_task_with_chunks(chunks);
 
         let result = task.execute(&mut ctx).await;
 
@@ -1148,21 +1139,15 @@ mod tests {
             other => panic!("expected SuccessWithOutput, got {other:?}"),
         }
 
-        // Neither cache must receive a put. 100ms is well over what the
-        // spawn would need to fire if it were going to.
-        let mem_puts = drain_within(&mut mem_rx, Duration::from_millis(100)).await;
-        let disk_puts = drain_within(&mut disk_rx, Duration::from_millis(50)).await;
-        assert!(
-            mem_puts.is_empty(),
-            "memory cache must not receive a put for incomplete tile, got {mem_puts:?}"
-        );
-        assert!(
-            disk_puts.is_empty(),
-            "DDS disk cache must not receive a put for incomplete tile, got {disk_puts:?}"
-        );
+        // Neither cache receives a put.
+        assert_nothing_written(task, mem_rx, disk_rx);
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn complete_tile_writes_to_both_caches() {
         // 256 downloaded chunks that are all 256x256 images: the tile is
         // complete. Before #388 this test fed 256 empty bodies, every one of
@@ -1186,45 +1171,238 @@ mod tests {
         assert_eq!(disk_put, (100, 200, 15));
     }
 
-    /// Runs a task over `chunks` and asserts X-Plane gets a tile but
-    /// neither cache does.
-    async fn assert_served_but_not_cached(chunks: ChunkResults) {
-        let (task, mut mem_rx, mut disk_rx, mut ctx) = make_task_with_chunks(chunks);
+    /// Which tiers a finished task wrote: the memory cache, then the DDS
+    /// disk cache. Read once every sender is gone (the task's, dropped
+    /// here, and those of the writes it spawned), so no wait decides it.
+    async fn tiers_written<E: TextureEncoderAsync, X: BlockingExecutor>(
+        task: TestTask<E, X>,
+        mut mem_rx: UnboundedReceiver<(u32, u32, u8)>,
+        mut disk_rx: UnboundedReceiver<(u32, u32, u8)>,
+    ) -> (bool, bool) {
+        drop(task);
+        (
+            unless_hung("the memory writes end", mem_rx.recv())
+                .await
+                .is_some(),
+            unless_hung("the DDS disk writes end", disk_rx.recv())
+                .await
+                .is_some(),
+        )
+    }
 
-        match task.execute(&mut ctx).await {
+    /// Awaits `event`, failing only if it never comes: the bound catches a
+    /// hang and is far above any wait under load, so no test here passes
+    /// or fails by how long the machine takes (#539).
+    async fn unless_hung<T>(event: &str, future: impl Future<Output = T>) -> T {
+        const HANG: Duration = Duration::from_secs(300);
+        tokio::time::timeout(HANG, future)
+            .await
+            .unwrap_or_else(|_| panic!("{event}: no answer in {HANG:?}, hung"))
+    }
+
+    /// Runs a task over `chunks` and returns what X-Plane is told of the
+    /// tile (whether it lacks imagery the provider has) and which tiers it
+    /// reached, after asserting X-Plane gets a tile.
+    async fn build_served(chunks: ChunkResults) -> (bool, (bool, bool)) {
+        let (task, mem_rx, disk_rx, mut ctx) = make_task_with_chunks(chunks);
+        let missing_imagery = served_missing_imagery(&task, &mut ctx).await;
+        (missing_imagery, tiers_written(task, mem_rx, disk_rx).await)
+    }
+
+    /// Runs `task` and returns what X-Plane is told of the tile (whether it
+    /// lacks imagery the provider has), after asserting X-Plane gets a tile.
+    async fn served_missing_imagery<E: TextureEncoderAsync, X: BlockingExecutor>(
+        task: &TestTask<E, X>,
+        ctx: &mut TaskContext,
+    ) -> bool {
+        match task.execute(ctx).await {
             TaskResult::SuccessWithOutput(out) => {
                 let dds = out.get::<Bytes>("dds_data").cloned();
                 assert!(
                     dds.is_some_and(|dds| !dds.is_empty()),
                     "X-Plane gets a tile"
                 );
+                *out.get::<bool>(crate::executor::OUTPUT_KEY_MISSING_IMAGERY)
+                    .expect("the build says whether imagery is missing")
             }
             other => panic!("expected SuccessWithOutput, got {other:?}"),
         }
-
-        let mem_puts = drain_within(&mut mem_rx, Duration::from_millis(100)).await;
-        let disk_puts = drain_within(&mut disk_rx, Duration::from_millis(50)).await;
-        assert!(mem_puts.is_empty(), "memory cache got {mem_puts:?}");
-        assert!(disk_puts.is_empty(), "DDS disk cache got {disk_puts:?}");
     }
 
-    /// #388: every chunk downloaded, so `ChunkResults::is_complete()` holds,
-    /// but one is not an image. The tile has a magenta square and must not
-    /// be remembered.
+    /// Runs a task over `chunks` and asserts X-Plane gets a tile but
+    /// neither cache does.
+    async fn assert_served_but_not_cached(chunks: ChunkResults) {
+        let (_, written) = build_served(chunks).await;
+        assert_eq!(written, (false, false), "(memory, DDS disk) written");
+    }
+
+    /// #388: every chunk downloaded, so the tile has all the provider's
+    /// imagery, but one is not an image. The tile has a magenta square and
+    /// must not be remembered.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn undecodable_chunk_leaves_both_caches_unwritten() {
         let chunks = chunks_with([((4, 11), error_page())]);
-        assert!(chunks.is_complete());
+        assert!(chunks.has_all_available_imagery());
 
         assert_served_but_not_cached(chunks).await;
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn wrong_sized_chunk_leaves_both_caches_unwritten() {
         let chunks = chunks_with([((0, 0), encoded(512, 512, ImageFormat::Jpeg))]);
-        assert!(chunks.is_complete());
+        assert!(chunks.has_all_available_imagery());
 
         assert_served_but_not_cached(chunks).await;
+    }
+
+    // ------------------------------------------------------------------
+    // Imagery missing from a served tile (#523)
+    // ------------------------------------------------------------------
+
+    /// Builds `chunks` and returns whether the tile's output says it lacks
+    /// imagery the provider has.
+    async fn missing_imagery_after_build(chunks: ChunkResults) -> bool {
+        let (task, _mem_rx, _disk_rx, mut ctx) = make_task_with_chunks(chunks);
+        match task.execute(&mut ctx).await {
+            TaskResult::SuccessWithOutput(out) => *out
+                .get::<bool>(crate::executor::OUTPUT_KEY_MISSING_IMAGERY)
+                .expect("the build says whether imagery is missing"),
+            other => panic!("expected SuccessWithOutput, got {other:?}"),
+        }
+    }
+
+    /// 256 chunks: usable JPEGs except those given, which failed with no
+    /// imagery (`true`) or for a reason that may clear (`false`).
+    fn chunks_failing<const N: usize>(failed: [((u8, u8), bool); N]) -> ChunkResults {
+        let mut chunks = ChunkResults::new();
+        for row in 0..16u8 {
+            for col in 0..16u8 {
+                match failed.iter().find(|(at, _)| *at == (row, col)) {
+                    Some((_, true)) => chunks.add_no_imagery(row, col, 1, "HTTP 404".into()),
+                    Some((_, false)) => chunks.add_failure(row, col, 3, "timeout".into()),
+                    None => chunks.add_success(row, col, jpeg()),
+                }
+            }
+        }
+        chunks
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
+    async fn a_complete_tile_lacks_no_imagery() {
+        assert!(!missing_imagery_after_build(complete_chunks()).await);
+    }
+
+    /// `chunks`, with the downloaded body at `at` replaced by `body`.
+    fn with_body(mut chunks: ChunkResults, at: (u8, u8), body: Bytes) -> ChunkResults {
+        let chunk = chunks
+            .successes
+            .iter_mut()
+            .find(|chunk| (chunk.row, chunk.col) == at)
+            .expect("a downloaded chunk there");
+        chunk.data = body;
+        chunks
+    }
+
+    // ------------------------------------------------------------------
+    // A tile missing only chunks the provider has no imagery for (#541)
+    // ------------------------------------------------------------------
+
+    /// Sam's ruling on water (#523, #541): a chunk the provider has no
+    /// imagery for can never be served, so its tile is whole, told so and
+    /// cached like a complete tile. Before #541 it was built again, its
+    /// 404 chunks asked again, on every read.
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
+    async fn a_tile_missing_only_no_imagery_chunks_is_whole_and_cached() {
+        let chunks = chunks_failing([((0, 0), true), ((9, 2), true)]);
+
+        assert_eq!(build_served(chunks).await, (false, (true, true)));
+    }
+
+    /// A tile over open water: every chunk a 404. All the imagery there is,
+    /// so it is cached too, and the next read is a cache hit instead of
+    /// 256 requests the provider answers 404.
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
+    async fn a_tile_of_only_no_imagery_chunks_is_whole_and_cached() {
+        let mut water = ChunkResults::new();
+        for row in 0..16u8 {
+            for col in 0..16u8 {
+                water.add_no_imagery(row, col, 1, "HTTP 404".into());
+            }
+        }
+
+        assert_eq!(build_served(water).await, (false, (true, true)));
+    }
+
+    /// A 404 beside a chunk failed for a reason that may clear (a timeout
+    /// here): the tile lacks imagery the provider has, so it is not cached
+    /// (#180).
+    #[tokio::test]
+    async fn a_no_imagery_chunk_and_one_that_may_clear_leave_the_tile_uncached() {
+        let chunks = chunks_failing([((0, 0), true), ((9, 2), false)]);
+        let (task, mem_rx, disk_rx, mut ctx) = make_task_with_chunks(chunks);
+
+        assert!(served_missing_imagery(&task, &mut ctx).await);
+        assert_nothing_written(task, mem_rx, disk_rx);
+    }
+
+    /// A 404 beside a chunk that arrived but did not decode: the tile
+    /// lacks imagery the provider has, so it is not cached (#388).
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
+    async fn a_no_imagery_chunk_and_a_rejected_one_leave_the_tile_uncached() {
+        let chunks = with_body(chunks_failing([((0, 0), true)]), (4, 11), error_page());
+
+        assert_eq!(build_served(chunks).await, (true, (false, false)));
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
+    async fn a_complete_tile_is_whole_and_cached() {
+        assert_eq!(build_served(complete_chunks()).await, (false, (true, true)));
+    }
+
+    #[tokio::test]
+    async fn one_chunk_that_may_clear_leaves_imagery_missing() {
+        let chunks = chunks_failing([((0, 0), true), ((9, 2), false)]);
+
+        assert!(missing_imagery_after_build(chunks).await);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
+    async fn one_rejected_chunk_leaves_imagery_missing() {
+        let chunks = chunks_with([((4, 11), error_page())]);
+
+        assert!(missing_imagery_after_build(chunks).await);
     }
 
     /// The discards that reach the chunk cache within a short wait, sorted.
@@ -1243,6 +1421,10 @@ mod tests {
     /// from the chunk cache so the next request downloads it, instead of
     /// rebuilding the same magenta square from it forever.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn unusable_chunks_are_discarded_from_the_chunk_cache() {
         let chunks = chunks_with([
             ((2, 3), error_page()),
@@ -1285,7 +1467,9 @@ mod tests {
 
         task.execute(&mut ctx).await;
 
-        assert!(discards_within(&mut discard_rx).await.is_empty());
+        // No discard was spawned: none holds the chunk cache's sender.
+        drop(task);
+        assert_eq!(discard_rx.try_recv(), Err(TryRecvError::Disconnected));
     }
 
     // ------------------------------------------------------------------
@@ -1298,7 +1482,85 @@ mod tests {
     // spawn actually emits the pair, not just that the daemon can count it.
     // ------------------------------------------------------------------
 
+    const TILE: TileCoord = TileCoord {
+        row: 100,
+        col: 200,
+        zoom: 15,
+    };
+
+    /// The metric events sent so far.
+    fn events_sent(
+        rx: &mut UnboundedReceiver<crate::metrics::MetricEvent>,
+    ) -> Vec<crate::metrics::MetricEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
     #[tokio::test]
+    async fn the_memory_write_reports_its_start_then_its_end() {
+        use crate::metrics::MetricEvent;
+        let (tx, mut puts) = unbounded_channel();
+        let (metrics_tx, mut metrics_rx) = unbounded_channel();
+
+        write_tile_to_memory(
+            &CountingMemoryCache { tx },
+            TILE,
+            Bytes::from(stub_dds()),
+            &Some(MetricsClient::new(metrics_tx)),
+        )
+        .await;
+
+        let events = events_sent(&mut metrics_rx);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    MetricEvent::MemCacheWriteStarted,
+                    MetricEvent::MemCacheWriteCompleted
+                ]
+            ),
+            "events: {events:?}"
+        );
+        assert_eq!(puts.try_recv(), Ok((100, 200, 15)));
+    }
+
+    #[tokio::test]
+    async fn the_dds_disk_write_reports_its_bytes_and_tier() {
+        use crate::metrics::MetricEvent;
+        let (tx, mut puts) = unbounded_channel();
+        let (metrics_tx, mut metrics_rx) = unbounded_channel();
+
+        write_tile_to_dds_disk(
+            &CountingDdsDiskCache { tx },
+            TILE,
+            Bytes::from(stub_dds()),
+            &Some(MetricsClient::new(metrics_tx)),
+        )
+        .await;
+
+        let events = events_sent(&mut metrics_rx);
+        let bytes = stub_dds().len() as u64;
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    MetricEvent::DiskWriteStarted,
+                    MetricEvent::DiskWriteCompleted { bytes: b, tier }
+                ] if *b == bytes && *tier == CountingDdsDiskCache::TIER
+            ),
+            "events: {events:?}"
+        );
+        assert_eq!(puts.try_recv(), Ok((100, 200, 15)));
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn complete_tile_reports_mem_cache_write_started_and_completed() {
         use crate::metrics::MetricEvent;
         use crate::metrics::MetricsClient;
@@ -1401,7 +1663,8 @@ mod tests {
 
     #[tokio::test]
     async fn successful_encode_counts_once_as_completed() {
-        let (task, _mem_rx, _disk_rx, ctx) = make_task_with_chunks(complete_chunks());
+        let (task, _mem_rx, _disk_rx, ctx) =
+            make_task_with_chunks(chunks_failing([((0, 0), false)]));
 
         let (result, events) = execute_with_metrics(&task, ctx).await;
 
@@ -1412,7 +1675,8 @@ mod tests {
 
     #[tokio::test]
     async fn encode_cancelled_while_running_leaves_the_gauge_where_it_started() {
-        let (task, _mem_rx, _disk_rx, ctx) = cancelled_mid_encode(complete_chunks());
+        let (task, _mem_rx, _disk_rx, ctx) =
+            cancelled_mid_encode(chunks_failing([((0, 0), false)]));
 
         let (result, events) = execute_with_metrics(&task, ctx).await;
 
@@ -1433,7 +1697,14 @@ mod tests {
 
         let (result, events) = execute_with_metrics(&task, ctx).await;
 
-        assert!(matches!(result, TaskResult::Failed(_)), "got {result:?}");
+        let TaskResult::Failed(error) = &result else {
+            panic!("got {result:?}");
+        };
+        // One prefix, not "Encoding failed: Encoding failed: ..." (#446).
+        assert_eq!(
+            error.to_string(),
+            "Encoding failed: encoder refused the image"
+        );
         assert_eq!(encodes_active(&events), 0, "events: {events:?}");
         assert!(encodes_completed(&events).is_empty(), "events: {events:?}");
     }
@@ -1442,8 +1713,8 @@ mod tests {
     async fn panicking_encode_leaves_the_gauge_where_it_started_and_is_not_completed() {
         let (task, _mem_rx, _disk_rx, ctx) = make_task(
             complete_chunks(),
-            PanickingEncoder,
-            crate::executor::TokioExecutor::new(),
+            StubEncoder,
+            PanickedExecutor,
             CancellationToken::new(),
         );
 
@@ -1455,6 +1726,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn complete_tile_cancelled_mid_encode_reaches_both_caches() {
         let (task, mut mem_rx, mut disk_rx, mut ctx) = cancelled_mid_encode(complete_chunks());
 
@@ -1472,6 +1747,87 @@ mod tests {
             .expect("DDS disk cache put must fire for a complete tile encoded under cancellation")
             .expect("DDS disk cache channel closed unexpectedly");
         assert_eq!(disk_put, (100, 200, 15));
+    }
+
+    /// Cancels the job's token when its first closure starts, then runs it
+    /// inline: the job is killed while the chunk-row build is running.
+    struct CancelOnFirstClosure {
+        job: CancellationToken,
+    }
+    impl BlockingExecutor for CancelOnFirstClosure {
+        fn execute_blocking<F, R>(
+            &self,
+            f: F,
+        ) -> Pin<Box<dyn Future<Output = Result<R, ExecutorError>> + Send>>
+        where
+            F: FnOnce() -> R + Send + 'static,
+            R: Send + 'static,
+        {
+            let job = self.job.clone();
+            Box::pin(async move {
+                job.cancel();
+                Ok(f())
+            })
+        }
+    }
+
+    /// The real encoder's chunk-row build does not read the job's cancel
+    /// (#385): a job killed mid-build still finishes the tile, which is
+    /// complete and so reaches both caches.
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
+    async fn chunk_row_build_ignores_a_job_cancel_and_the_tile_is_cached() {
+        let job = CancellationToken::new();
+        let (task, mut mem_rx, mut disk_rx, mut ctx) = make_task(
+            complete_chunks(),
+            DdsEncoder::new(DdsFormat::BC1),
+            CancelOnFirstClosure { job: job.clone() },
+            job.clone(),
+        );
+
+        let result = task.execute(&mut ctx).await;
+        assert!(job.is_cancelled(), "the cancel happened during the build");
+        assert!(matches!(result, TaskResult::Cancelled), "got {result:?}");
+
+        let mem_put = tokio::time::timeout(Duration::from_secs(1), mem_rx.recv())
+            .await
+            .expect("memory cache put must fire for a tile built under a job cancel")
+            .expect("memory cache channel closed unexpectedly");
+        assert_eq!(mem_put, (100, 200, 15));
+        let disk_put = tokio::time::timeout(Duration::from_secs(1), disk_rx.recv())
+            .await
+            .expect("DDS disk cache put must fire for a tile built under a job cancel")
+            .expect("DDS disk cache channel closed unexpectedly");
+        assert_eq!(disk_put, (100, 200, 15));
+    }
+
+    /// The real encoder's chunk-row build does not read the job's cancel
+    /// (#385): a job killed mid-build still finishes its tile, counted as a
+    /// completed encode. What is cached then is `build_end`'s rule; this
+    /// tile is not whole, so nothing is.
+    #[tokio::test]
+    async fn the_chunk_row_build_finishes_a_tile_whose_job_is_cancelled() {
+        let job = CancellationToken::new();
+        let (task, mem_rx, disk_rx, ctx) = make_task(
+            chunks_failing([((0, 0), false)]),
+            DdsEncoder::new(DdsFormat::BC1),
+            CancelOnFirstClosure { job: job.clone() },
+            job.clone(),
+        );
+
+        let (result, events) = execute_with_metrics(&task, ctx).await;
+
+        assert!(job.is_cancelled(), "the cancel happened during the build");
+        assert!(matches!(result, TaskResult::Cancelled), "got {result:?}");
+        assert_eq!(
+            encodes_completed(&events).len(),
+            1,
+            "the build finished under the cancel"
+        );
+        assert_nothing_written(task, mem_rx, disk_rx);
     }
 
     /// Like [`cancelled_mid_encode`], but the cancel comes from the
@@ -1496,16 +1852,11 @@ mod tests {
 
     #[tokio::test]
     async fn complete_tile_cancelled_by_shutdown_mid_encode_reaches_neither_cache() {
-        let (task, mut mem_rx, mut disk_rx, mut ctx) =
-            cancelled_by_shutdown_mid_encode(complete_chunks());
+        let (task, mem_rx, disk_rx, mut ctx) = cancelled_by_shutdown_mid_encode(complete_chunks());
 
         let result = task.execute(&mut ctx).await;
         assert!(matches!(result, TaskResult::Cancelled), "got {result:?}");
-
-        let mem_puts = drain_within(&mut mem_rx, Duration::from_millis(100)).await;
-        let disk_puts = drain_within(&mut disk_rx, Duration::from_millis(50)).await;
-        assert!(mem_puts.is_empty(), "memory cache got {mem_puts:?}");
-        assert!(disk_puts.is_empty(), "DDS disk cache got {disk_puts:?}");
+        assert_nothing_written(task, mem_rx, disk_rx);
     }
 
     /// A redundancy check, not a test of the shutdown rule: an incomplete
@@ -1514,16 +1865,12 @@ mod tests {
     /// `complete_tile_cancelled_by_shutdown_mid_encode_reaches_neither_cache`.
     #[tokio::test]
     async fn incomplete_tile_cancelled_by_shutdown_mid_encode_reaches_neither_cache() {
-        let (task, mut mem_rx, mut disk_rx, mut ctx) =
+        let (task, mem_rx, disk_rx, mut ctx) =
             cancelled_by_shutdown_mid_encode(incomplete_chunks());
 
         let result = task.execute(&mut ctx).await;
         assert!(matches!(result, TaskResult::Cancelled), "got {result:?}");
-
-        let mem_puts = drain_within(&mut mem_rx, Duration::from_millis(100)).await;
-        let disk_puts = drain_within(&mut disk_rx, Duration::from_millis(50)).await;
-        assert!(mem_puts.is_empty(), "memory cache got {mem_puts:?}");
-        assert!(disk_puts.is_empty(), "DDS disk cache got {disk_puts:?}");
+        assert_nothing_written(task, mem_rx, disk_rx);
     }
 
     #[tokio::test]
@@ -1538,15 +1885,64 @@ mod tests {
 
     #[tokio::test]
     async fn incomplete_tile_cancelled_mid_encode_reaches_neither_cache() {
-        let (task, mut mem_rx, mut disk_rx, mut ctx) = cancelled_mid_encode(incomplete_chunks());
+        let (task, mem_rx, disk_rx, mut ctx) = cancelled_mid_encode(incomplete_chunks());
 
         let result = task.execute(&mut ctx).await;
         assert!(matches!(result, TaskResult::Cancelled), "got {result:?}");
+        assert_nothing_written(task, mem_rx, disk_rx);
+    }
 
-        let mem_puts = drain_within(&mut mem_rx, Duration::from_millis(100)).await;
-        let disk_puts = drain_within(&mut disk_rx, Duration::from_millis(50)).await;
-        assert!(mem_puts.is_empty(), "memory cache got {mem_puts:?}");
-        assert!(disk_puts.is_empty(), "DDS disk cache got {disk_puts:?}");
+    /// The cancelled-mid-encode path keeps what the build keeps (#385,
+    /// #541): a tile missing only 404 chunks is whole, so it is cached
+    /// before the cancel is honoured.
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
+    async fn a_no_imagery_tile_cancelled_mid_encode_reaches_both_caches() {
+        let (task, mem_rx, disk_rx, mut ctx) =
+            cancelled_mid_encode(chunks_failing([((0, 0), true), ((9, 2), true)]));
+
+        let result = task.execute(&mut ctx).await;
+        assert!(matches!(result, TaskResult::Cancelled), "got {result:?}");
+        assert_eq!(tiers_written(task, mem_rx, disk_rx).await, (true, true));
+    }
+
+    #[tokio::test]
+    async fn a_no_imagery_tile_with_a_chunk_that_may_clear_cancelled_mid_encode_reaches_neither_cache(
+    ) {
+        let (task, mem_rx, disk_rx, mut ctx) =
+            cancelled_mid_encode(chunks_failing([((0, 0), true), ((9, 2), false)]));
+
+        let result = task.execute(&mut ctx).await;
+        assert!(matches!(result, TaskResult::Cancelled), "got {result:?}");
+        assert_nothing_written(task, mem_rx, disk_rx);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
+    async fn a_no_imagery_tile_with_a_rejected_chunk_cancelled_mid_encode_reaches_neither_cache() {
+        let chunks = with_body(chunks_failing([((0, 0), true)]), (4, 11), error_page());
+        let (task, mem_rx, disk_rx, mut ctx) = cancelled_mid_encode(chunks);
+
+        let result = task.execute(&mut ctx).await;
+        assert!(matches!(result, TaskResult::Cancelled), "got {result:?}");
+        assert_eq!(tiers_written(task, mem_rx, disk_rx).await, (false, false));
+    }
+
+    /// A shutdown caches nothing, whole tile or not (#385).
+    #[tokio::test]
+    async fn a_no_imagery_tile_cancelled_by_shutdown_mid_encode_reaches_neither_cache() {
+        let (task, mem_rx, disk_rx, mut ctx) =
+            cancelled_by_shutdown_mid_encode(chunks_failing([((0, 0), true)]));
+
+        let result = task.execute(&mut ctx).await;
+        assert!(matches!(result, TaskResult::Cancelled), "got {result:?}");
+        assert_nothing_written(task, mem_rx, disk_rx);
     }
 
     // ------------------------------------------------------------------
@@ -1554,22 +1950,25 @@ mod tests {
     // (#422)
     // ------------------------------------------------------------------
 
+    use crate::dds::compute::{GpuUnitLoad, RouteMode};
     use crate::dds::gpu_channel::{
         spawn_tile_worker_with_clock, Clock, GpuEncodeReply, GpuEncodeRequest, GpuEncoderChannel,
-        GpuTileTiming, HangRule, TileProcessor, CHANNEL_CAPACITY,
+        GpuEncoderChannels, GpuLane, GpuTileTiming, GpuUnit, HangRule, TileProcessor,
+        CHANNEL_CAPACITY,
     };
     use crate::dds::gpu_health::SharedGpuHealth;
-    use crate::dds::{DdsError, DdsFormat};
-    use crate::executor::TextureEncoderAdapter;
-    use crate::texture::DdsTextureEncoder;
+    use crate::dds::units::ComputeUnits;
+    use crate::dds::DdsError;
 
-    type GpuEncoder = TextureEncoderAdapter<Arc<DdsTextureEncoder>>;
+    type GpuEncoder = DdsEncoder;
 
     /// A fake GPU: reports each tile's width as it starts, then waits for
     /// one release per tile.
     struct Gated {
         starts: UnboundedSender<u32>,
         release: std::sync::mpsc::Receiver<()>,
+        /// Fails each tile once released, in time (#531).
+        fails: bool,
     }
 
     impl TileProcessor for Gated {
@@ -1584,6 +1983,9 @@ mod tests {
         ) -> Result<(), DdsError> {
             let _ = self.starts.send(image.width());
             self.release.recv().unwrap();
+            if self.fails {
+                return Err(DdsError::CompressionFailed("the GPU failed (test)".into()));
+            }
             // A complete chain, as far as the encoder can tell.
             payload.fill(0xA5);
             Ok(())
@@ -1601,8 +2003,9 @@ mod tests {
     }
 
     /// The real worker loop around [`Gated`], the encoder the service
-    /// builds on its channel, and the channel's raw sender, to queue tiles
-    /// the task did not send.
+    /// builds on a scheduler that sends every tile to that worker's unit,
+    /// and the demand channel's raw sender, to queue tiles the task did not
+    /// send.
     struct GpuRig {
         encoder: GpuEncoder,
         raw: tokio::sync::mpsc::Sender<GpuEncodeRequest>,
@@ -1611,6 +2014,11 @@ mod tests {
     }
 
     fn gpu_rig() -> GpuRig {
+        gpu_rig_failing(false)
+    }
+
+    /// [`gpu_rig`], its GPU failing every tile it takes when `fails`.
+    fn gpu_rig_failing(fails: bool) -> GpuRig {
         let (tx, rx) = tokio::sync::mpsc::channel(CHANNEL_CAPACITY);
         let (starts_tx, starts) = unbounded_channel();
         let (release, release_rx) = std::sync::mpsc::channel();
@@ -1620,6 +2028,7 @@ mod tests {
             Gated {
                 starts: starts_tx,
                 release: release_rx,
+                fails,
             },
             rx,
             CancellationToken::new(),
@@ -1627,13 +2036,31 @@ mod tests {
             HangRule::default(),
             Arc::clone(&clock),
         );
-        let channel =
-            GpuEncoderChannel::new(tx.clone(), health, CancellationToken::new()).with_clock(clock);
-        let encoder = TextureEncoderAdapter::new(Arc::new(
-            DdsTextureEncoder::new(DdsFormat::BC1)
-                .with_compressor(Arc::new(crate::dds::IspcCompressor))
-                .with_mipmap_compressor(Arc::new(channel)),
-        ));
+        // The unit, put together by hand so that the test keeps a sender on
+        // its demand channel. Its prefetch channel is closed: nothing here
+        // is a prefetch tile.
+        let on_clock = |sender| {
+            GpuEncoderChannel::new(sender, health.clone(), CancellationToken::new())
+                .with_clock(Arc::clone(&clock))
+        };
+        let (no_prefetch, _) = tokio::sync::mpsc::channel(1);
+        let unit = GpuUnit {
+            adapter: crate::system::GpuAdapter {
+                name: "Test GPU".to_string(),
+                kind: crate::system::GpuKind::Integrated,
+                backend: "vulkan".to_string(),
+                pci_bus: String::new(),
+            },
+            channels: GpuEncoderChannels {
+                demand: on_clock(tx.clone()),
+                prefetch: on_clock(no_prefetch).on_lane(GpuLane::Prefetch),
+            },
+            load: Arc::new(GpuUnitLoad::new()),
+        };
+        let units = Arc::new(ComputeUnits::new(RouteMode::Forced, vec![unit]));
+        let encoder = DdsEncoder::new(DdsFormat::BC1)
+            .with_compressor(Arc::new(crate::dds::IspcCompressor))
+            .with_scheduler(units, GpuLane::Demand);
         GpuRig {
             encoder,
             raw: tx,
@@ -1659,8 +2086,16 @@ mod tests {
         reply
     }
 
+    /// How long the GPU tests wait for an event before they fail: a guard
+    /// against a hang, never a measure. Before its tile reaches the GPU the
+    /// task decodes 256 JPEGs and puts a 4096 tile together on the test's
+    /// one thread, which took 1.4 to 2.9 s in a debug build on an idle
+    /// 32-thread machine and up to 8 s with every core busy, so a 5 s
+    /// guard failed under load with nothing wrong (#539).
+    const GPU_GUARD: Duration = Duration::from_secs(60);
+
     async fn next_start(starts: &mut UnboundedReceiver<u32>) -> u32 {
-        tokio::time::timeout(Duration::from_secs(5), starts.recv())
+        tokio::time::timeout(GPU_GUARD, starts.recv())
             .await
             .expect("a tile starts")
             .expect("the worker is alive")
@@ -1681,7 +2116,7 @@ mod tests {
     /// Whether the cache behind `rx` was written, once every sender is
     /// gone: the task's, and those of the writes it spawned.
     async fn written(rx: &mut UnboundedReceiver<(u32, u32, u8)>) -> bool {
-        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        tokio::time::timeout(GPU_GUARD, rx.recv())
             .await
             .expect("the writes end")
             .is_some()
@@ -1696,7 +2131,7 @@ mod tests {
     }
 
     async fn result_of(handle: tokio::task::JoinHandle<TaskResult>) -> TaskResult {
-        tokio::time::timeout(Duration::from_secs(5), handle)
+        tokio::time::timeout(GPU_GUARD, handle)
             .await
             .expect("the task returns")
             .unwrap()
@@ -1706,6 +2141,10 @@ mod tests {
     /// `Cancelled` at once, without waiting for the worker; the worker
     /// never starts that tile; nothing is cached.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn gpu_job_cancelled_while_queued_returns_at_once_and_is_never_encoded() {
         let mut rig = gpu_rig();
         let busy = queue_raw(&rig.raw, 4);
@@ -1737,6 +2176,10 @@ mod tests {
     /// A job cancelled while the GPU encodes its tile still caches the
     /// complete tile (#385): it is paid for.
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn gpu_job_cancelled_while_its_tile_is_encoded_caches_it() {
         let mut rig = gpu_rig();
         let job = CancellationToken::new();
@@ -1759,6 +2202,10 @@ mod tests {
 
     /// A shutdown while the GPU encodes the tile caches nothing (#385).
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn gpu_job_cancelled_by_shutdown_while_encoded_caches_nothing() {
         let mut rig = gpu_rig();
         let job = CancellationToken::new();
@@ -1778,5 +2225,236 @@ mod tests {
         let result = result_of(handle).await;
         assert!(matches!(result, TaskResult::Cancelled), "got {result:?}");
         assert!(!written(&mut mem_rx).await && !written(&mut disk_rx).await);
+    }
+
+    /// What became of a tile sent to the GPU: its bytes, whether X-Plane
+    /// is told it lacks imagery, and which tiers it reached.
+    struct GpuTileEnd {
+        dds: Bytes,
+        missing_imagery: bool,
+        written: (bool, bool),
+    }
+
+    /// The GPU route keeps what the CPU route keeps (#541): its canvas is
+    /// assembled from the same chunk rows, which record the rejects. Runs a
+    /// tile over `chunks` through the GPU, failing it in time when
+    /// `gpu_fails` so it is built again on the CPU (#531).
+    async fn gpu_tile_end(chunks: ChunkResults, gpu_fails: bool) -> GpuTileEnd {
+        let mut rig = gpu_rig_failing(gpu_fails);
+        let (task, mut mem_rx, mut disk_rx, ctx) = make_task(
+            chunks,
+            rig.encoder,
+            InlineBlockingExecutor,
+            CancellationToken::new(),
+        );
+
+        // Waits on events only: the shared helpers' 5 s limits fail
+        // under load while the tile is still being assembled (#539).
+        let handle = run(task, ctx);
+        let started = unless_hung("the tile starts on the GPU", rig.starts.recv()).await;
+        assert_eq!(started, Some(4096));
+        rig.release.send(()).unwrap();
+        let result = unless_hung("the task returns", handle).await.unwrap();
+        let TaskResult::SuccessWithOutput(output) = result else {
+            panic!("got {result:?}");
+        };
+        GpuTileEnd {
+            dds: output.get::<Bytes>("dds_data").cloned().expect("dds_data"),
+            missing_imagery: *output
+                .get::<bool>(crate::executor::OUTPUT_KEY_MISSING_IMAGERY)
+                .expect("the build says whether imagery is missing"),
+            written: (
+                unless_hung("the memory writes end", mem_rx.recv())
+                    .await
+                    .is_some(),
+                unless_hung("the DDS disk writes end", disk_rx.recv())
+                    .await
+                    .is_some(),
+            ),
+        }
+    }
+
+    async fn gpu_tiers_written(chunks: ChunkResults) -> (bool, bool) {
+        gpu_tile_end(chunks, false).await.written
+    }
+
+    /// A tile the GPU fails is built again on the CPU from its kept
+    /// chunks (#531), filling every chunk row a second time: its rejects are
+    /// recorded once more, the same set, so the cache rule (#541) answers
+    /// for the rebuilt tile as for any other. Missing only 404 chunks, it is
+    /// whole and cached; with a chunk that may clear, or a rejected one, it
+    /// is not. The bytes are ISPC's chunk-row build, not the GPU's.
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
+    async fn a_tile_the_gpu_fails_is_rebuilt_and_cached_by_the_same_rule() {
+        let cases = [
+            (
+                "404s only",
+                chunks_failing([((0, 0), true), ((9, 2), true)]),
+                true,
+            ),
+            (
+                "a 404 and a timeout",
+                chunks_failing([((0, 0), true), ((9, 2), false)]),
+                false,
+            ),
+            (
+                "a 404 and a rejected chunk",
+                with_body(chunks_failing([((0, 0), true)]), (4, 11), error_page()),
+                false,
+            ),
+        ];
+        for (case, chunks, whole) in cases {
+            let want = DdsEncoder::new(DdsFormat::BC1)
+                .with_compressor(Arc::new(crate::dds::IspcCompressor))
+                .encode(reference_canvas(&chunks).0)
+                .unwrap();
+            let end = gpu_tile_end(chunks, true).await;
+            assert!(
+                end.dds.as_ref() == want.as_slice(),
+                "{case}: rebuilt on the CPU"
+            );
+            assert_eq!(end.missing_imagery, !whole, "{case}: what X-Plane is told");
+            assert_eq!(
+                end.written,
+                (whole, whole),
+                "{case}: (memory, DDS disk) written"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
+    async fn gpu_no_imagery_tile_is_cached() {
+        let chunks = chunks_failing([((0, 0), true), ((9, 2), true)]);
+
+        assert_eq!(gpu_tiers_written(chunks).await, (true, true));
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
+    async fn gpu_no_imagery_tile_with_a_rejected_chunk_is_not_cached() {
+        let chunks = with_body(chunks_failing([((0, 0), true)]), (4, 11), error_page());
+
+        assert_eq!(gpu_tiers_written(chunks).await, (false, false));
+    }
+
+    // ------------------------------------------------------------------
+    // Helpers borrowed from the lane's idle CPU permits (#450)
+    // ------------------------------------------------------------------
+
+    use crate::executor::{
+        encode_canvas, EncodedTile, ResourcePoolConfig, ResourcePools, ResourceType, TileBuild,
+        TokioExecutor,
+    };
+    use std::sync::Mutex;
+
+    /// Records how many helpers it was lent, then encodes as the default.
+    struct HelperProbe {
+        uses: bool,
+        lent: Mutex<Option<usize>>,
+    }
+    impl TextureEncoderAsync for HelperProbe {
+        fn encode_blocking(&self, _image: image::RgbaImage) -> Result<Vec<u8>, TextureEncodeError> {
+            Ok(stub_dds())
+        }
+        fn uses_build_helpers(&self) -> bool {
+            self.uses
+        }
+        async fn encode_tile<X: BlockingExecutor>(
+            self: &Arc<Self>,
+            tile: TileBuild,
+            cancel: &CancellationToken,
+            blocking: &X,
+        ) -> Result<Result<EncodedTile, TextureEncodeError>, ExecutorError> {
+            *self.lent.lock().unwrap() = Some(tile.helpers.len());
+            encode_canvas(self, tile, cancel, blocking).await
+        }
+    }
+
+    /// Lent to an encoder that uses them: the idle permits, at most the
+    /// task's helpers, returned when the build ends.
+    async fn helpers_lent(uses: bool, task_helpers: usize, cpu: usize, held: usize) -> usize {
+        let pools = Arc::new(ResourcePools::new(ResourcePoolConfig::new(1, 1, cpu)));
+        let _held: Vec<_> = (0..held)
+            .map(|_| pools.try_acquire(ResourceType::CPU).unwrap())
+            .collect();
+        let (task, _mem, _disk, ctx) = make_task(
+            chunks_failing([((0, 0), false)]),
+            HelperProbe {
+                uses,
+                lent: Mutex::new(None),
+            },
+            InlineBlockingExecutor,
+            CancellationToken::new(),
+        );
+        let task = task.with_build_helpers(task_helpers);
+        let mut ctx = ctx.with_resource_pools(Arc::clone(&pools));
+        assert!(matches!(
+            task.execute(&mut ctx).await,
+            TaskResult::SuccessWithOutput(_)
+        ));
+        assert_eq!(
+            pools.in_flight(ResourceType::CPU),
+            held,
+            "lent permits are returned"
+        );
+        let lent = task.encoder.lent.lock().unwrap().unwrap();
+        lent
+    }
+
+    #[tokio::test]
+    async fn a_build_borrows_idle_cpu_permits_for_its_helpers() {
+        assert_eq!(helpers_lent(true, 4, 8, 0).await, 4);
+        assert_eq!(helpers_lent(true, 4, 6, 5).await, 1, "only the idle one");
+        assert_eq!(
+            helpers_lent(true, 4, 6, 6).await,
+            0,
+            "a busy lane lends nothing"
+        );
+        assert_eq!(
+            helpers_lent(true, 0, 8, 0).await,
+            0,
+            "the prefetch lane's tasks"
+        );
+        assert_eq!(
+            helpers_lent(false, 4, 8, 0).await,
+            0,
+            "an encoder that would not use them"
+        );
+    }
+
+    /// With real helpers on real threads, the old path's bytes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
+    async fn helpers_leave_the_bytes_unchanged() {
+        let chunks = corpus_chunks();
+        let want = whole_image_dds(&chunks);
+        let pools = Arc::new(ResourcePools::new(ResourcePoolConfig::new(1, 1, 8)));
+        for helpers in [0, 1, 2, 4] {
+            let (task, _mem, _disk, ctx) = make_task(
+                chunks.clone(),
+                DdsEncoder::new(DdsFormat::BC1),
+                TokioExecutor::new(),
+                CancellationToken::new(),
+            );
+            let task = task.with_build_helpers(helpers);
+            let mut ctx = ctx.with_resource_pools(Arc::clone(&pools));
+            let dds = dds_of(task.execute(&mut ctx).await);
+            assert!(dds.as_ref() == want.as_slice(), "{helpers} helpers");
+            assert_eq!(pools.in_flight(ResourceType::CPU), 0);
+        }
     }
 }

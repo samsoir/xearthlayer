@@ -63,7 +63,8 @@ pub use client::HttpLibraryClient;
 pub use config::ManagerConfig;
 pub use disk_check::{available_bytes, FsInfoProvider, RealFsInfoProvider, TREE_MULTIPLIER};
 pub use download::{
-    DownloadProgress, DownloadProgressCallback, DownloadState, MultiPartDownloader, PartState,
+    DownloadProgress, DownloadProgressCallback, DownloadState, HttpDownloader, MultiPartDownloader,
+    PartState,
 };
 pub use error::{ManagerError, ManagerResult};
 pub use extractor::TarGzExtractor;

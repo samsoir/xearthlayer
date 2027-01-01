@@ -169,7 +169,13 @@ impl PrefetchedRegion {
     /// it on every maintenance cycle and add a strike each time, collapsing the
     /// escalating backoff ladder that deferral exists to provide.
     pub fn is_stale(&self, timeout: std::time::Duration) -> bool {
-        self.state == RegionState::InProgress && self.since.elapsed() >= timeout
+        self.is_stale_at(timeout, Instant::now())
+    }
+
+    /// [`Self::is_stale`] judged at `now`.
+    pub fn is_stale_at(&self, timeout: std::time::Duration, now: Instant) -> bool {
+        self.state == RegionState::InProgress
+            && now.saturating_duration_since(self.since) >= timeout
     }
 
     /// Returns `true` if the given region should be prefetched.
@@ -179,10 +185,19 @@ impl PrefetchedRegion {
     /// deadline passes; this is the one state that expires, which is why this
     /// can no longer be a bare `!contains()`.
     pub fn should_prefetch(index: &super::GeoIndex, region: &super::DsfRegion) -> bool {
+        Self::should_prefetch_at(index, region, Instant::now())
+    }
+
+    /// [`Self::should_prefetch`] judged at `now`.
+    pub fn should_prefetch_at(
+        index: &super::GeoIndex,
+        region: &super::DsfRegion,
+        now: Instant,
+    ) -> bool {
         match index.get::<PrefetchedRegion>(region) {
             None => true,
             Some(entry) => match entry.state() {
-                RegionState::Deferred { retry_after } => Instant::now() >= retry_after,
+                RegionState::Deferred { retry_after } => now >= retry_after,
                 _ => false,
             },
         }
@@ -264,14 +279,17 @@ mod tests {
     #[test]
     fn test_prefetched_region_staleness_timeout() {
         use std::time::Duration;
-        // Fresh InProgress should not be stale
-        assert!(!PrefetchedRegion::in_progress().is_stale(Duration::from_secs(120)));
-        // ...but an elapsed timeout makes it stale. A zero timeout is
-        // immediately elapsed.
-        assert!(PrefetchedRegion::in_progress().is_stale(Duration::ZERO));
+        let timeout = Duration::from_secs(120);
+        let r = PrefetchedRegion::in_progress();
+        // Not stale until the timeout has passed since it began, stale at it.
+        assert!(!r.is_stale_at(timeout, r.since + Duration::from_secs(119)));
+        assert!(r.is_stale_at(timeout, r.since + timeout));
         // Terminal states never expire, however long the wait.
-        assert!(!PrefetchedRegion::prefetched().is_stale(Duration::ZERO));
-        assert!(!PrefetchedRegion::no_coverage().is_stale(Duration::ZERO));
+        let later = Duration::from_secs(3600);
+        let done = PrefetchedRegion::prefetched();
+        assert!(!done.is_stale_at(timeout, done.since + later));
+        let none = PrefetchedRegion::no_coverage();
+        assert!(!none.is_stale_at(timeout, none.since + later));
     }
 
     #[test]
@@ -301,24 +319,21 @@ mod tests {
 
         let index = GeoIndex::new();
         let region = DsfRegion::new(47, 8);
-
-        // Still deferred.
+        let t0 = Instant::now();
         index.insert::<PrefetchedRegion>(
             region,
-            PrefetchedRegion::deferred(Instant::now() + Duration::from_secs(60)),
+            PrefetchedRegion::deferred(t0 + Duration::from_secs(60)),
         );
         assert!(
-            !PrefetchedRegion::should_prefetch(&index, &region),
+            !PrefetchedRegion::should_prefetch_at(&index, &region, t0),
             "a region still inside its deferral window must not be planned"
         );
-
-        // Deferral elapsed.
-        index.insert::<PrefetchedRegion>(
-            region,
-            PrefetchedRegion::deferred(Instant::now() - Duration::from_secs(1)),
+        assert!(
+            !PrefetchedRegion::should_prefetch_at(&index, &region, t0 + Duration::from_secs(59)),
+            "one moment before its deadline it is still deferred"
         );
         assert!(
-            PrefetchedRegion::should_prefetch(&index, &region),
+            PrefetchedRegion::should_prefetch_at(&index, &region, t0 + Duration::from_secs(60)),
             "a region whose deferral has elapsed must become eligible again"
         );
     }

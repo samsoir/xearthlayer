@@ -34,7 +34,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::cache::LruIndex;
+use crate::cache::{LruIndex, TierSizeReporter};
 use crate::executor::JobSubmitter;
 use crate::jobs::CacheGcJob;
 use crate::metrics::MetricsClient;
@@ -76,6 +76,9 @@ pub struct GcSchedulerDaemon {
 
     /// Optional metrics client for eviction reporting.
     metrics: Option<MetricsClient>,
+
+    /// Reports the tier's size after each GC batch.
+    size_reporter: Option<Arc<dyn TierSizeReporter>>,
 }
 
 impl GcSchedulerDaemon {
@@ -102,7 +105,15 @@ impl GcSchedulerDaemon {
             trigger_threshold: DEFAULT_TRIGGER_THRESHOLD,
             target_ratio: DEFAULT_TARGET_RATIO,
             metrics: None,
+            size_reporter: None,
         }
+    }
+
+    /// Sets the reporter GC batches call after deleting, so the tier's size
+    /// gauges follow the LRU index at once (the provider is the reporter).
+    pub fn with_size_reporter(mut self, reporter: Arc<dyn TierSizeReporter>) -> Self {
+        self.size_reporter = Some(reporter);
+        self
     }
 
     /// Sets the metrics client for eviction reporting.
@@ -176,6 +187,10 @@ impl GcSchedulerDaemon {
             job = job.with_metrics(metrics.clone());
         }
 
+        if let Some(ref reporter) = self.size_reporter {
+            job = job.with_size_reporter(Arc::clone(reporter));
+        }
+
         match self.job_submitter.try_submit(job) {
             Ok(handle) => {
                 debug!(job_id = %handle.id(), "GC job submitted");
@@ -192,6 +207,21 @@ impl GcSchedulerDaemon {
                 warn!(reason = %err, "Failed to submit GC job - executor channel closed");
                 false
             }
+        }
+    }
+
+    /// One check: submits a GC job when the cache is over the trigger
+    /// threshold. Returns true when a job was submitted.
+    fn on_tick(&self) -> bool {
+        if self.needs_gc() {
+            self.submit_gc_job()
+        } else {
+            debug!(
+                current_mb = self.lru_index.total_size() / 1_000_000,
+                threshold_mb = self.trigger_size_bytes() / 1_000_000,
+                "Cache below threshold, skipping GC"
+            );
+            false
         }
     }
 
@@ -222,15 +252,7 @@ impl GcSchedulerDaemon {
                 }
 
                 _ = interval.tick() => {
-                    if self.needs_gc() {
-                        self.submit_gc_job();
-                    } else {
-                        debug!(
-                            current_mb = self.lru_index.total_size() / 1_000_000,
-                            threshold_mb = self.trigger_size_bytes() / 1_000_000,
-                            "Cache below threshold, skipping GC"
-                        );
-                    }
+                    self.on_tick();
                 }
             }
         }
@@ -446,6 +468,10 @@ mod tests {
     // ─────────────────────────────────────────────────────────────────────────
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "system-tests"),
+        ignore = "system test: make test-system"
+    )]
     async fn gc_scheduler_respects_shutdown() {
         let ctx = create_test_setup();
 
@@ -478,41 +504,51 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    #[tokio::test]
-    async fn gc_scheduler_submits_job_when_over_threshold() {
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_scheduler_ends_at_once() {
+        use futures::FutureExt;
+
         let ctx = create_test_setup();
-
-        // Add data over threshold (96% of 10 MB)
-        ctx.lru_index.record("tile:1", 9_600_000);
-
         let daemon = GcSchedulerDaemon::new(
-            Arc::clone(&ctx.lru_index),
+            ctx.lru_index,
             ctx.temp_dir.path().to_path_buf(),
             10_000_000,
             ctx.submitter,
-        )
-        .with_check_interval(Duration::from_millis(50))
-        .with_trigger_threshold(0.95);
-
+        );
         let shutdown = CancellationToken::new();
-        let shutdown_clone = shutdown.clone();
-
-        // Start daemon - keep executor alive during daemon run
-        let executor = ctx.executor;
-        let handle = tokio::spawn(async move {
-            let _executor = executor;
-            daemon.run(shutdown_clone).await;
-        });
-
-        // Wait for at least one check cycle
-        tokio::time::sleep(Duration::from_millis(100)).await;
         shutdown.cancel();
 
-        // Should complete
-        let result = tokio::time::timeout(Duration::from_secs(1), handle).await;
-        assert!(result.is_ok());
+        // tokio's first interval tick is immediate and the cancel is checked
+        // first, so one poll finishes it; nothing advances the paused clock
+        assert!(daemon.run(shutdown).now_or_never().is_some());
+    }
 
-        // Note: We can't easily verify the job was submitted without running
-        // the executor, but the daemon should have attempted submission
+    #[test]
+    fn a_tick_submits_a_gc_job_only_over_the_threshold() {
+        let mut over = create_test_setup();
+        over.lru_index.record("tile:1", 9_600_000);
+        let daemon = GcSchedulerDaemon::new(
+            Arc::clone(&over.lru_index),
+            over.temp_dir.path().to_path_buf(),
+            10_000_000,
+            over.submitter.clone(),
+        )
+        .with_trigger_threshold(0.95);
+
+        assert!(daemon.on_tick());
+        assert!(over.executor.job_receiver.try_recv().is_ok());
+
+        let mut under = create_test_setup();
+        under.lru_index.record("tile:1", 1_000_000);
+        let daemon = GcSchedulerDaemon::new(
+            Arc::clone(&under.lru_index),
+            under.temp_dir.path().to_path_buf(),
+            10_000_000,
+            under.submitter.clone(),
+        )
+        .with_trigger_threshold(0.95);
+
+        assert!(!daemon.on_tick());
+        assert!(under.executor.job_receiver.try_recv().is_err());
     }
 }

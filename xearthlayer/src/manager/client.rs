@@ -10,6 +10,7 @@ use xearthlayer_package::{
 
 use super::traits::LibraryClient;
 use super::{ManagerError, ManagerResult};
+use crate::provider::redact_error;
 
 /// Default HTTP request timeout (30 seconds).
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
@@ -72,7 +73,7 @@ impl HttpLibraryClient {
                     timeout_secs: self.timeout.as_secs(),
                 }
             } else {
-                ManagerError::HttpError(e.to_string())
+                ManagerError::HttpError(redact_error(e).to_string())
             }
         })?;
 
@@ -86,7 +87,7 @@ impl HttpLibraryClient {
 
         response
             .text()
-            .map_err(|e| ManagerError::HttpError(e.to_string()))
+            .map_err(|e| ManagerError::HttpError(redact_error(e).to_string()))
     }
 }
 
@@ -123,6 +124,18 @@ impl LibraryClient for HttpLibraryClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_fetch_never_shows_a_credential() {
+        // reqwest refuses an `ftp` URL before it connects, naming the URL.
+        const URL: &str = "ftp://127.0.0.1/library?key=secret";
+        let client = HttpLibraryClient::new();
+        let raw = client.client.get(URL).send().unwrap_err();
+        assert!(raw.to_string().contains("secret"), "precondition: {raw}");
+        let error = client.fetch_text(URL).unwrap_err();
+        let text = format!("{error} {error:?}");
+        assert!(!text.contains("secret"), "{text}");
+    }
 
     #[test]
     fn test_client_creation() {

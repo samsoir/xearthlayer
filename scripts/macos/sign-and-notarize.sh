@@ -20,8 +20,14 @@
 # Environment:
 #   MACOS_SIGN_IDENTITY     Identity to sign with: a "Developer ID Application: ..."
 #                           name or its SHA-1 hash. Default: the one Developer ID
-#                           Application identity in the keychain search list. Zero
-#                           or several is an error, never a guess.
+#                           Application identity in the keychain search list, or in
+#                           MACOS_KEYCHAIN when set. Zero or several is an error,
+#                           never a guess.
+#   MACOS_KEYCHAIN          Optional path to the keychain holding the identity.
+#                           When set, it is named to find-identity and codesign;
+#                           unset, the search list is used. A set path that is not
+#                           a file is an error. The house Macs' job processes
+#                           ignore the user search list, so release.yml sets it.
 #   MACOS_NOTARY_KEY        Path to an App Store Connect API key (.p8), with
 #   MACOS_NOTARY_KEY_ID     its key ID and
 #   MACOS_NOTARY_ISSUER_ID  its issuer ID.
@@ -49,13 +55,15 @@ for bin in "$@"; do
     fi
 done
 
+set_keychain_args
+
 # --- identity ---------------------------------------------------------------
 
 identity="${MACOS_SIGN_IDENTITY:-}"
 if [ -z "$identity" ]; then
     # `find-identity -v` lists only identities whose certificate is valid now
     # and whose private key is present.
-    selected=$(security find-identity -v -p codesigning | select_identity "Developer ID Application" MACOS_SIGN_IDENTITY)
+    selected=$(security find-identity -v -p codesigning ${KEYCHAIN_LOOKUP_ARGS[@]+"${KEYCHAIN_LOOKUP_ARGS[@]}"} | select_identity "Developer ID Application" MACOS_SIGN_IDENTITY)
     identity=$(printf '%s' "$selected" | cut -f1)
     echo "Signing identity: $(printf '%s' "$selected" | cut -f2) ($identity)"
 else
@@ -75,9 +83,9 @@ for bin in "$@"; do
     # lib.sh, docs/dev/macos-signing-runbook.md).
     entitlements=$(entitlements_for "$bin")
     if [ -n "$entitlements" ]; then
-        codesign --force --timestamp --options runtime --entitlements "$entitlements" --sign "$identity" "$bin"
+        codesign --force --timestamp --options runtime --entitlements "$entitlements" ${KEYCHAIN_SIGN_ARGS[@]+"${KEYCHAIN_SIGN_ARGS[@]}"} --sign "$identity" "$bin"
     else
-        codesign --force --timestamp --options runtime --sign "$identity" "$bin"
+        codesign --force --timestamp --options runtime ${KEYCHAIN_SIGN_ARGS[@]+"${KEYCHAIN_SIGN_ARGS[@]}"} --sign "$identity" "$bin"
     fi
     codesign --verify --strict --verbose=2 "$bin"
     codesign --display --verbose=2 "$bin" 2>&1 | grep -E '^(Authority|TeamIdentifier|Timestamp|CodeDirectory)' || true
@@ -114,7 +122,7 @@ notarize "$work/payload.zip" "$work"
 # them disabled (a hardened CI image, a developer who turned them off) gets a
 # note instead of a vacuous pass.
 
-if spctl --status 2>&1 | grep -q 'assessments enabled'; then
+if grep -q 'assessments enabled' <<<"$(spctl --status 2>&1)"; then
     for bin in "$@"; do
         probe="$work/probe-$(basename "$bin")"
         cp "$bin" "$probe"

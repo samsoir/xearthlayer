@@ -28,7 +28,7 @@ case "$channel" in
     prerelease) token="${product}@prerelease" ;;
     *) echo "error: channel must be stable or prerelease, not '$channel'" >&2; exit 2 ;;
 esac
-if ! printf '%s' "$version" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-(dev|alpha|beta|rc)\.[0-9]+)?$'; then
+if ! grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-(dev|alpha|beta|rc)\.[0-9]+)?$' <<<"$version"; then
     echo "error: '$version' is not a release version (no leading v, e.g. 0.5.0 or 0.5.0-alpha.2)" >&2
     exit 2
 fi
@@ -37,7 +37,7 @@ case "$channel:$version" in
     prerelease:*-*) ;;
     prerelease:*) echo "error: a stable version cannot go to the pre-release cask" >&2; exit 2 ;;
 esac
-if ! printf '%s' "$sha256" | grep -qE '^[0-9a-f]{64}$'; then
+if ! grep -qE '^[0-9a-f]{64}$' <<<"$sha256"; then
     echo "error: '$sha256' is not a lowercase hex SHA-256" >&2
     exit 2
 fi

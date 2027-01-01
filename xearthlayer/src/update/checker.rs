@@ -80,16 +80,12 @@ impl RemoteUpdateChecker {
 
     /// Try to load a cached manifest that is still fresh (< 24h old).
     fn load_cached(&self) -> Option<VersionManifest> {
-        let metadata = std::fs::metadata(&self.cache_path).ok()?;
-        let modified = metadata.modified().ok()?;
-        let age = modified.elapsed().ok()?;
-
-        if age > Self::CACHE_MAX_AGE {
-            return None;
-        }
-
-        let contents = std::fs::read_to_string(&self.cache_path).ok()?;
-        serde_json::from_str(&contents).ok()
+        let age = std::fs::metadata(&self.cache_path)
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| modified.elapsed().ok());
+        let contents = std::fs::read_to_string(&self.cache_path).ok();
+        usable_cache(age, contents.as_deref())
     }
 
     /// Save a manifest to the disk cache.
@@ -118,18 +114,42 @@ impl RemoteUpdateChecker {
     }
 }
 
-impl UpdateChecker for RemoteUpdateChecker {
-    fn check(&self, current_version: &str) -> Result<Option<UpdateInfo>, UpdateError> {
+impl RemoteUpdateChecker {
+    /// The check with its fetch given: a usable cache answers, anything
+    /// else calls `fetch` and caches what it returns.
+    fn check_with(
+        &self,
+        current_version: &str,
+        fetch: impl FnOnce() -> Result<VersionManifest, UpdateError>,
+    ) -> Result<Option<UpdateInfo>, UpdateError> {
         // Try cache first
         if let Some(cached) = self.load_cached() {
             return cached.check_update(current_version);
         }
 
         // Fetch from remote
-        let manifest = self.fetch_remote()?;
+        let manifest = fetch()?;
         self.save_cache(&manifest);
         manifest.check_update(current_version)
     }
+}
+
+impl UpdateChecker for RemoteUpdateChecker {
+    fn check(&self, current_version: &str) -> Result<Option<UpdateInfo>, UpdateError> {
+        self.check_with(current_version, || self.fetch_remote())
+    }
+}
+
+/// The cache rule: a manifest is used when the file's age is known and at
+/// most [`RemoteUpdateChecker::CACHE_MAX_AGE`], and its contents parse.
+fn usable_cache(
+    age: Option<std::time::Duration>,
+    contents: Option<&str>,
+) -> Option<VersionManifest> {
+    if age? > RemoteUpdateChecker::CACHE_MAX_AGE {
+        return None;
+    }
+    serde_json::from_str(contents?).ok()
 }
 
 #[cfg(test)]
@@ -213,7 +233,7 @@ mod tests {
         let cache_path = create_cache_file(&dir, &manifest);
 
         let checker = RemoteUpdateChecker::with_url_and_cache(
-            "http://invalid.test/version.json".to_string(),
+            "unused://version.json".to_string(),
             cache_path,
         );
 
@@ -223,17 +243,67 @@ mod tests {
         assert_eq!(result.unwrap().latest, semver::Version::new(0, 5, 0));
     }
 
-    #[test]
-    fn test_stale_cache_triggers_fetch() {
-        let dir = TempDir::new().unwrap();
-        let manifest = VersionManifest {
+    // The cache rule on its own: age and contents in, manifest out.
+
+    const MANIFEST_JSON: &str =
+        r#"{"version":"0.5.0","tag":"v0.5.0","homepage":"https://xearthlayer.app"}"#;
+
+    fn hours(h: u64) -> std::time::Duration {
+        std::time::Duration::from_secs(h * 3600)
+    }
+
+    fn manifest() -> VersionManifest {
+        VersionManifest {
             version: "0.5.0".to_string(),
             tag: "v0.5.0".to_string(),
             homepage: "https://xearthlayer.app".to_string(),
-        };
-        let cache_path = create_cache_file(&dir, &manifest);
+        }
+    }
 
-        // Make the cache file old by setting mtime to 25 hours ago
+    #[test]
+    fn a_cache_older_than_a_day_is_not_used() {
+        assert!(usable_cache(Some(hours(25)), Some(MANIFEST_JSON)).is_none());
+    }
+
+    #[test]
+    fn a_cache_that_is_not_json_is_not_used() {
+        assert!(usable_cache(Some(hours(1)), Some("not valid json")).is_none());
+    }
+
+    #[test]
+    fn a_missing_cache_or_age_is_not_used() {
+        assert!(usable_cache(None, None).is_none());
+        assert!(usable_cache(Some(hours(1)), None).is_none());
+        assert!(usable_cache(None, Some(MANIFEST_JSON)).is_none());
+    }
+
+    #[test]
+    fn a_fresh_readable_cache_is_used_up_to_a_day() {
+        let cached = usable_cache(Some(hours(1)), Some(MANIFEST_JSON)).unwrap();
+        assert_eq!(cached.version, "0.5.0");
+        assert!(usable_cache(Some(hours(24)), Some(MANIFEST_JSON)).is_some());
+    }
+
+    // The check: a usable cache answers, anything else fetches (and the
+    // fetch is the test's own closure, so nothing leaves the process).
+
+    fn checker_at(cache_path: PathBuf) -> RemoteUpdateChecker {
+        RemoteUpdateChecker::with_url_and_cache("unused://version.json".to_string(), cache_path)
+    }
+
+    fn fetch_counting(
+        fetched: &mut u32,
+    ) -> impl FnOnce() -> Result<VersionManifest, UpdateError> + '_ {
+        move || {
+            *fetched += 1;
+            Ok(manifest())
+        }
+    }
+
+    #[test]
+    fn a_stale_cache_fetches() {
+        let dir = TempDir::new().unwrap();
+        let cache_path = create_cache_file(&dir, &manifest());
         let old_time = filetime::FileTime::from_unix_time(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -244,45 +314,60 @@ mod tests {
         );
         filetime::set_file_mtime(&cache_path, old_time).unwrap();
 
-        let checker = RemoteUpdateChecker::with_url_and_cache(
-            "http://invalid.test/version.json".to_string(),
-            cache_path,
-        );
-
-        // Stale cache should attempt fetch — which will fail on invalid URL
-        let result = checker.check("0.4.1");
-        assert!(result.is_err());
+        let mut fetched = 0;
+        let result = checker_at(cache_path)
+            .check_with("0.4.1", fetch_counting(&mut fetched))
+            .unwrap();
+        assert_eq!(fetched, 1);
+        assert_eq!(result.unwrap().latest, semver::Version::new(0, 5, 0));
     }
 
     #[test]
-    fn test_missing_cache_triggers_fetch() {
+    fn a_missing_cache_fetches_and_saves_the_answer() {
         let dir = TempDir::new().unwrap();
         let cache_path = dir.path().join("nonexistent.json");
-
-        let checker = RemoteUpdateChecker::with_url_and_cache(
-            "http://invalid.test/version.json".to_string(),
-            cache_path,
-        );
-
-        // No cache — should attempt fetch and fail
-        let result = checker.check("0.4.1");
-        assert!(result.is_err());
+        let mut fetched = 0;
+        let result = checker_at(cache_path.clone())
+            .check_with("0.4.1", fetch_counting(&mut fetched))
+            .unwrap();
+        assert_eq!(fetched, 1);
+        assert!(result.is_some());
+        assert!(cache_path.exists(), "the fetched manifest is cached");
     }
 
     #[test]
-    fn test_corrupt_cache_triggers_fetch() {
+    fn a_corrupt_cache_fetches() {
         let dir = TempDir::new().unwrap();
         let cache_path = dir.path().join("version_check.json");
         std::fs::write(&cache_path, "not valid json").unwrap();
+        let mut fetched = 0;
+        checker_at(cache_path)
+            .check_with("0.4.1", fetch_counting(&mut fetched))
+            .unwrap();
+        assert_eq!(fetched, 1);
+    }
 
-        let checker = RemoteUpdateChecker::with_url_and_cache(
-            "http://invalid.test/version.json".to_string(),
-            cache_path,
-        );
+    #[test]
+    fn a_fresh_cache_answers_without_fetching() {
+        let dir = TempDir::new().unwrap();
+        let cache_path = create_cache_file(&dir, &manifest());
+        let mut fetched = 0;
+        let result = checker_at(cache_path)
+            .check_with("0.4.1", fetch_counting(&mut fetched))
+            .unwrap();
+        assert_eq!(fetched, 0);
+        assert!(result.is_some());
+    }
 
-        // Corrupt cache should attempt fetch and fail
-        let result = checker.check("0.4.1");
-        assert!(result.is_err());
+    #[test]
+    fn a_failed_fetch_is_the_checks_error() {
+        let dir = TempDir::new().unwrap();
+        let cache_path = dir.path().join("nonexistent.json");
+        let result = checker_at(cache_path.clone()).check_with("0.4.1", || {
+            Err(UpdateError::CacheIo(std::io::Error::other("fetch failed")))
+        });
+        assert!(matches!(result, Err(UpdateError::CacheIo(_))));
+        assert!(!cache_path.exists(), "nothing cached on failure");
     }
 
     #[test]
@@ -291,7 +376,7 @@ mod tests {
         let cache_path = dir.path().join("subdir").join("version_check.json");
 
         let checker = RemoteUpdateChecker::with_url_and_cache(
-            "http://invalid.test/version.json".to_string(),
+            "unused://version.json".to_string(),
             cache_path.clone(),
         );
 

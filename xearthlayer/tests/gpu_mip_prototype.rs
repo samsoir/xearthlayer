@@ -22,12 +22,14 @@
 //! Requires a GPU with timestamp queries; ignored. Run, in release:
 //!
 //! ```text
-//! cargo test --release -p xearthlayer --test gpu_mip_prototype -- --ignored --nocapture --test-threads=1
+//! cargo test --release -p xearthlayer --features external-tests --test gpu_mip_prototype -- --nocapture --test-threads=1
 //! ```
 //!
 //! `XEL_BENCH_GPUS`, `XEL_BENCH_CHUNKS` and `XEL_BENCH_TILE`: see
 //! `support/gpu_bench.rs`.
 
+#[path = "support/gpu_adapter.rs"]
+mod gpu_adapter;
 #[path = "support/gpu_bench.rs"]
 #[allow(dead_code)]
 mod gpu_bench;
@@ -36,7 +38,7 @@ use std::time::{Duration, Instant};
 
 use gpu_bench::*;
 use image::RgbaImage;
-use xearthlayer::dds::{MipmapGenerator, MipmapStream};
+use xearthlayer::dds::{layout, MipmapGenerator, MipmapStream};
 
 // =============================================================================
 // The linear-light filter's tables and its CPU reference
@@ -146,7 +148,7 @@ struct GpuChain {
 
 impl GpuChain {
     fn new(gpu: &Gpu, width: u32, height: u32, tables: &Tables) -> Self {
-        let levels = MipmapGenerator::full_chain_count(width, height);
+        let levels = layout::full_chain_levels(width, height) as usize;
         let mut dims = vec![(width, height)];
         while dims.len() < levels {
             let (w, h) = *dims.last().unwrap();
@@ -302,7 +304,10 @@ fn odd_image(w: u32, h: u32) -> RgbaImage {
 }
 
 #[test]
-#[ignore]
+#[cfg_attr(
+    not(feature = "external-tests"),
+    ignore = "external test, needs a GPU: make test-external"
+)]
 fn gpu_mip_chain_against_the_cpu_chain() {
     eprintln!("Machine: {}", machine_label());
     let tables = Tables::new();
