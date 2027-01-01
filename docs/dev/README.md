@@ -8,7 +8,7 @@ Technical documentation for XEarthLayer developers and contributors.
 |----------|-------------|
 | [Architecture](architecture.md) | **Start here**: the crates, each component and its design document, threading, memory, key files and crates |
 | [Design Principles](design-principles.md) | SOLID principles, TDD approach, code guidelines |
-| [Consolidated Mounting](consolidated-mounting-design.md) | Single FUSE mount for all ortho sources (v0.2.11+) |
+| [Consolidated Mounting](consolidated-mounting-design.md) | Single FUSE mount for all ortho sources (v0.2.12+) |
 | [Service-UI Decoupling](service-ui-decoupling-design.md) | **Draft**: the service as a daemon with a gRPC API and separate TUI (#140 to #147, v0.6.0) |
 
 ## Core Systems
@@ -51,7 +51,7 @@ Technical documentation for XEarthLayer developers and contributors.
 | Document | Description |
 |----------|-------------|
 | [Scenery Patches](scenery-patches.md) | Bring-your-own-scenery patches with GeoIndex region ownership |
-| [Airport Scenery Integration](airport-scenery-integration.md) | **Removed** (#51), kept as the record of the v0.2.x design: dynamic texture generation for patches |
+| [Airport Scenery Integration](airport-scenery-integration.md) | **Partly implemented** (0.3.1, #51): textures a patch lacks are generated on demand; prefetch of patch textures, seams and hot reload are not built |
 | [Adaptive Prefetch Design](adaptive-prefetch-design.md) | Sliding prefetch box, region lifecycle, flight phases, frame-rate governor |
 | [Prefetch V4](prefetch-v4-streaming-design.md) | **Proposed**: a streaming prefetch feeder driven by completions, replacing the coordinator's cycles (#488) |
 | [GPU JPEG Decode](gpu-jpeg-decode-design.md) | **Not planned** (#489 closed): chunk decode on the GPU, kept for its spike findings |
