@@ -1,9 +1,10 @@
 //! Speed-to-extent mapping for the sliding prefetch box.
 //!
 //! Computes the prefetch box extent in degrees based on aircraft ground speed,
-//! using a clamped linear ramp. At low speeds (approach, taxi) the box shrinks
-//! to avoid prefetching tiles the aircraft will never reach; at cruise speed
-//! the box expands to cover the full lookahead region.
+//! using a clamped linear ramp. At low speeds (climb-out, approach) the box
+//! shrinks to avoid prefetching tiles the aircraft will never reach; at cruise
+//! speed the box expands to cover the full lookahead region. It applies in the
+//! cruise phase only: on the ground the coordinator uses the full extent.
 //!
 //! # Ramp Formula
 //!
@@ -29,7 +30,8 @@
 /// - `min_speed_kt` — Speed at which the box is at its smallest (e.g. 40 kt).
 /// - `max_speed_kt` — Speed at which the box is at its largest (e.g. 450 kt).
 /// - `min_extent` — Box extent in degrees at `min_speed_kt` (e.g. 3.5°).
-/// - `max_extent` — Box extent in degrees at `max_speed_kt` (e.g. 6.5°).
+/// - `max_extent` — Box extent in degrees at `max_speed_kt` (e.g. 7.0°, the
+///   default `prefetch.box_extent`).
 ///
 /// # Returns
 ///

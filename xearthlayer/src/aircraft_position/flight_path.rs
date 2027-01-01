@@ -7,7 +7,7 @@
 //!
 //! - Stores last 30 samples at 1Hz (30 seconds of history)
 //! - Calculates track as bearing from oldest to newest position
-//! - Used as fallback when XGPS2 track is unavailable
+//! - Used as fallback when X-Plane's track (`hpath`) is unavailable
 //! - History is reusable for other use cases (visualization, analytics)
 
 use std::collections::VecDeque;

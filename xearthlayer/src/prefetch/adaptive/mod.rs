@@ -5,8 +5,9 @@
 //!
 //! # Key Features
 //!
-//! - **Flight Phase Strategies**: Different algorithms for ground (ring) and
-//!   cruise (boundary-driven) operations
+//! - **Flight Phase Boxes**: one prefetch box, square and unbiased on the
+//!   ground, heading-biased and sized by ground speed in cruise; nothing is
+//!   prefetched during the takeoff transition
 //! - **Sliding Prefetch Box**: PrefetchBox provides heading-biased region
 //!   detection for cruise-phase prefetch (#93)
 //! - **Takeoff Transition Throttle**: Grace period + ramp-up after Ground→Cruise
@@ -18,10 +19,12 @@
 //! adaptive/
 //! ├── mod.rs                  # This file - module exports
 //! ├── config.rs               # Configuration types
-//! ├── calibration.rs          # StrategyMode, PerformanceCalibration
-//! ├── strategy.rs             # AdaptivePrefetchStrategy trait
+//! ├── calibration.rs          # PerformanceCalibration (fixed estimate)
+//! ├── strategy.rs             # AdaptivePrefetchStrategy trait, PrefetchPlan
 //! ├── boundary_strategy.rs    # Region lifecycle management (#58)
-//! ├── phase_detector.rs       # Ground/cruise detection
+//! ├── extent.rs               # compute_extent: box size from ground speed
+//! ├── prefetch_box.rs         # PrefetchBox: the sliding box (#93)
+//! ├── phase_detector.rs       # Ground/transition/cruise detection
 //! ├── scenery_window.rs       # Window config holder (unused; see design doc)
 //! ├── transition_throttle.rs  # Takeoff ramp-up throttle (#62)
 //! └── coordinator/            # Central orchestration

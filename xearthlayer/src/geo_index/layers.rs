@@ -28,8 +28,9 @@ pub trait GeoLayer: Clone + Send + Sync + 'static {}
 
 /// Indicates a region is owned by a scenery patch.
 ///
-/// When present for a region in the GeoIndex, package resources in that region
-/// should be hidden from FUSE — only the patch's resources are visible.
+/// When present for a region in the GeoIndex, FUSE resolves that region's
+/// files from the patch first and falls back to the packages only for files
+/// the patch does not have (#51).
 ///
 /// # Usage
 ///

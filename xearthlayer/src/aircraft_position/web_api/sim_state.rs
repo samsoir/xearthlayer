@@ -29,7 +29,8 @@ pub struct SimState {
     /// is waiting, so XEL has full system resources with no contention.
     pub paused: bool,
     /// Aircraft is on the ground (any gear weight-on-wheels).
-    /// Replaces `PhaseDetector` ground speed threshold.
+    /// Resets `PhaseDetector` when telemetry resumes; the detector's
+    /// ground speed threshold still decides every other phase change.
     pub on_ground: bool,
     /// X-Plane is asynchronously loading scenery.
     /// Replaces `CircuitBreaker` and `BurstDetector`.
@@ -92,7 +93,7 @@ impl SimState {
     ///
     /// Allowed during:
     /// - `paused` — opportunistic, XEL has full resources
-    /// - `on_ground` — ground strategy handles this phase
+    /// - `on_ground` — the ground phase prefetches a square box
     pub fn should_prefetch(&self) -> bool {
         !self.scenery_loading && !self.replay
     }

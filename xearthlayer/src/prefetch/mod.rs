@@ -6,32 +6,31 @@
 //!
 //! # Prefetch Strategies
 //!
-//! ## Adaptive Prefetcher (Recommended)
+//! ## Adaptive Prefetcher
 //!
-//! Prefetch with flight phase detection (ground/cruise):
+//! Prefetch with flight phase detection (ground, transition, cruise):
 //!
 //! ```text
-//! X-Plane Telemetry → TelemetryListener → AircraftState
+//! X-Plane Web API → WebApiAdapter → AircraftState
 //!                                              ↓
 //!                                    AdaptivePrefetchCoordinator
-//!                                      ├─ PhaseDetector (ground/cruise)
-//!                                      ├─ GroundStrategy (ring prefetch)
-//!                                      └─ BoundaryStrategy (DSF region prefetch)
+//!                                      ├─ PhaseDetector (ground/transition/cruise)
+//!                                      ├─ PrefetchBox (square on the ground,
+//!                                      │   heading-biased in cruise)
+//!                                      └─ BoundaryStrategy (DSF region lifecycle)
 //!                                              ↓
-//!                                       DdsClient → Executor
+//!                                       PrefetchLane → prefetch executor
 //! ```
 //!
-//! The adaptive system automatically calibrates based on measured throughput
-//! and selects the appropriate prefetch mode (aggressive/opportunistic/disabled).
+//! Prefetch is on or off by `prefetch.enabled` (`run --no-prefetch` and
+//! `--no-cache` turn it off for a session). The frame-rate governor
+//! ([`governor`]) limits the prefetch lane's admission rate while X-Plane's
+//! frame rate is low.
 //!
 //! # X-Plane Setup
 //!
-//! Users must enable UDP data output in X-Plane:
-//! 1. Settings → Data Output
-//! 2. Enable "Network via UDP"
-//! 3. Set destination IP to localhost or machine running XEarthLayer
-//! 4. Set port (default 49003)
-//! 5. Enable data indices: 3 (speeds), 17 (heading), 20 (position)
+//! None: position and sim state come from X-Plane's built-in Web API on
+//! port 8086 (`WebApiAdapter`).
 
 pub mod adaptive;
 mod condition;

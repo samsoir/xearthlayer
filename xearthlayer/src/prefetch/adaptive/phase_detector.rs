@@ -19,8 +19,10 @@
 //! Cruise:     MSL ≥ takeoff_msl + climb_ft, or timeout elapsed
 //! ```
 //!
-//! Ground speed is the sole phase trigger. AGL is not available from
-//! the current telemetry sources (X-Plane UDP / ForeFlight protocol).
+//! Ground speed is the sole trigger out of Ground and back to it; MSL
+//! confirms the climb. AGL is not used: the Web API client reads it, but
+//! `AircraftState` does not keep it. `SimState::on_ground` only resets the
+//! detector when telemetry resumes (`reset_to_ground`, `reset_to_cruise`).
 
 use std::time::{Duration, Instant};
 
@@ -28,10 +30,10 @@ use super::config::AdaptivePrefetchConfig;
 
 /// Flight phase for strategy selection.
 ///
-/// The prefetch system uses different strategies based on flight phase:
-/// - Ground: Ring-based prefetch around current position
+/// The prefetch box takes its shape from the flight phase:
+/// - Ground: square, unbiased box around the current position
 /// - Transition: No prefetch (system resources reserved for X-Plane)
-/// - Cruise: Band-based prefetch ahead of track
+/// - Cruise: heading-biased box, sized by ground speed
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FlightPhase {
     /// Aircraft is on the ground (taxi, parking, runway).
