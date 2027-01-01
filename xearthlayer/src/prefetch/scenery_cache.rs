@@ -342,7 +342,7 @@ pub fn load_cache(packages: &[(String, PathBuf)]) -> CacheLoadResult {
 /// Load the scenery index from a specific cache file path.
 ///
 /// Split out from [`load_cache`] so tests can point at a temporary file
-/// instead of the live `~/.xearthlayer/scenery_index.cache` — a real,
+/// instead of the live cache, `paths::scenery_index_cache()` — a real,
 /// potentially 180 MB file that must never be read or mutated by a test.
 fn load_cache_from(path: &std::path::Path, packages: &[(String, PathBuf)]) -> CacheLoadResult {
     // Check cache exists
