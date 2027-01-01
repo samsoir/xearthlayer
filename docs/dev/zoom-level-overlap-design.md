@@ -104,7 +104,7 @@ ZL14 coords = (100032 ÷ 16, 42688 ÷ 16) = (6252, 2668)
 Add overlap detection to the existing scan command:
 
 ```bash
-xearthlayer-publish scan --source /path/to/Ortho4XP/Tiles [--tile <lat>,<lon>]
+xearthlayer-publish scan --source /path/to/Ortho4XP/Tiles
 
 # Output includes new section:
 Zoom Level Analysis:
@@ -147,10 +147,10 @@ Add deduplication option during archive creation:
 xearthlayer-publish build \
   --region na \
   --type ortho \
-  --dedupe [--priority <mode>] [--tile <lat>,<lon>]
+  --dedupe [--priority <mode>]
 ```
 
-This excludes overlapping tiles from the archive without modifying the package directory. Useful for testing deduplication before committing changes.
+This removes overlapping tiles from the package directory (`dedupe_package`, not a dry run, over the whole package), then builds the archive from it. To preview, run `dedupe --dry-run` first.
 
 ### New: `publish dedupe`
 
@@ -163,7 +163,9 @@ xearthlayer-publish dedupe \
   [--priority <mode>] \
   [--dry-run] \
   [--tile <lat>,<lon>] \
-  [<repo_path>]
+  [--report <file>] \
+  [--report-format <text|json>] \
+  [--repo <path>]
 ```
 
 | Option | Description |
@@ -171,6 +173,9 @@ xearthlayer-publish dedupe \
 | `--priority <mode>` | Resolution strategy (default: `highest`) |
 | `--dry-run` | Report what would be removed without making changes |
 | `--tile <lat>,<lon>` | Target a specific 1°×1° tile by coordinates |
+| `--report <file>` | Also write an audit report to this file |
+| `--report-format <mode>` | Report file format, `text` (default) or `json` |
+| `--repo <path>` | Repository (default: current directory) |
 
 **Naming Alternatives Considered:**
 - `conform` - Adjust to a standard (ambiguous)
@@ -188,18 +193,19 @@ xearthlayer-publish gaps \
   --region na \
   --type ortho \
   [--tile <lat>,<lon>] \
-  [--output <file>] \
-  [--format <text|json|ortho4xp|summary>] \
-  [<repo_path>]
+  [--report <file>] \
+  [--report-format <text|json|ortho4xp|summary>] \
+  [--repo <path>]
 ```
 
 | Option | Description |
 |--------|-------------|
 | `--tile <lat>,<lon>` | Target a specific 1°×1° tile by coordinates |
-| `--output <file>` | Write report to file instead of stdout |
-| `--format <mode>` | Output format (default: `text`) |
+| `--report <file>` | Also write the report to this file (the text summary always prints) |
+| `--report-format <mode>` | Report file format (default: `text`) |
+| `--repo <path>` | Repository (default: current directory) |
 
-**Output Formats:**
+**Report Formats:**
 
 | Format | Description |
 |--------|-------------|
@@ -252,7 +258,7 @@ Each ZL16 tile has 16 potential ZL18 children arranged in a 4×4 grid. Partial c
 
 ## Targeted Tile Operations
 
-All deduplication commands support targeting a specific 1°×1° tile using latitude/longitude coordinates. This enables:
+`dedupe` and `gaps` support targeting a specific 1°×1° tile using latitude/longitude coordinates. This enables:
 
 1. **Testing**: Validate deduplication behavior on a single tile before running package-wide
 2. **Surgical fixes**: Address specific problem areas without processing entire packages
@@ -266,8 +272,8 @@ Tiles are specified using the `--tile <lat>,<lon>` option with integer degree co
 # Target the tile at +37°, -118° (Eastern Sierra, CA)
 xearthlayer-publish dedupe --region na --tile 37,-118 --dry-run
 
-# Target the tile at +48°, -122° (Seattle area)
-xearthlayer-publish scan --source /path/to/tiles --tile 48,-122
+# Analyze gaps in the tile at +48°, -122° (Seattle area)
+xearthlayer-publish gaps --region na --tile 48,-122
 ```
 
 The coordinates map directly to X-Plane's tile naming convention:
@@ -278,10 +284,11 @@ The coordinates map directly to X-Plane's tile naming convention:
 
 | Command | With `--tile` Behavior |
 |---------|----------------------|
-| `publish scan` | Report overlaps only within specified tile |
 | `publish dedupe` | Remove overlapping tiles only within specified tile |
 | `publish gaps` | Analyze coverage gaps only within specified tile |
-| `publish build --dedupe` | Exclude overlaps only within specified tile from archive |
+
+`scan` and `build --dedupe` take no `--tile`: they work on the whole source or
+package.
 
 ### Usage Examples
 
@@ -292,22 +299,19 @@ xearthlayer-publish dedupe --region na --tile 39,-122 --dry-run
 # Fix overlaps in a single tile
 xearthlayer-publish dedupe --region na --tile 39,-122 --priority highest
 
-# Scan a specific tile from Ortho4XP source
-xearthlayer-publish scan --source ~/Ortho4XP/Tiles --tile 47,-123
-
-# Build with deduplication for only one tile (testing)
-xearthlayer-publish build --region na --dedupe --tile 39,-122
+# Analyze coverage gaps in a single tile
+xearthlayer-publish gaps --region na --tile 47,-123
 ```
 
 ### Tile Selection Logic
 
-When `--tile` is specified, the operation filters terrain files by their `LOAD_CENTER` coordinates:
+When `--tile` is specified, the operation filters terrain files by their `LOAD_CENTER` coordinates (`DedupeFilter::matches`, through `TileReference::in_cell`):
 
 ```rust
 /// Check if a tile falls within a 1°×1° degree cell
-fn tile_in_cell(tile: &TileReference, lat: i32, lon: i32) -> bool {
-    let tile_lat = tile.lat.floor() as i32;
-    let tile_lon = tile.lon.floor() as i32;
+pub fn in_cell(&self, lat: i32, lon: i32) -> bool {
+    let tile_lat = self.lat.floor() as i32;
+    let tile_lon = self.lon.floor() as i32;
     tile_lat == lat && tile_lon == lon
 }
 ```
@@ -530,8 +534,8 @@ pub struct GapAnalysisResult {
 ### Module Structure
 
 ```
-xearthlayer/src/publisher/
-├── mod.rs
+xearthlayer-publisher/src/
+├── lib.rs
 ├── dedupe/
 │   ├── mod.rs           # Module exports
 │   ├── detector.rs      # Overlap detection + gap analysis
@@ -544,10 +548,13 @@ xearthlayer/src/publisher/
 
 ### Core Detection Algorithm
 
+Design sketch; the code is `OverlapDetector::detect_overlaps` in
+`dedupe/detector.rs`.
+
 ```rust
 impl OverlapDetector {
     /// Detect all overlaps in a collection of tiles
-    pub fn detect(&self, tiles: &[TileReference]) -> Vec<ZoomOverlap> {
+    pub fn detect_overlaps(&self, tiles: &[TileReference]) -> Vec<ZoomOverlap> {
         let mut overlaps = Vec::new();
 
         // Group tiles by zoom level
@@ -619,53 +626,42 @@ impl OverlapDetector {
 
 ### Integration Points
 
-#### Ortho4XPProcessor
+#### Scan
 
-Add overlap detection during tile scanning:
-
-```rust
-impl Ortho4XPProcessor {
-    /// Scan with overlap detection
-    pub fn scan_with_overlaps(&self, source: &Path) -> Result<ScanResult, ProcessorError> {
-        let tiles = self.scan_tiles(source)?;
-        let detector = OverlapDetector::new();
-        let overlaps = detector.detect(&tiles);
-        Ok(ScanResult { tiles, overlaps })
-    }
-}
-```
+`scan` reports overlaps in the Ortho4XP source through the binary's
+`PublisherService::scan_overlaps`, not through the processor; an overlap scan
+that fails prints a warning and leaves the scan's exit status alone (#286).
 
 #### PublisherService Trait
 
-Extend with deduplication and gap analysis methods:
+The deduplication and gap analysis methods of `PublisherService`
+(`xearthlayer-publish/src/traits.rs`):
 
 ```rust
 pub trait PublisherService: Send + Sync {
-    // ... existing methods ...
-
-    /// Detect zoom level overlaps in a package
-    fn detect_overlaps(
-        &self,
-        packages_dir: &Path,
-        filter: DedupeFilter,
-    ) -> Result<Vec<ZoomOverlap>, CliError>;
+    // ... other methods ...
 
     /// Remove overlapping tiles from a package
     fn dedupe_package(
         &self,
-        packages_dir: &Path,
+        repo: &dyn RepositoryOperations,
+        region: &str,
+        package_type: PackageType,
         priority: ZoomPriority,
-        filter: DedupeFilter,
+        filter: Option<DedupeFilter>,
         dry_run: bool,
-    ) -> Result<DedupeResult, CliError>;
+    ) -> Result<DedupeReport, CliError>;
+
+    /// Scan a source directory for zoom level overlaps
+    fn scan_overlaps(&self, source: &Path) -> Result<OverlapSummary, CliError>;
 
     /// Analyze coverage gaps in a package
     fn analyze_gaps(
         &self,
-        packages_dir: &Path,
+        repo: &dyn RepositoryOperations,
         region: &str,
-        scenery_type: &str,
-        filter: DedupeFilter,
+        package_type: PackageType,
+        filter: Option<DedupeFilter>,
     ) -> Result<GapAnalysisResult, CliError>;
 }
 ```
@@ -675,8 +671,8 @@ pub trait PublisherService: Send + Sync {
 | Location | Behavior |
 |----------|----------|
 | Ortho4XP source | **Never modified** - read-only scanning |
-| XEL package directory | May be modified by `dedupe` command |
-| XEL dist archives | Controlled by `--dedupe` flag at build time |
+| XEL package directory | Modified by `dedupe` (unless `--dry-run`), `add --dedupe` and `build --dedupe` |
+| XEL dist archives | Built from the package directory as it stands |
 | Audit reports | Written to separate files, never overwrite source |
 
 ### Workflow Safety
@@ -690,143 +686,51 @@ packages/zzXEL_na_ortho/ (PACKAGE - deduped on import)
        ↓
 xearthlayer-publish build
        ↓
-dist/zzXEL_na-*.tar.gz   (ARCHIVE - clean output)
+dist/na/ortho/zzXEL_na_ortho-*.tar.gz.*   (ARCHIVE - clean output)
 ```
 
 ## CLI Handler Structure
 
-Following the existing Command Pattern:
+Following the existing Command Pattern. As built, `dedupe` is the
+`PublishCommands::Dedupe` variant in `xearthlayer-publish/src/args.rs`:
 
 ```rust
-// args.rs
-#[derive(Parser)]
-pub struct DedupeArgs {
+Dedupe {
     #[arg(long)]
-    pub region: String,
+    region: String,
 
-    #[arg(long, default_value = "ortho")]
-    pub r#type: String,
+    #[arg(long, value_enum, default_value = "ortho")]
+    r#type: PackageTypeArg,
 
-    /// Priority mode: highest, lowest, or zl## (e.g., zl16)
+    /// highest (default), lowest, or zl## (e.g., zl16)
     #[arg(long, default_value = "highest")]
-    pub priority: String,
+    priority: ZoomPriorityArg,
+
+    /// A 1°×1° tile, "lat,lon" (e.g., "37,-122")
+    #[arg(long)]
+    tile: Option<String>,
 
     #[arg(long)]
-    pub dry_run: bool,
-
-    /// Target a specific 1°×1° tile (format: lat,lon e.g., 37,-118)
-    #[arg(long, value_parser = parse_tile_coord)]
-    pub tile: Option<TileCoord>,
+    dry_run: bool,
 
     #[arg(long)]
-    pub report: Option<PathBuf>,
+    report: Option<PathBuf>,
 
-    #[arg(long, default_value = "text")]
-    pub report_format: String,
+    #[arg(long, value_enum, default_value = "text")]
+    report_format: ReportFormatArg,
 
-    #[arg(default_value = ".")]
-    pub repo: PathBuf,
-}
-
-/// 1°×1° tile coordinate (matches X-Plane DSF tile boundaries)
-#[derive(Debug, Clone, Copy)]
-pub struct TileCoord {
-    pub lat: i32,
-    pub lon: i32,
-}
-
-impl TileCoord {
-    /// Format as X-Plane tile name (e.g., "+37-118")
-    pub fn to_xplane_name(&self) -> String {
-        format!("{:+03}{:+04}", self.lat, self.lon)
-    }
-}
-
-fn parse_tile_coord(s: &str) -> Result<TileCoord, String> {
-    let parts: Vec<&str> = s.split(',').collect();
-    if parts.len() != 2 {
-        return Err("expected format: lat,lon (e.g., 37,-118)".to_string());
-    }
-    let lat: i32 = parts[0].trim().parse()
-        .map_err(|_| format!("invalid latitude: {}", parts[0]))?;
-    let lon: i32 = parts[1].trim().parse()
-        .map_err(|_| format!("invalid longitude: {}", parts[1]))?;
-
-    if !(-90..=89).contains(&lat) {
-        return Err(format!("latitude must be between -90 and 89, got {}", lat));
-    }
-    if !(-180..=179).contains(&lon) {
-        return Err(format!("longitude must be between -180 and 179, got {}", lon));
-    }
-
-    Ok(TileCoord { lat, lon })
-}
-
-// handlers.rs
-pub struct DedupeHandler;
-
-impl CommandHandler for DedupeHandler {
-    type Args = DedupeArgs;
-
-    fn execute(args: Self::Args, ctx: &CommandContext<'_>) -> Result<(), CliError> {
-        let priority = parse_priority(&args.priority)?;
-
-        // Build filter options
-        let filter = DedupeFilter {
-            tile: args.tile,
-        };
-
-        // Report targeted operation if tile specified
-        if let Some(tile) = &args.tile {
-            ctx.output.println(&format!(
-                "Targeting tile {} ({}, {})",
-                tile.to_xplane_name(),
-                tile.lat,
-                tile.lon
-            ));
-        }
-
-        let result = ctx.publisher.dedupe_package(
-            &args.repo.join("packages"),
-            priority,
-            filter,
-            args.dry_run,
-        )?;
-
-        // Generate and output report
-        let report = generate_report(&result, &args);
-        output_report(ctx.output, &report, &args)?;
-
-        Ok(())
-    }
-}
-
-/// Filter options for deduplication operations
-#[derive(Debug, Clone, Default)]
-pub struct DedupeFilter {
-    /// Limit operation to tiles within this 1°×1° cell
-    pub tile: Option<TileCoord>,
-}
-
-fn parse_priority(s: &str) -> Result<ZoomPriority, CliError> {
-    match s.to_lowercase().as_str() {
-        "highest" => Ok(ZoomPriority::Highest),
-        "lowest" => Ok(ZoomPriority::Lowest),
-        s if s.starts_with("zl") => {
-            let zl: u8 = s[2..].parse()
-                .map_err(|_| CliError::InvalidArgument("priority", s.to_string()))?;
-            if zl < MIN_ZOOM_LEVEL || zl > MAX_ZOOM_LEVEL {
-                return Err(CliError::InvalidArgument(
-                    "priority",
-                    format!("zoom level must be between {} and {}", MIN_ZOOM_LEVEL, MAX_ZOOM_LEVEL)
-                ));
-            }
-            Ok(ZoomPriority::Specific(zl))
-        }
-        _ => Err(CliError::InvalidArgument("priority", s.to_string())),
-    }
-}
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+},
 ```
+
+`DedupeHandler` (`handlers.rs`) parses the priority (`ZoomPriority::parse`)
+and the tile (`TileCoord::parse`: `lat,lon`, latitude -90 to 89, longitude
+-180 to 179, into `DedupeFilter::for_tile`), opens the repository, calls
+`PublisherService::dedupe_package(repo, region, package_type, priority,
+filter, dry_run)` and prints the result. With `--report` it also writes a
+`DedupeAuditReport` as text or JSON. `GapsHandler` does the same for `gaps`,
+with a `GapAuditReport` in one of four formats.
 
 ## Testing Strategy
 
@@ -875,8 +779,8 @@ test_fixtures/overlapping_tiles/
 | `publish dedupe` command | ✅ Complete | All priority modes, dry-run, tile filter |
 | `publish gaps` command | ✅ Complete | Multiple output formats including Ortho4XP |
 | `publish scan` overlap reporting | ✅ Complete | Integrated with existing scan |
-| `publish add --dedupe` | ⏳ Planned | Phase 4 of original design |
-| `publish build --dedupe` | ⏳ Planned | Phase 4 of original design |
+| `publish add --dedupe` | ✅ Complete | Dedupes the package after import (ortho only) |
+| `publish build --dedupe` | ✅ Complete | Dedupes the package directory, then archives it (ortho only) |
 
 ## Future Considerations
 
