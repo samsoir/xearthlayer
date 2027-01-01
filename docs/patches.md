@@ -10,7 +10,7 @@ Many airport scenery addons (like SFD KLAX, X-Codr KDEN) include custom elevatio
 - **Terrain files** - Texture coordinate definitions
 - **Textures** (optional) - Pre-built DDS files
 
-With tile patches, XEL mounts these tiles and **generates textures dynamically** using your configured provider (Bing, Google, etc.), ensuring consistent imagery across your entire scenery library.
+With tile patches, XEL mounts these tiles and **generates the textures the patch does not include** using your configured provider (Bing, Google, etc.).
 
 ## Quick Start
 
@@ -18,6 +18,8 @@ With tile patches, XEL mounts these tiles and **generates textures dynamically**
    ```bash
    mkdir -p ~/.local/share/xearthlayer/patches
    ```
+
+   On macOS the directory is `~/Library/Application Support/XEarthLayer/patches`. `xearthlayer patches path` prints yours.
 
 2. **Add your patch tiles**:
    ```bash
@@ -61,7 +63,7 @@ Each patch folder **must** contain:
 
 Optional directories:
 - `terrain/` - Terrain definition files
-- `textures/` - Pre-built DDS textures (XEL ignores these and generates its own)
+- `textures/` - Pre-built DDS textures. XEL serves the ones it finds as they are, and generates any texture the terrain files name that is missing. It never generates a DDS whose name has a `.png` water mask beside it, so X-Plane reads the mask ([#68](https://github.com/samsoir/xearthlayer/issues/68))
 
 ## Priority Order
 
@@ -142,7 +144,7 @@ Displays the configured patches directory location.
 
 ## Configuration
 
-Patches settings in `~/.config/xearthlayer/config.ini`:
+Patches settings in `config.ini` (`xearthlayer config path` shows where):
 
 ```ini
 [patches]
@@ -194,10 +196,12 @@ This happens automatically - no configuration needed.
 ### How It Works
 
 1. When XEL starts, it builds an index of all ortho sources (patches + packages)
-2. During prefetch, before submitting a tile for download, XEL checks:
-   - Is the tile already in memory cache?
-   - Is the tile already on disk (in patches or packages)?
-3. Only tiles not found in either location are downloaded
+2. During prefetch, before submitting a tile for download, XEL checks, in this order:
+   - Is it in the memory cache?
+   - Is it in a 1° region a patch covers? Prefetch leaves those regions to the patch.
+   - Is its DDS already in a patch or package?
+   - Is it in XEL's disk cache?
+3. Only tiles that pass every check are downloaded
 
 ### Debug Logging
 
