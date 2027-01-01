@@ -96,17 +96,20 @@ pub struct GpuSample {
     /// before. Zero on the prefetch lane alone, which never has two in
     /// flight.
     pub overlapped: u64,
-    /// Requests that came back without a tile: an error from the worker,
-    /// a worker gone before replying, or a handle already shut down.
+    /// Requests that ended in an error: a tile failed with the worker's
+    /// shutdown (#464), a reply dropped unanswered, or a caller's write that
+    /// could not run.
     pub failed: u64,
-    /// Images the GPU did not take, handed back for the encoder's fallback
-    /// to encode on the CPU (#420): the GPU had failed, its worker was not
-    /// running, the worker handed its queue back, an upload slot was
-    /// refused or could not be written, or a demand tile waited past the
-    /// deadline (`HangRule::waited_out`), for an upload slot or in the
-    /// queue. Also a prefetch tile whose GPU failed while it waited its
-    /// turn to be assembled (#532): no image was made, and the tile is
-    /// built on the CPU from its chunks. Counted only when the CPU encode
+    /// Tiles the CPU encoded or built again instead (#420). The GPU did not
+    /// take them: it had failed, its worker was not running, the worker
+    /// handed its queue back, an upload slot was refused or could not be
+    /// written, or a demand tile waited past the deadline
+    /// (`HangRule::waited_out`), for an upload slot, in the queue or behind
+    /// a late tile (#529). Or its GPU failed while a prefetch tile waited
+    /// its turn to be assembled (#532): no image was made, and the tile is
+    /// built on the CPU from its chunks. Or the GPU took the tile and lost
+    /// it: a tile it failed, or held when found stuck, built again from its
+    /// chunks (#531). Counted only when the CPU encode
     /// follows: a job cancelled by then is `cancelled`. Neither tiles nor
     /// failures.
     pub fallback: u64,

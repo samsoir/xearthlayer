@@ -1,13 +1,14 @@
 //! DDS client abstraction for requesting tile generation.
 //!
-//! This module provides the [`DdsClient`] trait - the abstraction that producers
-//! (FUSE, Prefetch) use to request DDS tile generation. Producers don't need to
+//! This module provides the [`DdsClient`] trait - the abstraction that the
+//! demand lane's producer (FUSE) uses to request DDS tile generation (#296:
+//! prefetch submits through `PrefetchLane`). Producers don't need to
 //! know about the job executor internals, channels, or job scheduling.
 //!
 //! # Design
 //!
 //! The `DdsClient` trait follows the **Dependency Inversion Principle**:
-//! - High-level modules (FUSE, Prefetch) depend on the abstraction (trait)
+//! - High-level modules (FUSE) depend on the abstraction (trait)
 //! - Low-level modules (channel, executor) implement the abstraction
 //! - Changes to the executor don't affect producers
 //!
@@ -83,7 +84,8 @@ impl std::error::Error for DdsClientError {}
 
 /// Trait for submitting DDS generation requests to the executor.
 ///
-/// This is the only interface producers (FUSE, Prefetch) need to know about.
+/// This is the only interface the demand lane's producer (FUSE) needs to know
+/// about (prefetch submits through `PrefetchLane`, #296).
 /// They don't know how jobs are scheduled, executed, or which resources are used.
 ///
 /// # Thread Safety
@@ -118,7 +120,7 @@ impl std::error::Error for DdsClientError {}
 pub trait DdsClient: Send + Sync + 'static {
     /// Submits a job request (fire-and-forget).
     ///
-    /// This is used for prefetch requests where no response is needed.
+    /// No response is sent back. There is no production caller.
     /// The request is queued and will be processed when resources allow.
     ///
     /// # Arguments

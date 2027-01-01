@@ -2,7 +2,7 @@
 //!
 //! The [`JobHandle`] is returned when a job is submitted to the executor.
 //! It provides methods to query the job's status, wait for completion, and
-//! send control signals (pause, resume, stop, kill).
+//! send the kill signal.
 //!
 //! # Example
 //!

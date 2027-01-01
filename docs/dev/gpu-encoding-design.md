@@ -30,8 +30,9 @@ devices = auto       # or a comma-separated list
 - `compressor` (default: `ispc`) selects the backend. `auto` sends each tile
   to the unit expected to finish it first, the CPU or one of the GPUs (see
   [Compute Scheduling](compute-scheduling-design.md)). `gpu` sends every tile
-  to a GPU, the CPU taking one only after a GPU failure or the queue-age
-  valve. Each GPU `gpu.devices` selects is a unit with its own worker,
+  to a GPU, the CPU taking one only after a GPU failure, through the queue-age
+  valve, for a demand tile waiting behind a late one (#529), or to build again
+  a tile the GPU failed (#531). Each GPU `gpu.devices` selects is a unit with its own worker,
   channels and health.
 - `xplane_device` (default: empty) is the GPU X-Plane renders with:
   `integrated` or `discrete` (`wgpu::AdapterInfo::device_type`), a `pci:`
@@ -123,6 +124,8 @@ pub enum TileEnd {
     Cpu { image: RgbaImage, why: CpuWhy }, // the CPU encodes it: Sooner (moved at the send)
                                            // or HandedBack(reason) (#420)
     Cancelled,                             // the job was cancelled before the GPU started it (#422)
+    Rebuild { why: String },               // the GPU took it and lost its image: built again from its chunks (#531)
+    CancelledAfterStart { why: String },   // the same, its job cancelled by then: not built again (#531)
 }
 ```
 
@@ -633,7 +636,7 @@ They appear in three places:
 
 - **The profile trace** (`run --profile`): spans `gpu_encode` (caller), `gpu_tile` (worker, with `gpu_kernel_us` and `gpu_mips_us`), and `gpu_buffers`, `gpu_upload`, `gpu_submit`, `gpu_poll` and `gpu_readback`. The debug line `GPU kernel time` gives `bc1_us` and `mips_us` per tile.
 - **The debug log**: one `GPU encode: tile stages` line per tile. Since #423 the worker writes the levels into the DDS file in place, so there is no header assembly copy.
-- **A `GPU encode sample` line every 60 s** at info, for any window that is not idle: a tile, a failure, a `fallback`, a `yielded` or `rerouted` tile, a cancel or a tile still waiting (`GpuSample::is_idle`). It gives p50, p95 and max per stage, tiles, `unsampled`, `failed` (every request that came back without a tile: worker errors, a worker not running, a dropped reply), `fallback` (tiles the GPU did not take, encoded on ISPC: the GPU failed or its worker was not running, the worker handed its queue back, an upload slot was refused or could not be written, a demand tile waited past the deadline for a slot or in the queue, or a prefetch tile's GPU failed while it waited its turn to be assembled; counted only when the CPU encode follows), `yielded` (prefetch tiles written ahead whose slot went to a demand tile, encoded on the GPU after all; no failure and no fallback), `rerouted` (demand tiles the check at the send moved to the CPU, #475), `cancelled`, `health` (`healthy` or `failed`), `overlapped` (tiles begun while another was in flight, #425) and the queue depth, now and the window's maximum (`depth_now`, `depth_max`). The service builder starts it, so a channel built in a test has no logger taking its samples. A window keeps at most 10,000 tiles (`WINDOW_CAP`) and counts the rest as `unsampled`.
+- **A `GPU encode sample` line every 60 s** at info, for any window that is not idle: a tile, a failure, a `fallback`, a `yielded` or `rerouted` tile, a cancel or a tile still waiting (`GpuSample::is_idle`). It gives p50, p95 and max per stage, tiles, `unsampled`, `failed` (requests that ended in an error: a tile failed with the worker's shutdown, #464, a reply dropped unanswered, or a caller's write that could not run), `fallback` (tiles the CPU encoded or built again instead. The GPU did not take them: it had failed or its worker was not running, the worker handed its queue back, an upload slot was refused or could not be written, a demand tile waited past the deadline for a slot, in the queue or behind a late tile (#529), or a prefetch tile's GPU failed while it waited its turn to be assembled. Or the GPU took them and lost them: a tile it failed, or held when found stuck, built again from its chunks (#531). Counted only when the CPU encode follows), `yielded` (prefetch tiles written ahead whose slot went to a demand tile, encoded on the GPU after all; no failure and no fallback), `rerouted` (demand tiles the check at the send moved to the CPU, #475), `cancelled`, `health` (`healthy` or `failed`), `overlapped` (tiles begun while another was in flight, #425) and the queue depth, now and the window's maximum (`depth_now`, `depth_max`). The service builder starts it, so a channel built in a test has no logger taking its samples. A window keeps at most 10,000 tiles (`WINDOW_CAP`) and counts the rest as `unsampled`.
 
 Each lane of each GPU unit has its own `GpuEncodeStats` and its own `GPU encode sample` line, with a `device` field (the GPU's short name, #475), a `lane` field (`demand` or `prefetch`) and a `cancelled` count (#421, #422). The queue depth is the backlog: a tile is in it from its first wait on its GPU (a prefetch tile's wait for its turn to be assembled, else its first ask for an upload slot) to its end, however it ends, by a guard that drops on every path. So tiles waiting their turn, being assembled, waiting for a slot, queued or waiting to claim a slot again all count, which the channel's own count (never past the slot count) does not show; a caller that leaves on a cancel stops counting at once while its request may still be queued.
 
@@ -846,8 +849,8 @@ The dashboard's Status pane reads the `EncoderBackend` through `ServiceOrchestra
 | `dds/lane.rs` | `GpuLane` (demand, prefetch), below every module that names it |
 | `dds/calibration.rs` | The compute library (#477): the synthetic trial tile, the start trial's figures (`TrialReport`), the CPU trial |
 | `dds/gpu_upload.rs` | Upload slots (#486): `UploadSlots`, `SlotClaim`, the slot table's rules |
-| `dds/gpu_channel.rs` | `GpuEncoderChannel` and `send_tile`, `TileEnd` (and its routing `outcome`), a GPU unit (`GpuUnit`, `UnitSpec`, `start_gpu_unit`), the worker loop, `TileProcessor`, `PipelinedProcessor` and `WgpuTileProcessor`, `GpuTileTiming`, the start trial |
-| `dds/gpu_health.rs` | `SharedGpuHealth`, `HangRule` (#420) |
+| `dds/gpu_channel.rs` | `GpuEncoderChannel` and `send_tile`, `HangRule` (#420), `TileEnd` (and its routing `outcome`), a GPU unit (`GpuUnit`, `UnitSpec`, `start_gpu_unit`), the worker loop, `TileProcessor`, `PipelinedProcessor` and `WgpuTileProcessor`, `GpuTileTiming`, the start trial |
+| `dds/gpu_health.rs` | `SharedGpuHealth`, the stuck latch (#420, #529) |
 | `dds/gpu_bc1.rs`, `dds/gpu_bc1.wgsl` | The worker's BC1 kernel (#484): pipeline, a bind group per level, one pass per tile |
 | `dds/gpu_stats.rs` | `GpuEncodeStats`: stage windows, failures, queue depth, the `GPU encode sample` line |
 | `tests/gpu_pipeline_stress.rs` | Ignored GPU benchmark: lone tiles and bursts on the production chain, with the ISPC reference |

@@ -219,7 +219,7 @@ mod tests {
     fn test_default_has_tile_generation_group() {
         let limits = JobConcurrencyLimits::new();
         assert!(limits.available(TILE_GENERATION_GROUP).is_some());
-        // Limit scales with CPU count: max(cpus * 8, 80)
+        // Limit scales with CPU count: max(cpus * 16, 80)
         assert_eq!(
             limits.available(TILE_GENERATION_GROUP),
             Some(default_tile_generation_limit())

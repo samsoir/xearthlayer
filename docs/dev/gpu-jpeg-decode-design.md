@@ -1,9 +1,12 @@
 # GPU JPEG Decode (speclet)
 
-**Status:** proposed (2026-11-26). Part of the compute-pipeline plan,
-[#475](https://github.com/samsoir/xearthlayer/issues/475). It is built on a
-spike measured on one laptop, and is not implemented; tracked in
-[#489](https://github.com/samsoir/xearthlayer/issues/489).
+**Status:** not planned. [#489](https://github.com/samsoir/xearthlayer/issues/489)
+was closed as not planned on 2027-01-01: 0.5.2's encoder gains (the chunk-row
+build, with demand tiles decoded across helper threads, #449 and #450; level 0
+written by the caller, #486) made GPU decode a micro-optimisation. Kept as the
+record of the 2026-11-26 spike, measured on one laptop, and the design it led
+to; its costs and the word "now" describe 0.5.1. Part of the compute-pipeline
+plan, [#475](https://github.com/samsoir/xearthlayer/issues/475).
 
 **Companion:** [Prefetch V4: streaming prefetch](prefetch-v4-streaming-design.md).
 GPU decode only pays off on a steady stream of tiles; V4 is what supplies

@@ -138,6 +138,11 @@ pub trait ChunkRowSource: Send + Sync {
     /// 4096 x 256 RGBA texels, row-major, every byte written. Called once
     /// for each chunk row of a build, from any thread.
     fn fill(&self, chunk_row: u32, pixels: &mut [u8]);
+
+    /// From here on, keeps what the chunk rows are filled from, so a second
+    /// build can fill them again (#531): called before a tile is assembled
+    /// for a GPU. The default does nothing.
+    fn keep_for_rebuild(&self) {}
 }
 ```
 
@@ -229,6 +234,8 @@ each summed over every thread that worked on the tile.
   own mip chain from level 0, and an image it hands back, a slot refused, a
   write that fails, or a tile the CPU is by then expected to finish sooner is
   encoded on the CPU from the canvas (`DdsEncoder::encode`), the same bytes.
+  A tile the GPU took and failed, or holds in a stuck worker (#529), is built
+  again by the chunk-row build from the chunks kept for it (#531; see Memory).
   See [Compute Scheduling](compute-scheduling-design.md).
   `uses_build_helpers` is true for every `DdsEncoder`.
 - `DdsEncoder` without a scheduler runs the

@@ -106,13 +106,15 @@ pub const MIN_CPU_CAPACITY_ADDITION: usize = 2;
 pub enum ResourceType {
     /// Network I/O (HTTP connections).
     ///
-    /// Default capacity: `clamp(ceil(cpu_capacity * 1.5), 8, 48)`
+    /// Default capacity: `clamp(ceil(cpu_capacity * 1.5), MIN_NETWORK_CAPACITY,
+    /// MAX_NETWORK_CAPACITY)` (8 to 64).
     /// Pipeline-balanced with CPU pool to prevent bandwidth starvation.
     Network,
 
     /// Disk I/O (file read/write).
     ///
-    /// Capacity varies by storage type (HDD: 4, SSD: 64, NVMe: 256).
+    /// Default capacity: `DEFAULT_DISK_IO_CAPACITY` (64), flat. The storage
+    /// profile was removed in v0.4.7.
     DiskIO,
 
     /// CPU-bound work (encoding, assembly).
