@@ -52,7 +52,7 @@ Technical documentation for XEarthLayer developers and contributors.
 |----------|-------------|
 | [Scenery Patches](scenery-patches.md) | Bring-your-own-scenery patches with GeoIndex region ownership |
 | [Airport Scenery Integration](airport-scenery-integration.md) | **Removed** (#51), kept as the record of the v0.2.x design: dynamic texture generation for patches |
-| [Adaptive Prefetch Design](adaptive-prefetch-design.md) | Sliding prefetch box, boundary monitors, flight phase detection |
+| [Adaptive Prefetch Design](adaptive-prefetch-design.md) | Sliding prefetch box, region lifecycle, flight phases, frame-rate governor |
 | [Prefetch V4](prefetch-v4-streaming-design.md) | **Proposed**: a streaming prefetch feeder driven by completions, replacing the coordinator's cycles (#488) |
 | [GPU JPEG Decode](gpu-jpeg-decode-design.md) | **Not planned** (#489 closed): chunk decode on the GPU, kept for its spike findings |
 | [X-Plane Scenery Loading Whitepaper](xplane-scenery-loading-whitepaper.md) | Research on X-Plane 12's scenery loading behaviour |
