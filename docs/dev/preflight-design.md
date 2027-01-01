@@ -299,7 +299,7 @@ The "Applies to" column is each check's `applies()`.
 | # | Check | Applies to | Purpose |
 |---|-------|------------|---------|
 | 1 | `layout-migration` | Every command except `migrate` | Moves a pre-0.5.0 installation onto the platform-native layout (copies `config.ini`, pins the rest); first, because `first-run` reads the configuration at the resolver's path |
-| 2 | `first-run` | `run` | No configuration and no packages means a fresh install |
+| 2 | `first-run` | `run` | No configuration and no packages means a fresh install; packages count in the default packages directory and in the pre-0.5.0 one |
 | 3 | `load-config` | `run` | Loads the configuration, contributes it |
 | 4 | `log-startup` | `run` | Writes the version banner to the log |
 | 5 | `fd-limit` | `run` | Raises the soft file descriptor limit to the hard limit; best effort, never fatal |

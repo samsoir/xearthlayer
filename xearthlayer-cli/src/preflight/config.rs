@@ -10,18 +10,20 @@ use xearthlayer::preflight::{BootstrapContext, Preflight, PreflightError, Remedy
 ///
 /// Both must be absent. A user with packages but no config is not new, they are
 /// misconfigured, and telling them to run the setup wizard would be wrong.
+/// Packages count in any of `package_dirs`: the directories they are installed
+/// in when no configuration names one.
 pub struct FirstRun {
     config_path: PathBuf,
-    legacy_packages_dir: PathBuf,
+    package_dirs: Vec<PathBuf>,
 }
 
 impl FirstRun {
     /// Construct with explicit paths so tests never consult a real home
     /// directory.
-    pub fn with_paths(config_path: PathBuf, legacy_packages_dir: PathBuf) -> Self {
+    pub fn with_paths(config_path: PathBuf, package_dirs: Vec<PathBuf>) -> Self {
         Self {
             config_path,
-            legacy_packages_dir,
+            package_dirs,
         }
     }
 }
@@ -39,7 +41,7 @@ impl Preflight<BootstrapContext> for FirstRun {
     }
 
     fn inspect(&self, _ctx: &BootstrapContext) -> Status {
-        if !self.config_path.exists() && !self.legacy_packages_dir.exists() {
+        if !self.config_path.exists() && !self.package_dirs.iter().any(|d| d.exists()) {
             Status::unsatisfied("no configuration file and no installed packages")
         } else {
             Status::Satisfied
@@ -173,8 +175,10 @@ mod tests {
     #[test]
     fn first_run_is_unsatisfied_when_neither_config_nor_packages_exist() {
         let dir = tempfile::tempdir().unwrap();
-        let check =
-            FirstRun::with_paths(dir.path().join("config.ini"), dir.path().join("packages"));
+        let check = FirstRun::with_paths(
+            dir.path().join("config.ini"),
+            vec![dir.path().join("packages")],
+        );
         assert!(matches!(
             check.inspect(&ctx_for("run")),
             Status::Unsatisfied {
@@ -188,8 +192,10 @@ mod tests {
     fn first_run_is_satisfied_when_packages_exist_without_config() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("packages")).unwrap();
-        let check =
-            FirstRun::with_paths(dir.path().join("config.ini"), dir.path().join("packages"));
+        let check = FirstRun::with_paths(
+            dir.path().join("config.ini"),
+            vec![dir.path().join("packages")],
+        );
         assert_eq!(check.inspect(&ctx_for("run")), Status::Satisfied);
     }
 
@@ -197,16 +203,20 @@ mod tests {
     fn first_run_is_satisfied_when_config_exists_without_packages() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.ini"), "[general]\n").unwrap();
-        let check =
-            FirstRun::with_paths(dir.path().join("config.ini"), dir.path().join("packages"));
+        let check = FirstRun::with_paths(
+            dir.path().join("config.ini"),
+            vec![dir.path().join("packages")],
+        );
         assert_eq!(check.inspect(&ctx_for("run")), Status::Satisfied);
     }
 
     #[test]
     fn first_run_applies_only_to_run() {
         let dir = tempfile::tempdir().unwrap();
-        let check =
-            FirstRun::with_paths(dir.path().join("config.ini"), dir.path().join("packages"));
+        let check = FirstRun::with_paths(
+            dir.path().join("config.ini"),
+            vec![dir.path().join("packages")],
+        );
         assert!(check.applies(&ctx_for("run")));
         assert!(
             !check.applies(&ctx_for("setup")),
