@@ -8,8 +8,9 @@
 
 XEarthLayer emits one structured memory sample per minute into the normal log
 file for the entire life of the process. The sample is always on, needs no
-flags, no environment variables, and no profiler, and it costs one read of
-`/proc/self/smaps` plus one `tracing::info!` every 60 seconds.
+flags, no environment variables, and no profiler, and it costs one read each of
+`/proc/self/smaps` and `/proc/self/status`, one `mallinfo2` call (glibc only)
+and one `tracing::info!` every 60 seconds.
 
 It exists because of issue #209. A 12-hour flight ended with the kernel
 OOM-killing the process at 64 GB of anonymous memory — 9.3 GB resident plus
@@ -19,8 +20,12 @@ kill. The profiler the project already had — heaptrack — writes its output o
 exit, so a `SIGKILL` leaves nothing behind. The trace is deliberately coarse,
 but it is already on disk when the kernel fires.
 
-Three candidate causes for #209 are still live, and the sample line is designed
-so that a single unattended flight discriminates between them:
+Three candidate causes were considered for #209, and the sample line is
+designed so that a single unattended flight discriminates between them. #227
+fixed the allocator side: since then XEarthLayer pins glibc's mmap threshold at
+1 MiB and its arena count at 4 (`configure_allocator`, linux-gnu only; a user's
+`MALLOC_*` or `GLIBC_TUNABLES` setting wins) and caps the blocking pool. The
+candidates:
 
 1. **Unbounded fire-and-forget cache-write backlog.** `BuildAndCacheDdsTask`
    issues two ungated `tokio::spawn` calls per completed tile (one memory cache
@@ -28,7 +33,8 @@ so that a single unattended flight discriminates between them:
    for BC1 with a full mipmap chain; each held its own copy when this was
    written, and since #237 both hold one reference-counted `Bytes` buffer).
    The disk write reaches
-   storage through `tokio::fs`, which queues on the tokio blocking pool. Neither
+   storage through one `spawn_blocking` task per write, which queues on the
+   tokio blocking pool. Neither
    spawn is gated by the executor's `tile_generation` concurrency group or by
    any `ResourcePool` permit, so if the blocking pool saturates the queue and its
    buffers grow without limit. The two spawns are independently observable as
@@ -84,11 +90,11 @@ mebibyte", not necessarily "nothing".
 | `fuse_file_reads` | `state.fuse_file_reads` | FUSE `read()` calls answered from a **real file on disk** — DSF, `.ter`, patch DDS. Not tile requests: the kernel caps every FUSE read at `max_pages * PAGE_SIZE` (1 MiB on Linux), so one X-Plane whole-file read arrives as many calls. |
 | `fuse_file_read_mb` | `state.fuse_file_read_bytes` | Bytes those calls returned to the kernel — what X-Plane actually consumed. |
 | `fuse_file_alloc_mb` | `state.fuse_file_alloc_bytes` | Bytes the handler read from disk to produce them. **Should track `fuse_file_read_mb` almost exactly**; a growing gap means the handler is moving more than it delivers. Before #233 the handler read the whole file per call, so this ran up to 238x ahead on the largest ortho DSF. |
-| `fuse_dds_reads` | `state.fuse_dds_reads` | FUSE `read()` calls answered from a **generated DDS tile**. Because virtual DDS files are opened `FOPEN_DIRECT_IO` (#65) the kernel serves nothing from cache, so this is a complete census of X-Plane's texture reads, not a sample — which makes it the tiles-*served* denominator #227 otherwise lacks. |
+| `fuse_dds_reads` | `state.fuse_dds_reads` | FUSE `read()` calls answered from a **generated DDS tile**. On Linux, virtual DDS files are opened `FOPEN_DIRECT_IO` (#65) and the kernel serves nothing from cache, so this is a complete census of X-Plane's texture reads, not a sample; on macOS they are served through the page cache (#204) and this under-reports — which makes it the tiles-*served* denominator #227 otherwise lacks. |
 | `fuse_dds_read_mb` | `state.fuse_dds_read_bytes` | Bytes those calls returned to the kernel. |
 | `fuse_dds_alloc_mb` | `state.fuse_dds_alloc_bytes` | Bytes of whole tiles materialised to produce them. Since #234 the tile is charged to the read that produced it and nothing to the reads that slice it, so this should now track `fuse_dds_read_mb` closely. It ran 12-23x ahead before #234, when every ranged call re-entered the executor and cloned the whole tile. |
-| `dds_handles_open` | `state.fuse_handles_open` | Virtual DDS files X-Plane currently has open (gauge). Each one may pin a whole tile so later reads can slice it (#234). Nothing measured this before, so `MAX_PINNED_TILE_BYTES` is currently a guess — this is the number that should replace it. |
-| `dds_pinned_mb` | `state.fuse_handles_pinned_bytes` | Tile bytes pinned by those handles (gauge). Bounded by `MAX_PINNED_TILE_BYTES` (512 MiB); on reaching it, `open()` stops memoising and reads fall back to resolving per call. |
+| `dds_handles_open` | `state.fuse_handles_open` | Virtual DDS files X-Plane currently has open (gauge). Each one may pin a whole tile so later reads can slice it (#234). Nothing measured this before, so the ceiling, `DEFAULT_PINNED_TILE_CEILING` (`pinned_budget.rs`), is a guess — this is the number that should replace it. |
+| `dds_pinned_mb` | `state.fuse_handles_pinned_bytes` | Tile bytes pinned by those handles (gauge). Bounded by `DEFAULT_PINNED_TILE_CEILING` (512 MiB, `pinned_budget::PinnedTileBudget`); on reaching it, `open()` stops memoising and reads fall back to resolving per call. |
 | `dds_handles_peak` | `state.fuse_handles_peak_open` | Highest concurrent open count this session. **Read this, not `dds_handles_open`, when sizing the cap.** The current gauges are sampled on open, on tile production and on release, so a 60-second reader almost always catches them just after a release: the first KDEN run reported `dds_pinned_mb=0` throughout while 31 files were open. |
 | `dds_pinned_peak_mb` | `state.fuse_handles_peak_pinned_bytes` | Highest pinned total this session. Compare against the `dds_pinned_cap_mb` logged at mount: if it approaches the cap, `open()` is close to dropping memoisation. Two scene loads (KDEN, KSLC) peaked at 10-21 MiB against 512, roughly 24x headroom. |
 | `dds_budget_exhausted` | `state.fuse_handle_budget_exhausted` | Opens refused a memoising handle because the pinned-tile budget was full (counter, #236). **Any non-zero value means the #234 fix stopped applying for those opens** and their reads resolved the tile once per call. Zero while `fuse_dds_alloc_mb` climbs means a different fault — the two are otherwise indistinguishable in a log. |
@@ -155,7 +161,7 @@ Diagnostic signature, distinct from every row in the table above:
 
 | observation | reading |
 |---|---|
-| `heap_mb` steps up by a repeatable amount, always at a `threads` peak | arena recruitment. Fix by capping the thread pool, not the allocator. |
+| `heap_mb` steps up by a repeatable amount, always at a `threads` peak | arena recruitment. Since #227 XEarthLayer caps both the thread pool and the arena count (`M_ARENA_MAX` 4); a step here means one of them was overridden. |
 | `heap_mb` and `heap_free_mb` grow in lockstep while `inuse_mb` is flat | every byte of arena growth is free list — a high-water mark, not retained data |
 | `heap_mb` rises while `inuse_mb` rises with it | a genuine leak; the arena is growing to hold live objects |
 
@@ -270,10 +276,10 @@ precise accounting figure.
 Thread count is read from `/proc/self/status`, which only exists on Linux.
 `memory-stats` does not expose a thread count, and hand-rolling mach FFI for
 macOS was judged not worth the risk on a CI-blocking platform, so
-`ProcessMemoryProbe::linux_status_fields()` returns `(None, None)` everywhere
-except Linux and the emit line renders `None` as `0` for both `threads` and
-`swap_mb`. A macOS trace will show `threads=0` and `swap_mb=0` on every line;
-that tells you nothing about the process.
+`ProcessMemoryProbe::linux_status_fields()` returns `StatusFields::default()`
+(every field `None`) everywhere except Linux, and the emit line renders `None`
+as `0`. A macOS trace shows `threads=0`, `swap_mb=0`, `anon_mb=0` and 0 in the
+allocator fields on every line; that tells you nothing about the process.
 
 ### `vm_mb` on macOS is not comparable to the Linux figure
 
@@ -308,9 +314,10 @@ space that was never touched at all.
 
 ### The allocator environment line
 
-`log_allocator_environment()` runs from `CliRunner::log_startup`, whose only
-caller is the `run` command (`xearthlayer-cli/src/commands/run.rs`) — it does
-**not** run for every subcommand, only when actually starting the service. It
+`log_allocator_environment()` runs from `runner::log_startup`
+(`xearthlayer-cli/src/runner.rs`), called by the `log-startup` preflight check,
+which applies only to `run` — it does **not** run for every subcommand, only
+when actually starting the service. It
 emits a line only when at least one of `MALLOC_ARENA_MAX`,
 `MALLOC_MMAP_THRESHOLD_` or `MALLOC_TRIM_THRESHOLD_` is set:
 
@@ -334,9 +341,9 @@ against the other four — **both** active-write gauges, not just the disk one
 | `rss_mb + swap_mb` | `disk_writes_active` | `mem_cache_writes_active` | `chunk_index_entries` | Reading |
 |---------------------|-----------------------|-----------------------------|-------------------------|---------|
 | climbing | climbing | any | any | **Candidate 1** — the fire-and-forget **DDS-disk** cache-write backlog in `tasks/build_and_cache_dds.rs`. Each queued write pins ~11.2 MB. |
-| climbing | any | climbing | any | **Candidate 1** — the fire-and-forget **memory**-cache-write backlog in the same task. Each queued write pins its own ~11.2 MB clone, separately from the disk-write backlog above. |
+| climbing | any | climbing | any | **Candidate 1** — the fire-and-forget **memory**-cache-write backlog in the same task. Each queued write holds a reference to the ~11.2 MB tile (one `Bytes` buffer, shared with the disk write since #237), so a backlog here pins tiles the disk writes may already have released. |
 | climbing | flat | flat | climbing | **Candidate 3**: chunk LRU index growth. Cross-check that `chunk_disk_mb` is at its configured ceiling and `gc_evicted_mb` is rising: an index that grows while the tier size is pinned means entries are accumulating faster than GC removes them. Confirm with `gc_evicted_mb` rather than reading a momentarily-flat count as proof nothing changed. |
-| climbing | flat | flat | flat | **Candidate 2** — allocator retention. Nothing in the process is holding more logical data, but the resident footprint grows anyway. Confirm by re-running with `MALLOC_MMAP_THRESHOLD_=1048576`; if growth stops, glibc was hoarding freed buffers in per-thread arenas. **This conclusion requires `mem_cache_writes_active` to be flat, not just `disk_writes_active`.** Before `mem_cache_writes_active` existed, this exact disk-flat/index-flat shape was reachable with a backlog concentrated entirely in the uncounted memory-cache spawn — rss climbing while both older gauges sat flat — and would have been misdiagnosed as candidate 2 when it was actually candidate 1. |
+| climbing | flat | flat | flat | **Candidate 2** — allocator retention. Nothing in the process is holding more logical data, but the resident footprint grows anyway. Check the allocator environment line first: a 1 MiB threshold and 4 arenas are XEarthLayer's defaults since #227, so retention with them in force points at something other than the threshold. **This conclusion requires `mem_cache_writes_active` to be flat, not just `disk_writes_active`.** Before `mem_cache_writes_active` existed, this exact disk-flat/index-flat shape was reachable with a backlog concentrated entirely in the uncounted memory-cache spawn — rss climbing while both older gauges sat flat — and would have been misdiagnosed as candidate 2 when it was actually candidate 1. |
 
 Supporting reads:
 
@@ -364,7 +371,7 @@ Supporting reads:
   MB/thread measured, r = 0.939), and each excursion ratchets the glibc arena
   high-water mark — see *The arena ratchet* above. It is also one of the
   mechanisms behind candidate 1, since the DDS-disk write path queues onto the
-  same pool via `tokio::fs`. Since #227 the pool is capped rather than left at
+  same pool (`spawn_blocking`). Since #227 the pool is capped rather than left at
   tokio's 512 default. Since #296 the cap is
   `LaneSizing::blocking_threads_required()`: the CPU and disk I/O pool
   capacities of both lanes plus a reserve, 173 on a 32-core host at the default
@@ -427,25 +434,29 @@ the retest proves nothing about the allocator.
 
 ## Submitting a trace
 
-The trace is plain text in the normal log file, `~/.xearthlayer/xearthlayer.log`
-by default (configurable via `logging.file`; see
+The trace is plain text in the normal log file:
+`~/.local/state/xearthlayer/xearthlayer.log` on Linux and
+`~/Library/Logs/XEarthLayer/xearthlayer.log` on macOS by default (configurable
+via `logging.file`; see
 [Configuration](../configuration.md)). Attach the whole file to the GitHub
 issue — the memory samples are hard to interpret without the surrounding startup
 lines: the version banner, the resolved cache sizes, and the allocator
 environment line if one was emitted.
 
-> **The log file is truncated on every start.** `init_logging_full` clears the
-> file before opening it, so relaunching XEarthLayer destroys the previous
+> **The log file is truncated on every start.** `xearthlayer run` empties the
+> file when it starts, so relaunching XEarthLayer destroys the previous
 > flight's trace. Copy it aside *before* the next launch:
 >
 > ```bash
-> cp ~/.xearthlayer/xearthlayer.log ~/flight-$(date +%Y%m%d-%H%M).log
+> # Linux; on macOS the file is ~/Library/Logs/XEarthLayer/xearthlayer.log,
+> # and with logging.file set it is what `xearthlayer config get logging.file` prints
+> cp ~/.local/state/xearthlayer/xearthlayer.log ~/flight-$(date +%Y%m%d-%H%M).log
 > ```
 
 To extract just the samples for plotting:
 
 ```bash
-grep "Memory sample" ~/.xearthlayer/xearthlayer.log
+grep "Memory sample" ~/.local/state/xearthlayer/xearthlayer.log
 ```
 
 A 12-hour flight produces 720 sample lines.
@@ -473,19 +484,20 @@ pub trait MemoryProbe: Send + Sync {
 }
 ```
 
-`MemorySample` carries `rss_bytes`, `vm_bytes`, `threads: Option<u64>` and
-`swap_bytes: Option<u64>`. Returning `Option` rather than a `Result` is
-deliberate: a platform that cannot supply a reading is not an error condition,
-it just means no sample line (or, for the two `Option` fields, no value for
-just that field).
+`MemorySample` carries `rss_bytes`, `vm_bytes`, `threads: Option<u64>`,
+`swap_bytes: Option<u64>`, `anon_bytes: Option<u64>` and
+`allocator: Option<AllocatorSample>`; `rss_bytes` prefers `VmRSS` where Linux
+gives it (#471). Returning `Option` rather than a `Result` is deliberate: a
+platform that cannot supply a reading is not an error condition, it just means
+no sample line (or, for the `Option` fields, no value for just that field).
 
 `ProcessMemoryProbe` is the production implementation. It delegates to the
 `memory-stats` crate for the byte counts (Linux, macOS and Windows; on Unix its
 only dependency is `libc`, already in the tree) and reads thread count and
 swap bytes itself from `/proc/self/status` on Linux only, via
 `ProcessMemoryProbe::linux_status_fields()` — a single read of the file that
-extracts both the `Threads:` and `VmSwap:` lines in one pass, so adding
-`swap_bytes` did not add a second file open per sample.
+extracts `Threads:`, `VmSwap:`, `RssAnon:` and `VmRSS:` in one pass, so each
+new field did not add a file open per sample.
 
 ### The `memory-stats` initialisation workaround
 
@@ -548,13 +560,10 @@ TUI mode.
 
 To add thread count, swap, or any other field for a new platform:
 
-1. Add a `#[cfg(target_os = "…")]` branch to
-   `ProcessMemoryProbe::linux_status_fields` (or a differently-named
-   platform-specific reader, if the new platform's data doesn't come from a
-   single `/proc`-style file the way Linux's does). The existing
-   `#[cfg(not(target_os = "linux"))]` fallback returns `(None, None)`, so
-   nothing breaks if you add a platform and forget a branch — the fields just
-   render as `0`.
+1. Add the platform's reader beside `ProcessMemoryProbe::linux_status_fields`,
+   which selects Linux with `cfg!` and so is compiled everywhere. The fallback
+   returns `StatusFields::default()`, so nothing breaks if you add a platform
+   and forget a reader — the fields just render as `0`.
 2. Extend `MemorySample` if the platform can supply something the others cannot.
    Any new field must be `Option`-typed with an emit-time default, so a trace
    from one platform stays diffable against a trace from another.
@@ -605,7 +614,7 @@ reproducible workload.
 ## References
 
 - [Memory Profiling](memory-profiling.md) — heaptrack guide
-- [Cache Service Design](cache-service-design.md) — `CacheLayer`, GC daemons, the tiers behind `mem_cache_mb` / `dds_disk_mb` / `chunk_disk_mb`
+- [Cache Design](cache-design.md) — `CacheLayer`, the GC scheduler daemons, the tiers behind `mem_cache_mb` / `dds_disk_mb` / `chunk_disk_mb`
 - [Job Executor Design](job-executor-design.md) — resource pools and the `tile_generation` concurrency group, which the fire-and-forget cache writes bypass
 - [Configuration](../configuration.md) — `logging.file`, `cache.memory_size`, `cache.disk_size`
 - Issue [#209](https://github.com/samsoir/xearthlayer/issues/209) — the OOM kill this telemetry was added to diagnose
