@@ -306,7 +306,7 @@ fn cleanup_all_per_region_overlay_symlinks(custom_scenery_path: &Path) {
 /// Custom Scenery/yzXEL_overlay/
 /// └── Earth nav data/
 ///     ├── +30-120/
-///     │   ├── +33-119.dsf → ~/.xearthlayer/packages/yzXEL_eu_overlay/Earth nav data/+30-120/+33-119.dsf
+///     │   ├── +33-119.dsf → {install_location}/yzXEL_<region>_overlay/Earth nav data/+30-120/+33-119.dsf
 ///     │   └── ...
 ///     └── +40-080/
 ///         └── ...

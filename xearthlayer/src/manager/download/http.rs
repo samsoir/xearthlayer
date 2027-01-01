@@ -1,9 +1,15 @@
-//! HTTP-based file downloader with resume support.
+//! HTTP-based file downloader.
 //!
 //! This module provides the core HTTP download functionality including:
-//! - Resumable downloads via HTTP Range requests
+//! - Continuing a partial file already at the destination with an HTTP
+//!   Range request, when the server accepts ranges
 //! - Progress callbacks for UI updates
 //! - Checksum verification
+//!
+//! Package downloads never continue a part: the part worker
+//! (`orchestrator.rs` `run_part_worker`) deletes a part after every failed
+//! attempt, and a package's temporary directory is removed whenever its
+//! install ends, so every attempt fetches its part from the first byte.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
@@ -28,7 +34,8 @@ const BUFFER_SIZE: usize = 64 * 1024;
 /// HTTP-based package downloader.
 ///
 /// Implements the `PackageDownloader` trait with support for:
-/// - Range requests for resuming downloads
+/// - Range requests to continue a partial file at the destination (package
+///   part downloads never leave one; see the module documentation)
 /// - SHA-256 checksum verification
 /// - Progress reporting
 ///
@@ -161,6 +168,7 @@ impl HttpDownloader {
     ///
     /// If the destination file already exists and is a partial download,
     /// this will resume from where it left off (if the server supports Range requests).
+    /// Package part downloads never leave a partial file for it to continue.
     fn download_with_resume(
         &self,
         url: &str,

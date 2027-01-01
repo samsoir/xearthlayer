@@ -24,6 +24,10 @@ const DEFAULT_LOG_FILE: &str = "xearthlayer.log";
 const DEFAULT_LOG_DIR: &str = ".";
 
 /// The log a command writes.
+///
+/// Chosen per command by `main.rs` `log_target`, which matches every
+/// command, so a new one must choose. Nothing but `run` may open the flight
+/// log (`xearthlayer.log` in the state directory by default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogTarget {
     /// The flight log, `logging.file`, truncated: `run` only.

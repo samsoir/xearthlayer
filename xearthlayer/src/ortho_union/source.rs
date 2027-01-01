@@ -12,13 +12,14 @@ use serde::{Deserialize, Serialize};
 /// Distinguishes between user-provided patches and installed regional packages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SourceType {
-    /// User-provided mesh from `~/.xearthlayer/patches/`.
+    /// User-provided mesh from the patches directory (`patches.directory`,
+    /// default `paths::patches_dir()`).
     ///
     /// Patches contain custom elevation/mesh data from airport addon developers.
-    /// XEL generates textures dynamically for patches.
+    /// XEL generates the textures a patch does not hold.
     Patch,
 
-    /// Installed regional package (e.g., `na`, `eu`, `sa`).
+    /// Installed regional package (e.g., `EU-WEST`, in `zzXEL_eu-west_ortho`).
     ///
     /// Regional packages are downloaded and installed via the package manager.
     RegionalPackage,
