@@ -15,7 +15,10 @@ lighting:
 | Lit disk (night lighting only) | Generated lit payloads and road extractions | `lit:{zoom}:{row}:{col}`, `roads:{lat}:{lon}:{hex16}` | `{cache_dir}/night/` | 5% of `cache.disk_size` | LRU, GC job |
 
 The memory tier is a staging buffer for active FUSE reads. The DDS disk tier is
-the retention layer: a hit there serves a tile without re-encoding it. The chunk
+the retention layer: a hit there serves a tile without re-encoding it, one file
+read instead of tens to hundreds of milliseconds of CPU to assemble and encode
+the tile again ([chunk-row-build-design.md](chunk-row-build-design.md) has the
+encode figures). The chunk
 disk tier saves the downloads when a tile has to be encoded again. A tile that is
 in none of them is downloaded.
 
@@ -128,8 +131,8 @@ executor. See [night-lighting-design.md](night-lighting-design.md) for when a li
 payload is kept.
 
 Nothing waits for a spawned write. The writes do not go through the executor's
-resource pools. `tokio::fs` runs them on the blocking pool, whose size is capped
-(#227).
+resource pools. Each write is one `spawn_blocking` task on the blocking pool,
+whose size is capped (#227).
 
 ## On-Disk Layout
 
@@ -210,7 +213,13 @@ The memory tier is `cache.memory_size`, default 512 MiB (`DEFAULT_MEMORY_CACHE_S
 weighted by entry size: about 47 tiles. Sizes in the config file use binary
 units (`GB` is 2^30 bytes).
 
-Night lighting keeps its own in-memory caches (lit payloads, road tiles) outside
+With night lighting on, lit payloads take their share out of it
+(`memory_budgets` in `service/cache_layer.rs`, #432): 15%
+(`LIT_MEMORY_SHARE_PERCENT`), the ortho memory tier keeping 85%, once 15%
+reaches the lit floor of 256 MiB (`LitMemoryBudget::FLOOR`), that is from about
+1.67 GiB. Below that the ortho tier keeps all of `cache.memory_size` and the lit
+floor is on top. The startup line `Memory budgets: ...` gives the split. The road
+tile cache (128 MiB) and the recipe cache (64 MiB) are always outside
 `cache.memory_size`; see [night-lighting-design.md](night-lighting-design.md).
 
 ## Eviction
@@ -268,6 +277,14 @@ Garbage collection runs on the executor, not inside the provider:
   a GC job waits for admission while demand holds the prefetch lane's admission
   gate closed. If the queue is full, the round is skipped and the next check
   tries again.
+- Each batch reports the tier's size when it finishes (`TierSizeReporter`,
+  implemented by `DiskCacheProvider::report_size_to_metrics`), so the Caches pane
+  and `dds_disk_mb`, `chunk_disk_mb` and `chunk_index_entries` move with GC, not
+  only at the next write. Each batch also adds the files it removes, by their
+  length on disk, to the job's `GcTally`. The job's completion hook logs
+  `GC completed` and reports that tally to `gc_evicted_mb` (#533), never the size
+  before less the size after, which tiles written during the GC grow. The lit
+  tier's daemon reports no metrics.
 
 GC deletes files only. Empty region directories stay.
 
@@ -322,11 +339,13 @@ A rejected entry is deleted (`integrity::discard`), removed from the index and
 reported as a miss, so the request regenerates it. A read error other than
 `NotFound` is logged and also treated as a miss.
 
-`DiskCacheProvider::set` writes `tokio::fs::write` to a sibling `.tmp` file and
-renames it over the entry. A reader never sees a half-written file at the live
-path, but the data is not fsynced before the rename, and a failed write leaves
-its `.tmp` file. `.tmp` files are not indexed. The disk tiers do not use
-`integrity::write_atomic`.
+`DiskCacheProvider::set` is `set_parts` with one part: one `spawn_blocking` task
+writes the parts to a temp file of its own beside the entry,
+`{file}.{pid}.{n}.tmp`, and renames it into place, removing the temp file on any
+failure. A reader never sees a half-written file at the live path, but the data
+is not fsynced before the rename. `.tmp` files are not indexed, and the startup
+scan removes those another process left (a crash between write and rename). The
+disk tiers do not use `integrity::write_atomic`.
 
 [cache-integrity-design.md](cache-integrity-design.md) has the full model.
 
