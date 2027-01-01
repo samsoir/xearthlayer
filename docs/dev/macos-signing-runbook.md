@@ -36,7 +36,7 @@ What is needed, by role:
 |------|-------------|-----|
 | Apple Developer Program membership, active | The project's Apple account | Developer ID certificates and the notary service are membership features; a lapsed membership blocks notarization even though existing signatures keep working |
 | The **Account Holder** of that account | The person doing the one-time setup | Only the Account Holder can create a Developer ID certificate. Admins cannot |
-| A Mac with Xcode or the Command Line Tools | The release Mac, and the `macos-15` runner | `codesign`, `security`, `ditto` and `xcrun notarytool` |
+| A Mac with Xcode or the Command Line Tools | The release Mac, and the runner of the release job's `package-macos` (a house Mac while `HOMELAB_RUNNERS` is `on`, `macos-15` otherwise) | `codesign`, `security`, `ditto` and `xcrun notarytool` |
 | OpenSSL 3 (`brew install openssl`) | The release Mac, setup only | Generates the key, the signing request and the `.p12`. LibreSSL works without `-legacy` |
 | `gh` CLI authenticated with admin on `samsoir/xearthlayer` | The release Mac, setup only | `gh secret set` |
 | A password manager | The maintainer | The `.p12`, its password and the `.p8` must survive the release Mac |
@@ -317,9 +317,10 @@ tarballs, emits a `::notice::` and builds no packages. A set `.p12` with a missi
 password fails at import. A set password with an empty `.p12` fails the job at its
 first step: `gh secret set` stores an empty value when the `base64` feeding it fails
 (run it where the `.p12` is), and GitHub reads an empty secret as unset, which is how
-v0.5.0-rc.1 shipped without packages. `version.json` already
-lists `macos_pkg` and `publish_macos_pkg`, so until `APPLE_DEVELOPER_INSTALLER_P12` is set
-a release names packages it does not carry. The website ignores those keys today.
+v0.5.0-rc.1 shipped without packages. `version.json` lists `macos_pkg` and
+`publish_macos_pkg`, so a release made without `APPLE_DEVELOPER_INSTALLER_P12` names
+packages it does not carry, and the website, which links `macos_pkg`, would point at a
+missing file.
 
 ## Releasing
 
