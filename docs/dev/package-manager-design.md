@@ -153,6 +153,7 @@ pub enum PackageStatus {
 - **Per-part retry**: 3 attempts per part, the retries after a backoff of 2 s and then 4 s, each from the first byte on a client of its own (see Retry Policy); nothing survives a restart, since each run clears the temp folder
 - **Per-part progress**: `DownloadProgress` snapshot with per-part `PartState` (Queued, Downloading, Done, Failed, Retrying)
 - **Verification**: SHA-256 checksum each part before proceeding
+- **One client, gzip off**: parts share one blocking reqwest client with HTTP/2 adaptive flow control (`HttpDownloader`, `manager/download/http.rs`); it never accepts gzip (`no_gzip`), so a part's SHA-256 is of the published bytes. The publisher's `UrlVerifier` does the same
 - **Progress UI**: `indicatif::MultiProgress` bars in CLI (library layer is UI-agnostic)
 
 ### Sliding Window Execution
