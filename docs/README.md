@@ -12,6 +12,8 @@
 | [Running the Service](running-service.md) | Streaming service options and management |
 | [Content Publishing](content-publishing.md) | Creating and distributing packages from Ortho4XP |
 | [Tile Patches](patches.md) | Using custom mesh/elevation from airport addons |
+| [macOS](macos.md) | Installing macFUSE and XEarthLayer on a Mac, and what differs there |
+| [X-World Pro](x-world-pro.md) | Using SimHeaven X-World Pro with XEarthLayer's overlays |
 
 ## Developer Documentation
 
