@@ -93,8 +93,11 @@ pub fn continent_name(region: &str) -> Option<&'static str> {
 
 /// Generate the mountpoint (folder) name for a package.
 ///
-/// This is the directory name used in X-Plane's Custom Scenery folder.
-/// The naming convention ensures proper load order:
+/// This is the name of the package's folder in the packages directory, and
+/// the name it is published under. X-Plane does not see these folders: it
+/// reads ortho packages through the `zzXEL_ortho` mount and overlays through
+/// the `yzXEL_overlay` folder, whose prefixes set the load order. The names
+/// follow the same convention:
 /// - `zz` prefix for ortho (loads last, lowest priority)
 /// - `yz` prefix for overlay (loads before ortho)
 ///

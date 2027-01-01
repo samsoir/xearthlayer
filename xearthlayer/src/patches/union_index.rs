@@ -85,7 +85,7 @@ impl FileSource {
 /// ```ignore
 /// use xearthlayer::patches::{PatchUnionIndex, PatchDiscovery};
 ///
-/// let discovery = PatchDiscovery::new("~/.xearthlayer/patches");
+/// let discovery = PatchDiscovery::new(xearthlayer::paths::patches_dir());
 /// let patches = discovery.find_valid_patches()?;
 /// let index = PatchUnionIndex::build(&patches)?;
 ///

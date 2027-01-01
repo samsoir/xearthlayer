@@ -145,8 +145,8 @@ pub struct Fuse3OrthoUnionFS {
     /// Geospatial reference database for region-level ownership queries.
     ///
     /// Used to determine if a scenery file falls within a patch-owned region.
-    /// When set, FUSE filters lazy resolution to only serve patch sources in
-    /// those regions, hiding package files that would cause X-Plane conflicts.
+    /// When set, lazy resolution searches patch sources first in those
+    /// regions, and packages fill the gaps (`resolve_lazy_geo`, #51).
     geo_index: Option<Arc<GeoIndex>>,
     /// Observer for prefetch state divergence (#176).
     state_observer: Option<Arc<PrefetchStateObserver>>,
