@@ -22,7 +22,7 @@ Standard latitude/longitude in decimal degrees:
 pub struct TileCoord {
     pub row: u32,    // Y coordinate (north-south), 0 at north
     pub col: u32,    // X coordinate (east-west), 0 at west
-    pub zoom: u8,    // Zoom level (0-22)
+    pub zoom: u8,    // Tile zoom level (0-18); chunk zoom is zoom + 4
 }
 ```
 
@@ -46,6 +46,8 @@ pub struct ChunkCoord {
 ```
 
 Chunks are 256×256 pixel sub-tiles used for parallel downloading. Each tile contains 16×16 = 256 chunks.
+
+In code: `CHUNKS_PER_TILE_SIDE` (16), `CHUNK_PIXELS` (256) and `CHUNK_ZOOM_OFFSET` (4), in `coord/types.rs`. Never write the numbers out.
 
 ### Zoom Level Semantics
 
@@ -83,16 +85,21 @@ Quadkeys are Bing Maps' tile naming scheme using base-4 encoding:
 XEarthLayer uses the same DDS filename format as AutoOrtho and Ortho4XP:
 
 ```
-{row}_{col}_{maptype}{zoom}.dds
+{row}_{col}_{maptype}{zoom}[_LIT].dds
 ```
 
 **Components:**
 - `row`: Unsigned Web Mercator Y coordinate (increases southward)
 - `col`: Unsigned Web Mercator X coordinate (increases eastward)
-- `maptype`: Provider identifier (e.g., "BI" for Bing, "GO" for Google)
+- `maptype`: Provider identifier (e.g., "BI" for Bing, "GO2" for Google)
 - `zoom`: Two-digit chunk zoom level
+- `_LIT`: Optional suffix of a night-lighting texture (`TextureKind::Lit`)
+
+`row` and `col` are chunk coordinates at chunk zoom, not tile coordinates. `TileCoord::chunk_origin()` gives them for a tile: `{tile.row * 16}_{tile.col * 16}_{map}{tile.zoom + 4}.dds`. `chunk_to_tile_coords` (`fuse/fuse3/shared.rs`) gives the tile for a parsed name. Use these, never the arithmetic.
 
 **Real-World Examples from AutoOrtho:**
+
+Row and Col are chunk coordinates at chunk zoom 18; the Lat/Lon column is the centre of the tile they belong to.
 
 | Region | Filename | Row | Col | Lat/Lon (center) |
 |--------|----------|-----|-----|------------------|
@@ -114,7 +121,8 @@ pub struct DdsFilename {
     pub row: u32,        // Web Mercator row
     pub col: u32,        // Web Mercator column
     pub zoom: u8,        // Chunk zoom level
-    pub map_type: String // Provider identifier (e.g., "BI")
+    pub map_type: String, // Provider identifier (e.g., "BI")
+    pub kind: TextureKind // Ortho, or Lit for a `_LIT` name (night lighting)
 }
 
 pub fn parse_dds_filename(filename: &str) -> Result<DdsFilename, ParseError>
@@ -176,7 +184,7 @@ lat = lat_rad * 180 / π
 ```rust
 let tile = TileCoord { row: 24640, col: 19295, zoom: 16 };
 let (lat, lon) = tile_to_lat_lon(&tile);
-// Result: approximately (40.713, -74.007)
+// Result: approximately (40.714, -74.009), the tile's north-west corner
 ```
 
 ### Tile to Geographic Coordinates (Center)
@@ -185,7 +193,7 @@ let (lat, lon) = tile_to_lat_lon(&tile);
 pub fn tile_to_lat_lon_center(tile: &TileCoord) -> (f64, f64)
 ```
 
-Returns the **center point** of the tile. This is useful for displaying human-readable coordinates and matches the `LOAD_CENTER` values in AutoOrtho `.ter` files.
+Returns the **center point** of the tile. This is useful for displaying human-readable coordinates. For the tile of a DDS or `.ter` name (`chunk_to_tile_coords`), it is the `LOAD_CENTER` of the `.ter` file.
 
 **Formula:**
 ```
@@ -200,10 +208,10 @@ lat = lat_rad * 180 / π
 ```rust
 use xearthlayer::coord::{TileCoord, tile_to_lat_lon_center};
 
-// AutoOrtho Europe tile
-let tile = TileCoord { row: 100000, col: 125184, zoom: 18 };
+// The tile of 100000_125184_BI18.dds (chunk zoom 18, so tile zoom 14)
+let tile = TileCoord { row: 6250, col: 7824, zoom: 14 };
 let (lat, lon) = tile_to_lat_lon_center(&tile);
-// Result: approximately (39.19, -8.07) - matches LOAD_CENTER in .ter file
+// Result: (39.18969, -8.07495) - the LOAD_CENTER of 100000_125184_BI18.ter
 ```
 
 ### Geographic to Chunk Coordinates
@@ -224,7 +232,7 @@ Directly converts geographic coordinates to a specific chunk within a tile. This
 let chunk = to_chunk_coords(40.7128, -74.0060, 16)?;
 // Result: ChunkCoord {
 //   tile_row: 24640, tile_col: 19295,
-//   chunk_row: 5, chunk_col: 12,
+//   chunk_row: 4, chunk_col: 9,
 //   zoom: 16
 // }
 ```
@@ -355,7 +363,7 @@ At different zoom levels, tiles cover different geographic areas:
 
 ## Testing
 
-### Manual Tests (51 tests)
+### Example Tests
 
 **Geographic/Tile Conversions:**
 - Known coordinates (NYC, London)
@@ -415,7 +423,7 @@ Using `proptest`, we verify mathematical properties with 100 random cases each:
 - Validation of length limits
 - Zoom 0 always produces empty string
 
-**Total Test Coverage:** 51+ tests (manual + property-based)
+**Total Test Coverage:** example and property tests in `coord/mod.rs`, `coord/types.rs` and `fuse/filename.rs`
 
 ## Implementation Details
 
@@ -480,17 +488,15 @@ println!("Tile bounds: ({}, {}) to ({}, {})", nw_lat, nw_lon, se_lat, se_lon);
 
 ```rust
 use xearthlayer::fuse::parse_dds_filename;
-use xearthlayer::coord::{TileCoord, tile_to_lat_lon_center};
+use xearthlayer::fuse::fuse3::chunk_to_tile_coords;
+use xearthlayer::coord::tile_to_lat_lon_center;
 
-// Parse an AutoOrtho DDS filename
+// Parse an AutoOrtho DDS filename: row and col are chunk coordinates at
+// chunk zoom 18
 let coords = parse_dds_filename("100000_125184_BI18.dds")?;
 
-// Convert to TileCoord for further processing
-let tile = TileCoord {
-    row: coords.row,
-    col: coords.col,
-    zoom: coords.zoom,
-};
+// Convert to the TileCoord, { row: 6250, col: 7824, zoom: 14 }
+let tile = chunk_to_tile_coords(&coords);
 
 // Get the geographic center (matches LOAD_CENTER in .ter file)
 let (lat, lon) = tile_to_lat_lon_center(&tile);
