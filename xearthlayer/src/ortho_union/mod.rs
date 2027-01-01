@@ -18,7 +18,7 @@
 //! ┌─────────────────────────────────────────┐
 //! │           OrthoUnionIndexBuilder        │
 //! │                                         │
-//! │  .with_patches_dir(~/.xearthlayer/...)  │
+//! │  .with_patches_dir(patches_dir)         │
 //! │  .add_package(na_installed)             │
 //! │  .add_package(eu_installed)             │
 //! │  .build()                               │
@@ -50,7 +50,7 @@
 //! use xearthlayer_package::{Package, InstalledPackage, PackageType};
 //!
 //! let index = OrthoUnionIndexBuilder::new()
-//!     .with_patches_dir("~/.xearthlayer/patches")
+//!     .with_patches_dir(xearthlayer::paths::patches_dir())
 //!     .add_package(na_installed)
 //!     .add_package(eu_installed)
 //!     .build()?;

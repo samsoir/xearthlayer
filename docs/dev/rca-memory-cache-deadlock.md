@@ -2,7 +2,10 @@
 
 **Date:** 2025-12-25
 **Severity:** Critical
-**Status:** Root cause identified, fix in progress
+**Status:** Fixed (1bc888a6: `MemoryCache` moved to `moka::future::Cache`). Historical: the code
+described below no longer exists. The memory tier is `MemoryCacheProvider`
+(`cache/providers/memory.rs`, TinyLFU since #405); `cache/memory.rs` was deleted in #442, and the
+control plane's health monitor went with the legacy pipeline (5d692c34).
 **Branch:** `feature/concurrency-hardening`
 
 ## Executive Summary
@@ -33,7 +36,7 @@ XEL experienced a complete process freeze during flight operations. All 133 thre
 
 ### The Problem
 
-The `MemoryCache` implementation in `xearthlayer/src/cache/memory.rs` uses `std::sync::Mutex` for thread synchronization:
+The `MemoryCache` implementation in `xearthlayer/src/cache/memory.rs` used `std::sync::Mutex` for thread synchronization:
 
 ```rust
 pub struct MemoryCache {

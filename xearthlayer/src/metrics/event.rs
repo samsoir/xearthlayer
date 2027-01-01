@@ -279,8 +279,8 @@ pub enum MetricEvent {
     /// A gauge, emitted on open and release. Each open handle holds one whole
     /// tile so later reads can slice it (#234), so this is the live cost of
     /// that memoisation -- and the only measurement of how many DDS files
-    /// X-Plane keeps open at once, which is what `MAX_PINNED_TILE_BYTES`
-    /// is guessing at.
+    /// X-Plane keeps open at once, which is what
+    /// `DEFAULT_PINNED_TILE_CEILING` is guessing at.
     FuseHandlesUpdate {
         /// Virtual DDS files currently open.
         open: u64,

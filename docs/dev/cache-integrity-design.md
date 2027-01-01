@@ -7,7 +7,8 @@
 ## Overview
 
 XEarthLayer has several caches backed by files on disk: the ortho union index
-cache, the scenery index cache, and the DDS-tile / raw-chunk disk cache tiers.
+cache, the scenery index cache, and the disk cache tiers (DDS tiles, raw chunks
+and, with night lighting on, lit payloads).
 Every one of them can be corrupted by something outside the program's
 control — a killed process mid-write, a full disk, a bad sector, manual
 tampering. Before this module existed, each cache handled that possibility
@@ -44,7 +45,8 @@ corruption must never cost more than a slower rebuild from the real sources
    read rejects it again, forever — the corruption becomes permanent instead
    of self-healing.
 4. **A write is durable or it never happened.** Temp file → flush → `fsync`
-   → rename, with the temp file removed on any failure path. See
+   → rename, with the temp file removed on any failure before the rename (a
+   failed rename leaves it; the next write to the same path overwrites it). See
    [`write_atomic`](#io-length_ceiling-write_atomic-discard).
 
 Each cache satisfies invariant 3 its own way — there is no single shared type
@@ -118,10 +120,9 @@ trivially starts with an empty prefix — which is how `raw_chunk_validator`
 asserts non-emptiness only, without claiming a magic sequence that hasn't
 been verified (see [non-decisions](#deliberate-non-decisions) below).
 
-`EXPECTED_DDS_SIZE` is computed at compile time by walking the same mipmap
-chain the encoder does (halving dimensions, sizing each level as
-`div_ceil(4) * div_ceil(4) * 8` bytes, plus a 128-byte header) — 11,184,952
-bytes for a 4096×4096 BC1 tile with a full 13-level chain.
+`EXPECTED_DDS_SIZE` is `dds::layout::file_len` of a 4096×4096 BC1 tile with its
+full chain (#391), the same geometry the encoder, FUSE `st_size` and the
+placeholder use: 11,184,952 bytes, 13 levels.
 
 ### `io`: `length_ceiling`, `write_atomic`, `discard`
 
@@ -137,11 +138,13 @@ pub fn discard(path: &Path, reason: &IntegrityError, validator: &str)
 - `write_atomic` creates the destination's parent directory (`create_dir_all`)
   if it doesn't already exist, then writes to a sibling `.tmp` path, flushes,
   calls `sync_all()`, and renames over the live path; the temp file is
-  removed on any failure in that sequence. Owning the directory creation here
-  is load-bearing, not a convenience: the only thing that reliably creates
-  `~/.xearthlayer` is `logging.rs`, keyed off the user-settable `logging.file`
-  config value, so a caller that assumed the directory already existed could
-  fail `ENOENT` on a fresh install with a non-default log path. It does
+  removed on any failure before the rename. A failed rename leaves it, and the
+  next write to the same path overwrites it. Owning the directory creation here
+  is load-bearing, not a convenience: the caches live in the platform cache
+  directory (the cache role of `paths`, e.g. `paths::ortho_union_index_cache()`), and nothing guarantees another code path
+  created it first, so a caller that assumed it existed could fail `ENOENT` on a
+  fresh install. Outside the caches, `ConfigFile::save_to` and the package size
+  record (`manager/sizes.rs`) write through it too. It does
   **not** `fsync` the parent directory after the rename — that's defensible
   because the worst crash outcome without it is that the rename itself is
   lost and the old file survives untouched at the live path, which is
@@ -154,7 +157,8 @@ pub fn discard(path: &Path, reason: &IntegrityError, validator: &str)
 
 ## How Each Cache Adopts the Model
 
-The four caches don't all adopt the same amount of the model — the amount
+The caches (two index caches and the disk tiers, which share one provider) don't
+all adopt the same amount of the model — the amount
 adopted matches what each one actually needed.
 
 ### `ortho_union/cache.rs` (`IndexCache`)
@@ -218,8 +222,8 @@ the original tile-count fix, since a CLI status query never goes through
 
 `load_cache` is now a thin wrapper over `load_cache_from(path, packages)`,
 and `cache_status` over `cache_status_from(path)`, both split out so tests
-can point at a temporary file instead of the live
-`~/.xearthlayer/scenery_index.cache` (potentially ~180 MB) without ever
+can point at a temporary file instead of the live scenery index cache
+(`paths::scenery_index_cache()`, potentially ~180 MB) without ever
 reading or mutating it. `save_cache` delegates its write entirely to
 `write_atomic`, which creates the parent directory itself.
 
@@ -374,7 +378,7 @@ identical forever, and so logs say which one actually happened.
 |------|---------|
 | `xearthlayer/src/cache/integrity/mod.rs` | `IntegrityError`, `CacheEntryValidator` |
 | `xearthlayer/src/cache/integrity/io.rs` | `length_ceiling`, `write_atomic`, `discard` |
-| `xearthlayer/src/cache/integrity/validators.rs` | `MagicAndSize`, `dds_tile_validator`, `raw_chunk_validator`, `EXPECTED_DDS_SIZE` |
+| `xearthlayer/src/cache/integrity/validators.rs` | `MagicAndSize`, `dds_tile_validator`, `raw_chunk_validator`, `lit_payload_validator`, `EXPECTED_DDS_SIZE` |
 | `xearthlayer/src/ortho_union/cache.rs` | `IndexCache` — bounded bincode load, `write_atomic` save |
 | `xearthlayer/src/prefetch/scenery_cache.rs` | `load_cache` / `save_cache` — bounded `total_tiles`, `write_atomic` save |
 | `xearthlayer/src/cache/providers/disk.rs` | `DiskCacheProvider` — `validator_for_tier`, discard-on-reject `get()` |
