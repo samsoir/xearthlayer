@@ -28,11 +28,17 @@ GPU enumeration can take 10 to 30 seconds on multi-adapter systems while drivers
 
 For users who prefer manual configuration, this file is created with `xearthlayer init` and can be edited directly.
 
+A comment must be on a line of its own, starting with `;` or `#`. XEarthLayer reads everything after `=` as the value, so `timeout = 10 ; seconds` is refused.
+
 ## Configuration File Location
 
-- **Config file**: `~/.config/xearthlayer/config.ini`
-- **Log file**: `~/.local/state/xearthlayer/xearthlayer.log` (default)
-- **Cache directory**: `~/.cache/xearthlayer/` (default)
+| File | Linux | macOS |
+|------|-------|-------|
+| **Config file** | `~/.config/xearthlayer/config.ini` | `~/Library/Application Support/XEarthLayer/config.ini` |
+| **Log file** (default) | `~/.local/state/xearthlayer/xearthlayer.log` | `~/Library/Logs/XEarthLayer/xearthlayer.log` |
+| **Cache directory** (default) | `~/.cache/xearthlayer/` | `~/Library/Caches/XEarthLayer/` |
+
+`xearthlayer config path` prints the config file's path on your system.
 
 For best results, set the cache directory to a fast NVMe or SSD that you can fill with data and is not the primary volume for your system.
 
@@ -44,7 +50,9 @@ General application settings.
 
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
-| `update_check` | boolean | `true` | Check for new versions on startup. Performs a single HTTP request once per day (cached locally). No telemetry is sent. |
+| `update_check` | boolean | `true` | Check for new versions on startup. Performs a single HTTP request once per day (cached locally). No telemetry is sent. The check runs in the background and never delays startup. |
+
+The check reads `version.json` from the project's GitHub repository. When a newer release is out, the dashboard shows a one-line footer, `Update available: v0.5.2 → v0.5.3`, with the project's homepage. Without a terminal, `run` prints the same line to standard error and the log.
 
 ### [provider]
 
@@ -273,8 +281,10 @@ Controls the per-chunk download behaviour of the job executor, the engine that d
 **Example:**
 ```ini
 [executor]
-request_timeout_secs = 10        ; Per-chunk timeout
-max_retries = 3                  ; Retry attempts
+; Per-chunk timeout
+request_timeout_secs = 10
+; Retry attempts
+max_retries = 3
 ```
 
 **Retry behaviour:**
@@ -344,20 +354,30 @@ enabled = true
 ; web_api_port = 8086
 
 ; Transition ramp (takeoff phase management)
-takeoff_climb_ft = 1000                      ; Feet above takeoff MSL to release hold
-takeoff_timeout_secs = 90                    ; Max seconds before timeout release
-landing_hysteresis_secs = 15                 ; Sustained GS < 40kt for landing detection
-ramp_duration_secs = 30                      ; Linear ramp duration after hold release
-ramp_start_fraction = 0.25                   ; Starting prefetch fraction (25%)
+; Feet above takeoff MSL to release hold
+takeoff_climb_ft = 1000
+; Max seconds before timeout release
+takeoff_timeout_secs = 90
+; Sustained GS < 40kt for landing detection
+landing_hysteresis_secs = 15
+; Linear ramp duration after hold release
+ramp_duration_secs = 30
+; Starting prefetch fraction (25%)
+ramp_start_fraction = 0.25
 
-; Capacity of the prefetch lane as a fraction of the capacity FUSE demand gets
-; capacity_share = 0.35                      ; 0.05-0.50
+; Capacity of the prefetch lane as a fraction of the capacity FUSE demand
+; gets, 0.05-0.50
+; capacity_share = 0.35
 
 ; Prefetch box
-; box_extent = 7.0                           ; Degrees per axis (ground box, cruise maximum)
-; box_max_bias = 0.8                         ; Forward bias on the primary axis
-; window_buffer = 1                          ; Regions retained beyond the box
-; stale_region_timeout = 120                 ; Seconds before InProgress region is stale
+; Degrees per axis (ground box, cruise maximum)
+; box_extent = 7.0
+; Forward bias on the primary axis
+; box_max_bias = 0.8
+; Regions retained beyond the box
+; window_buffer = 1
+; Seconds before InProgress region is stale
+; stale_region_timeout = 120
 ```
 
 **Transition Ramp:**
@@ -396,7 +416,7 @@ Controls X-Plane integration.
 
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
-| `scenery_dir` | path | (auto-detect) | X-Plane Custom Scenery directory. If empty, auto-detects from `~/.x-plane/x-plane_install_12.txt` |
+| `scenery_dir` | path | (auto-detect) | X-Plane Custom Scenery directory. If empty, auto-detects from X-Plane's install file, `~/.x-plane/x-plane_install_12.txt` on Linux or `~/Library/Preferences/x-plane_install_12.txt` on macOS |
 
 **Example:**
 ```ini
@@ -500,6 +520,8 @@ Controls Linux FUSE kernel parameters for concurrent background request limits. 
 max_background = 256
 congestion_threshold = 192
 ```
+
+`macos_backend`, a setting of 0.5.1 development builds, was removed: macOS mounts through macFUSE's FSKit backend only (see [macOS](macos.md)). A file that still sets it loads as before, and `xearthlayer config upgrade` removes it.
 
 ### [night]
 
@@ -617,19 +639,24 @@ memory_size = 4GB
 disk_size = 50GB
 
 [texture]
-; compressor = ispc       ; software, ispc (default), gpu or auto
+; software, ispc (default), gpu or auto
+; compressor = ispc
 
 [gpu]
-; xplane_device =          ; the GPU X-Plane renders with; empty: assumed
-; devices = auto           ; or a comma-separated list (not used on macOS)
+; The GPU X-Plane renders with; empty: assumed
+; xplane_device =
+; auto, or a comma-separated list (not used on macOS)
+; devices = auto
 
 [generation]
 timeout = 10
 
 [executor]
 ; Per-chunk download behaviour. Concurrency is derived from the host.
-; request_timeout_secs = 10        ; Per-chunk HTTP timeout
-; max_retries = 3                  ; Download retry attempts
+; Per-chunk HTTP timeout
+; request_timeout_secs = 10
+; Download retry attempts
+; max_retries = 3
 
 [prefetch]
 ; Adaptive Prefetch System
@@ -637,20 +664,30 @@ enabled = true
 ; web_api_port = 8086
 
 ; Transition ramp (takeoff phase management)
-; takeoff_climb_ft = 1000                    ; feet above takeoff MSL to release
-; takeoff_timeout_secs = 90                  ; max seconds before timeout release
-; landing_hysteresis_secs = 15               ; sustained GS < 40kt for landing
-; ramp_duration_secs = 30                    ; linear ramp duration after release
-; ramp_start_fraction = 0.25                 ; starting prefetch fraction
+; feet above takeoff MSL to release
+; takeoff_climb_ft = 1000
+; max seconds before timeout release
+; takeoff_timeout_secs = 90
+; sustained GS < 40kt for landing
+; landing_hysteresis_secs = 15
+; linear ramp duration after release
+; ramp_duration_secs = 30
+; starting prefetch fraction
+; ramp_start_fraction = 0.25
 
-; Capacity of the prefetch lane as a fraction of the capacity FUSE demand gets
-capacity_share = 0.35                        ; 0.05-0.50
+; Capacity of the prefetch lane as a fraction of the capacity FUSE demand
+; gets, 0.05-0.50
+capacity_share = 0.35
 
 ; Prefetch box
-; box_extent = 7.0                           ; degrees per axis (ground box, cruise maximum)
-; box_max_bias = 0.8                         ; forward bias on the primary axis
-; window_buffer = 1                          ; regions retained beyond the box
-; stale_region_timeout = 120                 ; seconds before InProgress region is stale
+; degrees per axis (ground box, cruise maximum)
+; box_extent = 7.0
+; forward bias on the primary axis
+; box_max_bias = 0.8
+; regions retained beyond the box
+; window_buffer = 1
+; seconds before InProgress region is stale
+; stale_region_timeout = 120
 
 [xplane]
 ; scenery_dir = /path/to/X-Plane 12/Custom Scenery
@@ -763,21 +800,25 @@ xearthlayer config upgrade
 
 **What it does:**
 - **Adds missing settings** with sensible default values
-- **Preserves all your existing settings** unchanged
+- **Keeps the value of every setting it knows**, rewriting retired values to their replacements (for example `prefetch.box_extent = 6.5` becomes `7.0`)
 - **Creates a timestamped backup** before modifying (e.g., `config.ini.backup.1735315200`)
-- **Flags unknown settings** in case of typos (but doesn't remove them)
+- **Writes the file again from scratch**: settings it does not know and your own comments are not kept. Unknown settings are listed before the upgrade, so a typo is visible, and the backup has them
 - **Moves settings that moved**, such as `texture.gpu_device` to `gpu.devices`, and prints each move (`texture.gpu_device = discrete is now gpu.devices = discrete`)
 
-**Startup warning:** XEarthLayer will warn you on startup if your configuration is missing new settings:
+**Startup warning:** XEarthLayer warns at startup when your configuration is missing new settings or still holds retired ones:
 ```
-Warning: Your configuration file is missing 3 new setting(s).
+Warning: Your configuration file is missing 3 new setting(s)
+         and contains 1 deprecated setting(s).
+
 Run 'xearthlayer config upgrade' to update your configuration.
+Use 'xearthlayer config upgrade --dry-run' to preview changes first.
 ```
 
 ### Available Configuration Keys
 
 | Key | Valid Values | Description |
 |-----|--------------|-------------|
+| `general.update_check` | `true`, `false` | Check for a new version at startup |
 | `provider.type` | `apple`, `arcgis`, `bing`, `go2`, `google`, `mapbox`, `usgs` | Imagery provider |
 | `provider.google_api_key` | string | Google Maps API key |
 | `provider.mapbox_access_token` | string | MapBox access token |
@@ -812,11 +853,16 @@ Run 'xearthlayer config upgrade' to update your configuration.
 | `packages.disable_overlays` | `true`, `false` | Suppress XEL overlays at runtime |
 | `packages.xworld_pro` | `true`, `false` | Give X-World Pro priority over XEL overlays |
 | `packages.temp_dir` | path | Temporary download directory |
+| `packages.concurrent_downloads` | 1-10 | Parallel part downloads, scaled by `network.connections` |
+| `patches.enabled` | `true`, `false` | Mount tile patches |
+| `patches.directory` | path | Tile patches directory |
 | `logging.file` | path | Log file location |
+| `fuse.max_background` | 1-1024 | Pending background FUSE requests |
+| `fuse.congestion_threshold` | 1-1024 | Pending requests before the kernel throttles |
 | `night.enabled` | `true`, `false` | Serve generated night lighting textures |
 | `night.brightness` | 0.5 to 1.5 | Overall lit brightness (development setting) |
 | `tui.symbols` | `auto`, `emoji`, `plain` | Status pane symbols (default `auto`) |
-| `network.connections` | `max`, `high`, `low` | Network connections to open (default `high`) |
+| `network.connections` | `max`, `high`, `medium`, `low` | Network connections to open (default `high`) |
 
 ## CLI Overrides
 
@@ -847,7 +893,7 @@ xearthlayer run --compressor auto
 To regenerate the config file with defaults:
 
 ```bash
-rm ~/.config/xearthlayer/config.ini
+rm "$(xearthlayer config path)"
 xearthlayer init
 ```
 
@@ -859,9 +905,6 @@ xearthlayer setup  # Offers to reconfigure or backup existing config
 
 ## Size Format
 
-Size values support the following suffixes:
-- `KB` or `kb` - Kilobytes
-- `MB` or `mb` - Megabytes
-- `GB` or `gb` - Gigabytes
+A size is a number with an optional unit: `B`, `K` or `KB`, `M` or `MB`, `G` or `GB`, in any case. Units are binary: 1 GB is 1024 MB. Decimals are allowed (`1.5GB`). A number without a unit is bytes. There is no `TB`: write `1024GB`.
 
 Examples: `500MB`, `2GB`, `4gb`, `100GB`
