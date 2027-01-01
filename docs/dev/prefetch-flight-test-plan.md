@@ -12,6 +12,8 @@
 
 ### 1. Enable Debug Logging
 
+> **Note (0.5):** use `xearthlayer run --debug`; the log is the file `logging.file` names (see [Directory Layout](../directory-layout.md)), not `~/.xearthlayer/`. With the dashboard up, `tee` captures the dashboard, not the log. The paths below are from the original test environment.
+
 Before each flight, start XEarthLayer with debug logging enabled:
 
 ```bash
@@ -35,11 +37,8 @@ mkdir -p ~/.xearthlayer/flight_logs
 ### 3. X-Plane Setup
 
 - Ensure ortho scenery is installed for the flight area (Hamburg region recommended)
-- Clear XEarthLayer memory cache before each flight for clean data:
-  ```bash
-  xearthlayer cache clear --memory
-  ```
-- Consider clearing disk cache for first flight only to see full loading patterns
+- Restart XEarthLayer before each flight for clean data (the memory cache starts empty with each process)
+- Consider clearing the disk cache (`xearthlayer cache clear`, the disk tiers only) for the first flight only to see full loading patterns
 
 ### 4. Telemetry
 
@@ -108,7 +107,7 @@ Save as: `~/.xearthlayer/flight_logs/flight_1_south.log`
 - **Cruise Altitude**: FL100-FL200
 
 ### Procedure
-1. Clear memory cache: `xearthlayer cache clear --memory`
+1. Stop XEarthLayer if it is running (the memory cache starts empty with each process)
 2. Start XEarthLayer with debug logging
 3. Load flight at EDDH
 4. Wait for initial scenery load
@@ -136,7 +135,7 @@ Save as: `~/.xearthlayer/flight_logs/flight_2_northeast.log`
 - **Headings**: ~270° W initially, then ~180° S after turn
 
 ### Procedure
-1. Clear memory cache
+1. Stop XEarthLayer if it is running (the memory cache starts empty with each process)
 2. Start XEarthLayer with debug logging
 3. Load flight at EDDH
 4. Wait for initial scenery load
@@ -169,7 +168,7 @@ Save as: `~/.xearthlayer/flight_logs/flight_3_turn.log`
 - **Ground Speed**: 450+ knots
 
 ### Procedure
-1. Clear memory cache
+1. Stop XEarthLayer if it is running (the memory cache starts empty with each process)
 2. Start XEarthLayer with debug logging
 3. Load flight at EDDH with jet aircraft
 4. Wait for initial scenery load
@@ -252,9 +251,10 @@ DEBUG DDS request completed: tile_row=1314, tile_col=2161, cache_hit=false, dura
 
 ### Sim State (loading detection, v0.4.0+)
 ```
-INFO SimState: scene loading detected - prefetch paused
-INFO SimState: scene loading complete - prefetch resumed
+TRACE Prefetch skipped by sim state scenery_loading=true replay=false
 ```
+
+Logged each cycle the coordinator skips while X-Plane loads scenery or replays. It is at TRACE, which `--debug` does not show: run with `RUST_LOG=info,xearthlayer=trace` (and without `--debug`) to see it. Nothing is logged when prefetch resumes.
 
 > **Historical note:** Prior to v0.4.0, this role was filled by the CircuitBreaker (monitoring FUSE request rates). It has been replaced by SimState detection via the X-Plane Web API.
 
@@ -262,6 +262,8 @@ INFO SimState: scene loading complete - prefetch resumed
 ```
 DEBUG Starting prefetch cycle: loaded_count=5, heading=180.0°
 ```
+
+> Not emitted by the current code. Each prefetch cycle now logs `DEBUG Adaptive prefetch cycle complete` with `tiles`, `strategy` and `phase`.
 
 ---
 
@@ -302,8 +304,8 @@ grep "Requesting DDS generation" flight_1_south.log | wc -l
 # Position updates
 grep "APT position update" flight_1_south.log
 
-# Sim state changes (v0.4.0+) / Circuit breaker state changes (pre-v0.4.0)
-grep -E "SimState|Circuit breaker" flight_1_south.log
+# Prefetch cycles skipped by sim state (v0.4.0+; TRACE level)
+grep "Prefetch skipped by sim state" flight_1_south.log
 ```
 
 ---
