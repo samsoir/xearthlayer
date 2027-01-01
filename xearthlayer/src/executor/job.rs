@@ -153,8 +153,9 @@ pub trait Job: Send + Sync + 'static {
     /// many jobs of the same type are submitted.
     ///
     /// For example, `DdsGenerateJob` uses group `"tile_generation"` with a
-    /// default limit of 40 concurrent jobs, ensuring that tiles flow through
-    /// the download→build pipeline smoothly instead of all downloads running
+    /// limit of `max(cpus * 16, 80)` concurrent jobs on the demand lane and
+    /// `2 x (prefetch cpu + prefetch network)` on the prefetch lane, ensuring
+    /// that tiles flow through the download→build pipeline smoothly instead of all downloads running
     /// before any builds.
     ///
     /// The default is `None`, meaning no concurrency limit beyond the task

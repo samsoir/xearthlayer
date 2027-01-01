@@ -42,7 +42,7 @@ pub(crate) type AdmissionClock = Arc<dyn Fn() -> tokio::time::Instant + Send + S
 /// - Creates tasks from jobs and enqueues them
 /// - Dispatches tasks when resources are available
 /// - Handles task completion and updates job state
-/// - Processes signals (pause, resume, stop, kill)
+/// - Processes the kill signal
 /// - Manages parent-child job relationships
 pub struct JobExecutor {
     /// Resource pools for limiting concurrency.

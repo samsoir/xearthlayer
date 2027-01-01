@@ -168,7 +168,8 @@ pub enum Outcome {
     /// starting. With no GPU at all, every tile.
     CpuSooner,
     /// Encoded on the CPU after a GPU failure, the queue-age valve, a full
-    /// channel, or a slot refused.
+    /// channel, a slot refused, a tile the GPU took and failed, built again
+    /// (#531), or a demand tile behind a late one (#529).
     CpuFallback,
 }
 

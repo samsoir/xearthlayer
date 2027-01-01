@@ -37,13 +37,13 @@ pub enum TextureKind {
 /// Parsed DDS filename containing Web Mercator tile coordinates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DdsFilename {
-    /// Tile row (Y coordinate in Web Mercator, increases southward)
+    /// Chunk row (global, at chunk zoom; Y coordinate in Web Mercator, increases southward)
     pub row: u32,
-    /// Tile column (X coordinate in Web Mercator, increases eastward)
+    /// Chunk column (global, at chunk zoom; X coordinate in Web Mercator, increases eastward)
     pub col: u32,
     /// Zoom level (chunk zoom, typically 12-22)
     pub zoom: u8,
-    /// Map type identifier (e.g., "BI" for Bing, "GO" for Google)
+    /// Map type identifier (e.g., "BI" for Bing, "GO2" for Google)
     pub map_type: String,
     /// Ortho or lit texture
     pub kind: TextureKind,

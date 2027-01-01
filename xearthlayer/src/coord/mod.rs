@@ -177,9 +177,9 @@ pub fn tile_to_lat_lon(tile: &TileCoord) -> (f64, f64) {
 /// ```
 /// use xearthlayer::coord::{TileCoord, tile_to_lat_lon_center};
 ///
-/// let tile = TileCoord { row: 100000, col: 125184, zoom: 18 };
+/// let tile = TileCoord { row: 6250, col: 7824, zoom: 14 };
 /// let (lat, lon) = tile_to_lat_lon_center(&tile);
-/// // Returns approximately (39.19, -8.07) - center of tile in Portugal
+/// // Returns (39.18969, -8.07495), the LOAD_CENTER of 100000_125184_BI18.ter
 /// ```
 #[inline]
 pub fn tile_to_lat_lon_center(tile: &TileCoord) -> (f64, f64) {
