@@ -141,7 +141,7 @@ pub fn discard(path: &Path, reason: &IntegrityError, validator: &str)
   removed on any failure before the rename. A failed rename leaves it, and the
   next write to the same path overwrites it. Owning the directory creation here
   is load-bearing, not a convenience: the caches live in the platform cache
-  directory (`paths::cache_dir()`), and nothing guarantees another code path
+  directory (the cache role of `paths`, e.g. `paths::ortho_union_index_cache()`), and nothing guarantees another code path
   created it first, so a caller that assumed it existed could fail `ENOENT` on a
   fresh install. Outside the caches, `ConfigFile::save_to` and the package size
   record (`manager/sizes.rs`) write through it too. It does
