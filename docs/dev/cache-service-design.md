@@ -1,6 +1,12 @@
 # Cache Service Architecture
 
-> **Status**: ✅ Implemented
+> **Status**: Implemented with changes. The `Cache` trait, `CacheService`, the
+> providers and the domain clients exist as proposed. GC does not run inside
+> `DiskCacheProvider`: one `GcSchedulerDaemon` per disk tier submits `CacheGcJob`s
+> to the prefetch lane. The bootstrap is `XEarthLayerService::start` with
+> `CacheLayer`, not `XEarthLayerApp`. For the cache as it is, read
+> [cache-design.md](cache-design.md); the sketches below are the proposal.
+>
 > **Created**: 2026-01-23
 > **Author**: Sam de Freyssinet and Claude
 
@@ -78,6 +84,15 @@ Result: 105GB cache with 40GB limit - GC never ran in TUI mode (the default).
 ```
 
 ## Core Interfaces
+
+The sketches in this section are the proposal. As built, the trait and its error
+are in `cache/traits.rs`: every method returns a `BoxFuture`, the trait also has
+`set_parts`, `contains_sync`, `size_bytes`, `entry_count` and `max_size_bytes`,
+and the error is `ServiceCacheError`. The configuration is `ServiceCacheConfig`
+(`cache/config.rs`), with a metrics client and the tier. `TileCacheClient` reports
+no metrics: the demand executor daemon counts memory hits and misses.
+`MemoryCacheProvider::new` takes a TTL as well as the size and sets TinyLFU
+eviction explicitly (#405).
 
 ### Cache Trait
 
@@ -313,7 +328,11 @@ impl Cache for MemoryCacheProvider {
 
 ### Disk Cache Provider
 
-Manages its own GC daemon internally.
+Proposed: the provider manages its own GC daemon internally (the sketch below).
+Not built this way: garbage collection runs outside the provider, whose `gc()`
+does nothing. One `GcSchedulerDaemon` per disk tier submits a `CacheGcJob` to the
+prefetch lane when the tier passes 95% of its budget (see
+[cache-design.md](cache-design.md), "Eviction").
 
 ```rust
 /// Disk cache provider with internal garbage collection.
@@ -398,6 +417,10 @@ impl DiskCacheProvider {
 ## Application Bootstrap
 
 The bootstrap pattern separates application construction from front controllers (CLI, GUI).
+
+Proposed as below; built as `XEarthLayerService::start` (`service/facade.rs`),
+which builds metrics, then `CacheLayer::new` (`service/cache_layer.rs`), then the
+runtime and the GC scheduler daemons. No `XEarthLayerApp` exists.
 
 ```rust
 /// XEarthLayer application with all services wired together.
@@ -485,8 +508,8 @@ pub fn run(args: RunArgs) -> Result<(), CliError> {
 
 ### Phase 1: Create Cache Service Infrastructure
 - Add `cache/service.rs` with `Cache` trait
-- Add `cache/memory/provider.rs` wrapping moka
-- Add `cache/disk/provider.rs` with internal GC
+- Add `cache/providers/memory.rs` wrapping moka
+- Add `cache/providers/disk.rs` (GC through `CacheGcJob`, as built)
 - Keep existing code working
 
 ### Phase 2: Create Decorators
@@ -495,7 +518,7 @@ pub fn run(args: RunArgs) -> Result<(), CliError> {
 - Wire decorators to existing consumers
 
 ### Phase 3: Bootstrap Pattern
-- Create `XEarthLayerApp` builder
+- Create `XEarthLayerApp` builder (built as `XEarthLayerService::start` and `CacheLayer`)
 - Move service initialization out of `run.rs`
 - Remove external GC daemon wiring from CLI
 
@@ -513,8 +536,8 @@ pub fn run(args: RunArgs) -> Result<(), CliError> {
 
 ## References
 
-- Disk cache provider with internal GC: `xearthlayer/src/cache/providers/disk.rs`
+- Disk cache provider: `xearthlayer/src/cache/providers/disk.rs`
 - GC scheduler daemon: `xearthlayer/src/cache/gc_scheduler.rs`
-- Current memory cache: `xearthlayer/src/cache/memory.rs`
-- Current adapters: `xearthlayer/src/executor/adapters/`
+- Memory cache provider: `xearthlayer/src/cache/providers/memory.rs`
+- Bridge adapters: `xearthlayer/src/cache/adapters/`
 - Moka documentation: https://docs.rs/moka/
