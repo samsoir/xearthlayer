@@ -1,13 +1,13 @@
 # Adaptive Tile-Based Prefetch System
 
-> **Successor proposed:** [Prefetch V4: streaming prefetch](prefetch-v4-streaming-design.md) (0.5.2) replaces this coordinator's cycle-based submission with a continuously fed, proximity-ranked stream, keeping the prefetch box, phases, filters and no-harm contract described here.
+> **Successor proposed:** [Prefetch V4: streaming prefetch](prefetch-v4-streaming-design.md) (#488, milestone 0.5.3, not implemented) would replace this coordinator's cycle-based submission with a continuously fed, proximity-ranked stream, keeping the prefetch box, phases, filters and no-harm contract described here.
 
 **Technical Design Document**
 
 **Project**: XEarthLayer
-**Date**: January 2026, revised October 2026
-**Version**: 2.5
-**Status**: Implemented (sliding box since PR #102)
+**Date**: January 2026, revised January 2027
+**Version**: 2.6
+**Status**: Implemented (sliding box since PR #93; boundary monitors removed in PR #102)
 
 ---
 
@@ -39,7 +39,7 @@ The Adaptive Prefetch System predicts which scenery tiles X-Plane will request n
 
 A **sliding prefetch box** moves with the aircraft, biased in the direction of travel and sized by ground speed. Every cycle, the DSF regions inside the box that XEL has not yet prefetched are expanded to their tiles and submitted. The box is deliberately larger than X-Plane's ~3° scenery window, so the rows and columns X-Plane loads at each boundary crossing are already in the cache when it asks for them.
 
-The first version of this system (v2.0) mirrored X-Plane's loading model directly, with two boundary monitors that fired row and column loads as the aircraft neared the window edge. Flight testing showed that fired too late (#86), and PR #102 replaced it with the box. The research findings below still describe X-Plane's behaviour accurately; the box is a different response to them.
+The first version of this system (v2.0) mirrored X-Plane's loading model directly, with two boundary monitors that fired row and column loads as the aircraft neared the window edge. Flight testing showed that fired too late (#86): PR #93 replaced it with the box, and PR #102 deleted the monitors. The research findings below still describe X-Plane's behaviour accurately; the box is a different response to them.
 
 ### Design Principles
 
@@ -138,11 +138,10 @@ The findings are X-Plane's measured behaviour and still hold. The **Design Impac
 │  └──────┬──────┘     └────────┬────────┘     └─────────────┘            │
 │         └──────────┬──────────┘                                          │
 │                    ▼                                                     │
-│             ┌─────────────┐      ┌──────────────┐                        │
-│             │  GeoIndex   │      │ SceneryWindow│                        │
-│             │(spatial DB) │      │ (rebuild     │                        │
-│             └─────────────┘      │  detection)  │                        │
-│                                  └──────────────┘                        │
+│             ┌─────────────┐                                              │
+│             │  GeoIndex   │                                              │
+│             │(spatial DB) │                                              │
+│             └─────────────┘                                              │
 └───────────────────────────────────────────────────────────────────────────┘
          │
          ▼
@@ -159,9 +158,16 @@ The findings are X-Plane's measured behaviour and still hold. The **Design Impac
 xearthlayer/src/prefetch/
 ├── mod.rs                       # Module exports
 ├── strategy.rs                  # Prefetcher trait (run loop interface)
+├── state.rs                     # PrefetchState (dashboard state by precedence)
+├── state_observer.rs            # PrefetchStateObserver (FUSE-side divergence)
+├── scenery_index.rs             # SceneryIndex (tiles per DSF region)
+├── scenery_cache.rs             # SceneryIndex cache file
+├── governor/                    # Frame-rate governor (#475)
+├── prewarm/                     # run --airport prewarm
 ├── adaptive/
 │   ├── mod.rs                   # Adaptive module exports
 │   ├── coordinator/
+│   │   ├── mod.rs               # Coordinator module exports
 │   │   ├── core.rs              # AdaptivePrefetchCoordinator (plan, drain, settle)
 │   │   ├── filtering.rs         # Four-tier filter pipeline
 │   │   ├── plan_executor.rs     # Submission under backpressure and throttle
@@ -170,17 +176,26 @@ xearthlayer/src/prefetch/
 │   │   ├── telemetry.rs         # Telemetry processing helpers
 │   │   ├── time_budget.rs       # Plan time budget validation
 │   │   ├── status.rs            # Coordinator status types
-│   │   └── status_updater.rs    # Shared status for the TUI
+│   │   ├── status_updater.rs    # Shared status for the TUI
+│   │   └── test_support.rs      # Test helpers
 │   ├── prefetch_box.rs          # PrefetchBox (heading-biased sliding box)
 │   ├── extent.rs                # Speed-proportional box extent
 │   ├── boundary_strategy.rs     # BoundaryStrategy (region lifecycle)
-│   ├── scenery_window.rs        # SceneryWindow (rebuild detection, dimensions)
+│   ├── scenery_window.rs        # SceneryWindow (dead code; nothing outside its tests constructs it)
 │   ├── strategy.rs              # AdaptivePrefetchStrategy trait, PrefetchPlan
 │   ├── phase_detector.rs        # PhaseDetector (Ground/Transition/Cruise)
 │   ├── transition_throttle.rs   # TransitionThrottle (takeoff ramp-up)
 │   ├── config.rs                # AdaptivePrefetchConfig
-│   └── calibration.rs           # StrategyMode, PerformanceCalibration
+│   └── calibration.rs           # PerformanceCalibration (fixed estimate PrefetchPlan budgets with)
 ```
+
+The other files under `prefetch/` predate the adaptive coordinator and are not
+on its path. `condition.rs`, `listener.rs` (a UDP `TelemetryListener`),
+`types.rs`, `error.rs` and `coordinates.rs` have no user outside those older
+files; `predictor.rs` is not declared in `mod.rs`, so it is not compiled; and
+`inference.rs` with `config.rs` builds a `FuseRequestAnalyzer` that the service
+feeds FUSE tile requests and nothing reads. Only `tile_based/` (`DsfTileCoord`)
+is used by the coordinator and prewarm.
 
 ### Removed Components
 
@@ -190,7 +205,7 @@ xearthlayer/src/prefetch/
 | `BandCalculator` | `band_calculator.rs` | Band model replaced by boundary prediction |
 | `BoundaryPrioritizer` | `boundary_prioritizer.rs` | Boundary logic absorbed into `SceneryWindow` monitors |
 | `TurnDetector` | `turn_detector.rs` | Not needed: the box's heading bias follows the track every cycle |
-| `BoundaryMonitor`, `BoundaryCrossing` | `boundary_monitor.rs` | Fired too late at DSF boundaries (#86); replaced by `PrefetchBox` in PR #102 |
+| `BoundaryMonitor`, `BoundaryCrossing` | `boundary_monitor.rs` | Fired too late at DSF boundaries (#86); replaced by `PrefetchBox` in PR #93, deleted in PR #102 |
 | `GroundStrategy` | `ground_strategy.rs` | Ring-based ground prefetch; the ground phase now uses the box, unbiased (#172) |
 | `PerformanceCalibrator`, `RollingCalibrator`, `ThroughputObserver` | `calibration/` | Never wired: nothing fed them samples and nothing read the result (#277) |
 
@@ -330,7 +345,7 @@ the demand state and stands aside on its own.
 meets by writing through `CacheLayer`, and a remote lane would have to meet too:
 
 1. **Completeness:** only whole tiles persist (#180): every chunk the provider has imagery for, a 404 chunk counting as none there (#541).
-2. **Integrity:** the write is atomic and never visible half-written (`write_atomic`).
+2. **Integrity:** the write is never visible half-written: it goes to a temp file of its own and is renamed into place (`DiskCacheProvider`, see [Cache Integrity](cache-integrity-design.md)). The rename is atomic but not durable: no fsync.
 3. **Identical encoding:** format and provider match the primary's configuration.
 4. **Survival:** disk GC may evict a prefetched tile before it is used.
 
@@ -603,7 +618,8 @@ generation there clears the region's `GeoIndex` entry immediately — demand
 beats backoff, since a deferred region was never claimed *ready* in the
 first place — but this does **not** count as a divergence: no
 `prefetch_state_diverged` metric, no `prefetch_region_demoted` metric, and no
-`120s` rate limit. It is a repair, not evidence of a wrong claim. This does
+`120s` rate limit. It is a repair, not evidence of a wrong claim. It is
+counted as `deferrals_cleared` on the `Prefetch sample`. This does
 not license a longer deferral ladder: by the time FUSE asks for the tile,
 the miss has already happened. See `test_fuse_miss_clears_deferral_without_counting_divergence`
 in `xearthlayer/src/prefetch/state_observer.rs`.
@@ -639,11 +655,12 @@ each maintenance cycle rather than accumulated:
 INFO Prefetch sample uptime_s=... regions_in_progress=... regions_prefetched=...
      regions_nocoverage=... regions_deferred_active=... promotions_normal=...
      promotions_rescue=... state_diverged=... regions_demoted=...
-     regions_deferred=... fuse_generations=... fuse_latency_p50_ms=...
-     fuse_latency_p95_ms=... fuse_latency_max_ms=... fuse_latency_count=...
-     fuse_timeouts=... fuse_tiles_served=... fuse_tiles_incomplete=...
-     fuse_tiles_failed=... demand_in_flight=... prefetch_paused_secs=...
-     skipped_cached=... lane_load=... lane_running=... lane_queued=...
+     regions_deferred=... deferrals_cleared=... fuse_generations=...
+     fuse_latency_p50_ms=... fuse_latency_p95_ms=... fuse_latency_max_ms=...
+     fuse_latency_count=... fuse_timeouts=... fuse_tiles_served=...
+     fuse_tiles_incomplete=... fuse_tiles_failed=... demand_in_flight=...
+     prefetch_paused_secs=... skipped_cached=... lane_load=... lane_running=...
+     lane_queued=... governor=... governor_limit=...
 ```
 
 The lane fields (#296) are the no-harm instrument:
@@ -794,8 +811,9 @@ All retention decisions are logged at `DEBUG` level for flight test analysis.
 
 In v2.0 `SceneryWindow` was the core model: it derived X-Plane's window
 dimensions, ran the boundary monitors and tracked retention through an
-`Uninitialized → Assumed → Ready` state machine. PR #102 moved prediction to
-`PrefetchBox`, and retention moved there too (see above).
+`Uninitialized → Assumed → Ready` state machine. PR #93 moved prediction to
+`PrefetchBox`, retention moved there too (see above), and PR #102 deleted the
+monitors.
 
 What remains (`adaptive/scenery_window.rs`) is a holder for the window
 configuration and a latitude-dependent column count. Nothing outside its own
@@ -819,7 +837,7 @@ Aircraft --------3°-------------> Prefetch box edge
 
 #### Speed-Proportional Box Extent
 
-The box extent scales linearly with ground speed via `ExtentCalculator::compute_extent()`:
+The box extent scales linearly with ground speed via `compute_extent()` (`adaptive/extent.rs`):
 
 ```
 t = clamp((ground_speed_kt - 40.0) / (450.0 - 40.0), 0.0, 1.0)
@@ -855,17 +873,18 @@ The box is a rectangle in lat/lon space with **proportional heading bias**:
 The forward/behind determination uses the track heading decomposed into lat/lon:
 
 ```
-lon_forward = -sin(track)   // positive = moving east
-lat_forward = -cos(track)   // positive = moving north
+lat_component = cos(track)   // positive = moving north
+lon_component = sin(track)   // positive = moving east
+forward_fraction = 0.5 + (max_bias - 0.5) * |component|
 ```
 
-**Examples:**
+**Examples.** At the full extent (7.0°, cruise at 450 kt or more) and `box_max_bias` 0.8:
 
 | Heading | Lon bias | Lat bias | Box shape |
 |---------|----------|----------|-----------|
-| 270° (due west) | 3° west, 1° east | 2° each side | Biased west |
-| 225° (southwest) | 3° west, 1° east | 3° south, 1° north | Biased SW |
-| 260° (WSW, LOWW->LPPT) | 3° west, 1° east | 3° south, 1° north | Biased WSW |
+| 270° (due west) | 5.6° west, 1.4° east | 3.5° each side | Biased west |
+| 225° (southwest) | 4.98° west, 2.02° east | 4.98° south, 2.02° north | Biased SW |
+| 260° (WSW, LOWW->LPPT) | 5.57° west, 1.43° east | 3.86° south, 3.14° north | Biased WSW |
 
 #### Per-Cycle Operation
 
@@ -963,8 +982,8 @@ for the state machine.
 ### Algorithm (historical — superseded)
 
 > **This block describes the boundary-monitor design and no longer matches the
-> code.** `BoundaryCrossing` and its monitors were deleted in PR #102, which
-> replaced them with the sliding `PrefetchBox` described above; step 4a's
+> code.** `BoundaryCrossing` and its monitors were deleted in PR #102, after
+> PR #93 replaced them with the sliding `PrefetchBox` described above; step 4a's
 > SceneTracker history is a write-only field; and step 4c's geometric fallback
 > was removed in #176 — see *Region Tile-Set SSOT*, which is now the only
 > definition of a region's tile set. It is kept for the reasoning about
@@ -1037,6 +1056,7 @@ tiles are submitted in plan order: there is no urgency or distance ordering
 > its current `calculate_prefetch` signature, for reference:
 
 ```rust
+// (abridged: the trait also has `name()` and `is_applicable()`)
 pub trait AdaptivePrefetchStrategy: Send + Sync {
     fn calculate_prefetch(
         &self,
@@ -1103,9 +1123,9 @@ The `GeoIndex` stores spatial state via type-keyed layers:
 
 | Layer | Key | Value | Updated By |
 |-------|-----|-------|------------|
-| `PatchCoverage` (existing) | DSF region | patch name | OrthoUnionIndex (startup) |
-| `RetainedRegion` (new) | DSF region | `()` | SceneryWindow (each cycle) |
-| `PrefetchedRegion` (new) | DSF region | `RegionState` | BoundaryStrategy (on submit/complete/eviction) |
+| `PatchCoverage` | DSF region | patch name | OrthoUnionIndex (startup) |
+| `RetainedRegion` | DSF region | `()` | `PrefetchBox::update_retention_with_shape` (cruise cycles) |
+| `PrefetchedRegion` | DSF region | `RegionState` | `BoundaryStrategy` (submit, complete, eviction), the coordinator's stale-region pass (rescue promotion, `Deferred`, `NoCoverage`), `PrefetchStateObserver` (demotion) |
 
 ### PrefetchLane Integration
 
@@ -1280,7 +1300,7 @@ The existing `TransitionThrottle` ramps prefetch from 25% to 100% over 30 second
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                        Prefetch Filter Chain                            │
 │                                                                         │
-│  1. MEMORY CACHE (async) - moka LRU query                              │
+│  1. MEMORY CACHE (async) - moka (TinyLFU) query                         │
 │     Skip tiles already generated (DaemonMemoryCache)                    │
 │                                                                         │
 │  2. PATCHED REGION EXCLUSION (GeoIndex PatchCoverage)                   │
@@ -1308,7 +1328,7 @@ keys that exist today, with their defaults:
 ```ini
 [prefetch]
 enabled = true                 ; the only switch
-web_api_port = 8086            ; X-Plane Web API, for position and SimState
+web_api_port = 8086            ; stored but not read: the Web API adapter always uses 8086
 
 ; Takeoff transition: hold, then ramp submission from 25% to 100% over 30 s
 takeoff_climb_ft = 1000
@@ -1487,7 +1507,7 @@ plans are being cut by the request channel.
 
 ## References
 
-- [X-Plane Scenery Loading Whitepaper v1.1](xplane-scenery-loading-whitepaper.md) — Empirical loading behaviour research
+- [X-Plane Scenery Loading Whitepaper v1.2](xplane-scenery-loading-whitepaper.md) — Empirical loading behaviour research
 - [Flight Test Data](../../tests/flight-data/) — Compressed flight logs
 - [Job Executor Design](job-executor-design.md) — Daemon architecture, job/task traits
 - [GeoIndex Design](geo-index-design.md) — Geospatial reference database
@@ -1506,3 +1526,4 @@ plans are being cut by the request channel.
 | 2.3 | October 2026 | **Brought into line with the code.** The document still described the v2.0 boundary monitors, deleted in PR #102. Removed the monitor sections; rewrote the overview, goals, component diagram, module structure, per-cycle operation, throttling, retention, edge cases, configuration and testing strategy for the sliding box. Corrected the box extent to 3.5° to 7.0° (default `box_extent` 7.0). Recorded that world rebuild detection is not implemented, that `SceneryWindow` is dead code, and that `cycle_interval_ms` is inert. Documented that a region is marked once none of its tiles is outstanding, across drains (#296). |
 | 2.4 | October 2026 | **Demand and prefetch lanes (#296).** Prefetch moved out of the shared pipeline into its own lane behind the `PrefetchLane` trait, paused while FUSE waits on generation. Added the Demand and prefetch lanes section (no-harm contract, admission pause, always claim, cache probe, sizing, the lane contract), replaced the `DdsClient` integration and backpressure inputs, and added the lane and FUSE latency fields to the Prefetch sample. Added `prefetch.capacity_share`. |
 | 2.5 | October 2026 | **`prefetch.mode` retired (#340).** Its two active values behaved the same and `disabled` duplicated `prefetch.enabled = false`, which is now the only switch; replaced Strategy Mode with [On or Off](#on-or-off). |
+| 2.6 | January 2027 | **0.5.1 to 0.5.2, audited against the code.** Frame-rate governor and the Throttled state (#475), 404-only tiles cached (#541), tile request error rate (#523). Corrected the heading-bias formula and examples, the disk tiers' write (temp file and rename, not `write_atomic`), the memory cache's policy (TinyLFU), the GeoIndex layer writers and the module map; added the `Prefetch sample` fields `deferrals_cleared`, `governor` and `governor_limit`; recorded that `web_api_port` is not read. |
