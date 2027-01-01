@@ -4,7 +4,7 @@
 
 **Authors**: XEarthLayer Project
 **Date**: January 2026
-**Version**: 1.1
+**Version**: 1.2
 
 ---
 
@@ -489,7 +489,7 @@ X-PLANE SCENERY LOADING ALGORITHM (Inferred)
 
 ### Analysis Tools
 
-Log analysis performed using `scripts/analyze_flight_logs.py` which extracts:
+Log analysis was performed with an ad-hoc script (not in the repository) that extracted:
 - Position updates from APT telemetry
 - DDS request timestamps and coordinates
 - Burst detection (loading events)
@@ -499,7 +499,7 @@ Log analysis performed using `scripts/analyze_flight_logs.py` which extracts:
 
 - X-Plane 12 SDK Documentation (limited scenery system documentation)
 - DSF Specification: https://developer.x-plane.com/article/dsf-specification/
-- XEarthLayer Project: https://github.com/[project-url]
+- XEarthLayer Project: https://github.com/samsoir/xearthlayer
 
 ---
 
