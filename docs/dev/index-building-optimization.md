@@ -1,5 +1,12 @@
 # OrthoUnionIndex Building Optimization
 
+**Status**: Implemented, with the differences noted below. The problem statement
+describes the index before this work. The cache is at
+`paths::ortho_union_index_cache()`; root directories other than
+`Earth nav data`, `terrain` and `textures` are filtered out; lazy directories are
+resolved on lookup, not listed by readdir; progress feeds the dashboard's loading
+screen.
+
 ## Problem Statement
 
 Building the `OrthoUnionIndex` at startup is extremely slow for large scenery installations:
@@ -24,9 +31,8 @@ Cache the built index to disk. Only rebuild when sources change.
 
 #### Cache Location
 
-```
-~/.xearthlayer/ortho_union_index.cache
-```
+`{cache_dir}/ortho_union_index.cache` (`paths::ortho_union_index_cache()`; see
+[directory-layout.md](../directory-layout.md)).
 
 #### Cache Key (Fingerprint)
 
@@ -40,11 +46,11 @@ pub struct IndexCacheKey {
     /// Sorted list of source paths
     source_paths: Vec<PathBuf>,
 
-    /// Modification time of each source's root directory
-    source_mtimes: Vec<SystemTime>,
+    /// Modification time of each source's root directory, seconds since UNIX_EPOCH
+    source_mtimes_secs: Vec<u64>,
 
-    /// Hash of patches config (enabled, directory)
-    patches_config_hash: u64,
+    /// Hash of whether patches are enabled
+    config_hash: u64,
 }
 ```
 
@@ -60,8 +66,8 @@ pub struct IndexCache {
     /// The cached index data
     index: OrthoUnionIndex,
 
-    /// When the cache was created
-    created_at: SystemTime,
+    /// When the cache was created, seconds since UNIX_EPOCH
+    created_at_secs: u64,
 }
 ```
 
@@ -189,8 +195,12 @@ The key insight: **terrain files don't need priority resolution**.
 #### Optimized Scanning
 
 ```rust
-fn scan_source_optimized(source_idx: usize, source: &OrthoSource) -> PartialIndex {
-    let mut partial = PartialIndex::new(source_idx);
+fn scan_source_optimized(
+    source_idx: usize,
+    source: &OrthoSource,
+    files_counter: Option<&AtomicUsize>,
+) -> std::io::Result<PartialIndex> {
+    let mut partial = PartialIndex::new(source_idx, &source.display_name);
 
     // Scan root directory
     for entry in std::fs::read_dir(&source.source_path)? {
@@ -209,17 +219,16 @@ fn scan_source_optimized(source_idx: usize, source: &OrthoSource) -> PartialInde
                     partial.record_directory_exists(Path::new(&*name_str));
                 }
                 _ => {
-                    // Other directories: scan normally
-                    partial.scan_directory_recursive(&entry.path(), Path::new(&*name_str))?;
+                    // Other directories: filtered out (only
+                    // ALLOWED_ROOT_DIRECTORIES are exposed), logged at debug
                 }
             }
         } else {
-            // Files at root level
-            partial.add_file(Path::new(&*name_str), &entry.path())?;
+            // Files at root level: skipped, logged at debug
         }
     }
 
-    partial
+    Ok(partial)
 }
 ```
 
@@ -227,33 +236,10 @@ fn scan_source_optimized(source_idx: usize, source: &OrthoSource) -> PartialInde
 
 For `terrain/` and `textures/`:
 
-```rust
-/// Record that a directory exists without scanning contents.
-fn record_directory_exists(&mut self, virtual_path: &Path) {
-    // Add to directories map with empty entries
-    // FUSE readdir will read the real directory on access
-    self.directories.insert(virtual_path.to_path_buf(), LazyDir);
-}
-```
-
-The FUSE filesystem handles lazy directories:
-
-```rust
-impl Fuse3OrthoUnionFS {
-    fn readdir(&self, virtual_path: &Path) -> Vec<DirEntry> {
-        // Check if directory is marked as lazy
-        if self.index.is_lazy_directory(virtual_path) {
-            // Read directly from first matching source
-            if let Some(source) = self.index.resolve_directory(virtual_path) {
-                return read_real_directory(&source.real_path);
-            }
-        }
-
-        // Normal indexed directory
-        self.index.list_directory(virtual_path)
-    }
-}
-```
+Lazy directories are registered empty and never listed: X-Plane opens
+`terrain/` and `textures/` files by name, and FUSE `lookup` resolves each name
+on demand (`resolve_lazy`, or `resolve_lazy_filtered` when the GeoIndex gives a
+region's patches priority). `readdir` returns the index's entries only.
 
 ### 4. Progress Reporting
 
@@ -279,6 +265,9 @@ pub struct IndexBuildProgress {
 
     /// Files scanned so far (across all sources)
     pub files_scanned: usize,
+
+    /// Directories scanned so far
+    pub directories_scanned: usize,
 
     /// Whether using cached index
     pub using_cache: bool,
@@ -308,22 +297,9 @@ pub enum IndexBuildPhase {
 
 #### TUI Integration
 
-Update `DashboardState`:
-
-```rust
-pub enum DashboardState {
-    /// Building the ortho union index
-    BuildingIndex(IndexBuildProgress),
-
-    /// Loading the SceneryIndex (existing)
-    Loading(LoadingProgress),
-
-    /// Normal operation
-    Running,
-}
-```
-
-TUI display during index building:
+As built, index progress is shown on the loading screen: `tui_app.rs` maps each
+`IndexBuildPhase` to a `LoadingPhase` of `DashboardState::Loading`. No
+`BuildingIndex` state was added. The display as proposed:
 
 ```
 ╔════════════════════════════════════════════════════════════════╗
@@ -414,8 +390,7 @@ impl MountManager {
     ) -> ConsolidatedOrthoMountResult {
         // ... existing setup ...
 
-        let cache_path = dirs::home_dir()
-            .map(|h| h.join(".xearthlayer").join("ortho_union_index.cache"));
+        let cache_path = default_cache_path();
 
         let index = match builder.build_with_progress(progress, cache_path.as_deref()) {
             Ok(i) => i,
@@ -453,12 +428,12 @@ impl MountManager {
 1. Implement `try_load_cache()`
 2. Implement `save_cache()`
 3. Implement cache key computation
-4. Add cache path to config
+4. Add cache path to config (not built: the path comes from `paths`)
 
 ### Phase 5: CLI/TUI Integration
 
 1. Add progress channel from library to CLI
-2. Update `DashboardState` with `BuildingIndex` variant
+2. Update `DashboardState` with `BuildingIndex` variant (built as phases of the loading screen)
 3. Implement TUI rendering for index building progress
 4. Wire up progress callback in `run.rs`
 
@@ -485,7 +460,7 @@ impl MountManager {
 | File | Purpose |
 |------|---------|
 | `ortho_union/progress.rs` | Progress types and callbacks |
-| `ortho_union/partial.rs` | PartialIndex for parallel scanning |
+| `ortho_union/parallel.rs` | PartialIndex for parallel scanning |
 | `ortho_union/cache.rs` | Index caching logic |
 
 ### Modified Files
@@ -496,11 +471,9 @@ impl MountManager {
 | `ortho_union/builder.rs` | Add `build_with_progress()`, parallel scanning |
 | `ortho_union/mod.rs` | Export new types |
 | `manager/mounts.rs` | Use new builder API with progress |
-| `fuse/fuse3/ortho_union_fs.rs` | Handle lazy directories in readdir |
+| `fuse/fuse3/ortho_union_fs.rs` | Resolve lazy directories on lookup |
 | `xearthlayer/Cargo.toml` | Add rayon, bincode dependencies |
-| `xearthlayer-cli/src/ui/dashboard/state.rs` | Add BuildingIndex state |
-| `xearthlayer-cli/src/ui/dashboard/render.rs` | Render index building progress |
-| `xearthlayer-cli/src/commands/run.rs` | Wire up progress callback |
+| `xearthlayer-cli/src/tui_app.rs` | Map index build phases to the loading screen's phases |
 
 ## Dependencies to Add
 
@@ -514,7 +487,7 @@ bincode = "1.3"
 
 | Risk | Mitigation |
 |------|------------|
-| Cache corruption | Validate cache key before use; delete and rebuild on error |
-| Cache disk space | Use bincode (compact); add config option for cache location |
+| Cache corruption | Validate the key and bound reads before use; an unreadable cache is overwritten on rebuild (see [cache-integrity-design.md](cache-integrity-design.md)) |
+| Cache disk space | Use bincode (compact) |
 | Stale cache | Include XEL version in cache key; invalidate on upgrade |
 | Parallel race conditions | Use atomic counters for progress; rayon handles parallelism safely |
