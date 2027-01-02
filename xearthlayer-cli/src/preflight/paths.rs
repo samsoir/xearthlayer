@@ -1,6 +1,6 @@
 //! Path-resolution preflight checks.
 
-use super::{legacy_default_packages_dir, names};
+use super::names;
 use std::borrow::Cow;
 use std::path::PathBuf;
 use xearthlayer::preflight::{BootstrapContext, Preflight, PreflightError, Remedy, Status};
@@ -57,10 +57,14 @@ impl Preflight<BootstrapContext> for PackagesInstalled {
         &self,
         ctx: &mut BootstrapContext,
     ) -> Result<Remedy<BootstrapContext>, PreflightError> {
-        let location = ctx
-            .config()
-            .and_then(|c| c.packages.install_location.clone())
-            .unwrap_or_else(legacy_default_packages_dir);
+        // The rule the package commands install by, so `run` looks where they
+        // put the packages. `inspect` has already required the configuration.
+        let Some(location) = ctx.config().map(|c| c.packages_dir()) else {
+            return Err(PreflightError::new(
+                names::PACKAGES_INSTALLED,
+                "configuration has not been loaded",
+            ));
+        };
         ctx.set_install_location(location);
         Ok(Remedy::default())
     }
@@ -255,6 +259,38 @@ mod tests {
         PackagesInstalled.remediate(&mut ctx).unwrap();
         assert_eq!(ctx.install_location(), Some(&dir.path().to_path_buf()));
         assert_eq!(PackagesInstalled.inspect(&ctx), Status::Satisfied);
+    }
+
+    #[test]
+    fn packages_remediation_names_a_missing_configuration() {
+        // Only a misordered registry remediates before LoadConfig. It must
+        // fail legibly, not resolve a location from nothing.
+        let mut ctx = BootstrapContext::new("run", None);
+        let err = PackagesInstalled.remediate(&mut ctx).unwrap_err();
+        assert_eq!(err.check, names::PACKAGES_INSTALLED);
+        assert!(
+            err.message.contains("configuration"),
+            "got: {}",
+            err.message
+        );
+        assert_eq!(ctx.install_location(), None);
+    }
+
+    #[test]
+    fn packages_remediation_without_a_location_contributes_the_packages_directory() {
+        // `init` writes `install_location` empty, and the package commands then
+        // install into `paths::packages_dir()`. `run` must look there too, not
+        // in the pre-0.5.0 `~/.xearthlayer/packages`.
+        let mut config = ConfigFile::default();
+        config.packages.install_location = None;
+        let mut ctx = BootstrapContext::new("run", None);
+        ctx.set_config(config);
+
+        PackagesInstalled.remediate(&mut ctx).unwrap();
+        assert_eq!(
+            ctx.install_location(),
+            Some(&xearthlayer::paths::packages_dir())
+        );
     }
 
     // ---- ResolveCustomScenery ----

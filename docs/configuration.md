@@ -447,7 +447,7 @@ Controls package manager behavior.
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
 | `library_url` | URL | `https://xearthlayer.app/packages/v2/xearthlayer_package_library.txt` | URL to the package library index file. The default is library generation v2, the rebuilt world. A config naming the pre-0.5 library, `https://xearthlayer.app/packages/xearthlayer_package_library.txt`, or the 0.5.0 alpha staging library reads v2 instead, and the first start or `xearthlayer config upgrade` rewrites it |
-| `install_location` | path | `~/.local/share/xearthlayer/packages` | Directory for storing installed packages |
+| `install_location` | path | `~/.local/share/xearthlayer/packages` | Directory for storing installed packages. Empty means the default, for `run` as for the package commands |
 | `custom_scenery_path` | path | (auto-detect) | X-Plane Custom Scenery directory for overlay symlinks |
 | `auto_install_overlays` | bool | `false` | Automatically install matching overlay when installing ortho |
 | `disable_overlays` | bool | `false` | Suppress XEL overlays at runtime (see notes below) |

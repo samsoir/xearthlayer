@@ -101,11 +101,9 @@ pub struct Settings {
 impl Settings {
     /// The package settings `config` gives, defaults resolved.
     pub fn from_config(config: &ConfigFile) -> Self {
-        use crate::commands::packages::{
-            default_custom_scenery_dir, default_install_dir, default_temp_dir,
-        };
+        use crate::commands::packages::{default_custom_scenery_dir, default_temp_dir};
         Self {
-            install_dir: default_install_dir(config),
+            install_dir: config.packages_dir(),
             library_url: config.packages.library_url.clone(),
             custom_scenery_path: default_custom_scenery_dir(config),
             disable_overlays: config.packages.disable_overlays,

@@ -299,12 +299,12 @@ The "Applies to" column is each check's `applies()`.
 | # | Check | Applies to | Purpose |
 |---|-------|------------|---------|
 | 1 | `layout-migration` | Every command except `migrate` | Moves a pre-0.5.0 installation onto the platform-native layout (copies `config.ini`, pins the rest); first, because `first-run` reads the configuration at the resolver's path |
-| 2 | `first-run` | `run` | No configuration and no packages means a fresh install |
+| 2 | `first-run` | `run` | No configuration and no packages means a fresh install; packages count in the default packages directory and in the pre-0.5.0 one |
 | 3 | `load-config` | `run` | Loads the configuration, contributes it |
 | 4 | `log-startup` | `run` | Writes the version banner to the log |
 | 5 | `fd-limit` | `run` | Raises the soft file descriptor limit to the hard limit; best effort, never fatal |
 | 6 | `config-upgrade` | `run` | Warns when settings are missing or deprecated |
-| 7 | `packages-installed` | `run` | Resolves the install location, requires it exists |
+| 7 | `packages-installed` | `run` | Resolves the install location (`ConfigFile::packages_dir`, as the package commands do), requires it exists |
 | 8 | `resolve-custom-scenery` | `run` | Resolves X-Plane's Custom Scenery path |
 | 9 | `custom-scenery-exists` | `run` | Requires that path to exist |
 | 10 | `xworld-pro-detect` | `run` | Contributes the X-World Pro detection to the context when `packages.xworld_pro` is on; with it off, hints when X-World Pro is installed |

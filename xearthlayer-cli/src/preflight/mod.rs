@@ -57,10 +57,11 @@ pub fn legacy_install_dir() -> PathBuf {
         .join(".xearthlayer")
 }
 
-/// The legacy default package directory.
+/// The legacy default package directory: how `first-run` recognises packages
+/// installed before 0.5.0.
 ///
-/// One definition: two checks need it, and a path rule that exists twice is a
-/// path rule that drifts.
+/// One definition, because a path rule that exists twice is a path rule that
+/// drifts.
 pub fn legacy_default_packages_dir() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -85,6 +86,9 @@ pub struct RegistryEnv {
     pub legacy_dir: PathBuf,
     pub config_path: PathBuf,
     pub legacy_packages_dir: PathBuf,
+    /// Where packages go when no configuration names a directory:
+    /// `paths::packages_dir()` for real.
+    pub packages_dir: PathBuf,
     pub lock_path: PathBuf,
     pub macfuse_probe: PathBuf,
     pub detect_custom_scenery: Box<dyn Fn() -> Option<PathBuf> + Send + Sync>,
@@ -99,6 +103,7 @@ impl RegistryEnv {
             legacy_dir: legacy_install_dir(),
             config_path: config_file_path(),
             legacy_packages_dir: legacy_default_packages_dir(),
+            packages_dir: xearthlayer::paths::packages_dir(),
             lock_path: default_lock_path(),
             macfuse_probe: PathBuf::from(system::MACFUSE_MFMOUNT),
             detect_custom_scenery: Box::new(|| xearthlayer::config::detect_custom_scenery().ok()),
@@ -122,6 +127,7 @@ pub fn build_registry_with(env: RegistryEnv) -> Runner<BootstrapContext> {
         legacy_dir,
         config_path,
         legacy_packages_dir,
+        packages_dir,
         lock_path,
         macfuse_probe,
         detect_custom_scenery,
@@ -136,9 +142,11 @@ pub fn build_registry_with(env: RegistryEnv) -> Runner<BootstrapContext> {
         legacy_dir,
         Box::new(xearthlayer::paths::layout_snapshot()),
     )));
+    // Packages in either default mean an installation: the pre-0.5.0 one, or
+    // the one the package commands use when no configuration names a directory.
     runner.register(Box::new(config::FirstRun::with_paths(
         config_path.clone(),
-        legacy_packages_dir,
+        vec![legacy_packages_dir, packages_dir],
     )));
     runner.register(Box::new(config::LoadConfig::with_path(config_path.clone())));
     runner.register(Box::<system::LogStartup>::default());
@@ -372,6 +380,7 @@ mod tests {
             legacy_dir: dir.path().join("no-legacy-install"),
             config_path,
             legacy_packages_dir: dir.path().join("no-legacy-packages"),
+            packages_dir: dir.path().join("no-default-packages"),
             lock_path: dir.path().join("xearthlayer.lock"),
             macfuse_probe: macfuse,
             detect_custom_scenery: Box::new(|| None),
@@ -386,6 +395,7 @@ mod tests {
             legacy_dir: dir.path().join("no-legacy-install"),
             config_path: dir.path().join("absent.ini"),
             legacy_packages_dir: dir.path().join("absent-packages"),
+            packages_dir: dir.path().join("absent-default-packages"),
             lock_path: dir.path().join("xearthlayer.lock"),
             macfuse_probe: dir.path().join("absent-MFMount"),
             detect_custom_scenery: Box::new(|| None),
@@ -646,6 +656,23 @@ mod tests {
             matches!(err, CliError::NeedsSetup),
             "a fresh install must still print the welcome and exit 0, got {err:?}"
         );
+    }
+
+    #[test]
+    fn packages_in_the_default_directory_are_not_a_first_run() {
+        // `packages install` with no configuration file installs into
+        // `paths::packages_dir()`. That user is not new: `run` must not greet
+        // them and send them to `setup`.
+        let dir = tempfile::tempdir().unwrap();
+        let env = fabricate_empty_environment(&dir);
+        std::fs::create_dir(&env.packages_dir).unwrap();
+        let registry = build_registry_with(env);
+        let first_run = registry
+            .report(&BootstrapContext::new("run", None))
+            .into_iter()
+            .find(|(name, _)| name == names::FIRST_RUN)
+            .map(|(_, status)| status);
+        assert_eq!(first_run, Some(xearthlayer::preflight::Status::Satisfied));
     }
 
     #[test]

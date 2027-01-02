@@ -52,19 +52,6 @@ fn load_config() -> Result<ConfigFile, CliError> {
     super::common::load_config()
 }
 
-/// Get the default installation directory.
-///
-/// Priority:
-/// 1. packages.install_location from config
-/// 2. `paths::packages_dir()` (default)
-pub(crate) fn default_install_dir(config: &ConfigFile) -> PathBuf {
-    config
-        .packages
-        .install_location
-        .clone()
-        .unwrap_or_else(xearthlayer::paths::packages_dir)
-}
-
 /// Get the Custom Scenery directory for overlay symlinks.
 ///
 /// Priority:
@@ -174,7 +161,7 @@ pub fn run(command: Option<PackagesCommands>) -> Result<(), CliError> {
             verbose,
         } => ListHandler::execute(
             ListArgs {
-                install_dir: install_dir.unwrap_or_else(|| default_install_dir(&config)),
+                install_dir: install_dir.unwrap_or_else(|| config.packages_dir()),
                 verbose,
             },
             &ctx,
@@ -186,7 +173,7 @@ pub fn run(command: Option<PackagesCommands>) -> Result<(), CliError> {
         } => CheckHandler::execute(
             CheckArgs {
                 library_url: require_library_url(library_url, &config)?,
-                install_dir: install_dir.unwrap_or_else(|| default_install_dir(&config)),
+                install_dir: install_dir.unwrap_or_else(|| config.packages_dir()),
             },
             &ctx,
         ),
@@ -203,7 +190,7 @@ pub fn run(command: Option<PackagesCommands>) -> Result<(), CliError> {
                 selection: Selection::from_args(regions, all),
                 package_type: r#type.into(),
                 library_url: require_library_url(library_url, &config)?,
-                install_dir: install_dir.unwrap_or_else(|| default_install_dir(&config)),
+                install_dir: install_dir.unwrap_or_else(|| config.packages_dir()),
                 temp_dir: temp_dir.unwrap_or_else(|| default_temp_dir(&config)),
                 custom_scenery_path: default_custom_scenery_dir(&config),
                 auto_install_overlays: config.packages.auto_install_overlays,
@@ -226,7 +213,7 @@ pub fn run(command: Option<PackagesCommands>) -> Result<(), CliError> {
                 region,
                 package_type: r#type.map(|t| t.into()),
                 library_url: require_library_url(library_url, &config)?,
-                install_dir: install_dir.unwrap_or_else(|| default_install_dir(&config)),
+                install_dir: install_dir.unwrap_or_else(|| config.packages_dir()),
                 temp_dir: temp_dir.unwrap_or_else(|| default_temp_dir(&config)),
                 all,
                 custom_scenery_path: default_custom_scenery_dir(&config),
@@ -247,7 +234,7 @@ pub fn run(command: Option<PackagesCommands>) -> Result<(), CliError> {
             RemoveArgs {
                 selection: Selection::from_args(regions, all),
                 package_type: r#type.into(),
-                install_dir: install_dir.unwrap_or_else(|| default_install_dir(&config)),
+                install_dir: install_dir.unwrap_or_else(|| config.packages_dir()),
                 temp_dir: default_temp_dir(&config),
                 force,
                 custom_scenery_path: default_custom_scenery_dir(&config),
@@ -265,7 +252,7 @@ pub fn run(command: Option<PackagesCommands>) -> Result<(), CliError> {
             InfoArgs {
                 region,
                 package_type: r#type.into(),
-                install_dir: install_dir.unwrap_or_else(|| default_install_dir(&config)),
+                install_dir: install_dir.unwrap_or_else(|| config.packages_dir()),
             },
             &ctx,
         ),
