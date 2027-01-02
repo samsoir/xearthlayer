@@ -117,7 +117,7 @@ xearthlayer/src/vfs
 |  |── error.rs                 # Neutral error handling (refactor)
 |  |── mod.rs
 |  |── node.rs                  # Neutral filesystem-node identity (refactor)
-|  |── requestor.rs             # Neutral DDS-generation request pipeline (refactor)
+|  |── requestor.rs             # Neutral DDS-generation request interface (bodies live with the implementor)
 |  |── types.rs
 |  |── union.rs                 # Union filesystem trait
 |── backend.rs                  # MountBackend returns MountSession; re-exports the macFUSE readout for diagnostics
@@ -474,8 +474,9 @@ returned future borrows `node` (and `lookup`'s `name`), so the lifetimes must
 stay named and identical — eliding them to `'_` leaves the future with no
 bound that covers the borrowed arguments. The fix for that compile error is
 never `async-trait` or an owned `node`; the signature is the contract.
-Implementations may spell the boxed return `BoxFuture<'a, T>`, the alias
-`common/union.rs` exports.
+Implementations spell the boxed return inline
+(`Pin<Box<dyn Future<Output = ...> + Send + 'a>>`); `common/union.rs`
+exports no alias.
 
 Every operation here reads; the union is read-only by design. That
 omission holds because each backend must establish its mount read-only —
@@ -588,6 +589,17 @@ pub enum FsNode {
     VirtualDds(DdsFilename), // generated texture: ortho or night-lit (kind)
 }
 
+impl FsNode {
+    /// The path the node is addressed by. `VirtualDds` answers `None`:
+    /// a generated texture is addressed by filename, never a path.
+    pub fn root(&self) -> Option<&Path>;
+
+    /// Whether this node is a directory in the union view: only the
+    /// `Directory` variant, whatever a backend's `stat` may say about
+    /// the underlying file.
+    pub fn is_directory(&self) -> bool;
+}
+
 pub enum FsError {
     /// The requested node does not exist in the union view.
     #[error("not found")]
@@ -605,6 +617,14 @@ pub enum FsError {
     /// An I/O failure while reading a real file from its source.
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
+}
+
+/// The two kinds the union view presents. There is no `Symlink`
+/// variant; symlink metadata maps to `File`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeKind {
+    File,
+    Directory,
 }
 
 /// File attributes in the neutral form shared by all backends.
@@ -677,11 +697,11 @@ pub struct StatFsInfo {
 /// Map the core's neutral error onto FUSE's.
 /// errno_from belongs in the fuse3 adapter since common code cannot
 /// reference Errno or libc.
-fn errno_from(err: FsError) -> Errno {
-    match err {
-        FsError::NotFound => Errno::from(libc::ENOENT),
-        FsError::NotADirectory => Errno::from(libc::ENOTDIR),
-        FsError::Io(e) => Errno::from(e.raw_os_error().unwrap_or(libc::EIO)),
+fn errno_from(error: &FsError) -> fuse3::Errno {
+    match error {
+        FsError::NotFound => fuse3::Errno::from(libc::ENOENT),
+        FsError::NotADirectory => fuse3::Errno::from(libc::ENOTDIR),
+        FsError::Io(io_error) => fuse3::Errno::from(io_error.raw_os_error().unwrap_or(libc::EIO)),
     }
 }
 
